@@ -236,7 +236,6 @@ impl HarnessBroker {
             .clone()
             .or(request.provider_session_id);
         request.submission = None;
-        request.recovered_input = Default::default();
         request.pending_inputs = Default::default();
         request.pending_message_ids.clear();
         Ok(request)
@@ -432,7 +431,6 @@ impl HarnessBroker {
                         .with_attachments(command.input.attachments().to_vec())
                 };
                 transaction.request.submission = command.input.submission();
-                transaction.request.recovered_input = Default::default();
                 transaction.request.pending_inputs = Default::default();
                 transaction.request.pending_message_ids.clear();
                 if let Some(submission) = &transaction.request.submission

@@ -256,7 +256,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     // path, which releases that failed generation without another domain commit.
     tokio::time::timeout(Duration::from_secs(2), async {
         fixture.control()?.cancel_session(&fixture.session).await?;
-        fixture.controller.stop_failed_owner().await?;
+        fixture.controller.stop_failed_owner(false).await?;
         fixture.finish().await
     })
     .await

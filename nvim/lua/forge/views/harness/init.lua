@@ -12,6 +12,7 @@ local session_navigation = require("forge.views.harness.session_navigation")
 local session_open = require("forge.views.harness.session_open")
 local saved_navigation = require("forge.views.harness.saved_navigation")
 local saved_transcript = require("forge.views.harness.saved_transcript")
+local provider_switch_sequence = 0
 
 local function valid_window(win) return win and vim.api.nvim_win_is_valid(win) end
 
@@ -319,11 +320,17 @@ function M.switch_provider(provider, destination)
     return false
   end
   local source_id = state.session.id
+  local source_epoch, source_tab = state.runtime_epoch, state.timeline_tab
   if provider == state.session.provider then return false end
   local provider_label = provider_config and provider_config.label or tostring(provider)
   local transcript_buffer = state.transcript_buf
   local open_mode = destination.open_mode or "current"
   local diagnostic = require("forge.views.harness.diagnostic")
+  local preference_sequence
+  if destination.persist_default ~= false then
+    provider_switch_sequence = provider_switch_sequence + 1
+    preference_sequence = provider_switch_sequence
+  end
   diagnostic.set(state, "switch_failure", nil)
   state.switching_provider, state.switch_notice = true, "Switching Harness to " .. provider_label
   controller.with_state(state, controller.render)
@@ -343,7 +350,9 @@ function M.switch_provider(provider, destination)
   end
 
   local function save_default()
+    if preference_sequence ~= provider_switch_sequence then return end
     provider_preference.save(provider, function(saved, save_error)
+      if preference_sequence ~= provider_switch_sequence then return end
       if saved then
         config.options.harness.provider = provider
       else
@@ -351,25 +360,38 @@ function M.switch_provider(provider, destination)
       end
     end)
   end
-  local on_acquired = destination.persist_default ~= false and save_default or nil
+  local on_execution_settled = destination.persist_default ~= false
+    and function(ready) if ready then save_default() end end or nil
   if destination.kind == "resume" then
     session_navigation.resume(destination.session_id, {
-      open_mode = open_mode, on_settled = settle, on_acquired = on_acquired, on_failed = failed,
+      open_mode = open_mode, on_settled = settle, on_execution_settled = on_execution_settled, on_failed = failed,
       on_abandoned = settle,
     })
     return true
   end
 
+  local startup = require("forge.harness_startup_log").begin({ workspace = state.session.workspace,
+    operation = destination.kind == "fork" and "fork" or "new" })
+  local generation = client.host_is_accepting() and client.host_get_generation() or nil
+  local requested = valid_window(state.transcript_win) and session_open.attachment(state.transcript_win) or nil
+
   local function complete(result, request_error)
-    if request_error or not (result and result.session and result.session.id) then
+    local current_host = generation == nil or generation == client.host_get_generation()
+    if not current_host or not state.session or state.session.id ~= source_id or state.runtime_epoch ~= source_epoch
+      or state.timeline_tab ~= source_tab or state.transcript_buf ~= transcript_buffer or not valid_window(state.composer_win) then
+      if current_host then session_open.release_attachment(result, requested) end
+      startup.finish("abandoned")
       settle()
-      failed(request_error or "Harness returned no destination session")
       return
     end
-    if on_acquired then on_acquired() end
-    if not state.session or state.session.id ~= source_id or state.transcript_buf ~= transcript_buffer
-      or not valid_window(state.composer_win) then
+    if not request_error and result and not session_open.bind_attachment(result, requested) then
+      request_error = "Harness returned a document for a different opening"
+    end
+    if request_error or not (result and result.session and result.session.id) then
+      session_open.release_attachment(result, requested)
+      startup.finish("failed", { error = request_error })
       settle()
+      failed(request_error or "Harness returned no destination session")
       return
     end
     local focus = session.selected_harness() == state and state.timeline_tab == vim.api.nvim_get_current_tabpage()
@@ -380,13 +402,14 @@ function M.switch_provider(provider, destination)
     end
     if open_mode == "tab" then settle() end
     session_navigation.activate(result, {
-      source_state = state, open_mode = open_mode, focus = focus, insert = insert,
+      source_state = state, open_mode = open_mode, focus = focus, insert = insert, startup = startup,
+      on_execution_settled = on_execution_settled,
       on_settled = open_mode == "current" and settle or nil,
     })
   end
 
   client.session_create({
-    source_session_id = source_id, provider = provider, name = "", wait_for_provider = true,
+    source_session_id = source_id, provider = provider, name = "", attachment = requested,
     fork = destination.kind == "fork" or nil,
   }, complete)
   return true
@@ -487,9 +510,7 @@ function M.new_session(name, options)
           and controller.submit_initial_prompt(target_state, initial_prompt, completed) then return end
         rejected("Could not submit the prompt in the requested worktree")
       end
-      if result.attachment and result.attachment.input then submit(true)
-      elseif presentation then presentation.when_rendered(submit)
-      else submit(false) end
+      submit(true)
     elseif restore_draft or completed then
       rejected("Harness did not open the new session")
     end

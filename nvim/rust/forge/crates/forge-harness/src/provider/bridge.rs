@@ -435,7 +435,7 @@ impl ProviderBridge {
     }
 
     /// Retain host policy independently of native construction and session lifetime.
-    pub fn new(
+    pub(super) fn new(
         providers: forge_provider_api::registry::ProviderCatalog,
         registration: forge_provider_api::registry::RegisteredProvider,
         permissions: Arc<PermissionCoordinator>,
@@ -1137,29 +1137,16 @@ impl ProviderBridge {
         )
         .await?;
         let input = neutralized_input(request.input.normalized());
-        let included_inputs = submission.included_inputs()?;
-        if included_inputs.len() != request.recovered_input.len() {
-            return Err(ProviderError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
-            ));
-        }
-        let mut recovered_inputs =
-            Vec::with_capacity(request.recovered_input.len() + request.pending_inputs.len());
+        let mut recovered_inputs = Vec::with_capacity(request.pending_inputs.len());
         let recovered_image_delivery = self
             .binding_collection
             .adapter()
             .recovered_image_attachment_delivery();
-        let prior_attempts = request
-            .recovered_input
-            .iter()
-            .zip(included_inputs.into_iter().map(Some));
-        let owed_inputs = request.pending_inputs.iter().map(|input| (input, None));
-        for (recovered, covered_input) in prior_attempts.chain(owed_inputs) {
+        for pending in request.pending_inputs.iter() {
             recovered_inputs.push(forge_provider_api::RecoveredInput {
-                covered_input,
-                input: neutralized_input(recovered.normalized()),
+                input: neutralized_input(pending.normalized()),
                 attachments: prepare_attachments(
-                    recovered.clone(),
+                    pending.clone(),
                     recovered_image_delivery,
                     ProviderOperation::TurnStart,
                 )

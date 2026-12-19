@@ -70,8 +70,7 @@ mod host_settlement;
 pub(crate) use observation::BrokerObserver;
 
 pub(crate) use fork::ForkTarget;
-pub use new_session::prepare_new_session;
-pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
+pub(crate) use new_session::NewSessionModel;
 
 use self::agent_catalog::agent_summaries;
 pub use self::agent_catalog::{AgentSummary, AgentSummaryState};
@@ -294,6 +293,7 @@ pub struct SessionPreviewRequest {
     pub session_id: String,
     #[serde(default)]
     pub width: forge_buffer::width::WidthProfile,
+    pub viewport_rows: usize,
 }
 
 /// Carry the same structured transcript snapshot as an opened timeline.
@@ -313,10 +313,11 @@ impl forge_protocol::RpcRequest for SessionPreviewRequest {
 
 impl SessionPreviewRequest {
     /// Preview a saved session at the default editor width.
-    pub fn new(id: &str) -> Self {
+    pub fn new(id: &str, viewport_rows: usize) -> Self {
         Self {
             session_id: id.to_owned(),
             width: Default::default(),
+            viewport_rows,
         }
     }
 
@@ -329,10 +330,11 @@ impl SessionPreviewRequest {
         let settings = crate::settings::SettingsStore::read_only(data_root)?
             .get(&workspace, session_id, &provider)?;
         let entries = store
-            .indexed_session_preview_with_usage(
+            .indexed_preview_window(
                 session_id,
                 &self.width,
                 settings.desired.heading_display(),
+                self.viewport_rows,
             )?
             .entries;
         let transcript = crate::buffer::session::preview_snapshot(session_id, entries)?;
@@ -1666,7 +1668,6 @@ enum SessionStartup<'source> {
     /// Only a user selection can move a session between workspaces.
     Resume,
     NewConversation(&'source HarnessSession),
-    ProviderDestination(&'source HarnessSession),
     InlineDiscussion {
         id: Uuid,
         reservation: &'source crate::storage::thread::Reservation,
@@ -2282,6 +2283,7 @@ pub(crate) struct BrokerStartupTiming {
 
 struct ProvisionalSession {
     seed_preference: bool,
+    inherited_access: Option<crate::session::AccessPolicy>,
     fork: Option<Box<ProvisionalFork>>,
 }
 
@@ -2348,7 +2350,6 @@ pub struct HarnessBroker {
     workspace_kind: WorkspaceKind,
     pub(crate) data_root: PathBuf,
     client_id: String,
-    provider_launch: ProviderLaunch,
     provider: Arc<Provider>,
     execution_registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
     session: HarnessSession,
@@ -2449,8 +2450,11 @@ impl HarnessBroker {
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .commit_fork_lineage();
         } else {
-            self.store
-                .insert_owned_conversation(&self.session, &self.client_id)?;
+            self.store.insert_owned_conversation(
+                &self.session,
+                &self.client_id,
+                creation.inherited_access.as_ref(),
+            )?;
         }
         let seed_preference = creation.seed_preference;
         self.provisional = None;
@@ -2641,19 +2645,14 @@ impl HarnessBroker {
         model: Option<NewSessionModel>,
         interactive: bool,
     ) -> Result<Self> {
-        let startup = if interactive
-            && !continuation
-            && source.is_none_or(|source| request.provider.kind.as_str() == source.provider)
-        {
+        let startup = if interactive && !continuation {
             Some(SessionStartup::Interactive(source))
         } else {
             source.map(|source| {
                 if continuation {
                     SessionStartup::Continuation(source)
-                } else if request.provider.kind.as_str() == source.provider {
-                    SessionStartup::NewConversation(source)
                 } else {
-                    SessionStartup::ProviderDestination(source)
+                    SessionStartup::NewConversation(source)
                 }
             })
         };
@@ -2732,18 +2731,20 @@ impl HarnessBroker {
             Some(SessionStartup::Resume | SessionStartup::Interactive(None))
         ) && request.session_id.is_some()
             && !request.background;
-        let inherited = match &startup {
+        let source = match &startup {
             Some(
                 SessionStartup::NewConversation(source) | SessionStartup::Interactive(Some(source)),
             ) => Some(*source),
             _ => None,
         };
+        let inherited = source.filter(|source| request.provider.kind.as_str() == source.provider);
+        let destination_policy =
+            source.filter(|source| request.provider.kind.as_str() != source.provider);
         let (startup, native_fork) = match startup {
             Some(SessionStartup::NativeFork(fork)) => (None, Some(fork)),
             other => (other, None),
         };
         let (policy_source, discussion, continuation) = match startup {
-            Some(SessionStartup::ProviderDestination(source)) => (Some(source), None, None),
             Some(SessionStartup::Continuation(source)) => (Some(source), None, Some(source)),
             Some(SessionStartup::InlineDiscussion { id, reservation }) => {
                 (None, Some((id, reservation)), None)
@@ -2754,7 +2755,7 @@ impl HarnessBroker {
                 | SessionStartup::Interactive(_)
                 | SessionStartup::NativeFork(_),
             )
-            | None => (None, None, None),
+            | None => (destination_policy, None, None),
         };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -3013,10 +3014,12 @@ impl HarnessBroker {
         if let Some(model) = new_session_model {
             model.apply(&mut session);
         }
-        if request.background || discussion.is_some() {
+        let new_discussion =
+            created_session && session.purpose == crate::session::SessionPurpose::InlineDiscussion;
+        if request.background || new_discussion {
             session.access.write_access = crate::session::WriteScope::Off;
         }
-        if discussion.is_some() {
+        if new_discussion {
             session.access.writable_directory.clear();
             provider_descriptor
                 .capability
@@ -3045,7 +3048,9 @@ impl HarnessBroker {
         } else if created_session && !provisional {
             store.save_session(&session)?;
         }
-        if let Some(source) = policy_source {
+        if let Some(source) = policy_source
+            && !provisional
+        {
             crate::settings::SettingsStore::open(&data_root)?.patch(
                 crate::settings::SettingTarget {
                     scope: crate::settings::SettingScope::Session,
@@ -3244,6 +3249,7 @@ impl HarnessBroker {
             provider_fork,
             provisional: provisional.then_some(ProvisionalSession {
                 seed_preference,
+                inherited_access: destination_policy.map(|source| source.access.clone()),
                 fork: native_fork,
             }),
             previous_workspace: if created_session {
@@ -3286,7 +3292,6 @@ impl HarnessBroker {
             workspace_kind,
             data_root,
             client_id: request.client_id,
-            provider_launch: request.provider,
             execution_registry: provider_runtime.execution.clone(),
             provider,
             session,
@@ -3421,9 +3426,13 @@ impl HarnessBroker {
     /// Capture the current configuration for a native conversation without submitting input.
     pub(crate) fn interactive_open_request(&self) -> Result<Option<ProviderRequest>> {
         (!self.session.background
-            && self.session.purpose == crate::session::SessionPurpose::Conversation)
-            .then(|| self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat))
-            .transpose()
+            && (self.session.purpose == crate::session::SessionPurpose::Conversation
+                || self
+                    .provisional
+                    .as_ref()
+                    .is_some_and(|creation| creation.fork.is_some())))
+        .then(|| self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat))
+        .transpose()
     }
 
     fn control_turn_context(&self, mode: PromptMode) -> Result<crate::tools::ControlTurnContext> {
@@ -4134,14 +4143,9 @@ impl HarnessBroker {
                     Vec::new(),
                 ),
             ),
-            RuntimeMethod::SessionNew => self
-                .new_session(
-                    request
-                        .decode_params::<Option<crate::protocol::session::NewSessionRequest>>()?
-                        .unwrap_or_default(),
-                )
-                .await
-                .and_then(|reply| encode_reply(id, reply)),
+            RuntimeMethod::SessionNew => crate::error::bail!(
+                "session.new must route through the process-wide session coordinator"
+            ),
             RuntimeMethod::SessionPreview => encode_reply(
                 id,
                 (
@@ -8711,39 +8715,6 @@ impl HarnessBroker {
         Ok(events)
     }
 
-    async fn new_session(
-        &mut self,
-        params: crate::protocol::session::NewSessionRequest,
-    ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
-        let model = NewSessionModel::resolve(
-            || Ok(self.provider.clone()),
-            &self.session.workspace,
-            &params,
-        )
-        .await?;
-        let now_ms = self.clock.now_ms();
-        let child = prepare_new_session_with_model(
-            self.providers,
-            &self.data_root,
-            &self.client_id,
-            self.provider_launch.kind.as_str(),
-            self.capability.native_compact,
-            &self.session.id,
-            params.name.as_deref(),
-            now_ms,
-            model,
-        )?;
-        let snapshot = self.snapshot_for_session(child.clone())?;
-        Ok((
-            snapshot,
-            vec![SessionEvent::new(
-                child.id.clone(),
-                forge_protocol::contract::SessionEventName::SessionCreated,
-                child,
-            )?],
-        ))
-    }
-
     async fn configure_session(
         &mut self,
         request: crate::protocol::configuration::ConfigureSession,
@@ -9455,21 +9426,6 @@ impl HarnessBroker {
             return Err(error);
         }
         Ok((self.snapshot()?, events))
-    }
-
-    fn snapshot_for_session(&mut self, session: HarnessSession) -> Result<BrokerSnapshot> {
-        let parent_session = std::mem::replace(&mut self.session, session);
-        let child_workspace = crate::workspace::resolve(Path::new(&self.session.workspace))?;
-        let parent_workspace = std::mem::replace(&mut self.workspace_kind, child_workspace);
-        let child_registry = AgentRegistry::from_run_list(Vec::new());
-        let parent_registry = std::mem::replace(&mut self.agent_registry, child_registry);
-        let parent_runtime = self.exchange_runtime.take();
-        let snapshot = self.snapshot();
-        self.session = parent_session;
-        self.workspace_kind = parent_workspace;
-        self.agent_registry = parent_registry;
-        self.exchange_runtime = parent_runtime;
-        snapshot
     }
 
     /// Bind the current foreground's input decorations and tool context to an invocation snapshot.

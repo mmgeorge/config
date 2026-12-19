@@ -414,7 +414,7 @@ impl ProviderSource {
     }
 
     /// Resolve the registered identity before constructing a new instance.
-    pub fn create(
+    fn create(
         &self,
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
@@ -451,14 +451,6 @@ impl ProviderCatalog {
             }
         }
         Ok(Self { entries })
-    }
-    /// Construct the selected native provider without passing host-owned policies or services.
-    pub fn create(
-        self,
-        launch: crate::ProviderLaunch,
-        runtime_root: PathBuf,
-    ) -> Result<RegisteredProvider, crate::ProviderError> {
-        self.create_provider(launch, runtime_root, ProviderPurpose::Session, None)
     }
 
     fn create_provider(

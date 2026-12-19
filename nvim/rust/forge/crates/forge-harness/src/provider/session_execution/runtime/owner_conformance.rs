@@ -232,7 +232,10 @@ impl Fixture {
 
 /// Match root and isolated Background ownership.
 fn owners() -> [ThreadOwner; 2] {
-    [ThreadOwner::root(ROOT_SESSION), ThreadOwner::root(BACKGROUND_SESSION)]
+    [
+        ThreadOwner::root(ROOT_SESSION),
+        ThreadOwner::root(BACKGROUND_SESSION),
+    ]
 }
 /// Prepare input using the same durable journal and exact owner as production.
 fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest {
@@ -257,7 +260,6 @@ fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest 
         submission: None,
         pending_inputs: Default::default(),
         pending_message_ids: Vec::new(),
-        recovered_input: Default::default(),
         control_context: None,
     }
 }

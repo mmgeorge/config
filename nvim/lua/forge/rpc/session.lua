@@ -5,23 +5,6 @@ local M = {}
 ---@alias ForgeSessionRpcTier "default"|"fast"|"ultrafast"
 ---@alias ForgeSessionRpcExchangeState "queued"|"running"|"finalizing"|"complete"|"failed"|"cancelled"|"interrupted"
 ---@alias ForgeSessionRpcPlanState "configuring_checks"|"generating"|"awaiting_input"|"awaiting_review"|"revising"|"accepted"|"rejected"|"cancelled"|"failed"
----@alias ForgeSessionRpcLaunch {kind:string, command:string[]}
-
----@class ForgeSessionRpcInitialize
----@field data_root string
----@field config_dir? string
----@field permission_file? string
----@field workspace string
----@field client_id string
----@field provider ForgeSessionRpcLaunch
----@field provider_launch_by_provider? table<string, ForgeSessionRpcLaunch>
----@field model? string
----@field effort? string
----@field goal_max_turns? integer
----@field session_id? string
----@field new_session_name? string
----@field background? boolean
----@field services_only? boolean
 
 ---@class ForgeSessionRpcNew
 ---@field source_session_id? string
@@ -29,9 +12,9 @@ local M = {}
 ---@field provider? string
 ---@field workspace? string
 ---@field fork? boolean
----@field wait_for_provider? boolean
 ---@field model? string
 ---@field reasoning_effort? string
+---@field attachment? ForgeHarnessAttachmentRequest
 
 ---@class ForgeSessionRpcAccess
 ---@field sandbox boolean
@@ -136,7 +119,6 @@ local M = {}
 ---@field startup_timing? ForgeSessionRpcStartup
 ---@field storage_notice? string
 
----@alias ForgeSessionRpcInitialized ForgeSessionRpcSnapshot|{initialized:boolean, startup_timing?:ForgeSessionRpcStartup}
 
 ---@class ForgeSessionRpcFork: ForgeSessionRpcSnapshot
 ---@field fork_performance {total_ms:number, timing:{phase:string, duration_ms:number}[], provider_pending:boolean}
@@ -218,13 +200,10 @@ local M = {}
 ---@alias ForgeSessionRpcForkTurn {id:string, turn_id:string, prompt:string}
 ---@alias ForgeSessionRpcDeclaration {text:string, path:string, revision:integer, baseline:boolean}
 
----@type fun(params:ForgeSessionRpcInitialize, callback:fun(result:ForgeSessionRpcInitialized?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.initialize = bind("session.initialize")
-
 ---@type fun(session_id:string?, params:ForgeSessionRpcNew, callback:fun(result:ForgeSessionRpcSnapshot?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.new = bind("session.new")
 
----@type fun(session_id:string, params:{session_id:string}, callback:fun(result:ForgeSessionRpcSnapshot?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string, params:{session_id:string, attachment?:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcSnapshot?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.resume = bind("session.resume")
 
 ---@type fun(session_id:string, params:{session_id:string}, callback:fun(result:{deleted:string, provider_session_preserved:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
@@ -241,13 +220,13 @@ M.pin_set = bind("session.pin.set")
 ---@type fun(params:{session_id:string, archived:boolean}, callback:fun(result:{archived:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.archive_set = bind("session.archive.set")
 
----@type fun(session_id:string, params:{session_id?:string, name?:string, aside?:boolean, exchange_id?:string, turn_id?:string}, callback:fun(result:ForgeSessionRpcFork?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string, params:{session_id?:string, name?:string, aside?:boolean, exchange_id?:string, turn_id?:string, attachment?:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcFork?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.fork = bind("session.fork")
 
 ---@type fun(session_id:string, params:{}, callback:fun(result:ForgeSessionRpcForkTurn[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.fork_turn_list = bind("session.fork.turn.list")
 
----@type fun(params:{session_id:string, width?:ForgeSessionRpcWidth}, callback:fun(result:ForgeSessionRpcPreview?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(params:{session_id:string, width?:ForgeSessionRpcWidth, viewport_rows:integer}, callback:fun(result:ForgeSessionRpcPreview?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.preview = bind("session.preview")
 
 ---@type fun(session_id:string, params:{width?:ForgeSessionRpcWidth, focus?:{exchange_id:string, stream_id:string}}, callback:fun(result:ForgeSessionRpcTranscript?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?

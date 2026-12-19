@@ -286,6 +286,7 @@ end
 ---@field on_settled? fun() Runs once the chosen session is on screen or the activation has ended
 ---  without it, so the picker that chose it stays over the source until the target replaces it.
 ---@field on_open? fun(state: ForgeHarnessPresentationState) Receives the destination after its panes are bound.
+---@field on_execution_settled? fun(ready: boolean, failure?: string)
 
 ---Abandon a session switch still being prepared: its hidden window closes and the target keeps its
 ---buffers without a view, as a session that was switched away from does.
@@ -404,7 +405,7 @@ local function switch_in_place(result, source, existing, options)
   local selected = session.harness
   session.activate_harness(target)
   if options.startup then target.startup_trace = options.startup end
-  controller().activate_snapshot(result, { present_questions = false })
+  controller().activate_snapshot(result, { present_questions = false, on_execution_settled = options.on_execution_settled })
   controller().attach()
   controller().attach_transcript(target.transcript_buf)
   controller().refresh_winbar()
@@ -666,7 +667,8 @@ function M.activate(result, options)
   state.ready = source_state.ready
   if options.focus == false then session.activate_harness(state) else activate_state(state) end
   if options.startup then state.startup_trace = options.startup end
-  controller().activate_snapshot(result, { present_questions = options.focus ~= false })
+  controller().activate_snapshot(result, { present_questions = options.focus ~= false,
+    on_execution_settled = options.on_execution_settled })
   controller().attach()
   controller().attach_transcript(state.transcript_buf)
   controller().refresh_winbar()
@@ -704,6 +706,13 @@ function M.retain(result)
   state.transcript_buf = layout.create_transcript_buffer(id)
   state.composer_buf = layout.create_composer_buffer(id)
   M.activate(result, { state = state, focus = false })
+  -- A background editor prompt has no transcript window. Keep the attached input and
+  -- publication boundary, and release the document until a timeline is requested.
+  if state.startup_attachment then
+    local prepared = state.startup_attachment
+    state.startup_attachment = nil
+    require("forge.views.harness.session_open").release_attachment(result, prepared.request)
+  end
   return state
 end
 
@@ -713,41 +722,30 @@ end
 ---@field source_state ForgeHarnessPresentationState The view that issued the request.
 ---@field child_name? string
 ---@field original_buffer? integer
+---@field source_window integer
 ---@field operation? "fork"
 
 ---Open the tab of a fork the host created and return its view. The tab takes focus only while
 ---the view that issued the fork is still selected; a user who moved elsewhere meanwhile stays
 ---there, and the fork opens behind them.
 ---@param result table The host's `session.fork` result.
----@param source_state ForgeHarnessPresentationState The view `/fork` was typed in.
----@param pending? ForgeHarnessPendingSession
+---@param pending ForgeHarnessPendingSession
+---@param source_state? ForgeHarnessPresentationState The live view that issued the fork, if any.
 ---@return ForgeHarnessPresentationState?
-function M.open_fork(result, source_state, pending)
+function M.open_fork(result, pending, source_state)
   local child_session = result and result.session
   if not (child_session and child_session.id) then
     notifications.error("Harness fork returned no session", "Harness fork")
     return nil
   end
-  local source_session_id = source_state.session and source_state.session.id
-  if source_session_id and state_by_session_id[source_session_id] ~= source_state then
+  local source_session_id = source_state and source_state.session and source_state.session.id
+  if source_state and source_session_id and state_by_session_id[source_session_id] ~= source_state then
     register(source_state, source_session_id)
   end
-  if pending then
-    if not valid_view(pending.state) then return nil end
-    M.complete_pending(pending, result)
-    require("forge.views.harness.tabline").refresh()
-    return pending.state
-  end
-  local focus = session.selected_harness() == source_state
-  local selected_state, previous_window = session.selected_harness(), vim.api.nvim_get_current_win()
-  if focus and source_state.transcript_win and vim.api.nvim_win_is_valid(source_state.transcript_win) then
-    vim.api.nvim_win_call(source_state.transcript_win, function() vim.cmd("normal! m'") end)
-  end
-  local state = create_view(child_session.id)
-  M.activate(result, { state = state, source_state = source_state, focus = focus })
-  if not focus then restore_focus(previous_window, selected_state) end
+  if not valid_view(pending.state) then return nil end
+  M.complete_pending(pending, result)
   require("forge.views.harness.tabline").refresh()
-  return state
+  return pending.state
 end
 
 ---@param name? string
@@ -758,6 +756,7 @@ end
 function M.begin_new(name, open_mode, reuse_empty_tab, operation)
   pending_sequence = pending_sequence + 1
   local source_state = session.harness
+  local source_window = vim.api.nvim_get_current_win()
   local original_buffer
   if reuse_empty_tab and #vim.api.nvim_tabpage_list_wins(0) == 1 then
     local buffer = vim.api.nvim_get_current_buf()
@@ -774,7 +773,7 @@ function M.begin_new(name, open_mode, reuse_empty_tab, operation)
   -- seconds. Keys typed there meanwhile belong to that composer, so it takes the session's
   -- mappings now; a submit before the session exists keeps the draft and says why.
   require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller().composer_command_set())
-  local pending = { state = state, source_state = source_state, child_name = name, original_buffer = original_buffer,
+  local pending = { state = state, source_state = source_state, source_window = source_window, child_name = name, original_buffer = original_buffer,
     operation = operation }
   vim.defer_fn(function()
     if valid_view(state) and not state.session and not state.start_failure then M.render_pending(pending) end
@@ -825,14 +824,17 @@ function M.fail_pending(pending, message, title)
       return
     end
   end
-  if displayed and not pending.original_buffer and source_state and source_state ~= state then focus_state(source_state) end
+  if displayed and not pending.original_buffer and source_state and source_state ~= state then
+    if valid_view(source_state) and vim.api.nvim_win_is_valid(pending.source_window)
+      and vim.api.nvim_win_get_tabpage(pending.source_window) == source_state.timeline_tab then focus_state(source_state)
+    elseif vim.api.nvim_win_is_valid(pending.source_window) then vim.api.nvim_set_current_win(pending.source_window) end
+  end
   discard_view(state, pending.original_buffer)
   require("forge.views.harness.tabline").refresh()
   notifications.error(message, title)
 end
 
 ---@class ForgeHarnessSessionResume : ForgeHarnessSessionActivation
----@field on_acquired? fun() Runs when live control is available, including a retry from saved history.
 ---@field on_failed? fun(failure: string) Report an opening failure to the initiating view.
 ---@field on_abandoned? fun() Release the initiating view when the opening is superseded.
 
@@ -851,7 +853,8 @@ function M.resume(session_id, options)
   local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
-  local reopen = existing and require("forge.views.harness.activity").unavailable_reason(existing) ~= nil
+  local reopen = existing and (existing.startup_failure ~= nil
+    or require("forge.views.harness.activity").unavailable_reason(existing) ~= nil)
   local settled = options and options.on_settled
   if settled then
     local notify_settled, fired = settled, false
@@ -863,7 +866,7 @@ function M.resume(session_id, options)
     focus_state(existing, options and options.insert)
     if not reopen then
       startup.finish("resident.focused")
-      if options and options.on_acquired then options.on_acquired() end
+      session_open.when_settled(existing, options and options.on_execution_settled)
       if options and options.on_open then options.on_open(existing) end
       return
     end
@@ -874,7 +877,7 @@ function M.resume(session_id, options)
       startup.finish("saved.retry")
       if settled then settled() end
       vim.api.nvim_set_current_win(assert(saved_view.destination).window)
-      saved_view.on_acquired = options and options.on_acquired
+      saved_view.on_execution_settled = options and options.on_execution_settled
       saved_navigation.retry(saved_view, options and options.on_open, options and options.on_failed)
       return
     end
@@ -889,7 +892,6 @@ function M.resume(session_id, options)
     else notifications.error(failure, "Harness session") end
   end
   local function live(result)
-    if options and options.on_acquired then options.on_acquired() end
     -- The activation targets the tab where the user chose the session, and takes focus only
     -- when that tab is still the selected one.
     local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state, startup = startup })
@@ -929,7 +931,7 @@ function M.resume(session_id, options)
       saved_transcript.prepare(result, current, function(view, failure)
         settle()
         if not view then failed(assert(failure)) return end
-        view.on_acquired = options and options.on_acquired
+        view.on_execution_settled = options and options.on_execution_settled
         if settled then settled() end
         if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
           local installed, install_failure = M.install_saved(source_state, view)

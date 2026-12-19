@@ -77,7 +77,7 @@ local function capture_aside()
   local request_spec
   host:handle(fork, function(request)
     request_spec = request.spec
-    request:reply({ session = { id = "child" } })
+    request:reply(mock_client.attachment(request.spec.params, { session = { id = "child" } }))
   end)
   stub(require("forge.views.harness.session_navigation"), "open_fork", function()
     return { input = { session_id = "child" } }

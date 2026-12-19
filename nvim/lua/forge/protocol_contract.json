@@ -806,12 +806,6 @@
       "admission": "ordinary",
       "recovery": "none"
     },
-    "provider.registry.list": {
-      "session_context": "none",
-      "readiness": "host",
-      "admission": "ordinary",
-      "recovery": "none"
-    },
     "repository.generation": {
       "session_context": "none",
       "readiness": "host",
@@ -1560,12 +1554,6 @@
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "session_command"
-    },
-    "settings.provider.get": {
-      "session_context": "none",
-      "readiness": "host",
-      "admission": "ordinary",
-      "recovery": "none"
     },
     "settings.provider.set": {
       "session_context": "none",

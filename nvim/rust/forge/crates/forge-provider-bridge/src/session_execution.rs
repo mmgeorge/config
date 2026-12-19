@@ -25,7 +25,6 @@ pub enum ExecutionReadiness {
 /// Retain original ownership and exact attempted-input coverage.
 pub struct ExecutionState {
     owner: ThreadOwner,
-    latest: Option<TurnId>,
     invocations: HashMap<TurnId, InvocationState>,
 }
 struct InvocationState {
@@ -48,7 +47,6 @@ enum NativeTurnState {
 }
 
 struct InputState {
-    group_id: SubmissionId,
     attempt_id: DeliveryAttemptId,
     delivery: DeliveryState,
 }
@@ -57,7 +55,6 @@ impl ExecutionState {
     pub fn new(owner: ThreadOwner) -> Self {
         Self {
             owner,
-            latest: None,
             invocations: HashMap::new(),
         }
     }
@@ -68,32 +65,8 @@ impl ExecutionState {
         submission: SubmissionId,
         attempt_id: DeliveryAttemptId,
     ) -> Result<(), LifecycleError> {
-        self.admit_group(scope, submission, attempt_id, &[])
-    }
-    /// Register recovered logical inputs under their original attempts and one atomic receipt group.
-    pub fn admit_group(
-        &mut self,
-        scope: InvocationScope,
-        submission: SubmissionId,
-        attempt_id: DeliveryAttemptId,
-        included: &[forge_provider_api::CoveredInput],
-    ) -> Result<(), LifecycleError> {
-        // Validate the complete receipt group before publishing any admission.
         if scope.owner() != self.owner {
             return Err(LifecycleError::OwnershipMismatch);
-        }
-        let mut inputs = vec![forge_provider_api::CoveredInput::new(
-            submission.clone(),
-            attempt_id,
-        )];
-        inputs.extend_from_slice(included);
-        let mut identities = HashSet::new();
-        for input in &inputs {
-            if !identities.insert(input.submission_id()) {
-                return Err(LifecycleError::DuplicateSubmission(
-                    input.submission_id().clone(),
-                ));
-            }
         }
         if let Some(state) = self.invocations.get(&scope.turn_id) {
             if state.scope != scope
@@ -104,16 +77,10 @@ impl ExecutionState {
             {
                 return Err(LifecycleError::OwnershipMismatch);
             }
-            for input in &inputs {
-                if state.submissions.contains_key(input.submission_id()) {
-                    return Err(LifecycleError::DuplicateSubmission(
-                        input.submission_id().clone(),
-                    ));
-                }
+            if state.submissions.contains_key(&submission) {
+                return Err(LifecycleError::DuplicateSubmission(submission));
             }
         }
-        // Commit all original identities together under the retained invocation.
-        self.latest = Some(scope.turn_id.clone());
         let state = self
             .invocations
             .entry(scope.turn_id.clone())
@@ -124,24 +91,14 @@ impl ExecutionState {
                 covered: HashSet::new(),
                 observation_failure: None,
             });
-        for input in inputs {
-            state.submissions.insert(
-                input.submission_id().clone(),
-                InputState {
-                    group_id: submission.clone(),
-                    attempt_id: input.attempt_id().clone(),
-                    delivery: DeliveryState::Pending,
-                },
-            );
-        }
+        state.submissions.insert(
+            submission,
+            InputState {
+                attempt_id,
+                delivery: DeliveryState::Pending,
+            },
+        );
         Ok(())
-    }
-    /// Get the most recently admitted scope for owner-scoped controls.
-    pub fn latest_scope(&self) -> Option<&InvocationScope> {
-        self.latest
-            .as_ref()
-            .and_then(|id| self.invocations.get(id))
-            .map(|state| &state.scope)
     }
     /// Get the original scope while native work or input remains unresolved.
     pub fn active_scope(&self) -> Option<&InvocationScope> {
@@ -169,7 +126,7 @@ impl ExecutionState {
             .get(&scope.turn_id)
             .is_some_and(|state| &state.scope == scope)
     }
-    /// Commit grouped acceptance while preserving each original input's native coverage requirement.
+    /// Commit delivery while preserving each input's native coverage requirement.
     pub fn delivery(
         &mut self,
         scope: &InvocationScope,
@@ -177,37 +134,23 @@ impl ExecutionState {
         delivery: DeliveryState,
     ) -> Result<(), LifecycleError> {
         let state = self.invocation_mut(scope)?;
-        let group_id = state
+        let input = state
             .submissions
-            .get(submission)
-            .ok_or_else(|| LifecycleError::UnknownSubmission(submission.clone()))?
-            .group_id
-            .clone();
-        for (id, input) in state
-            .submissions
-            .iter()
-            .filter(|(_, input)| input.group_id == group_id)
+            .get_mut(submission)
+            .ok_or_else(|| LifecycleError::UnknownSubmission(submission.clone()))?;
+        if input.delivery != DeliveryState::Pending
+            && input.delivery != delivery
+            && !(input.delivery == DeliveryState::Failed && delivery == DeliveryState::Accepted)
         {
-            if input.delivery != DeliveryState::Pending
-                && input.delivery != delivery
-                && !(input.delivery == DeliveryState::Failed && delivery == DeliveryState::Accepted)
-            {
-                return Err(LifecycleError::DeliveryConflict(id.clone()));
-            }
-            if delivery == DeliveryState::Accepted
-                && matches!(state.turn, NativeTurnState::Completed(_))
-                && !state.covered.contains(id)
-            {
-                return Err(LifecycleError::TerminalConflict);
-            }
+            return Err(LifecycleError::DeliveryConflict(submission.clone()));
         }
-        for input in state
-            .submissions
-            .values_mut()
-            .filter(|input| input.group_id == group_id)
+        if delivery == DeliveryState::Accepted
+            && matches!(state.turn, NativeTurnState::Completed(_))
+            && !state.covered.contains(submission)
         {
-            input.delivery = delivery;
+            return Err(LifecycleError::TerminalConflict);
         }
+        input.delivery = delivery;
         Ok(())
     }
     /// Validate a presentation receipt against the exact attempt already accepted by this owner.

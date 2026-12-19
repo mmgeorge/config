@@ -1232,7 +1232,6 @@ impl HarnessBroker {
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
-            recovered_input: Default::default(),
             control_context: None,
         };
         let mut job = self.prepare_configuration_reconcile(request, selection)?;

@@ -33,9 +33,6 @@ pub struct ProviderRequest {
     #[serde(skip, default)]
     /// Durable acknowledgment capability attached before dispatch.
     pub submission: Option<std::sync::Arc<super::submission::Submission>>,
-    #[serde(default, skip_serializing_if = "<[ProviderInput]>::is_empty")]
-    /// Earlier definitely undelivered input, ordered before the current instruction.
-    pub recovered_input: Arc<[ProviderInput]>,
     /// Ordered owed inputs carried before this invocation's own instruction.
     #[serde(skip)]
     pub(crate) pending_inputs: Arc<[ProviderInput]>,
@@ -80,7 +77,6 @@ impl ProviderRequest {
             approval_mode,
             provider_session_id,
             submission: _,
-            recovered_input,
             pending_inputs,
             pending_message_ids,
             control_context: _,
@@ -100,7 +96,6 @@ impl ProviderRequest {
             approval_mode: *approval_mode,
             provider_session_id: provider_session_id.clone(),
             submission: None,
-            recovered_input: recovered_input.clone(),
             pending_inputs: pending_inputs.clone(),
             pending_message_ids: pending_message_ids.clone(),
             control_context: None,
@@ -334,28 +329,6 @@ pub struct ProviderForkRequest {
 }
 
 pub type Provider = super::bridge::ProviderBridge;
-
-/// Build a provider strategy from an explicit launch descriptor.
-pub fn build(
-    source: &forge_provider_api::registry::ProviderSource,
-    purpose: forge_provider_api::registry::ProviderPurpose,
-    launch: ProviderLaunch,
-    permission_coordinator: std::sync::Arc<approval::PermissionCoordinator>,
-    settings_root: std::path::PathBuf,
-) -> Result<std::sync::Arc<Provider>> {
-    let providers = source.catalog();
-    let native = source.create(
-        launch,
-        crate::storage::state::directory(&settings_root),
-        purpose,
-    )?;
-    Ok(std::sync::Arc::new(super::bridge::ProviderBridge::new(
-        providers,
-        native,
-        permission_coordinator,
-        settings_root,
-    )))
-}
 
 impl std::ops::Deref for ProviderCompletion {
     type Target = forge_provider_api::completion::ProviderCompletion;

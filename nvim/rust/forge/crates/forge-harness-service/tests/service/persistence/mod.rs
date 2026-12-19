@@ -5,10 +5,7 @@ use forge_harness::{
     protocol::history::{DetailRequest, TokenUsage, TranscriptRequest},
     storage::SavedTranscriptDetail,
 };
-use forge_harness::{
-    protocol::settings::ListMcp,
-    provider::McpDefinition,
-};
+use forge_harness::{protocol::settings::ListMcp, provider::McpDefinition};
 use forge_harness::{
     protocol::settings::{
         ApplyImport, GetSettings, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
@@ -81,10 +78,16 @@ async fn unavailable_agent_catalog_does_not_fall_back_to_files() -> Result<()> {
         "---\nname: cartographer\ndescription: Read a map.\n---\nCompare the route.",
     )?;
     let (mut client, session, _opening) = resource_session(&root, crate::descriptor()).await?;
-    let catalog = client.rpc(Some(&session), InspectAgents { reported: true }).await?;
+    let catalog = client
+        .rpc(Some(&session), InspectAgents { reported: true })
+        .await?;
     assert_eq!(catalog["capabilities"]["discovery"], false);
     assert_eq!(catalog["sources"], serde_json::json!([]));
-    client.service.sessions.shutdown(Duration::from_secs(2)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(2))
+        .await
 }
 
 /// A file or a requested override does not establish provider acceptance.
@@ -101,7 +104,11 @@ async fn skill_catalog_excludes_unreported_workspace_and_global_sources() -> Res
     assert!(launch.skill_overrides.is_empty());
     let rows = client.rpc(Some(&session), ListSkills {}).await?;
     assert!(rows.is_empty(), "{rows:?}");
-    client.service.sessions.shutdown(Duration::from_secs(2)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(2))
+        .await
 }
 
 /// Only this row is advertised by the fixture's native configuration protocol.
@@ -135,8 +142,7 @@ async fn native_servers_remain_inherited_and_credentials_stay_private() -> Resul
         .rpc_response(Some(&session), ListMcp::default())
         .await?;
     assert!(!serde_json::to_string(&response)?.contains("private-fixture"));
-    let servers: Vec<McpDefinition> =
-        response.decode_result()?.context("missing MCP catalog")?;
+    let servers: Vec<McpDefinition> = response.decode_result()?.context("missing MCP catalog")?;
     let selected = servers
         .iter()
         .find(|row| row.name == "selected")
@@ -146,7 +152,11 @@ async fn native_servers_remain_inherited_and_credentials_stay_private() -> Resul
         selected.scope,
         Some(forge_provider_api::catalog::ResourceScope::Workspace)
     );
-    client.service.sessions.shutdown(Duration::from_secs(2)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(2))
+        .await
 }
 
 #[tokio::test]
@@ -160,9 +170,11 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
     let mut options = initialize(&root)?;
     options.provider.kind = catalog.select("codex")?;
     let providers = crate::MockProvider::default();
-    let native = EventFixtureProvider::new(catalog.descriptor(&options.provider.kind)?, |_, _, _, _| async {
-        Err(forge_provider_api::ProviderError::Cancelled)
-    }).with_mcp_answer(|query| async move {
+    let native = EventFixtureProvider::new(
+        catalog.descriptor(&options.provider.kind)?,
+        |_, _, _, _| async { Err(forge_provider_api::ProviderError::Cancelled) },
+    )
+    .with_mcp_answer(|query| async move {
         let server = |name: &str| McpDefinition {
             name: name.into(),
             enabled: true,
@@ -187,24 +199,44 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let _ = host.initialize_services(1, options).await?;
-    let session = client.rpc(None, forge_harness::protocol::session::NewSessionRequest {
-        provider: Some("codex".into()),
-        wait_for_provider: true,
-        ..Default::default()
-    }).await?.session;
+    let session = crate::startup::open_attached(
+        &mut client,
+        forge_harness::protocol::session::NewSessionRequest {
+            provider: Some("codex".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
     let owner = Some(session.id.as_str());
     let rows = client.rpc(owner, ListMcp::default()).await?;
     let toggle = |name: &str| {
-        let row = rows.iter().find(|row| row.name == name)
+        let row = rows
+            .iter()
+            .find(|row| row.name == name)
             .unwrap_or_else(|| panic!("missing {name} in {rows:?}"));
         SetMcpEnabled(ResourceSelection::new(
-            SettingScope::Workspace, name, row.resource_id.clone(), false,
+            SettingScope::Workspace,
+            name,
+            row.resource_id.clone(),
+            false,
         ))
     };
-    let before = client.rpc(owner, GetSettings::default()).await?.settings()?;
-    let error = client.rpc_response(owner, toggle("orchard-plugin")).await.unwrap_err();
-    assert!(format!("{error:#}").contains("cannot be toggled"), "{error:#}");
-    let after = client.rpc(owner, GetSettings::default()).await?.settings()?;
+    let before = client
+        .rpc(owner, GetSettings::default())
+        .await?
+        .settings()?;
+    let error = client
+        .rpc_response(owner, toggle("orchard-plugin"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot be toggled"),
+        "{error:#}"
+    );
+    let after = client
+        .rpc(owner, GetSettings::default())
+        .await?
+        .settings()?;
     assert_eq!(before.revision, after.revision);
     assert_eq!(before.desired.mcp, after.desired.mcp);
     client.rpc(owner, toggle("orchard-weather")).await?;

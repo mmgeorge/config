@@ -702,9 +702,12 @@ impl PermissionCoordinator {
         // The child's address identifies the prompt. Directory authority stays with
         // the original invocation that owns the callback and opened the workspace.
         let policy_scope = match execution_kind {
-            ApprovalExecutionKind::NativeObserved => event_sink.and_then(HarnessEventSink::policy_scope)
+            ApprovalExecutionKind::NativeObserved => event_sink
+                .and_then(HarnessEventSink::policy_scope)
                 .or_else(|| address.as_ref().map(|address| &address.scope)),
-            ApprovalExecutionKind::Managed => address.as_ref().map(|address| &address.scope)
+            ApprovalExecutionKind::Managed => address
+                .as_ref()
+                .map(|address| &address.scope)
                 .or_else(|| event_sink.and_then(|sink| sink.scope().invocation())),
         };
         let directory_policy = policy_scope
@@ -2484,7 +2487,6 @@ mod test {
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
-            recovered_input: Default::default(),
             control_context: None,
         };
         let address = TurnAddress {

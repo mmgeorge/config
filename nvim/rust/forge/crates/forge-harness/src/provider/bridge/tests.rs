@@ -595,7 +595,6 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         submission: None,
         pending_inputs: Default::default(),
         pending_message_ids: Vec::new(),
-        recovered_input: Default::default(),
         control_context: None,
     }
 }
@@ -729,9 +728,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 registry.live_child(&original_scope, &child_address)?.turn(),
                 &child_scope
             );
-            let unrelated = forge_provider_api::InvocationScope::new(
-                first_owner.clone(), "different-parent",
-            );
+            let unrelated =
+                forge_provider_api::InvocationScope::new(first_owner.clone(), "different-parent");
             registry.prepare(unrelated.clone())?;
             assert!(registry.live_child(&unrelated, &child_address).is_err());
             let mut forged = child_address.clone();
@@ -757,7 +755,9 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 root.path().display().to_string(),
                 Some(sink),
             )?;
-            context.before_observed_child(&original_scope, &child_address).await?;
+            context
+                .before_observed_child(&original_scope, &child_address)
+                .await?;
             assert!(context.child_tool("lsp_references"));
             let request = |name: &str| PermissionRequest {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -768,13 +768,21 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             };
             for name in ["check_run", "goal_complete", "plan_submit"] {
                 assert!(matches!(
-                    context.authorize_observed_child(&original_scope, &child_address, request(name)).await,
+                    context
+                        .authorize_observed_child(&original_scope, &child_address, request(name))
+                        .await,
                     PermissionResponse::Deny { .. }
                 ));
             }
             context.retire()?;
             assert!(matches!(
-                context.authorize_observed_child(&original_scope, &child_address, request("lsp_references")).await,
+                context
+                    .authorize_observed_child(
+                        &original_scope,
+                        &child_address,
+                        request("lsp_references")
+                    )
+                    .await,
                 PermissionResponse::Cancelled
             ));
         }

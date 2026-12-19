@@ -59,7 +59,8 @@ end
 ---@param view ForgeSavedTranscriptView
 ---@param result table
 ---@param on_open? fun(state: ForgeHarnessPresentationState)
-local function activate_live(view, result, on_open)
+---@param on_execution_settled? fun(ready: boolean, failure?: string)
+local function activate_live(view, result, on_open, on_execution_settled)
   local destination = assert(view.destination)
   local window = destination.window
   local focus = vim.api.nvim_get_current_tabpage() == destination.tab
@@ -82,6 +83,7 @@ local function activate_live(view, result, on_open)
   state.composer_buf, state.composer_win = composer, composer_window
   require("forge.views.harness.session_navigation").activate(result, {
     state = state, source_state = state, open_mode = "current", focus = focus, on_open = on_open,
+    on_execution_settled = on_execution_settled,
   })
   if retained_elsewhere and retained.transcript_win == window then
     layout.detach(transcript, composer)
@@ -275,8 +277,7 @@ function M.retry(view, on_open, on_failed)
     destination = assert(view.destination),
     expected_id = view.session.id,
     live = function(result)
-      if view.on_acquired then view.on_acquired() end
-      activate_live(view, result, on_open)
+      activate_live(view, result, on_open, view.on_execution_settled)
     end,
     saved = function(result, current, settle)
       saved_transcript.replace(view, result, current, function(failure)
@@ -286,19 +287,6 @@ function M.retry(view, on_open, on_failed)
     end,
     failed = failed,
   }, false)
-end
-
----@param result table
----@param view ForgeSavedTranscriptView
-function M.open_fork(result, view)
-  if not (result and result.session and result.session.id) then
-    notifications.error("Harness fork returned no session", "Harness fork")
-    return
-  end
-  local destination = assert(view.destination)
-  local focus = vim.api.nvim_get_current_tabpage() == destination.tab
-  if focus then vim.api.nvim_win_call(destination.window, function() vim.cmd("normal! m'") end) end
-  require("forge.views.harness.session_navigation").activate(result, { open_mode = "tab", focus = focus })
 end
 
 return M

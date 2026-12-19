@@ -4077,9 +4077,8 @@ local function session_broker()
       local request = vim.json.decode(vim.trim(payload))
       if request.method == "host.transport.consumed" then return end
       if request.method == "host.initialize" then
-        emit(options, { id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
-      elseif request.method == "provider.registry.list" then
-        emit(options, { id = request.id, result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() })
+        emit(options, { id = request.id, result = { protocol_version = require("forge.protocol").VERSION,
+          provider_registry = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() } })
       elseif request.method == "text.initialize" then
         emit(options, { id = request.id, result = {} })
       elseif request.method == "session.active.input.get" then
@@ -4091,16 +4090,18 @@ local function session_broker()
         broker.initialize_request = request
         local initialized = request.params.session_id and assert(snapshot_by_id[request.params.session_id])
           or snapshot(request.params.new_session_name)
-        emit(options, { id = request.id, result = initialized })
+        emit(options, { id = request.id, result = request.params.attachment and mock_client.attachment(request.params, initialized) or initialized })
       elseif request.method == "session.new" then
         broker.session_new_count = broker.session_new_count + 1
         if request.params.name == "fail" then
           emit(options, { id = request.id, error = { code = "request_failed", message = "mock new-session failure" } })
         else
-          emit(options, { id = request.id, result = snapshot(request.params.name) })
+          emit(options, { id = request.id, result = mock_client.attachment(request.params, snapshot(request.params.name)) })
         end
       elseif request.method == "session.resume" then
-        emit(options, { id = request.id, result = assert(snapshot_by_id[request.params.session_id]) })
+        emit(options, { id = request.id, result = mock_client.attachment(request.params, assert(snapshot_by_id[request.params.session_id])) })
+      elseif request.method == "session.active.document" then
+        emit(options, { id = request.id, result = { status = { document = request.params.document .. ":status", revision = 0, block = {} }, patch = {} } })
       elseif request.method == "host.trace.configure" then
         emit(options, { id = request.id, result = { level = request.params.level } })
       elseif request.method == "host.shutdown" then
@@ -4611,6 +4612,7 @@ local session_picker = require('forge.views.harness.session_picker')
 local preview = require('forge.views.harness.session_preview')
 local state = session.harness
 state.session = { id = 'source', provider = 'fixture_alpha', workspace = 'workspace' }
+state.transcript_win = vim.api.nvim_get_current_win()
 dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
 state.queue, state.pending_steer = {}, {}
 local spec, selected, list_failure, empty_list, previewed, notifications
@@ -4681,11 +4683,14 @@ local option = spec.page_list[1].option_list[1]
 assert(option.id == 'chosen')
 local source_session = state.session
 state.session = { id = 'later-view', provider = 'fixture_alpha', workspace = 'workspace' }
-spec.on_change({ page = spec.page_list[1], option = option })
+spec.on_change({ page = spec.page_list[1], option = option, preview_height = 7 })
 state.session = source_session
 assert(previewed.preview == 'chosen')
 assert(preview_request_list[#preview_request_list].params.session_id == 'chosen',
   'the cross-provider candidate belongs in preview params')
+local winbar_rows = state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)
+  and vim.wo[state.transcript_win].winbar ~= '' and 1 or 0
+eq(preview_request_list[#preview_request_list].params.viewport_rows, 6 - winbar_rows)
 assert(selected == nil and state.session.id == 'source', 'preview must not switch sessions')
 host:defer(rpc.session.preview)
 spec.on_change({ page = spec.page_list[1], option = option })
@@ -4732,7 +4737,7 @@ assert(notifications == 'list failed' and selected == nil)
 assert(session_picker._state_for_test() == nil)
 list_failure, empty_list = false, false
 state.session = nil
-session_picker.open({})
+session_picker.open({ transcript_win = state.transcript_win })
 local preview_request_count = #preview_request_list
 previewed, notifications = nil, nil
 for _, candidate in ipairs(spec.page_list[1].option_list) do
@@ -4781,6 +4786,15 @@ local function session_tabs(transcript_blocks)
       metadata = { target = {}, decoration = {}, editable_region = {} } } } }
   end
 
+  local function attached(request, result)
+    local requested = assert(request.spec.params.attachment)
+    local id = result.session.id
+    local transcript = document_snapshot(requested.document_id, id .. " transcript")
+    if transcript_blocks then transcript.block = vim.deepcopy(transcript_blocks) end
+    open_document_by_session[id] = requested.document_id
+    return mock_client.attachment(request.spec.params, result, transcript, document_snapshot(requested.document_id .. ":status", "Waiting"))
+  end
+
   local listed_id_list = {}
   -- Session tabs exercise the editor's scheduled request delivery across tab changes.
   local function reply(request, result)
@@ -4815,7 +4829,7 @@ local function session_tabs(transcript_blocks)
     reply(request, { deleted = session_id })
   end)
   host:handle(rpc.session.resume, function(request)
-    reply(request, session_snapshot(request.spec.params.session_id))
+    reply(request, attached(request, session_snapshot(request.spec.params.session_id)))
   end)
   host:handle(rpc.active.state_get, function(request)
     reply(request, session_snapshot(request.spec.session_id))
@@ -4902,9 +4916,144 @@ local function session_tabs(transcript_blocks)
   return {
     create = create_session, action = picker_action, registry = navigation._registry_for_test(),
     deleted = deleted_by_id, requests = document_request_by_session, failures = failures,
-    termination = termination, snapshot = session_snapshot,
+    termination = termination, snapshot = session_snapshot, attached = attached,
     controller = controller, session = session, picker = picker, host = host,
   }
+end
+
+T["provider_switch_adopts_the_opening_attachment_without_waiting_for_execution"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local source = tabs.create("orchard")
+  stub(require("forge.client"), "provider_map", function() return { codex = { label = "Codex", selectable = true } } end)
+  tabs.host:defer(rpc.session.new)
+  tabs.host:defer(rpc.settings_provider_set)
+  assert(require("forge.views.harness").switch_provider("codex", { kind = "new" }))
+  local opening = tabs.host:take(rpc.session.new)
+  local requested = assert(opening.spec.params.attachment)
+  local result = tabs.snapshot("meadow")
+  result.session.provider = "codex"
+  result.attachment = { request_id = requested.request_id, execution_ready = false,
+    input = { revision = 0, messages = {}, suspended = false }, document = {
+      transcript = { document = requested.document_id, revision = 0, block = {} },
+      status = { document = requested.document_id .. ":status", revision = 0, block = {} },
+    } }
+  opening:reply(result)
+  wait_until(function() return tabs.registry.meadow and tabs.registry.meadow.timeline_tab end,
+    "provider switch waited for execution readiness")
+  local target = tabs.registry.meadow
+  eq(target.execution_ready, false)
+  eq(target.presentation.document, requested.document_id)
+  eq(source.switching_provider, false)
+  tabs.host:expect_no_request(rpc.settings_provider_set)
+  tabs.host:publish("session_readiness", { runtime_epoch = result.runtime_epoch,
+    request_id = requested.request_id, execution_ready = true }, result.session.id)
+  local preference = tabs.host:take(rpc.settings_provider_set)
+  eq(preference.spec.params.provider, "codex")
+  preference:reply({})
+  eq(require("forge.infra.config").options.harness.provider, "codex")
+  tabs.failures:assert_none()
+end
+
+T["provider_switch_to_a_saved_session_waits_for_execution_before_saving_the_default"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  tabs.create("orchard")
+  stub(require("forge.client"), "provider_map", function() return { codex = { label = "Codex", selectable = true } } end)
+  tabs.host:defer(rpc.session.resume)
+  tabs.host:defer(rpc.settings_provider_set)
+  assert(require("forge.views.harness").switch_provider("codex", { kind = "resume", session_id = "meadow" }))
+  local opening = tabs.host:take(rpc.session.resume)
+  local result = tabs.attached(opening, tabs.snapshot("meadow"))
+  result.session.provider = "codex"
+  result.attachment.execution_ready = false
+  opening:reply(result)
+  wait_until(function() return tabs.registry.meadow and tabs.registry.meadow.timeline_tab end,
+    "provider switch waited for execution readiness")
+  tabs.host:expect_no_request(rpc.settings_provider_set)
+  tabs.host:publish("session_readiness", { runtime_epoch = result.runtime_epoch,
+    request_id = result.attachment.request_id, execution_ready = true }, result.session.id)
+  local preference = tabs.host:take(rpc.settings_provider_set)
+  eq(preference.spec.params.provider, "codex")
+  preference:reply({})
+  eq(require("forge.infra.config").options.harness.provider, "codex")
+  tabs.failures:assert_none()
+end
+
+T["editor_prompt_uses_attached_input_in_background_and_closes_the_unused_document"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local path = temp.file(".lua", { "local crop = 'pear'" })
+  vim.cmd.edit(vim.fn.fnameescape(path))
+  local window = vim.api.nvim_get_current_win()
+  local tab_count = #vim.api.nvim_list_tabpages()
+  tabs.host:defer(rpc.session.new)
+  tabs.host:defer(rpc.active.input_apply)
+  require("forge.views.harness.editor_prompt").open("ask", { args = "Which crop?", range = 0, line1 = 1, line2 = 1 })
+  local opening = tabs.host:take(rpc.session.new)
+  local requested = assert(opening.spec.params.attachment)
+  local result = tabs.snapshot("meadow")
+  result.attachment = { request_id = requested.request_id, execution_ready = false,
+    input = { revision = 0, messages = {}, suspended = false }, document = {
+      transcript = { document = requested.document_id, revision = 0, block = {} },
+      status = { document = requested.document_id .. ":status", revision = 0, block = {} },
+    } }
+  opening:reply(result)
+  local sent = tabs.host:take(rpc.active.input_apply)
+  eq(sent.spec.session_id, "meadow")
+  assert(sent.spec.params.action.message.text:find("Which crop?", 1, true))
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(#vim.api.nvim_list_tabpages(), tab_count)
+  assert(vim.iter(tabs.host.requests):any(function(request)
+    return request.spec.method == rpc.method_name(rpc.active.document) and request.spec.params.operation == "close"
+      and request.spec.params.document == requested.document_id
+  end), "background prompt left an unused document open")
+  tabs.host:expect_no_request(rpc.active.input_get)
+  tabs.host:expect_no_request(rpc.active.state_get)
+  sent:reply({ revision = 1 })
+  tabs.failures:assert_none()
+end
+
+local function profile_editor_opening()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local path = temp.file(".lua", { "local crop = 'pear'" })
+  vim.cmd.edit(vim.fn.fnameescape(path))
+  tabs.host:defer(rpc.session.new)
+  tabs.host:defer(rpc.active.configure)
+  tabs.host:defer(rpc.active.input_apply)
+  require("forge.views.harness.editor_prompt").open("ask", { args = "", range = 0, line1 = 1, line2 = 1 })
+  local prompt = require("forge.shared.prompt")
+  local editor = assert(prompt.get(vim.api.nvim_get_current_buf()))
+  prompt.configure(editor, { service_tier = "fast" })
+  buffer.set(editor.buffer, { "Which crop?" })
+  keymap.feed("<C-s>")
+  local opening = tabs.host:take(rpc.session.new)
+  local result = tabs.attached(opening, tabs.snapshot("meadow"))
+  result.attachment.execution_ready = false
+  opening:reply(result)
+  return tabs, rpc, editor, result
+end
+
+T["editor_prompt_applies_extra_settings_only_after_execution_is_ready"] = function()
+  local tabs, rpc, _, result = profile_editor_opening()
+  tabs.host:expect_no_request(rpc.active.configure)
+  tabs.host:expect_no_request(rpc.active.input_apply)
+  tabs.host:publish("session_readiness", { runtime_epoch = result.runtime_epoch,
+    request_id = result.attachment.request_id, execution_ready = true }, result.session.id)
+  local configuration = tabs.host:take(rpc.active.configure)
+  eq(configuration.spec.params.service_tier, "fast")
+  configuration:reply({})
+  local sent = tabs.host:take(rpc.active.input_apply)
+  eq(sent.spec.session_id, "meadow")
+  sent:reply({ revision = 1 })
+  tabs.failures:assert_none()
+end
+
+T["editor_prompt_keeps_the_draft_when_execution_initialization_fails"] = function()
+  local tabs, rpc, editor, result = profile_editor_opening()
+  tabs.host:publish("session_readiness", { runtime_epoch = result.runtime_epoch,
+    request_id = result.attachment.request_id, execution_ready = false, error = "Provider unavailable" }, result.session.id)
+  tabs.host:expect_no_request(rpc.active.configure)
+  tabs.host:expect_no_request(rpc.active.input_apply)
+  eq(buffer.text(editor.buffer), "Which crop?")
+  assert(vim.api.nvim_win_is_valid(editor.target.window))
 end
 
 T["worktree submits the original session through current branch setup without a picker"] = function()
@@ -4949,7 +5098,7 @@ T["an incoming worktree action opens a fresh tab and leaves the current draft in
   local tabs, rpc = session_tabs(), require("forge.rpc")
   local original = tabs.create("orchard")
   buffer.set(original.composer_buf, { "Keep these notes" })
-  tabs.host:respond(rpc.session.new, tabs.snapshot("harvest"))
+  tabs.host:handle(rpc.session.new, function(request) request:reply(tabs.attached(request, tabs.snapshot("harvest"))) end)
   stub(vim.env, "WEZTERM_PANE", "17")
   local receipt = temp.directory("harvest") .. "/receipt"
   vim.fn.writefile({}, receipt)
@@ -5283,7 +5432,7 @@ T["debug sends the failed transcript notice to a fresh tab while the source keep
   local opening = tabs.host:take(rpc.session.new)
   eq(opening.spec.params.source_session_id, "broken")
   tabs.host:expect_no_request(rpc.active.input_apply)
-  opening:reply(tabs.snapshot("debugging"))
+  opening:reply(tabs.attached(opening, tabs.snapshot("debugging")))
   local sent = tabs.host:take(rpc.active.input_apply).spec
   eq(sent.session_id, "debugging")
   local prompt = sent.params.action.message.text
@@ -5304,7 +5453,7 @@ T["debug captures the execution notice, user notes and screenshot before changin
   tabs.controller.submit()
   local opening = tabs.host:take(rpc.session.new)
   source.execution_notice = nil
-  opening:reply(tabs.snapshot("debugging"))
+  opening:reply(tabs.attached(opening, tabs.snapshot("debugging")))
   local message = tabs.host:take(rpc.active.input_apply).spec.params.action.message
   assert(message.text:find("Cannot publish the next update", 1, true))
   assert(message.text:find("After Stop\nthe status flickers", 1, true))
@@ -5328,7 +5477,8 @@ T["debug sends the host failure without first resuming the source"] = function()
   tabs.host:reconnect()
   buffer.set(source.composer_buf, { "/debug" })
   tabs.controller.submit()
-  tabs.host:take(rpc.session.new):reply(tabs.snapshot("debugging"))
+  local opening = tabs.host:take(rpc.session.new)
+  opening:reply(tabs.attached(opening, tabs.snapshot("debugging")))
   local sent = tabs.host:take(rpc.active.input_apply).spec
   eq(sent.session_id, "debugging")
   assert(sent.params.action.message.text:find("Host exited unexpectedly", 1, true))
@@ -5342,7 +5492,7 @@ T["debug keeps a newer draft in the destination and returns the unsent command"]
   local opening = tabs.host:take(rpc.session.new)
   local composer = vim.api.nvim_get_current_buf()
   buffer.set(composer, { "A newer draft" })
-  opening:reply(tabs.snapshot("debugging"))
+  opening:reply(tabs.attached(opening, tabs.snapshot("debugging")))
   wait_until(function() return buffer.text(source.composer_buf) ~= "" end, "debug command was lost")
   eq(buffer.text(composer), "A newer draft")
   eq(buffer.text(source.composer_buf), "/debug The view froze")
@@ -5356,7 +5506,7 @@ T["shift_enter_reopens_the_original_transcript_after_clear"] = function()
   local original = tabs.create("original")
   local tab = original.timeline_tab
   tabs.host:respond(rpc.active.prompt_history_record, {})
-  tabs.host:respond(rpc.session.new, tabs.snapshot("fresh"))
+  tabs.host:handle(rpc.session.new, function(request) request:reply(tabs.attached(request, tabs.snapshot("fresh"))) end)
   buffer.set(original.composer_buf, { "/clear" })
   tabs.controller.submit()
   wait_until(function()
@@ -5383,7 +5533,8 @@ T["late_clear_reply_cannot_replace_the_newer_session_or_draft"] = function()
   harness.new_session("apples", { open_mode = "current" })
   local older = tabs.host:take(rpc.session.new)
   harness.new_session("pears", { open_mode = "current" })
-  tabs.host:take(rpc.session.new):reply(tabs.snapshot("pears"))
+  local newer = tabs.host:take(rpc.session.new)
+  newer:reply(tabs.attached(newer, tabs.snapshot("pears")))
   wait_until(function() return tabs.registry.pears and tabs.registry.pears.presentation.ready end,
     "newer session did not open")
   local latest = tabs.registry.pears

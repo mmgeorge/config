@@ -5,30 +5,6 @@ use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// List providers before opening any workspace services.
-#[derive(Serialize)]
-pub struct ListProviders {}
-
-impl RpcRequest for ListProviders {
-    const METHOD: &'static str = "provider.registry.list";
-    type Response = ProviderRegistry;
-}
-
-/// Read the default and all registered choices in display order.
-#[derive(Deserialize)]
-pub struct ProviderRegistry {
-    pub default_provider: forge_provider_api::ProviderId,
-    pub providers: Vec<ProviderChoice>,
-}
-
-/// Read the identities and labels offered for interactive selection.
-#[derive(Deserialize)]
-pub struct ProviderChoice {
-    pub id: forge_provider_api::ProviderId,
-    pub label: String,
-    pub selectable: bool,
-}
-
 /// Read the skill catalog from the current provider.
 #[derive(Serialize)]
 pub struct ListSkills {}
@@ -112,18 +88,6 @@ pub struct CheckCatalog {
 #[derive(Deserialize)]
 pub struct CheckPreference {
     pub ignore: bool,
-}
-
-/// Read the default provider before or after initializing the workspace.
-#[derive(Default, Deserialize, Serialize)]
-pub struct GetProvider {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_root: Option<PathBuf>,
-}
-
-impl RpcRequest for GetProvider {
-    const METHOD: &'static str = "settings.provider.get";
-    type Response = ProviderPreference;
 }
 
 /// Select the provider for future conversations.

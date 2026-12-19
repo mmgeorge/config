@@ -88,6 +88,24 @@ function mock_client.recording(name)
   return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
 end
 
+---Build a coherent opening response using the requested document identity.
+---@param params table
+---@param result table
+---@param transcript? table
+---@param status? table
+---@return table
+function mock_client.attachment(params, result, transcript, status)
+  local requested = assert(params.attachment)
+  local attached = vim.deepcopy(result)
+  attached.attachment = {
+    request_id = requested.request_id, execution_ready = true,
+    input = { revision = 0, messages = {}, suspended = false },
+    document = { transcript = transcript or { document = requested.document_id, revision = 0, block = {} },
+      status = status or { document = requested.document_id .. ":status", revision = 0, block = {} } },
+  }
+  return attached
+end
+
 ---@class ScriptedRequest
 ---@field id integer
 ---@field spec ForgeRequestSpec

@@ -1,7 +1,6 @@
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    broker::prepare_new_session,
     protocol::session::{
         ArchiveSession, ListSessions, NewSessionRequest, PinSession, ResumeSession,
         SessionListEntry, SessionPreviewRequest, SessionScope, SessionSnapshot,
@@ -81,7 +80,6 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
             NewSessionRequest {
                 model: Some("mock-alternate".into()),
                 reasoning_effort: Some("high".into()),
-                wait_for_provider: true,
                 ..NewSessionRequest::default()
             },
             "mock-alternate",
@@ -169,28 +167,18 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let options = initialize(&fixture)?;
-    let data_root = std::path::Path::new(&options.data_root);
-    let opened = host.open_session(1, options.clone()).await?;
+    let opened = host.open_session(1, options).await?;
     let source = opened
         .decode_result::<SessionSnapshot>()?
         .context("session did not open")?
         .session
         .id;
-    let saved = prepare_new_session(
-        forge_test::provider::catalog(),
-        data_root,
-        &options.client_id,
-        "mock",
-        false,
-        &source,
-        Some("saved history"),
-        0,
-    )?;
     let mut client = Client::new(&host);
+    let saved = crate::startup::saved_session(&mut client, &source).await?;
     for preview in [false, true] {
         if preview {
             client
-                .rpc(None, SessionPreviewRequest::new(&saved.id))
+                .rpc(None, SessionPreviewRequest::new(&saved.id, 24))
                 .await?;
         }
         let entries = client.rpc(None, ListSessions::all()).await?;

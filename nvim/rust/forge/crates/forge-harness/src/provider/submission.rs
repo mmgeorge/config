@@ -83,8 +83,6 @@ pub struct SubmissionRecord {
     pub request: ProviderRequest,
     /// Current delivery evidence.
     pub delivery: SendAttemptState,
-    /// Earlier undelivered input included in this native message.
-    pub included: Vec<String>,
     /// Concrete failure reported by the send owner.
     pub error: Option<String>,
 }
@@ -326,7 +324,6 @@ impl SubmissionStore {
             id: uuid::Uuid::new_v4().to_string(),
             request: request.invocation_snapshot(),
             delivery: SendAttemptState::Prepared,
-            included: Vec::new(),
             error: None,
         };
         let runtime = request.runtime_key()?;
@@ -536,7 +533,6 @@ impl SubmissionStore {
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
-            recovered_input: Default::default(),
             control_context: None,
         }
     }
@@ -809,35 +805,6 @@ impl Submission {
             .clone())
     }
 
-    /// Load the original IDs and delivery attempts of every journaled input grouped into this request.
-    pub(crate) fn included_inputs(
-        &self,
-    ) -> Result<Vec<forge_provider_api::CoveredInput>, super::ProviderError> {
-        let record = self.record().map_err(journal_failure)?;
-        let owner = record.request.owner()?;
-        record
-            .included
-            .iter()
-            .map(|id| {
-                let original = self
-                    .store
-                    .submission(id)
-                    .map_err(journal_failure)?
-                    .record()
-                    .map_err(journal_failure)?;
-                if original.id != *id || original.request.owner()? != owner {
-                    return Err(super::ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::ownership_conflict(),
-                    ));
-                }
-                Ok(forge_provider_api::CoveredInput::new(
-                    original.id.try_into()?,
-                    original.attempt_id,
-                ))
-            })
-            .collect()
-    }
-
     /// Apply an attempt observation before the worker proceeds past handoff.
     pub(crate) async fn persist(
         self: &Arc<Self>,
@@ -915,7 +882,7 @@ impl Submission {
         })
     }
 
-    /// Atomically acknowledges this message and every earlier input it carried.
+    /// Acknowledge this message.
     pub fn accepted(&self, receipt: Option<RecoveryToken>) -> Result<()> {
         self.commit_acceptance(receipt, None)
     }
@@ -969,46 +936,12 @@ impl Submission {
             receipt: receipt.clone(),
             target: target.clone(),
         };
-        let mut included = Vec::with_capacity(record.included.len());
-        for id in &record.included {
-            let mut earlier = attempt_list
-                .iter()
-                .find(|attempt| attempt.record.id == *id)
-                .map(|attempt| attempt.record.as_ref().clone())
-                .context("included attempt is no longer live")?;
-            ensure!(
-                earlier.delivery == SendAttemptState::Prepared,
-                "included submission is no longer undelivered"
-            );
-            earlier.delivery = SendAttemptState::Accepted {
-                receipt: receipt.clone(),
-                target: target.clone(),
-            };
-            included.push(earlier);
-        }
-        let published = std::iter::once(record)
-            .chain(included)
-            .map(|record| self.store.publish(&mut attempt_list, record))
-            .collect::<Result<Vec<_>>>()?;
+        let published = self.store.publish(&mut attempt_list, record)?;
         drop(attempt_list);
-        for changed in &published {
-            // The exchange that sent a Stop-retired input is already cancelled, so nothing
-            // waits to act on its acceptance.
-            if changed.retired_for_stop() {
-                continue;
-            }
-            let live = self
-                .store
-                .live
-                .lock()
-                .map_err(|_| {
-                    crate::error::HarnessError::Poisoned("submission registry lock poisoned")
-                })?
-                .get(&changed.id)
-                .and_then(Weak::upgrade);
-            if let Some(submission) = live {
-                submission.notify_accepted();
-            }
+        // The exchange that sent a Stop-retired input is already cancelled, so nothing
+        // waits to act on its acceptance.
+        if !published.retired_for_stop() {
+            self.notify_accepted();
         }
         Ok(())
     }
@@ -1259,7 +1192,7 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
             .map_err(journal_failure)
     }
 
-    /// Atomically acknowledge this attempt and every earlier input it carried.
+    /// Acknowledge this exact attempt.
     async fn record_accepted(
         self: Arc<Self>,
         receipt: Option<RecoveryToken>,

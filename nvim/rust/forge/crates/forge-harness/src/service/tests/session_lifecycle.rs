@@ -1,5 +1,4 @@
 //! Recovering the owner after the subscription task fails during deletion.
-use super::super::prepare_new_session;
 use super::bootstrap::{initialize, service};
 use super::response_for;
 use crate::protocol::session::{DeleteSession, DeletedSession};
@@ -18,17 +17,20 @@ async fn failed_deletion_evicts_the_stopping_controller()
         .await?;
     let registry = service.registry().await?;
     let source = registry.initial_session_id().to_owned();
-    let target = prepare_new_session(
-        forge_test::provider::catalog(),
-        std::path::Path::new(&registry.initialize.data_root),
-        &registry.initialize.client_id,
-        "mock",
-        false,
-        &source,
-        Some("deletion target"),
-        0,
-    )?
-    .id;
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let create = crate::protocol::session::NewSessionRequest {
+        name: Some("deletion target".into()),
+        ..Default::default()
+    };
+    service
+        .dispatch(Some(source.clone()), create.into_request(4)?, &sink)
+        .await?;
+    let target = response_for(&mut output, 4)
+        .await?
+        .decode_result::<crate::protocol::session::SessionSnapshot>()?
+        .expect("expected new session")
+        .session
+        .id;
     let controller = registry.resolve(&target).await?;
     // A subscription that ended in a panic fails deletion after its input is marked stopping.
     let failed_subscription = tokio::spawn(async { panic!("fixture subscription failure") });
@@ -38,7 +40,6 @@ async fn failed_deletion_evicts_the_stopping_controller()
     *controller.timeout_task.lock().await = Some(failed_subscription);
     drop(controller);
 
-    let (sink, mut output) = forge_protocol::outbound::channel();
     let delete = |id| {
         DeleteSession {
             session_id: target.clone(),

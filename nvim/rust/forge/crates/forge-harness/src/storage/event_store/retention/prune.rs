@@ -50,7 +50,6 @@ pub fn prune_history(root: &Path) -> Result<Option<u64>> {
         drop(connection);
         let removed = objects::collect::<super::objects::Workflow>(&lease, &mut check)?;
         check()?;
-        sweep::remove_old_reclamation_marker(&lease)?;
         Ok(removed)
     })();
     if preempted {

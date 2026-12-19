@@ -168,7 +168,6 @@ impl Test {
             source_session_id: Some(self.session.clone()),
             provider: Some(provider.to_owned()),
             fork: true,
-            wait_for_provider: true,
             ..NewSessionRequest::default()
         };
         let session = self.client.rpc(Some(&self.session), request).await?.session;

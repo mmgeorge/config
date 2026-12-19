@@ -88,8 +88,6 @@ pub enum RuntimeMethod {
     SettingsGet,
     #[serde(rename = "settings.update")]
     SettingsUpdate,
-    #[serde(rename = "settings.provider.get")]
-    SettingsProviderGet,
     #[serde(rename = "settings.provider.set")]
     SettingsProviderSet,
     #[serde(rename = "settings.import.preview")]
@@ -104,8 +102,6 @@ pub enum RuntimeMethod {
     ProviderModelPinList,
     #[serde(rename = "provider.model.pin.set")]
     ProviderModelPinSet,
-    #[serde(rename = "provider.registry.list")]
-    ProviderRegistryList,
     #[serde(rename = "session.active.agent.model.list")]
     SessionAgentModelList,
     #[serde(rename = "session.active.agent.history.list")]

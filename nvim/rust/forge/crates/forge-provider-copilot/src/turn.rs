@@ -1,7 +1,7 @@
 use crate::failure::Result;
+use copilot_sdk::SessionEvent;
 use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
 use forge_provider_runtime::error::LockUnpoisoned;
-use copilot_sdk::SessionEvent;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
@@ -148,7 +148,8 @@ impl CopilotTurnEvent {
     ) -> Result<()> {
         self.steer_native(None, submission, |_| async {
             Ok((send.await?, String::new()))
-        }).await
+        })
+        .await
     }
 
     /// Retain steering and its exact synchronous transport-handoff authority through acknowledgement.
@@ -302,61 +303,6 @@ impl CopilotTurnEvent {
         Ok(())
     }
 
-    /// Bind recovered journal entries to the primary receipt covering their combined native message.
-    pub(crate) fn register_combined_inputs(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        primary: &forge_provider_api::SubmissionId,
-        inputs: Vec<forge_provider_api::CoveredInput>,
-    ) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let TurnDelivery::Active(active) = &state.delivery else {
-            crate::failure::bail!("combined input has no active owner");
-        };
-        crate::failure::ensure!(
-            active.admission == SendAdmission::Open
-                && active
-                    .event_sink
-                    .as_ref()
-                    .is_some_and(|sink| sink.scope().invocation() == Some(scope)),
-            "combined input belongs to a different or closed invocation"
-        );
-        let mut observed = HashSet::new();
-        for input in &inputs {
-            crate::failure::ensure!(
-                observed.insert(input.submission_id()),
-                "combined input repeats a journal entry"
-            );
-            if let Some(attempt) = state.input_attempts.get(input.submission_id()) {
-                crate::failure::ensure!(
-                    attempt == input.attempt_id(),
-                    "combined input changed a retained attempt"
-                );
-            }
-        }
-        crate::failure::ensure!(
-            observed.contains(primary),
-            "combined input omitted its primary receipt"
-        );
-        if let Some(previous) = state.input_groups.get(primary) {
-            crate::failure::ensure!(
-                previous == &inputs,
-                "combined input changed its original coverage"
-            );
-            return Ok(());
-        }
-        for input in &inputs {
-            state
-                .input_attempts
-                .insert(input.submission_id().clone(), input.attempt_id().clone());
-        }
-        state.input_groups.insert(primary.clone(), inputs);
-        Ok(())
-    }
-
     /// Validate accepted submissions against one correlated native idle boundary.
     #[cfg(test)]
     pub fn covered_submissions(&self) -> Result<Vec<forge_provider_api::SubmissionId>> {
@@ -375,19 +321,15 @@ impl CopilotTurnEvent {
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let mut inputs = Vec::new();
         for submission in terminal_coverage(&state)? {
-            if let Some(group) = state.input_groups.get(&submission) {
-                inputs.extend(group.iter().cloned());
-            } else {
-                let attempt = state.input_attempts.get(&submission).ok_or_else(|| {
-                    crate::CopilotError::Rejected(
-                        "Copilot terminal input lacks its registered attempt".into(),
-                    )
-                })?;
-                inputs.push(forge_provider_api::CoveredInput::new(
-                    submission,
-                    attempt.clone(),
-                ));
-            }
+            let attempt = state.input_attempts.get(&submission).ok_or_else(|| {
+                crate::CopilotError::Rejected(
+                    "Copilot terminal input lacks its registered attempt".into(),
+                )
+            })?;
+            inputs.push(forge_provider_api::CoveredInput::new(
+                submission,
+                attempt.clone(),
+            ));
         }
         Ok(inputs)
     }
@@ -692,7 +634,8 @@ impl CopilotTurnEvent {
     /// Take unconsumed steering receipts after Stop fences and collects pending sends.
     pub(crate) fn queued_steers(&self) -> HashMap<String, Option<String>> {
         let mut state = self.state.lock_unpoisoned();
-        std::mem::take(&mut state.steer_prompts).into_iter()
+        std::mem::take(&mut state.steer_prompts)
+            .into_iter()
             .map(|(id, prompt)| {
                 let queued = !state.observed_inputs.contains(&id);
                 (id, queued.then_some(prompt))
@@ -709,8 +652,11 @@ impl CopilotTurnEvent {
             {
                 let state = self.state.lock_unpoisoned();
                 if !matches!(state.delivery, TurnDelivery::Active(_))
-                    || state.input_turns.get(message)
-                        .and_then(|input| input_root(&state.root_turns, input)).is_some()
+                    || state
+                        .input_turns
+                        .get(message)
+                        .and_then(|input| input_root(&state.root_turns, input))
+                        .is_some()
                 {
                     return;
                 }
@@ -899,14 +845,32 @@ impl CopilotTurnEvent {
                 event_id: event.id.clone(),
             };
         }
-        if root && matches!(event.event_type.as_str(), "assistant.turn_start" | "user.message") {
-            let CopilotTurnState { steer_prompts, input_turns, root_turns, .. } = &mut *state;
+        if root
+            && matches!(
+                event.event_type.as_str(),
+                "assistant.turn_start" | "user.message"
+            )
+        {
+            let CopilotTurnState {
+                steer_prompts,
+                input_turns,
+                root_turns,
+                ..
+            } = &mut *state;
             steer_prompts.retain(|id, _| {
-                input_turns.get(id).and_then(|input| input_root(root_turns, input)).is_none()
+                input_turns
+                    .get(id)
+                    .and_then(|input| input_root(root_turns, input))
+                    .is_none()
             });
         }
         drop(state);
-        if root && matches!(event.event_type.as_str(), "assistant.turn_start" | "user.message") {
+        if root
+            && matches!(
+                event.event_type.as_str(),
+                "assistant.turn_start" | "user.message"
+            )
+        {
             // A stop may be waiting for this start before it aborts.
             self.sends_changed.notify_waiters();
         }
@@ -1038,7 +1002,6 @@ struct CopilotTurnState {
     accepted_submissions: HashMap<String, forge_provider_api::lifecycle::SubmissionId>,
     input_attempts:
         HashMap<forge_provider_api::SubmissionId, forge_provider_api::DeliveryAttemptId>,
-    input_groups: HashMap<forge_provider_api::SubmissionId, Vec<forge_provider_api::CoveredInput>>,
     input_turns: HashMap<String, ConsumedInput>,
     input_events: HashMap<String, String>,
     root_turns: Vec<RootTurnEvidence>,
@@ -1249,12 +1212,18 @@ impl PendingSend<'_> {
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         if let Some(prompt) = steer_prompt
-            && state.input_turns.get(&message_id).and_then(|input| input_root(&state.root_turns, input)).is_none()
+            && state
+                .input_turns
+                .get(&message_id)
+                .and_then(|input| input_root(&state.root_turns, input))
+                .is_none()
         {
             state.steer_prompts.insert(message_id.clone(), prompt);
         }
         if let Some(submission) = self.submission.take() {
-            state.accepted_submissions.insert(message_id.clone(), submission);
+            state
+                .accepted_submissions
+                .insert(message_id.clone(), submission);
         }
         state.accepted_inputs.insert(message_id);
         state.pending_sends -= 1;

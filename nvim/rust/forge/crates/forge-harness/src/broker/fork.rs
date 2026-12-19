@@ -58,7 +58,6 @@ fn provider_fork_request(
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
-            recovered_input: Default::default(),
             control_context: Some(context),
         },
         target: crate::provider::ThreadOwner::root(&child.id),
@@ -160,6 +159,7 @@ impl HarnessBroker {
         }
         child.name = resolve_fork_name(params.name.as_deref(), &source.name, &names);
         if purpose == SessionPurpose::InlineDiscussion {
+            child.aside = None;
             child.access.write_access = crate::session::WriteScope::Off;
             child.access.writable_directory.clear();
             capability

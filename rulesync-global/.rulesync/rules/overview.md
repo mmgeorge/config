@@ -72,11 +72,12 @@ The table suggests alternatives, not words to ban.
 
 # Programming
 
-- **Avoid python.** Use python only when instructed. Do not use python for basic editing tasks.
+- **Do not invent requirements or over-defend:** Only build for requirements that actually exist, using the simplest design with an emphasis on performance. Do not assume unstated constraints or add speculative crash recovery, per-event durability barriers, defensive deep clones, replay checks, or fallback state machines. Unrequested defensive complexity can slow down the hot path and creates a worse outcome than the edge case it tries to guard against. Suggesting stricter guarantees or tradeoffs is welcome, but never assume them without asking the user first.
 - **Adapt the new implementation to the existing contract.** First trace how the closest existing implementation uses the shared code. Match its event order, invariants, and user-visible behavior. Translate differences inside the new implementation rather than adding caller-specific events, flags, or states to a shared type. If the contract cannot be met, explain why and get approval before changing it. Model genuinely different lifecycles as separate types.
 - **Fix at the source**: Resolve defects at the root abstraction instead of monkey-patching or masking symptoms. Remove duplicated logic and update affected call sites without spilling into unrelated refactors. *If a bug uncovers a major design flaw requiring significant refactoring, call it out. Ask the user how to proceed.*
 - **Semantic naming**: In new code, name types, functions, and variables by role, ownership, and scope—using singular roles for collections (TaskStore, TaskMap) and abbreviating only url, id, and config. Leave existing names unchanged unless renaming a type, in which case update matching variables too.
-- **No arbitrary size caps:** Get explicit approval before adding any memory size, line, or count limit that rejects or truncates valid content.
+- **No arbitrary size caps:** Get explicit approval before adding any memory size, line, or count limit that rejects or truncates valid content. When we need to come up with a limit for a fixed internal queue, *ask the user*.
+- **Avoid python.** Use python only when instructed. Do not use python for basic editing tasks.
 - **Prefer LF.** Preserve existing files' encoding during ordinary edits. Normalize only when the task explicitly requests it.
 
 # Validation

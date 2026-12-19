@@ -14,6 +14,7 @@ local prompt_history = require("forge.views.harness.prompt_history")
 local provider_picker = require("forge.views.harness.provider_picker")
 local provider_usage = require("forge.views.harness.provider_usage")
 local session_fork = require("forge.views.harness.session_fork")
+local session_open = require("forge.views.harness.session_open")
 local context_status = require("forge.views.harness.context_status")
 local model_picker = require("forge.views.harness.model_picker")
 local snapshot = require("forge.views.harness.snapshot")
@@ -912,6 +913,9 @@ local function on_event(event, payload)
     if payload.runtime_epoch ~= state.runtime_epoch or payload.request_id ~= state.attachment_request_id then return end
     state.execution_ready = payload.execution_ready == true
     state.startup_failure = type(payload.error) == "string" and payload.error or nil
+    local settled = state.on_execution_settled
+    state.on_execution_settled = nil
+    if settled then settled(state.execution_ready, state.startup_failure) end
     if state.startup_trace then state.startup_trace.execution(state.execution_ready, state.startup_failure) end
     if state.startup_failure then notifications.error(state.startup_failure, "ForgeHarness") end
     M.refresh_winbar()
@@ -961,6 +965,9 @@ local function on_event(event, payload)
     return
   end
   if event == "host_stopped" then
+    local settled = state.on_execution_settled
+    state.on_execution_settled = nil
+    if settled then settled(false, payload.message) end
     diagnostic.set(state, "host_error", payload.message,
       { owner = tostring(client.host_get_generation()), category = "host", severity = payload.expected and "info" or "error",
         recovery = "reconnect", clear_when = "new host generation" })
@@ -1716,45 +1723,19 @@ function M.fork_session(name, options)
     return
   end
   local id, epoch = active_session.id, state.runtime_epoch
-  local generation = client.host_get_generation()
-  local pending = session_navigation.begin_new(name, "tab", false, "fork")
-  local startup = require("forge.harness_startup_log").begin({ workspace = active_session.workspace, operation = "fork" })
-  pending.state.startup_trace = startup
-  startup.mark("layout.ready")
-  local session_open = require("forge.views.harness.session_open")
-  local requested = session_open.attachment(pending.state.transcript_win)
-  startup.mark("session.fork.dispatch")
-  session_fork.create(id, {
-    name = name ~= "" and name or nil,
+  session_fork.open(id, {
+    name = name,
     aside = aside_prompt and true or nil,
     exchange_id = options and options.exchange_id,
     turn_id = options and options.turn_id,
-    attachment = requested,
-  }, function(result, request_error)
-    startup.mark("session.fork.received", { error = request_error, session_id = result and result.session and result.session.id })
-    if not state.session or state.session.id ~= id or state.runtime_epoch ~= epoch
-      or client.host_get_generation() ~= generation then
-      request_error = request_error or "The source session changed before the fork completed"
-    end
-    if not request_error and (not result or not session_open.bind_attachment(result, requested)) then
-      request_error = "Harness returned a document for a different fork"
-    end
-    if request_error then
-      if client.host_get_generation() == generation then session_open.release_attachment(result, requested) end
-      startup.finish("failed", { error = request_error })
-      restore_draft()
-      session_navigation.fail_pending(pending, request_error, "Harness fork")
-      return
-    end
-    local fork_state = session_navigation.open_fork(result, state, pending)
-    if not fork_state then
-      session_open.release_attachment(result, requested)
-      startup.finish("closed_before_ready")
-    end
-    if aside_prompt and fork_state then
-      submit_aside_prompt(fork_state, result.session.id, aside_prompt)
-    end
-  end)
+    workspace = active_session.workspace,
+    source_state = state,
+    current = function() return state.session ~= nil and state.session.id == id and state.runtime_epoch == epoch end,
+    refused = function() restore_draft() end,
+    opened = function(fork_state, result)
+      if aside_prompt then submit_aside_prompt(fork_state, result.session.id, aside_prompt) end
+    end,
+  })
 end
 
 function M.open_timeline_entry()
@@ -3706,7 +3687,7 @@ local function close()
 end
 
 ---@param result table
----@param options? {present_questions?: boolean}
+---@param options? {present_questions?: boolean, on_execution_settled?: fun(ready: boolean, failure?: string)}
 function M.activate_snapshot(result, options)
   local state = harness_state()
   local previous_session = state.session and state.session.id
@@ -3722,8 +3703,16 @@ function M.activate_snapshot(result, options)
   state.startup_publication = prepared and prepared.publication
   state.attachment_request_id = prepared and prepared.request_id
   state.execution_ready = prepared == nil or prepared.execution_ready == true
+  local previous = state.on_execution_settled
+  state.on_execution_settled = nil
   state.startup_failure = nil
   if state.startup_trace and state.execution_ready then state.startup_trace.execution(true) end
+  if previous and (previous_session ~= state.session.id or previous_epoch ~= state.runtime_epoch) then
+    previous(false, "Harness opening was replaced")
+  else
+    session_open.when_settled(state, previous)
+  end
+  session_open.when_settled(state, options and options.on_execution_settled)
   state.initial_snapshot_pending = nil
   if previous_session ~= state.session.id then state.queue, state.queue_edit = {}, nil end
   M.render()

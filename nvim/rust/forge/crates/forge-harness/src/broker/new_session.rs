@@ -1,9 +1,8 @@
 use crate::error::{Context, Result, ensure};
 use crate::protocol::session::NewSessionRequest;
 use crate::provider::{Provider, ProviderModel, ServiceTier};
-use crate::session::{ApprovalMode, HarnessSession, SessionStore};
+use crate::session::{ApprovalMode, HarnessSession};
 use forge_provider_api::{QueryContext, WorkspaceContext};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -76,83 +75,6 @@ impl NewSessionModel {
         session.select_model(self.id, self.label);
         session.effort = self.effort;
     }
-}
-
-/// Persist a provider-empty child without entering the source session's serialized controller.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "provider definitions accompany the source session and its validated launch settings"
-)]
-pub fn prepare_new_session(
-    providers: forge_provider_api::registry::ProviderCatalog,
-    data_root: &Path,
-    client_id: &str,
-    configured_provider: &str,
-    native_compact: bool,
-    source_session_id: &str,
-    name: Option<&str>,
-    now_ms: i64,
-) -> Result<HarnessSession> {
-    prepare_new_session_with_model(
-        providers,
-        data_root,
-        client_id,
-        configured_provider,
-        native_compact,
-        source_session_id,
-        name,
-        now_ms,
-        None,
-    )
-}
-
-/// Persist a provider-empty child with an optional selection verified for its provider.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the optional verified selection augments the existing write inputs"
-)]
-pub(crate) fn prepare_new_session_with_model(
-    providers: forge_provider_api::registry::ProviderCatalog,
-    data_root: &Path,
-    client_id: &str,
-    configured_provider: &str,
-    native_compact: bool,
-    source_session_id: &str,
-    name: Option<&str>,
-    now_ms: i64,
-    model: Option<NewSessionModel>,
-) -> Result<HarnessSession> {
-    let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
-    let source = store
-        .load_session(source_session_id)?
-        .context("source session not found")?;
-    crate::error::ensure!(
-        source.provider == configured_provider,
-        "source session uses a different configured provider"
-    );
-    let preference = store.load_preference(&source.workspace, &source.provider)?;
-    let mut child = from_source(
-        source,
-        preference.as_ref(),
-        client_id,
-        name,
-        now_ms,
-        native_compact,
-    );
-    let shared = crate::settings::SettingsStore::open(data_root)?.get(
-        &child.workspace,
-        &child.id,
-        &child.provider,
-    )?;
-    shared
-        .desired
-        .apply(providers, &mut child, native_compact)?;
-    shared.apply_provider_defaults(&mut child, preference.as_ref())?;
-    if let Some(model) = model {
-        model.apply(&mut child);
-    }
-    store.save_session(&child)?;
-    Ok(child)
 }
 
 /// Create the independent conversation from the already selected source and workspace policy.

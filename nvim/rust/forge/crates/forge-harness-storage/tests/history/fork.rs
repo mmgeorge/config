@@ -160,6 +160,35 @@ fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
 #[test]
 fn observations_use_only_current_session_evidence_and_honor_explicit_clears() -> Result<()> {
     use forge_harness_storage::session::observation;
+    use forge_harness_storage::session::row::SessionObservations;
+
+    fn load_observations(
+        connection: &Connection,
+        id: &str,
+        owner: Option<String>,
+    ) -> Result<SessionObservations> {
+        connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
+            AuthAction::Read {
+                table_name: "session" | "exchange" | "turn",
+                ..
+            } => Authorization::Allow,
+            AuthAction::Read { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let result = (|| {
+            let row = row::get::<(), Settings>(connection, id)?.context("missing session")?;
+            observation::resolve(
+                connection,
+                id,
+                owner,
+                row.provider_resume_json.as_deref(),
+                row.auto_compaction_attempt_turn_id.map(|id| id.to_string()),
+            )
+        })();
+        super::allow_reads(connection)?;
+        result
+    }
+
     let mut connection = super::database(&["source"])?;
     let transaction = connection.transaction()?;
     transaction.execute(
@@ -176,14 +205,6 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
          VALUES (1, 1, 'mock', 0, 1)",
         [],
     )?;
-    transaction.authorizer(Some(|request: AuthContext<'_>| match request.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-
     let finish = |connection: &Connection, id: &str, boundary: &str| -> Result<()> {
         connection.execute(
             "UPDATE turn SET state=2, finished_at_ms=3, provider_boundary_id=?2 WHERE id=?1",
@@ -197,18 +218,18 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     pending.source_turn_id = Some(1);
     pending.provider_thread_id = Some("native-child".into());
     row::create(&transaction, &pending)?;
-    let child = observation::load(&transaction, "child", Some("child-editor".into()))?;
+    let child = load_observations(&transaction, "child", Some("child-editor".into()))?;
     assert_eq!(child.lease_owner.as_deref(), Some("child-editor"));
     assert!(child.provider_checkpoint_id.is_none());
     assert!(child.last_compaction_turn.is_none());
 
-    let current = observation::load(&transaction, "source", None)?;
+    let current = load_observations(&transaction, "source", None)?;
     assert_eq!(current.provider_checkpoint_id.as_deref(), Some("first"));
     assert_eq!(current.last_compaction_turn.as_deref(), Some("1"));
     observation::set_checkpoint(&transaction, "source", None, 5)?;
     observation::set_compaction_attempt(&transaction, "source", None)?;
     assert!(
-        observation::load(&transaction, "source", None)?
+        load_observations(&transaction, "source", None)?
             .provider_checkpoint_id
             .is_none()
     );
@@ -220,7 +241,7 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     )?;
     finish(&transaction, "2", "after-rewind")?;
     assert_eq!(
-        observation::load(&transaction, "source", None)?
+        load_observations(&transaction, "source", None)?
             .provider_checkpoint_id
             .as_deref(),
         Some("after-rewind")
@@ -228,7 +249,7 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     transaction.execute("UPDATE exchange SET retracted_at_ms = 7 WHERE id = 2", [])?;
     transaction.commit()?;
 
-    let current = observation::load(&connection, "source", None)?;
+    let current = load_observations(&connection, "source", None)?;
     assert!(current.provider_checkpoint_id.is_none());
     assert!(current.last_compaction_turn.is_none());
     Ok(())
@@ -646,7 +667,7 @@ fn database() -> Result<Connection> {
     )?;
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
-            table_name: "session_event" | "artifact",
+            table_name: "artifact",
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,

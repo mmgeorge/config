@@ -184,7 +184,6 @@ fn replace_input(request: &mut ProviderRequest, input: super::ProviderInput) {
     request.input = input;
     request.submission = None;
     request.dispatch = super::DispatchTracker::default();
-    request.recovered_input = Default::default();
     request.pending_inputs = Default::default();
     request.pending_message_ids.clear();
     if let Some(context) = request.control_context.as_mut() {

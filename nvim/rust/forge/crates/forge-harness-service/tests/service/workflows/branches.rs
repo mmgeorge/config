@@ -208,19 +208,26 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
         });
     let data = state.path().join("data");
     let (reject, mut rejected) = tokio::sync::mpsc::unbounded_channel();
-    native.with_fork(move |_| {
-        let rejection = WriteFailure::ForkSession
-            .install(&data)
-            .expect("install fork insertion fault");
-        assert!(
-            reject.send(rejection).is_ok(),
-            "fixture owns write rejection"
-        );
-        async {
-            Ok(forge_provider_api::ProviderForkResult::unprofiled(
-                "orchard-copy".try_into().unwrap(),
-            ))
+    native.with_fork(|_| async {
+        Ok(forge_provider_api::ProviderForkResult::unprofiled(
+            "orchard-copy".try_into().unwrap(),
+        ))
+    });
+    native.with_session_open(move |request| {
+        if request
+            .history
+            .resume_id()
+            .is_some_and(|id| id.as_str() == "orchard-copy")
+        {
+            let rejection = WriteFailure::ForkSession
+                .install(&data)
+                .expect("install fork insertion fault");
+            assert!(
+                reject.send(rejection).is_ok(),
+                "fixture owns write rejection"
+            );
         }
+        async { Ok(()) }
     });
     let providers = crate::MockProvider::default();
     providers.session(crate::with_models(native.clone())?);
@@ -232,9 +239,8 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
         .await
         .unwrap_err();
     let rejected = rejected
-        .recv()
-        .await
-        .context("native fork did not reach its terminal result")?;
+        .try_recv()
+        .context("copied conversation did not reach binding open")?;
     rejected.restore()?;
     assert!(
         format!("{failure:#}").contains("test refused fork session"),
@@ -243,6 +249,42 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
     assert_eq!(native.take_forks().len(), 1);
     assert_eq!(test.store.list_session(None)?.len(), 1);
     test.chat("Check the apples").await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn attached_provider_switch_keeps_source_access_and_delivers_the_first_prompt() -> Result<()>
+{
+    let providers = crate::MockProvider::default();
+    let mut turns = providers.record_turns("claude", "alternate-model")?;
+    let mut test = Test::new().provider(providers).await?;
+    let source = test
+        .store
+        .load_session(&test.session)?
+        .context("missing source")?;
+    let opened = crate::startup::open_attached(
+        &mut test.client,
+        NewSessionRequest {
+            source_session_id: Some(test.session.clone()),
+            provider: Some("claude".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let destination = opened.id;
+    assert_ne!(destination, source.id);
+    assert_eq!(opened.access, source.access);
+    test.client
+        .submit(&destination, "catalog", "Sort the index")
+        .await?;
+    settled(&test.store, &destination, 1).await?;
+    let saved = test
+        .store
+        .load_session(&destination)?
+        .context("missing destination")?;
+    assert_eq!(saved.access, source.access);
+    assert_eq!(saved.provider, "claude");
+    assert_eq!(turns.try_recv()?.input.label(), "Sort the index");
     test.shutdown().await
 }
 

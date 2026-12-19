@@ -53,7 +53,7 @@ M.agent_profile_get = bind("agent.profile.get")
 ---@type fun(session_id:string?, params:{reported:boolean, id:string, field:string, value?:string|boolean}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.agent_profile_save = bind("agent.profile.save")
 
----@type fun(session_id:string?, params:{level:string, default_only?:boolean}, callback:fun(result:ForgeRpcTrace?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string?, params:{level:string}, callback:fun(result:ForgeRpcTrace?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.host_trace_configure = bind("host.trace.configure")
 
 ---@type fun(session_id:string?, params:{}, callback:fun(result:ForgeRpcTrace?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
@@ -80,17 +80,11 @@ M.provider_model_pin_list = bind("provider.model.pin.list")
 ---@type fun(session_id:string?, params:{provider:string, model:string, pinned:boolean}, callback:fun(result:string[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.provider_model_pin_set = bind("provider.model.pin.set")
 
----@type fun(params:{}, callback:fun(result:ForgeHarnessProviderRegistry?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.provider_registry_list = bind("provider.registry.list")
-
 ---@type fun(session_id:string?, params:{workspace?:string, provider?:string, include_models?:boolean, include_skills?:boolean, include_mcp?:boolean, provider_features_only?:boolean}, callback:fun(result:ForgeRpcSettings?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.settings_get = bind("settings.get")
 
 ---@type fun(session_id:string?, params:{expected_revision:integer, provider?:string, workspace?:string, scope?:string, operation_id?:string}, callback:fun(result:ForgeRpcSettingsReceipt?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.settings_update = bind("settings.update")
-
----@type fun(params:{data_root?:string}, callback:fun(result:{provider?:string}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.settings_provider_get = bind("settings.provider.get")
 
 ---@type fun(params:{provider:string}, callback:fun(result:{provider?:string}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.settings_provider_set = bind("settings.provider.set")

@@ -7,6 +7,7 @@ local activity = require("forge.views.harness.activity")
 local input_state = require("forge.views.harness.input_state")
 local prompt_editor = require("forge.shared.prompt")
 local prompt_submission = require("forge.views.harness.prompt_submission")
+local session_open = require("forge.views.harness.session_open")
 
 local command_options = {
   edit = {
@@ -148,7 +149,7 @@ end
 ---@param prompt ForgeEditorPrompt
 local function submit(session_id, prompt)
   local state = session.harness_by_id[session_id]
-  local failure = state and (state.start_failure or state.host_error or activity.unavailable_reason(state))
+  local failure = state and (state.start_failure or state.startup_failure or state.host_error or activity.unavailable_reason(state))
   if failure then
     notifications.error(failure, prompt.title)
     prompt.completed(false)
@@ -175,9 +176,19 @@ local function open_session(prompt)
   end
   local prompts = { prompt }
   opening_prompts[key] = prompts
-  client.session_create({ provider = target.provider, workspace = target.workspace }, function(result, failure)
+  local window = target.window and vim.api.nvim_win_is_valid(target.window) and target.window or vim.api.nvim_get_current_win()
+  local requested = session_open.attachment(window)
+  local generation = client.host_is_accepting() and client.host_get_generation() or nil
+  client.session_create({ provider = target.provider, workspace = target.workspace, model = selected.model,
+    reasoning_effort = selected.effort, attachment = requested }, function(result, failure)
     opening_prompts[key] = nil
+    local current_host = generation == nil or generation == client.host_get_generation()
+    if not current_host then failure = "Forge host changed before the new session opened"
+    elseif result and not session_open.bind_attachment(result, requested) then
+      failure = "Harness returned a document for a different opening"
+    end
     if failure or not (result and result.session and result.session.id) then
+      if current_host then session_open.release_attachment(result, requested) end
       notifications.error(failure or "Harness did not return the new session.", prompt.title)
       for _, pending in ipairs(prompts) do pending.completed(false) end
       return
@@ -188,14 +199,22 @@ local function open_session(prompt)
     local function send_all()
       for _, pending in ipairs(prompts) do submit(result.session.id, pending) end
     end
-    if next(selected) == nil then send_all() return end
+    local remaining = { service_tier = selected.service_tier, context_window = selected.context_window }
+    if next(remaining) == nil then send_all() return end
     local controller = require("forge.views.harness.controller")
-    controller.with_state(state, function()
-      controller.configure(selected, function(applied)
-        if applied then send_all()
-        else for _, pending in ipairs(prompts) do pending.completed(false) end end
+    local function configure(ready)
+      if not ready then
+        for _, pending in ipairs(prompts) do pending.completed(false) end
+        return
+      end
+      controller.with_state(state, function()
+        controller.configure(remaining, function(applied)
+          if applied then send_all()
+          else for _, pending in ipairs(prompts) do pending.completed(false) end end
+        end)
       end)
-    end)
+    end
+    session_open.when_settled(state, configure)
   end)
 end
 

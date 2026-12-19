@@ -9,6 +9,8 @@ use crate::handle::CopilotSession;
 use crate::input::{self, NativeDeliveryBoundary};
 use crate::transport::wire::{Identity, fields};
 use crate::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
+use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
+use copilot_sdk::session::Session;
 use forge_provider_api::SessionHistory;
 use forge_provider_api::completion::ProviderCompletion;
 use forge_provider_api::input::{MessageInput, PromptInput};
@@ -21,8 +23,6 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
-use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
-use copilot_sdk::session::Session;
 use std::sync::atomic::Ordering;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
@@ -166,7 +166,10 @@ impl CopilotProvider {
         // project directory comes from the request that opened this binding.
         let (workspace, delegation) = {
             let binding = state.request.lock().await;
-            (binding.workspace.clone(), super::profile::delegation_enabled(&binding))
+            (
+                binding.workspace.clone(),
+                super::profile::delegation_enabled(&binding),
+            )
         };
         let client = state.runtime.client(&workspace).await?;
         let models = tokio::select! {
@@ -193,7 +196,12 @@ impl CopilotProvider {
             .await?;
         pending.check_admission(ProviderOperation::TurnStart)?;
         if delegation {
-            session.apply_agents(&request.configuration.agent_overrides, ProviderOperation::TurnStart).await?;
+            session
+                .apply_agents(
+                    &request.configuration.agent_overrides,
+                    ProviderOperation::TurnStart,
+                )
+                .await?;
             pending.check_admission(ProviderOperation::TurnStart)?;
         }
         let callbacks = InvocationCallbacks {
@@ -516,17 +524,14 @@ async fn run(
     let turn_event = turn_event_guard.events();
     match (&options.submission_id, &options.receipt) {
         (Some(submission), Some(receipt)) if submission == receipt.id() => {
-            let coverage = options
-                .recovered
-                .iter()
-                .filter_map(|input| input.covered_input.clone())
-                .chain(std::iter::once(forge_provider_api::CoveredInput::new(
-                    submission.clone(),
-                    receipt.attempt_id()?,
-                )))
-                .collect();
             normalize_internal(
-                turn_event.register_combined_inputs(&options.scope, submission, coverage),
+                turn_event.register_input(
+                    &options.scope,
+                    forge_provider_api::CoveredInput::new(
+                        submission.clone(),
+                        receipt.attempt_id()?,
+                    ),
+                ),
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::WrongInvocation,
             )?;
@@ -976,7 +981,8 @@ fn completes_exchange(event: &copilot_sdk::SessionEvent, delegation: bool) -> bo
     // Delegated sessions require a root session idle. Standalone assistant idle
     // preserves independent background terminal lifetimes.
     !crate::events::decoder::child_event(event)
-        && (event.event_type == "session.idle" || !delegation && event.event_type == "assistant.idle")
+        && (event.event_type == "session.idle"
+            || !delegation && event.event_type == "assistant.idle")
 }
 
 #[cfg(test)]
@@ -987,7 +993,11 @@ mod tests {
     #[test]
     fn only_root_session_idle_settles_delegated_work() {
         let mut idle = crate::test_peer::event(
-            "idle", None, None, "session.idle", "2026-01-01T00:00:00Z",
+            "idle",
+            None,
+            None,
+            "session.idle",
+            "2026-01-01T00:00:00Z",
             crate::test_peer::encode(crate::test_peer::Empty {}),
         );
         assert!(super::completes_exchange(&idle, true));

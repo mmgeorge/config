@@ -207,15 +207,21 @@ impl ProviderPermissions for ProviderPermissionContext {
         child: &forge_provider_api::TurnAddress,
         request: PermissionRequest,
     ) -> PermissionResponse {
-        if request.target_list.iter().any(|target| matches!(target,
-            PermissionTarget::HostTool { name } if !self.child_tool(name)
-        )) {
-            return PermissionResponse::Deny { reason: Some("This tool requires the main agent.".into()) };
+        if request.target_list.iter().any(|target| {
+            matches!(target,
+                PermissionTarget::HostTool { name } if !self.child_tool(name)
+            )
+        }) {
+            return PermissionResponse::Deny {
+                reason: Some("This tool requires the main agent.".into()),
+            };
         }
         if self.before_observed_child(parent, child).await.is_err() {
             return PermissionResponse::Cancelled;
         }
-        let response = self.authorize_request(parent, request, PermissionOrigin::Ordinary, Some(child)).await;
+        let response = self
+            .authorize_request(parent, request, PermissionOrigin::Ordinary, Some(child))
+            .await;
         if !self.live_child(parent, child) {
             return PermissionResponse::Cancelled;
         }
@@ -300,7 +306,13 @@ impl ProviderPermissionContext {
         parent: &forge_provider_api::InvocationScope,
         child: &forge_provider_api::TurnAddress,
     ) -> Option<HarnessEventSink> {
-        let proof = self.ownership.as_ref()?.lock().ok()?.live_child(parent, child).ok()?;
+        let proof = self
+            .ownership
+            .as_ref()?
+            .lock()
+            .ok()?
+            .live_child(parent, child)
+            .ok()?;
         let state = self.state.lock().ok()?;
         state.event_sink.as_ref()?.child_event_sink(&proof).ok()
     }
@@ -310,9 +322,12 @@ impl ProviderPermissionContext {
         parent: &forge_provider_api::InvocationScope,
         child: &forge_provider_api::TurnAddress,
     ) -> bool {
-        self.matches_scope(parent) && self.ownership.as_ref().is_some_and(|registry| {
-            registry.lock().is_ok_and(|owner| owner.live_child(parent, child).is_ok())
-        })
+        self.matches_scope(parent)
+            && self.ownership.as_ref().is_some_and(|registry| {
+                registry
+                    .lock()
+                    .is_ok_and(|owner| owner.live_child(parent, child).is_ok())
+            })
     }
 
     /// Answer one request, recording any refusal Harness makes before the coordinator sees it.
@@ -325,7 +340,9 @@ impl ProviderPermissionContext {
     ) -> PermissionResponse {
         let recorded = request.clone();
         let mut call = match self.tool_admission.as_ref() {
-            Some(tool_admission) => match tool_admission.permission_call(child.map_or(scope, |child| &child.scope), &request.subject) {
+            Some(tool_admission) => match tool_admission
+                .permission_call(child.map_or(scope, |child| &child.scope), &request.subject)
+            {
                 Ok(Some(call)) => Some(call),
                 Ok(None) => {
                     return Denial::unavailable(
@@ -411,7 +428,10 @@ impl ProviderPermissionContext {
             let Some(sink) = self.child_sink(scope, child) else {
                 return RequestDecision::Respond(PermissionResponse::Cancelled);
             };
-            (Some(sink), crate::provider::ApprovalExecutionKind::NativeObserved)
+            (
+                Some(sink),
+                crate::provider::ApprovalExecutionKind::NativeObserved,
+            )
         } else {
             (event_sink, execution_kind)
         };
@@ -951,7 +971,6 @@ mod tests {
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
-            recovered_input: Default::default(),
             control_context: None,
         };
         let _directories = coordinator.directories(None, &provider_request, &scope)?;

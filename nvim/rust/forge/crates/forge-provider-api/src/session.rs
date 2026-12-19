@@ -318,8 +318,6 @@ pub struct InvocationConfiguration {
 /// Retain one definitely-undelivered input without flattening its selected skill or question action.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveredInput {
-    /// Earlier native send covered by this prompt, when there was an independent attempt.
-    pub covered_input: Option<crate::CoveredInput>,
     /// Earlier prepared input carried ahead of the current instruction.
     pub input: crate::forge::TurnInput,
     /// Files admitted with that exact earlier input.
@@ -599,16 +597,12 @@ pub struct PromptRequest {
 }
 
 impl PromptRequest {
-    /// Get every original attempt covered by this grouped native input.
+    /// Get the original attempt covered by the native prompt.
     pub fn input_coverage(&self) -> Vec<crate::CoveredInput> {
-        self.recovered_inputs
-            .iter()
-            .filter_map(|input| input.covered_input.clone())
-            .chain(std::iter::once(crate::CoveredInput::new(
-                self.submission_id.clone(),
-                self.attempt_id.clone(),
-            )))
-            .collect()
+        vec![crate::CoveredInput::new(
+            self.submission_id.clone(),
+            self.attempt_id.clone(),
+        )]
     }
 
     /// Reject normalized turn identities that do not belong to the admitted host scope.

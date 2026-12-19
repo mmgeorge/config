@@ -17,17 +17,21 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
 
     let (provider, session, mut events, mut socket) = open_durable().await;
     start(&provider, &session, &mut socket, request(&session), "atlas").await;
-    send(&mut socket, peer::Notification {
-        method: "item/reasoning/summaryTextDelta",
-        params: Delta {
-            thread_id: peer::THREAD,
-            turn_id: "atlas",
-            item_id: "map",
-            summary_index: "private invalid index",
-            delta: "private fragment",
-            model: "",
+    send(
+        &mut socket,
+        peer::Notification {
+            method: "item/reasoning/summaryTextDelta",
+            params: Delta {
+                thread_id: peer::THREAD,
+                turn_id: "atlas",
+                item_id: "map",
+                summary_index: "private invalid index",
+                delta: "private fragment",
+                model: "",
+            },
         },
-    }).await;
+    )
+    .await;
     send(&mut socket, completed("atlas", "completed")).await;
     let mut warnings = Vec::new();
     loop {
@@ -40,9 +44,13 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
                 event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
             } => warnings.push(warning.message.as_str().to_owned()),
             ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(done), ..
+                event: forge_provider_api::TurnEvent::Completed(done),
+                ..
             } => {
-                assert!(matches!(done.result().outcome(), TurnOutcome::Completed { .. }));
+                assert!(matches!(
+                    done.result().outcome(),
+                    TurnOutcome::Completed { .. }
+                ));
                 break;
             }
             _ => {}
@@ -51,7 +59,14 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
     assert!(warnings.iter().any(|text| text.contains("part index")));
     assert!(warnings.iter().any(|text| text.contains("model ID")));
     assert!(warnings.iter().all(|text| !text.contains("private")));
-    start(&provider, &session, &mut socket, request_for(&session, "next"), "next-map").await;
+    start(
+        &provider,
+        &session,
+        &mut socket,
+        request_for(&session, "next"),
+        "next-map",
+    )
+    .await;
     let result = finish(&mut socket, &mut events, "next-map", "completed").await;
     assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
     provider.shutdown(context()).await.unwrap();
@@ -60,7 +75,14 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
 #[tokio::test]
 async fn terminating_an_active_turn_allows_adapter_shutdown() {
     let (provider, session, _events, mut socket) = open_durable().await;
-    start(&provider, &session, &mut socket, request(&session), "active").await;
+    start(
+        &provider,
+        &session,
+        &mut socket,
+        request(&session),
+        "active",
+    )
+    .await;
     provider
         .thread_terminate(context(), &session.binding.id)
         .await
@@ -213,25 +235,6 @@ async fn response_dispatch_keeps_unrelated_notifications_in_order() {
     provider.shutdown(context()).await.unwrap();
 }
 
-fn recovered_prompt(session: &Session) -> (PromptRequest, [forge_provider_api::CoveredInput; 2]) {
-    let mut input = request(session);
-    let original = input.input_coverage().pop().unwrap();
-    let steering = forge_provider_api::CoveredInput::new(
-        "steering".try_into().unwrap(),
-        forge_provider_api::DeliveryAttemptId::new("steering-attempt").unwrap(),
-    );
-    for covered_input in [original.clone(), steering.clone()] {
-        input
-            .recovered_inputs
-            .push(forge_provider_api::session::RecoveredInput {
-                covered_input: Some(covered_input),
-                input: input.input.clone(),
-                attachments: Arc::from([]),
-            });
-    }
-    (input, [original, steering])
-}
-
 /// Precede the owning turn's failure with a retryable notification and a child failure.
 async fn fail_native_turn(socket: &mut Socket, code: &str, sensitive: bool, reason: Option<&str>) {
     if sensitive {
@@ -259,11 +262,18 @@ async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
         ("unauthorized", false, false, Authentication, reason),
     ] {
         let (provider, session, mut events, mut socket) = open_durable().await;
-        let (input, expected) = recovered_prompt(&session);
+        let mut input = request(&session);
+        input
+            .recovered_inputs
+            .push(forge_provider_api::session::RecoveredInput {
+                input: input.input.clone(),
+                attachments: Arc::from([]),
+            });
+        let expected = input.input_coverage();
         start(&provider, &session, &mut socket, input, "failed-turn").await;
         fail_native_turn(&mut socket, code, sensitive, reason).await;
         let collected = completion(&mut events).await;
-        assert_eq!(collected.covered_inputs(), &expected);
+        assert_eq!(collected.covered_inputs(), expected.as_slice());
         assert_eq!(collected.failure_message(), reason);
         assert!(
             matches!(collected.outcome(), forge_provider_api::turn::TurnOutcome::Failed { error, retry }

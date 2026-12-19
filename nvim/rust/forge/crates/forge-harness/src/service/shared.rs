@@ -34,7 +34,6 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
                 | RuntimeMethod::ThreadStatusGet
                 | RuntimeMethod::ThreadArchive
                 | RuntimeMethod::SettingsGet
-                | RuntimeMethod::SettingsProviderGet
                 | RuntimeMethod::SettingsProviderSet
                 | RuntimeMethod::SettingsUpdate
                 | RuntimeMethod::SettingsImportPreview
@@ -165,17 +164,9 @@ pub(super) async fn dispatch(
         );
     }
     match method {
-        RuntimeMethod::SettingsProviderGet | RuntimeMethod::SettingsProviderSet => {
+        RuntimeMethod::SettingsProviderSet => {
             let root = PathBuf::from(&registry.initialize.data_root);
-            let provider = runtime.provider_preference(
-                &root,
-                (method == RuntimeMethod::SettingsProviderSet)
-                    .then(|| {
-                        crate::protocol::settings::SetProvider::deserialize(&request.params)
-                            .context("provider is required")
-                    })
-                    .transpose()?,
-            )?;
+            let provider = runtime.provider_preference(&root, Some(request.decode_params()?))?;
             message_sink
                 .send_response(report(
                     request.id,
@@ -1117,19 +1108,10 @@ async fn trace(
             #[derive(Deserialize)]
             struct TraceConfiguration {
                 level: forge_trace::LogLevel,
-                #[serde(default, deserialize_with = "advisory")]
-                default_only: bool,
             }
-            let TraceConfiguration {
-                level,
-                default_only,
-            } = TraceConfiguration::deserialize(&request.params)
+            let TraceConfiguration { level } = TraceConfiguration::deserialize(&request.params)
                 .context("logging level is required")?;
-            if default_only {
-                trace.configure_default(level)?;
-            } else {
-                trace.configure(level)?;
-            }
+            trace.configure(level)?;
         }
         RuntimeMethod::SessionTraceClear => {
             trace.clear_session(
@@ -1398,9 +1380,6 @@ pub(super) async fn create_session(
         .write()
         .await
         .insert(session_id, controller.clone());
-    if params.wait_for_provider {
-        controller.wait_for_provider(message_sink).await?;
-    }
     let publication = controller.publications.live_boundary();
     let snapshot = controller.attachment_snapshot()?;
     let session = snapshot.session.clone();
@@ -1408,7 +1387,7 @@ pub(super) async fn create_session(
     controller
         .send_attached(request.id, publication, snapshot, attachment, message_sink)
         .await?;
-    if attachment.is_none() && !params.wait_for_provider {
+    if attachment.is_none() {
         controller.start_provider(message_sink).await;
     }
     message_sink

@@ -2801,8 +2801,6 @@ impl SessionPresentation {
             heading_display: self.heading_display,
             page: DocumentPage {
                 entries,
-                #[cfg(test)]
-                next: None,
                 history_root: history.root.clone(),
                 before: None,
             },
@@ -2937,8 +2935,6 @@ impl SessionPresentation {
         } else if let Some(root) = self.empty_history.take() {
             Some(DocumentPage {
                 entries: Vec::new(),
-                #[cfg(test)]
-                next: None,
                 history_root: root,
                 before: None,
             })

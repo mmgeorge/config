@@ -30,7 +30,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field transcript table
 ---@field details ForgeSavedTranscriptDetails
 ---@field destination? ForgeHarnessOpenDestination
----@field on_acquired? fun() Runs when a retry takes live control.
+---@field on_execution_settled? fun(ready: boolean, failure?: string) Runs when a retry's provider initialization settles.
 ---@field input? ForgeInputView
 ---@field commands? ForgeViewCommandSet
 ---@field group? integer
@@ -149,14 +149,12 @@ end
 ---@param view ForgeSavedTranscriptView
 ---@param boundary? ForgeSessionForkBoundary
 local function request_fork(view, boundary)
-  local generation = client.host_get_generation()
-  session_fork.create(view.session.id, boundary and {
-    exchange_id = boundary.id, turn_id = boundary.turn_id,
-  }, function(result, failure)
-    if not M.is_displayed(view) or generation ~= client.host_get_generation() then return end
-    if failure then notifications.error(failure, "Harness fork") return end
-    require("forge.views.harness.saved_navigation").open_fork(result, view)
-  end)
+  session_fork.open(view.session.id, {
+    source_window = assert(view.destination).window,
+    exchange_id = boundary and boundary.id, turn_id = boundary and boundary.turn_id,
+    workspace = view.session.workspace,
+    current = function() return M.is_displayed(view) end,
+  })
 end
 
 ---@param view ForgeSavedTranscriptView

@@ -10,9 +10,9 @@ enum TestError {
     Lifecycle(#[from] LifecycleError),
 }
 
-/// Require a matching attempt for every member of an accepted recovery group.
+/// A prompt's acceptance cannot acknowledge a separately admitted steer.
 #[test]
-fn recovered_inputs_keep_their_own_attempts_until_acceptance() -> Result<(), TestError> {
+fn acceptance_belongs_to_one_admitted_attempt() -> Result<(), TestError> {
     let owner = ThreadOwner::root("recovery");
     let scope = InvocationScope::new(owner.clone(), "exchange");
     let mut state = ExecutionState::new(owner);
@@ -20,33 +20,42 @@ fn recovered_inputs_keep_their_own_attempts_until_acceptance() -> Result<(), Tes
         SubmissionId::try_from("prompt")?,
         DeliveryAttemptId::new("prompt-attempt")?,
     );
-    let recovered = CoveredInput::new(
-        SubmissionId::try_from("recovered")?,
-        DeliveryAttemptId::new("recovered-attempt")?,
+    let steering = CoveredInput::new(
+        SubmissionId::try_from("steering")?,
+        DeliveryAttemptId::new("steering-attempt")?,
     );
-    state.admit_group(
+    state.admit(
         scope.clone(),
         prompt.submission_id().clone(),
         prompt.attempt_id().clone(),
-        std::slice::from_ref(&recovered),
+    )?;
+    state.admit(
+        scope.clone(),
+        steering.submission_id().clone(),
+        steering.attempt_id().clone(),
     )?;
     let prompt_id = prompt.submission_id();
-    let recovered_id = recovered.submission_id();
+    let steering_id = steering.submission_id();
     state.delivery(&scope, prompt_id, DeliveryState::Failed)?;
     assert!(matches!(
         state.readiness(&scope)?,
         ExecutionReadiness::InputFailed
     ));
     assert_eq!(
-        state.validate_acceptance(&scope, recovered_id, recovered.attempt_id()),
-        Err(LifecycleError::DeliveryConflict(recovered_id.clone()))
+        state.validate_acceptance(&scope, steering_id, steering.attempt_id()),
+        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
     );
     state.delivery(&scope, prompt_id, DeliveryState::Accepted)?;
     state.validate_acceptance(&scope, prompt_id, prompt.attempt_id())?;
-    state.validate_acceptance(&scope, recovered_id, recovered.attempt_id())?;
     assert_eq!(
-        state.validate_acceptance(&scope, recovered_id, prompt.attempt_id()),
-        Err(LifecycleError::DeliveryConflict(recovered_id.clone()))
+        state.validate_acceptance(&scope, steering_id, steering.attempt_id()),
+        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
+    );
+    state.delivery(&scope, steering_id, DeliveryState::Accepted)?;
+    state.validate_acceptance(&scope, steering_id, steering.attempt_id())?;
+    assert_eq!(
+        state.validate_acceptance(&scope, steering_id, prompt.attempt_id()),
+        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
     );
     assert!(matches!(
         state.readiness(&scope)?,

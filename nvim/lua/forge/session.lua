@@ -79,6 +79,7 @@ M.empty_diff_rows = {}
 ---@field attachment_request_id? string
 ---@field new_session_attempt? ForgeHarnessStartupTrace
 ---@field execution_ready? boolean
+---@field on_execution_settled? fun(ready: boolean, failure?: string)
 ---@field startup_failure? string
 ---@field client table?
 ---@field ready boolean

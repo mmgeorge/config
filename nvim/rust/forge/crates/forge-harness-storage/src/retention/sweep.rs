@@ -6,7 +6,7 @@ use super::{
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use std::{collections::BTreeSet, fs, io::ErrorKind};
+use std::collections::BTreeSet;
 
 /// Validate the existing current schema without initializing or upgrading history.
 pub fn open_history(lease: &crate::state::IdleVersion) -> Result<Connection> {
@@ -18,20 +18,6 @@ pub fn open_history(lease: &crate::state::IdleVersion) -> Result<Connection> {
     let connection = crate::database::connection_open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     crate::schema::validate_current(&connection)?;
     Ok(connection)
-}
-
-/// Remove a pending marker left by an older host after an explicit prune succeeds.
-pub fn remove_old_reclamation_marker(lease: &crate::state::IdleVersion) -> Result<()> {
-    let marker = lease.directory().join("object-reclamation.pending");
-    match marker.symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect old reclamation marker"),
-        Ok(metadata) => ensure!(
-            metadata.is_file() && !crate::layout::is_link(&marker)?,
-            "object reclamation marker is not a plain file"
-        ),
-    }
-    fs::remove_file(&marker).context("remove old reclamation marker")
 }
 
 /// Keep the deletion marker and references intact if any cleanup fails.

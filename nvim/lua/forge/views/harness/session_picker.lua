@@ -116,15 +116,17 @@ local function request_preview(instance, entry, visible_height)
   instance.preview_height = visible_height and visible_height - winbar_height
   instance.preview_generation = instance.preview_generation + 1
   local generation = instance.preview_generation
-  if not entry or entry.id == instance.owner_session_id then
+  if not valid_window or not entry or entry.id == instance.owner_session_id then
     session_preview.hide()
     return
   end
   local function is_current() return active == instance and generation == instance.preview_generation end
   local started = perf.enabled("harness") and perf.now() or nil
-  local width = valid_window and require("forge.width").capture(window) or nil
+  local width = require("forge.width").capture(window)
   local request_id
-  request_id = rpc.session.preview({ session_id = entry.id, width = width }, function(result, request_error)
+  local viewport_rows = instance.preview_height and math.max(1, instance.preview_height - 1)
+    or vim.api.nvim_win_get_height(window)
+  request_id = rpc.session.preview({ session_id = entry.id, width = width, viewport_rows = viewport_rows }, function(result, request_error)
     local current = is_current()
     local timing
     if started then
@@ -319,12 +321,15 @@ local function fork_session(instance, entry, selection)
   end
   instance.fork_pending = true
   local source = session.harness
-  require("forge.views.harness.session_fork").create(entry.id, nil, function(result, failure)
-    instance.fork_pending = false
-    if failure then notifications.error(failure, "Harness fork") return end
-    selection.close()
-    session_navigation.open_fork(result, source)
-  end)
+  local source_id = source.session and source.session.id
+  local source_epoch = source.runtime_epoch
+  selection.close()
+  require("forge.views.harness.session_fork").open(entry.id, {
+    workspace = entry.workspace, source_state = source, source_window = source.transcript_win,
+    current = function() return source.session ~= nil and source.session.id == source_id and source.runtime_epoch == source_epoch end,
+    refused = function() instance.fork_pending = false end,
+    opened = function() instance.fork_pending = false end,
+  })
 end
 
 local function fork_supported(entry)

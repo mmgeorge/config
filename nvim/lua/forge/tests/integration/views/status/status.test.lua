@@ -2257,7 +2257,8 @@ T["revision_commands"] = function()
         if request.method == "host.initialize" then
           assert(request.params.protocol_version == require("forge.protocol").VERSION)
           assert(request.params.provider == nil and request.params.data_root == nil)
-          emit(request.id, { protocol_version = require("forge.protocol").VERSION })
+          emit(request.id, { protocol_version = require("forge.protocol").VERSION,
+            provider_registry = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() })
         elseif request.method == "repository.revision.list" then
           page_count = page_count + 1
           local offset = request.params.offset or 0
@@ -2267,10 +2268,6 @@ T["revision_commands"] = function()
             revision = 1, offset = offset, next_offset = next_offset, total_bytes = #packed,
             count = #expected, truncated = false, data = vim.base64.encode(packed:sub(offset + 1, next_offset)),
           })
-        elseif request.method == "host.trace.configure" then
-          emit(request.id, { level = "none" })
-        elseif request.method == "provider.registry.list" then
-          emit(request.id, dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry())
         elseif request.method == "session.initialize" then
           harness_count = harness_count + 1
           emit(request.id, { session = { id = "shared-host" } })

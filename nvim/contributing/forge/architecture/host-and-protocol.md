@@ -10,6 +10,8 @@ Neovim launches a built executable. On Windows it runs an immutable cached copy 
 
 The host embeds [the wire version](../../../forge/protocol-version.txt) at compile time. Lua reads it from the same runtime tree as the editor protocol contract. A mismatch ends initialization with `protocol_mismatch` before any feature opens.
 
+The handshake includes the registered providers and the default provider. Neovim merges these descriptors with its configuration and retains the registry for the host process. Harness initialization resolves the saved provider preference when the editor requests it, so the first attachment needs no separate provider lookup.
+
 The router validates the method and envelope and retains the request ID for the response. Ordinary document requests can run without initializing [Harness](harness.md). Harness adds session ownership and command admission when a request needs those services.
 
 ## Wire records
@@ -28,7 +30,7 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 ## Request tasks and shutdown
 
-Shutdown closes admission before collecting active work. Harness preserves unsent input and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.
+Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.
 
 ## MCP endpoint
 

@@ -875,16 +875,25 @@ impl SettingsCache {
         provider: &str,
         snapshot: &std::sync::Arc<WorkspaceSettings>,
     ) -> Result<bool> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("settings cache poisoned"))?;
-        let cached = &*state;
-        Ok(cached.version == cached.data_version()?
-            && cached
-                .workspaces
-                .get(&(workspace.to_owned(), provider.to_owned()))
-                .is_some_and(|current| std::sync::Arc::ptr_eq(current, snapshot)))
+        // A sibling can finish resolving its inherited model while this binding opens.
+        // That correction changes the workspace mirror without changing the launch policy.
+        let current = self.workspace(workspace, provider)?;
+        Ok(std::sync::Arc::ptr_eq(&current, snapshot)
+            || (current.seed_identity == snapshot.seed_identity
+                && match (&current.choice, &snapshot.choice) {
+                    (Some(current), Some(previous)) => {
+                        current.access == previous.access
+                            && current.shell == previous.shell
+                            && current.approval_timeout == previous.approval_timeout
+                            && current.tool_timeout == previous.tool_timeout
+                            && current.plan_executor == previous.plan_executor
+                            && current.plan_compact == previous.plan_compact
+                            && current.service_tier == previous.service_tier
+                            && current.confirmed_revision == previous.confirmed_revision
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }))
     }
 
     /// Seed a missing workspace choice and adopt the resulting version only if
@@ -1168,6 +1177,8 @@ impl SettingsStore {
             })?;
         use sha2::{Digest, Sha256};
         let seed_identity = Sha256::digest(serde_json::to_vec(&(
+            workspace,
+            provider,
             revision,
             &global,
             &layer,

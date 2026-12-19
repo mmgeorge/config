@@ -23,12 +23,6 @@ use std::{sync::Arc, time::Duration};
 pub use forge_harness::service::DocumentReply;
 
 #[derive(Serialize)]
-struct ProviderRegistry {
-    default_provider: forge_provider_api::ProviderId,
-    providers: Vec<forge_provider_api::registration::ProviderRegistration>,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ShutdownReply {
     Shutdown(bool),
@@ -290,40 +284,18 @@ impl HarnessService {
                 sink.send_terminal_response(Response::success(request.id, result)?)?;
                 return Ok(());
             }
-            if method == RuntimeMethod::ProviderRegistryList {
-                let result = ProviderRegistry {
-                    default_provider: self.sessions.providers.default_id(),
-                    providers: self.sessions.providers.descriptors(),
-                };
-                sink.send_response(Response::success(request.id, result)?)
+            if method == RuntimeMethod::SettingsProviderSet {
+                let selection: forge_harness::protocol::settings::SetProvider =
+                    request.decode_params()?;
+                if let Some(root) = selection.data_root.clone() {
+                    let provider = self.sessions.provider_preference(&root, Some(selection))?;
+                    sink.send_response(report_response(
+                        request.id,
+                        service::SharedReport::ProviderPreference(provider),
+                    )?)
                     .await?;
-                return Ok(());
-            }
-            if matches!(
-                method,
-                RuntimeMethod::SettingsProviderGet | RuntimeMethod::SettingsProviderSet
-            ) && let Some(root) =
-                forge_harness::protocol::settings::GetProvider::deserialize(&request.params)
-                    .ok()
-                    .and_then(|query| query.data_root)
-            {
-                let provider = self.sessions.provider_preference(
-                    &root,
-                    (method == RuntimeMethod::SettingsProviderSet)
-                        .then(|| {
-                            forge_harness::protocol::settings::SetProvider::deserialize(
-                                &request.params,
-                            )
-                            .context("provider is required")
-                        })
-                        .transpose()?,
-                )?;
-                sink.send_response(report_response(
-                    request.id,
-                    service::SharedReport::ProviderPreference(provider),
-                )?)
-                .await?;
-                return Ok(());
+                    return Ok(());
+                }
             }
         }
         if let Some(reply) = self

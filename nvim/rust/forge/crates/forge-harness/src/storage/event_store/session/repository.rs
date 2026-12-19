@@ -437,10 +437,11 @@ impl SqliteStore {
         &self,
         session: &HarnessSession,
         client_id: &str,
+        inherited_access: Option<&crate::session::AccessPolicy>,
     ) -> Result<()> {
         let owner = self.session_owner(&session.id, client_id)?;
         let transaction = self.connection.unchecked_transaction()?;
-        admit_session(&transaction, session)?;
+        admit_session(&transaction, session, inherited_access)?;
         transaction.commit()?;
         owner.initialize_name(&session.name);
         Ok(())
@@ -483,7 +484,7 @@ impl SqliteStore {
                 view.purpose == crate::session::SessionPurpose::Conversation,
                 "discussion creation requires an opening reservation"
             );
-            admit_session(&transaction, view)?;
+            admit_session(&transaction, view, None)?;
             true
         };
         transaction.commit()?;
@@ -512,7 +513,7 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        admit_session(&transaction, view)?;
+        admit_session(&transaction, view, None)?;
         crate::storage::thread::reserve(
             &transaction,
             &view.id,
@@ -986,8 +987,18 @@ fn validate_task(connection: &Connection, id: &str, task: &Task) -> Result<()> {
     Ok(())
 }
 
-fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> {
+fn admit_session(
+    transaction: &Connection,
+    view: &HarnessSession,
+    inherited_access: Option<&crate::session::AccessPolicy>,
+) -> Result<()> {
     let mut row = SessionRow::from_session(view, None);
+    if let Some(access) = inherited_access {
+        row.settings.overrides = Some(crate::settings::PortableSettings {
+            access: Some(access.clone()),
+            ..Default::default()
+        });
+    }
     row.workspace_path = canonical_workspace(&view.workspace);
     ensure!(
         view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),

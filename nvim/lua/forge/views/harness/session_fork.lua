@@ -11,10 +11,10 @@ local picker = require("forge.views.picker")
 ---@field turn_id string
 
 ---@param id string
----@param options? {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string, attachment?: ForgeHarnessAttachmentRequest}
+---@param options {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string, attachment: ForgeHarnessAttachmentRequest}
 ---@param callback fun(result?: table, failure?: string)
-function M.create(id, options, callback)
-  local params = vim.tbl_extend("force", options or {}, { session_id = id })
+local function dispatch(id, options, callback)
+  local params = vim.tbl_extend("force", options, { session_id = id })
   local started = perf.now()
   rpc.session.fork(id, params, function(result, failure)
     if failure then
@@ -34,6 +34,58 @@ function M.create(id, options, callback)
       end
     end
     callback(result, failure)
+  end)
+end
+
+---@class ForgeSessionForkOpening
+---@field name? string
+---@field aside? boolean
+---@field exchange_id? string
+---@field turn_id? string
+---@field workspace? string
+---@field source_state? ForgeHarnessPresentationState
+---@field source_window? integer Transcript window to return to through the jump list.
+---@field current fun(): boolean
+---@field refused? fun()
+---@field opened? fun(state: ForgeHarnessPresentationState, result: table)
+
+---Reserve and attach a child from any live or saved source.
+---@param id string
+---@param options ForgeSessionForkOpening
+function M.open(id, options)
+  local navigation = require("forge.views.harness.session_navigation")
+  local session_open = require("forge.views.harness.session_open")
+  local generation = client.host_get_generation()
+  local window = options.source_window
+  if window and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_tabpage(window) == vim.api.nvim_get_current_tabpage() then
+    vim.api.nvim_win_call(window, function() vim.cmd("normal! m'") end)
+  end
+  local pending = navigation.begin_new(options.name, "tab", false, "fork")
+  local startup = require("forge.harness_startup_log").begin({ workspace = options.workspace, operation = "fork" })
+  pending.state.startup_trace = startup
+  startup.mark("layout.ready")
+  local requested = session_open.attachment(pending.state.transcript_win)
+  startup.mark("session.fork.dispatch")
+  dispatch(id, { name = options.name ~= "" and options.name or nil, aside = options.aside,
+    exchange_id = options.exchange_id, turn_id = options.turn_id, attachment = requested }, function(result, failure)
+    startup.mark("session.fork.received", { error = failure, session_id = result and result.session and result.session.id })
+    local current_host = generation == client.host_get_generation()
+    if not current_host or not options.current() then failure = failure or "The source session changed before the fork completed"
+    elseif not failure and (not result or not session_open.bind_attachment(result, requested)) then
+      failure = "Harness returned a document for a different fork"
+    end
+    if failure then
+      if current_host then session_open.release_attachment(result, requested) end
+      startup.finish("failed", { error = failure })
+      if options.refused then options.refused() end
+      navigation.fail_pending(pending, failure, "Harness fork")
+      return
+    end
+    local state = navigation.open_fork(result, pending, options.source_state)
+    if not state then
+      session_open.release_attachment(result, requested)
+      startup.finish("closed_before_ready")
+    elseif options.opened then options.opened(state, result) end
   end)
 end
 

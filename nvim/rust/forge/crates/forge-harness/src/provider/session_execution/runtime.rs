@@ -1966,7 +1966,9 @@ impl SessionExecution {
             if driver.failed {
                 driver.idle.close();
             } else {
-                driver.idle.close_collected(driver.retiring.unwrap_or(OwnerCloseReason::Shutdown));
+                driver
+                    .idle
+                    .close_collected(driver.retiring.unwrap_or(OwnerCloseReason::Shutdown));
             }
             if let Ok(mut activity) = driver.activity.lock() {
                 *activity = None;
@@ -3084,7 +3086,9 @@ impl Driver {
                                         ProviderError::PreparationFailed(Box::new(error))
                                     })?;
                             }
-                            provider.turn_steer(&scope.owner(), scope.clone(), input, publication).await
+                            provider
+                                .turn_steer(&scope.owner(), scope.clone(), input, publication)
+                                .await
                         }
                         .await;
                         SubmissionOutcome {
@@ -3260,13 +3264,6 @@ impl Driver {
                         return;
                     }
                 }
-                let included_inputs = match receipt.included_inputs() {
-                    Ok(inputs) => inputs,
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        return;
-                    }
-                };
                 if matches!(
                     record.delivery,
                     crate::provider::submission::SendAttemptState::Cancelled
@@ -3329,12 +3326,9 @@ impl Driver {
                         return;
                     };
                     if let Some(submission) = &submission
-                        && let Err(error) = self.state.admit_group(
-                            scope.clone(),
-                            submission.clone(),
-                            attempt_id.clone(),
-                            &included_inputs,
-                        )
+                        && let Err(error) =
+                            self.state
+                                .admit(scope.clone(), submission.clone(), attempt_id.clone())
                     {
                         let _ = reply.send(Err(protocol(&error.to_string())));
                         return;
@@ -3386,12 +3380,9 @@ impl Driver {
                         return;
                     }
                     if let Some(submission) = &submission
-                        && let Err(error) = self.state.admit_group(
-                            scope.clone(),
-                            submission.clone(),
-                            attempt_id.clone(),
-                            &included_inputs,
-                        )
+                        && let Err(error) =
+                            self.state
+                                .admit(scope.clone(), submission.clone(), attempt_id.clone())
                     {
                         let _ = reply.send(Err(protocol(&error.to_string())));
                         return;
@@ -4444,13 +4435,9 @@ impl Driver {
         };
         let observer = self.idle.clone();
         self.cleanup.spawn(async move {
-            let report = collect_failed_execution(
-                provider.as_ref(),
-                &owner,
-                observation,
-                Some(&observer),
-            )
-            .await;
+            let report =
+                collect_failed_execution(provider.as_ref(), &owner, observation, Some(&observer))
+                    .await;
             match cleanup_origin {
                 Some(origin) => report.with_origin(origin),
                 None => report,
@@ -4740,8 +4727,11 @@ mod tests {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
             let trace = Arc::new(crate::trace::open(directory.path())?);
-            let provider: Arc<Provider> = crate::provider::build(
-                &forge_test::provider::catalog().into(),
+            let registry = forge_provider_api::registry::ProviderInstanceRegistry::from(
+                forge_test::provider::catalog(),
+            );
+            let provider: Arc<Provider> = Provider::acquire(
+                &registry,
                 forge_provider_api::registry::ProviderPurpose::Session,
                 ProviderLaunch {
                     kind: forge_test::provider::catalog()
@@ -4754,6 +4744,7 @@ mod tests {
                     directory.path(),
                 )?,
                 directory.path().into(),
+                directory.path(),
             )?;
             let owner = ThreadOwner::root("idle-host-effects");
             let scope = InvocationScope::new(owner.clone(), "exchange");

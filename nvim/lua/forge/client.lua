@@ -52,7 +52,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field start? fun()
 
 ---@class ForgeProviderRegistryAdoption
----@field generation integer Host generation whose `provider.registry.list` reply produced the registry.
+---@field generation integer Host generation whose handshake supplied the registry.
 ---@field registry ForgeHarnessProviderRegistry Descriptors exactly as the host returned them.
 ---@field provider_map table<string, ForgeHarnessProviderConfig> Map last written to `config.options`; another table there means `config.setup` replaced the options.
 
@@ -351,18 +351,12 @@ function M.provider_map()
   return config.options.harness.providers or {}
 end
 
----@param callback fun(failure?: string)
-local function ensure_provider_registry(callback)
+---@return string? failure
+local function ensure_provider_registry()
   local client = host_state()
   local adoption = current_provider_registry(client)
-  if adoption then callback(synchronize_provider_registry(adoption)) return end
-  send_request(nil, "provider.registry.list", {}, function(registry, failure)
-    if failure then callback(failure) return end
-    local ok, provider_map = pcall(adopt_provider_registry, registry)
-    if not ok then callback(tostring(provider_map)) return end
-    client.provider_registry = { generation = client.generation, registry = registry, provider_map = provider_map }
-    callback(nil)
-  end)
+  if not adoption then return "Forge host handshake did not provide a provider registry" end
+  return synchronize_provider_registry(adoption)
 end
 
 ---@param callback ForgeCallback
@@ -1004,13 +998,16 @@ local function host_send_initialize(callback)
       require("forge.startup_log").write("host.git_config_cache", result.git_config_cache)
       if result.git_config_cache.warning then notifications.error(result.git_config_cache.warning, "Forge") end
     end
-    if type(result.provider_registry) == "table" then
-      local ok, provider_map = pcall(adopt_provider_registry, result.provider_registry)
-      if not ok then host_finish_start(callback, nil, tostring(provider_map)) return end
-      client.provider_registry = {
-        generation = client.generation, registry = result.provider_registry, provider_map = provider_map,
-      }
+    local ok, provider_map = pcall(adopt_provider_registry, result.provider_registry)
+    if not ok then
+      local failure = tostring(provider_map)
+      host_finish_start(callback, nil, failure)
+      M.host_stop(failure)
+      return
     end
+    client.provider_registry = {
+      generation = client.generation, registry = result.provider_registry, provider_map = provider_map,
+    }
     client.ready = not client.draining
     host_finish_start(callback, { generation = client.generation }, nil)
   end }
@@ -1259,13 +1256,8 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
   local client = host_state()
   local mode = initialize_options and initialize_options.services_only and "runtime" or "harness"
   if client[mode .. "_ready"] and client.process then
-    local adoption = current_provider_registry(client)
-    if not adoption or adoption.provider_map ~= config.options.harness.providers then
-      ensure_provider_registry(function(failure)
-        if failure then callback(nil, failure) else M.session_initialize(callback, initialize_options, startup) end
-      end)
-      return
-    end
+    local registry_failure = ensure_provider_registry()
+    if registry_failure then callback(nil, registry_failure) return end
     if mode == "harness" then
       initialize_options = initialize_options or {}
       if initialize_options.new_session_name ~= nil then
@@ -1321,10 +1313,9 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
   M.host_start(function(_, failure, detail)
     if startup then startup.mark("host.ready", { error = failure }) end
     if failure then session_finish_initialize(mode, callback, nil, failure, detail) return end
-    ensure_provider_registry(function(registry_failure)
-      if registry_failure then session_finish_initialize(mode, callback, nil, registry_failure)
-      else session_send_initialize(callback, initialize_options, startup) end
-    end)
+    local registry_failure = ensure_provider_registry()
+    if registry_failure then session_finish_initialize(mode, callback, nil, registry_failure)
+    else session_send_initialize(callback, initialize_options, startup) end
   end, true)
 end
 
@@ -1367,10 +1358,9 @@ end
 function M.generation_config(callback, selection)
   M.host_start(function(_, startup_failure)
     if startup_failure then callback(nil, startup_failure) return end
-    ensure_provider_registry(function(registry_failure)
-      if registry_failure then callback(nil, registry_failure) return end
-      callback(M.generation_get_config(selection))
-    end)
+    local registry_failure = ensure_provider_registry()
+    if registry_failure then callback(nil, registry_failure) return end
+    callback(M.generation_get_config(selection))
   end)
 end
 
@@ -1438,20 +1428,20 @@ local function session_scope_callback(request_state, callback)
   end
 end
 
----@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, wait_for_provider?: boolean, fork?: boolean, attachment?: ForgeHarnessAttachmentRequest}
+---@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, fork?: boolean, attachment?: ForgeHarnessAttachmentRequest}
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 function M.session_create(options, callback)
   options = options or {}
   local client = host_state()
   if not client.runtime_ready and not options.source_session_id and not options.provider
     and not options.model and not options.reasoning_effort and not options.workspace
-    and not options.wait_for_provider and not options.fork then
+    and not options.fork then
     M.session_initialize(callback, { new_session_name = options.name or "", attachment = options.attachment })
     return
   end
   M.request({ method = "session.new", params = {
     name = options.name, source_session_id = options.source_session_id,
-    provider = options.provider, workspace = options.workspace, wait_for_provider = options.wait_for_provider,
+    provider = options.provider, workspace = options.workspace,
     fork = options.fork, model = options.model, reasoning_effort = options.reasoning_effort,
     attachment = options.attachment,
   } }, callback)
@@ -1795,18 +1785,6 @@ function M.host_is_accepting()
 end
 
 function M._host_set_launcher_for_test(launcher) launcher_for_test = launcher end
---- Treat the configured provider map as the current host generation's adopted registry, or
---- forget the adoption so the next request fetches `provider.registry.list`.
----@param adopted boolean
-function M._provider_registry_adopt_for_test(adopted)
-  local client = host_state()
-  client.provider_registry = adopted and {
-    generation = client.generation,
-    registry = { default_provider = config.options.harness.provider or "", providers = {} },
-    provider_map = config.options.harness.providers,
-  } or nil
-end
-
 function M._host_reset_for_test()
   local client = M._client
   M.host_stop()

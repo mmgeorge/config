@@ -410,7 +410,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
         let mut client = Client::new(&host);
         host.initialize_services(1, options.clone()).await?;
         let preview = client
-            .rpc(None, SessionPreviewRequest::new(&session))
+            .rpc(None, SessionPreviewRequest::new(&session, 24))
             .await?;
         assert!(
             preview
@@ -503,7 +503,6 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     let request = NewSessionRequest {
         source_session_id: Some(test.session.clone()),
         provider: Some("claude".into()),
-        wait_for_provider: true,
         model: Some("alternate-model".into()),
         reasoning_effort: Some("high".into()),
         ..NewSessionRequest::default()

@@ -12,6 +12,8 @@ An interactive open reserves the document and view identities in Neovim. The hos
 
 For a new interactive conversation the broker keeps the reserved session in memory until the exchange owner accepts the provider binding. The owner inserts the conversation with its native identity before releasing queued input. A failed launch leaves the draft with the live owner and creates no empty conversation in the catalog.
 
+A native fork uses the same reserved owner with the selected parent checkpoint. Attached editors can read that lineage and queue input during the copy. Other callers wait for the owner to accept the copied binding and commit the child. A failed copy or binding open leaves no saved child.
+
 Worktree, Repo and All filter the session catalog. A preview never changes ownership. An explicit resume acquires the session lease before changing the saved workspace. Implicit lookups, including messages from another session, cannot move a conversation. An unfinished file restore must be recovered in its original checkout first.
 
 The new owner uses the destination's settings, check definitions and language services. It keeps the conversation and native provider identity. The first foreground turn tells the provider that the workspace changed. A move outside the recorded repository detaches the active task so that earlier instructions cannot authorize work in an unrelated project.

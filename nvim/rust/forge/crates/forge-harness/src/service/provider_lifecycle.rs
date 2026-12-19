@@ -184,15 +184,33 @@ impl SessionController {
                     }));
                 }
             };
-            tracing::info!(
-                event_name = "startup.fork",
-                session_id,
-                phase = "provider.copy_checkpoint",
-                duration_ms = started.elapsed().as_secs_f64() * 1000.0
-            );
-            for record in copied.timing {
-                tracing::info!(event_name = "startup.fork", session_id, phase = %record.phase,
-                    duration_ms = record.duration_ms);
+            {
+                let mut timing = self
+                    .fork_timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(records) = timing.as_mut() {
+                    super::record_fork_timing(
+                        records,
+                        session_id,
+                        "provider.copy_checkpoint",
+                        started,
+                    );
+                } else {
+                    tracing::info!(
+                        event_name = "startup.fork",
+                        session_id,
+                        phase = "provider.copy_checkpoint",
+                        duration_ms = started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                for record in copied.timing {
+                    tracing::info!(event_name = "startup.fork", session_id, phase = %record.phase,
+                        duration_ms = record.duration_ms);
+                    if let Some(records) = timing.as_mut() {
+                        records.push(record);
+                    }
+                }
             }
             request.provider_session_id = Some(copied.provider_session_id.clone());
             self.broker
@@ -230,7 +248,7 @@ impl SessionController {
         let _ = self.provider_startup_outcome(sink).await;
     }
 
-    /// Wait until the destination's native identity is committed before replacing an editor view.
+    /// A caller without an editor attachment needs the committed fork in its reply.
     pub(super) async fn wait_for_provider(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
         let mut outcome = self
             .provider_startup_outcome(sink)

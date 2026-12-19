@@ -279,7 +279,7 @@ async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<
         .client
         .rpc(
             owner,
-            forge_harness::protocol::session::SessionPreviewRequest::new(&test.session),
+            forge_harness::protocol::session::SessionPreviewRequest::new(&test.session, 24),
         )
         .await?;
     assert!(

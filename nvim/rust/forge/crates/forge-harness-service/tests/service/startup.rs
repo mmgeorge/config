@@ -267,19 +267,90 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
     resume(false).await
 }
 
+/// Leave a saved conversation with no live owner for catalog and deletion tests.
+pub(super) async fn saved_session(
+    client: &mut Client,
+    source: &str,
+) -> Result<forge_harness::session::HarnessSession> {
+    use forge_harness::protocol::session::{NewSessionRequest, StopSession};
+    let session = open_attached(
+        client,
+        NewSessionRequest {
+            source_session_id: Some(source.into()),
+            name: Some("saved history".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    client.rpc(Some(&session.id), StopSession {}).await?;
+    Ok(session)
+}
+
+/// Wait for the same readiness notification that releases the editor's initial input.
+pub(super) async fn open_attached(
+    client: &mut Client,
+    request: forge_harness::protocol::session::NewSessionRequest,
+) -> Result<forge_harness::session::HarnessSession> {
+    use forge_harness::protocol::session::{NewSessionRequest, SessionSnapshot};
+    #[derive(serde::Serialize)]
+    struct Opening {
+        #[serde(flatten)]
+        request: NewSessionRequest,
+        attachment: Attachment,
+    }
+    #[derive(serde::Deserialize)]
+    struct Opened {
+        #[serde(flatten)]
+        snapshot: SessionSnapshot,
+        attachment: Readiness,
+    }
+    impl forge_protocol::RpcRequest for Opening {
+        const METHOD: &'static str = <NewSessionRequest as forge_protocol::RpcRequest>::METHOD;
+        type Response = Opened;
+    }
+    let source = request.source_session_id.clone();
+    let opened = client
+        .rpc(
+            source.as_deref(),
+            Opening {
+                request,
+                attachment: Attachment {
+                    editor_instance_id: "catalog-editor",
+                    request_id: "catalog-switch",
+                    document_id: forge_buffer::identity::DocumentId("catalog-document".into()),
+                    view_id: forge_buffer::identity::ViewId("catalog-view".into()),
+                    width: Default::default(),
+                },
+            },
+        )
+        .await?;
+    if !opened.attachment.execution_ready {
+        let ready = client
+            .wait_for_event::<Readiness>(|name, _| name == "session_readiness")
+            .await?;
+        forge_harness::ensure!(
+            ready.execution_ready,
+            "session failed to open: {:?}",
+            ready.error
+        );
+    }
+    Ok(opened.snapshot.session)
+}
+
+#[derive(serde::Serialize)]
+struct Attachment {
+    editor_instance_id: &'static str,
+    request_id: &'static str,
+    document_id: forge_buffer::identity::DocumentId,
+    view_id: forge_buffer::identity::ViewId,
+    width: forge_buffer::width::WidthProfile,
+}
+
 /// Attach a new interactive owner while its native binding is still opening.
 async fn attach_interactive(
     client: &mut Client,
     root: &tempfile::TempDir,
 ) -> Result<(String, forge_harness::storage::SqliteStore)> {
-    #[derive(serde::Serialize)]
-    struct Attachment {
-        editor_instance_id: &'static str,
-        request_id: &'static str,
-        document_id: forge_buffer::identity::DocumentId,
-        view_id: forge_buffer::identity::ViewId,
-        width: forge_buffer::width::WidthProfile,
-    }
     let options = initialize(root)?;
     let data_root = std::path::PathBuf::from(&options.data_root);
     let opened = client.service.open_interactive_session(1, options).await?;

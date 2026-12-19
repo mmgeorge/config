@@ -55,7 +55,7 @@ end
 ---@param on_request fun(request: { id: integer, method: string, params: table })
 local function mock_host(on_request)
   local client = require("forge.client")
-  local host = { launches = 0 }
+  local host = { launches = 0, provider_registry = provider_catalog.registry() }
   local protocol_version = require("forge.protocol").VERSION
   stub(require("forge.builder"), "ensure", function(callback)
     callback({ ok = true, path = "client-fixture" })
@@ -82,13 +82,10 @@ local function mock_host(on_request)
         if exited then return end
         local request = vim.json.decode(encoded)
         if request.method == "host.initialize" then
-          host.emit({ id = request.id, result = { protocol_version = protocol_version } })
-        elseif request.method == "provider.registry.list" then
-          host.emit({ id = request.id, result = provider_catalog.registry() })
-        elseif request.method == "settings.provider.get" or request.method == "session.initialize" then
+          host.emit({ id = request.id, result = { protocol_version = protocol_version,
+            provider_registry = host.provider_registry } })
+        elseif request.method == "session.initialize" then
           host.emit({ id = request.id, result = {} })
-        elseif request.method == "host.trace.configure" then
-          host.emit({ id = request.id, result = { level = "none" } })
         elseif request.method == "host.shutdown" then
           if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
         elseif request.method ~= "host.transport.consumed" then
@@ -98,6 +95,16 @@ local function mock_host(on_request)
     }
   end)
   return host
+end
+
+T["host startup rejects a missing provider registry"] = function()
+  local client = require("forge.client")
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  host.provider_registry = nil
+  local failure
+  client.host_start(function(_, err) failure = err end)
+  wait_until(function() return failure ~= nil end, "missing handshake registry was accepted")
+  assert(failure:find("invalid provider registry", 1, true))
 end
 
 T["a cold host can open a pull request as its first document"] = function()

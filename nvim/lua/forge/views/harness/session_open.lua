@@ -32,8 +32,7 @@ end
 ---@param requested ForgeHarnessAttachmentRequest?
 ---@return boolean
 function M.bind_attachment(result, requested)
-  if type(result.attachment) ~= "table" then return true end
-  if not requested or result.attachment.request_id ~= requested.request_id
+  if not requested or type(result.attachment) ~= "table" or result.attachment.request_id ~= requested.request_id
     or type(result.attachment.document) ~= "table" or type(result.attachment.input) ~= "table" then return false end
   result.attachment.request = requested
   return true
@@ -46,6 +45,22 @@ function M.release_attachment(result, requested)
   if not (requested and result and result.session and type(result.attachment) == "table"
     and result.attachment.request_id == requested.request_id) then return end
   rpc.active.document(result.session.id, { operation = "close", document = requested.document_id }, function() end)
+end
+
+---Keep all callers waiting for the same provider even when the editor reattaches.
+---@param state ForgeHarnessPresentationState
+---@param callback? fun(ready: boolean, failure?: string)
+function M.when_settled(state, callback)
+  if not callback then return end
+  if state.execution_ready or state.startup_failure then
+    callback(state.execution_ready == true, state.startup_failure)
+    return
+  end
+  local pending = state.on_execution_settled
+  state.on_execution_settled = pending and function(ready, failure)
+    pending(ready, failure)
+    callback(ready, failure)
+  end or callback
 end
 
 ---@class ForgeHarnessOpenDestination

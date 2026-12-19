@@ -49,11 +49,17 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
     use std::task::{Context, Poll, Waker};
 
     let root = tempfile::tempdir().unwrap();
+    let registry = ProviderInstanceRegistry::from(catalog());
     let foreign = forge_provider_api::BindingId::new("unopened").unwrap();
     let mut context = Context::from_waker(Waker::noop());
     for entry in catalog().descriptors() {
-        let owner = catalog()
-            .create(launch(&entry), root.path().to_owned())
+        let owner = registry
+            .acquire(
+                launch(&entry),
+                root.path().to_owned(),
+                root.path(),
+                ProviderPurpose::Discovery,
+            )
             .unwrap();
         let adapter = owner.adapter();
         let Poll::Ready(Ok(report)) = adapter.capabilities(None).as_mut().poll(&mut context) else {
@@ -369,10 +375,17 @@ fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
         catalog().background_default_id()
     );
     let root = tempfile::tempdir().unwrap();
+    let registry = ProviderInstanceRegistry::from(fixtures);
     for entry in fixtures.descriptors() {
-        let owner = fixtures
-            .create(launch(&entry), root.path().to_owned())
+        let owner = registry
+            .acquire(
+                launch(&entry),
+                root.path().to_owned(),
+                root.path(),
+                ProviderPurpose::Session,
+            )
             .unwrap();
+        let owner = owner.registered();
         assert_eq!(owner.descriptor().kind, entry.id);
         assert_eq!(owner.descriptor().capability, entry.capability);
         assert!(owner.test_control().is_some());

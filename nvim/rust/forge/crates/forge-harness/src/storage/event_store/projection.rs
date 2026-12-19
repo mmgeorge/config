@@ -28,8 +28,6 @@ pub use summary_plan::IndexedPlanPatch;
 /// Local entries and source location for an indexed history document.
 pub(crate) struct DocumentPage {
     pub(crate) entries: Vec<ProjectedEntry>,
-    #[cfg(test)]
-    pub(crate) next: Option<usize>,
     pub(crate) history_root: std::path::PathBuf,
     /// Exclusive stable position for fetching the next older window.
     pub(crate) before: Option<DisplayOrder>,
@@ -338,24 +336,6 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Read saved entries through the same renderer used by the transcript.
-    #[cfg(test)]
-    pub(crate) fn indexed_transcript_page(
-        &self,
-        session_id: &str,
-        cursor: Option<usize>,
-        limit: usize,
-        width: &WidthProfile,
-    ) -> Result<Option<DocumentPage>> {
-        let mut page =
-            self.indexed_session_preview_with_usage(session_id, width, HeadingDisplay::default())?;
-        let end = cursor.unwrap_or(page.entries.len()).min(page.entries.len());
-        let start = end.saturating_sub(limit);
-        page.entries = page.entries.drain(start..end).collect();
-        page.next = (start > 0).then_some(start);
-        Ok(Some(page))
-    }
-
     fn collapsed_document(
         &self,
         session_id: &str,
@@ -576,8 +556,6 @@ impl SqliteStore {
         );
         Ok(DocumentPage {
             entries,
-            #[cfg(test)]
-            next: None,
             history_root: self.data_root.clone(),
             before: next_before,
         })
@@ -592,14 +570,45 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Read a session preview without acquiring a runtime owner or reading its operational events.
-    pub(crate) fn indexed_session_preview_with_usage(
+    /// Read the newest window sufficient for the saved session's preview viewport.
+    pub(crate) fn indexed_preview_window(
         &self,
         session_id: &str,
         width: &WidthProfile,
         heading_display: HeadingDisplay,
+        viewport_rows: usize,
     ) -> Result<DocumentPage> {
-        self.collapsed_document(session_id, width, heading_display, false)
+        let rows = viewport_rows.max(1);
+        let mut page = self.collapsed_document_window(
+            session_id,
+            width,
+            heading_display,
+            false,
+            None,
+            Some(rows),
+        )?;
+        while let Some(before) = page.before {
+            let visible_rows = page
+                .entries
+                .iter()
+                .flat_map(|entry| &entry.entry.block)
+                .map(|block| block.text.row_count())
+                .sum::<usize>();
+            if visible_rows >= rows {
+                break;
+            }
+            let mut older = self.collapsed_document_window(
+                session_id,
+                width,
+                heading_display,
+                false,
+                Some(before),
+                Some(rows),
+            )?;
+            older.entries.append(&mut page.entries);
+            page = older;
+        }
+        Ok(page)
     }
 
     /// Read a visible document body's bytes on demand.

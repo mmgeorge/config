@@ -1405,9 +1405,9 @@ function M.open(options, callback)
   ---@return string? failure
   function owner.capture_prompt()
     if options.read_only then return nil, "This timeline is read-only" end
-    if not alive() or not owner.ready then return nil, "Harness documents are not ready" end
+    if not alive() or not (requested or owner.ready) then return nil, "Harness documents are not ready" end
     if owner.failure then return nil, owner.failure end
-    owner.follow_tail()
+    if owner.ready then owner.follow_tail() end
     return { document = identity, buffer = options.composer_buffer, is_current = alive }
   end
 

@@ -215,8 +215,14 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
     destination.workspace = other_workspace.path().to_string_lossy().into_owned();
     let moved = open(destination, 120)?.snapshot()?.session;
     assert_eq!(moved.id, source.id);
-    assert_eq!(Path::new(&moved.workspace), dunce::canonicalize(other_workspace.path())?);
-    assert_eq!(history.load_session(&source.id)?.unwrap().workspace, moved.workspace);
+    assert_eq!(
+        Path::new(&moved.workspace),
+        dunce::canonicalize(other_workspace.path())?
+    );
+    assert_eq!(
+        history.load_session(&source.id)?.unwrap().workspace,
+        moved.workspace
+    );
     assert!(
         history
             .load_session(&source.id)?
@@ -393,7 +399,7 @@ async fn saved_preview() -> Result<forge_buffer::patch::BufferSnapshot> {
     drop(broker);
     let mut reader = open(request(workspace.path(), data.path()), 200)?;
     let preview = reader
-        .dispatch(SessionPreviewRequest::new(&session_id).into_request(3)?)
+        .dispatch(SessionPreviewRequest::new(&session_id, 24).into_request(3)?)
         .await;
     assert!(preview.response.error().is_none());
     preview.response.decode_result()?.context("missing preview")

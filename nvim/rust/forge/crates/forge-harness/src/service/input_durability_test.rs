@@ -1390,9 +1390,14 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let (_, answer) = checked.response().context("missing final reply")?;
     assert_eq!(answer.text(), final_reply);
     assert_eq!(next.prompt, "Start the next exchange");
-    let page = history
-        .indexed_transcript_page(&fixture.session, None, 8, &WidthProfile::default())?
-        .context("indexed transcript")?;
+    let page = history.collapsed_document_window(
+        &fixture.session,
+        &WidthProfile::default(),
+        Default::default(),
+        true,
+        None,
+        Some(8),
+    )?;
     let check_entry = page
         .entries
         .iter()

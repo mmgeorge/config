@@ -62,12 +62,6 @@ pub struct NewSessionRequest {
         deserialize_with = "optional_field"
     )]
     pub fork: bool,
-    /// Delay the reply until the destination provider is ready.
-    #[serde(
-        skip_serializing_if = "std::ops::Not::not",
-        deserialize_with = "optional_field"
-    )]
-    pub wait_for_provider: bool,
     /// Exact model ID to validate against the destination catalog.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "model")]
     pub model: Option<String>,

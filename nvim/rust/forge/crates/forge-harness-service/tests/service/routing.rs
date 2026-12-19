@@ -15,7 +15,7 @@ use forge_harness::{
     command::CommandIdentity,
     protocol::{
         session::SessionSnapshot,
-        settings::{GetTask, ListProviders, OpenPermissions},
+        settings::{GetTask, OpenPermissions},
     },
 };
 use forge_protocol::RpcRequest;
@@ -41,7 +41,9 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     let initialized = reader.initialize_services(2, initialize(&fixture)?).await?;
     assert!(initialized.error().is_none(), "{:?}", initialized.error());
     let mut client = Client::new(&reader);
-    client.rpc(None, SessionPreviewRequest::new(&id)).await?;
+    client
+        .rpc(None, SessionPreviewRequest::new(&id, 24))
+        .await?;
     let session = Some(id.as_str());
     let transcript = client.rpc(session, TranscriptRequest::default()).await?;
     assert_eq!(transcript.session.id, id);
@@ -61,25 +63,15 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     Ok(())
 }
 
-/// Listing providers and selecting one must leave session initialization to the caller.
+/// Selecting a provider must leave session initialization to the caller.
 #[tokio::test]
 async fn provider_selection_survives_initialization_and_a_rejected_update() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let catalog = client.rpc(None, ListProviders {}).await?;
     let provider = host.sessions.providers.default_id();
-    assert_eq!(catalog.default_provider, provider);
-    let expected = host.sessions.providers.descriptors();
-    assert!(
-        catalog
-            .providers
-            .iter()
-            .map(|p| (&p.id, p.label.as_str(), p.selectable))
-            .eq(expected.iter().map(|p| (&p.id, p.label, p.selectable)))
-    );
     assert!(!host.sessions.initialized().await);
-    use forge_harness::protocol::settings::{GetProvider, SetProvider};
+    use forge_harness::protocol::settings::SetProvider;
     let selected = client
         .rpc(
             None,
@@ -105,7 +97,11 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
             .await
             .is_err()
     );
-    assert_eq!(client.rpc(None, GetProvider::default()).await?, selected);
+    assert_eq!(
+        host.sessions
+            .provider_preference(&fixture.path().join("data"), None)?,
+        selected.provider,
+    );
     host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
@@ -185,17 +181,7 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
     let id = &test.session;
-    let options = initialize(&test.state)?;
-    let inactive = forge_harness::broker::prepare_new_session(
-        forge_test::provider::catalog(),
-        std::path::Path::new(&options.data_root),
-        &options.client_id,
-        "mock",
-        false,
-        id,
-        Some("inactive deletion target"),
-        0,
-    )?;
+    let inactive = crate::startup::saved_session(client, id).await?;
     let hold = client.hold_turn(id).await?;
     let session = Some(id.as_str());
     client
@@ -211,7 +197,9 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
     client.rpc(session, GetTask {}).await?;
     client.rpc(session, OpenPermissions {}).await?;
     client.rpc(session, ListSessions::all()).await?;
-    client.rpc(session, SessionPreviewRequest::new(id)).await?;
+    client
+        .rpc(session, SessionPreviewRequest::new(id, 24))
+        .await?;
     let other = client.rpc(session, NewSessionRequest::default()).await?;
     assert_ne!(&other.session.id, id);
     client.release(id, &hold).await?;

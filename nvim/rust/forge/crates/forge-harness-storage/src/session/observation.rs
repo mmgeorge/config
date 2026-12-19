@@ -5,33 +5,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::row::SessionObservations;
-use crate::identity::{read_optional_id, row_id};
+use crate::identity::row_id;
 
 #[derive(Deserialize, Serialize)]
 struct ResumeOverride {
     checkpoint: Option<CheckpointId>,
     through_turn_id: i64,
-}
-
-/// Load the saved resume point and compaction guard within the caller's snapshot.
-pub fn load(
-    connection: &Connection,
-    id: &str,
-    lease_owner: Option<String>,
-) -> Result<SessionObservations> {
-    let (resume, last_compaction_turn) = connection.query_row(
-        "SELECT provider_resume_json, auto_compaction_attempt_turn_id
-         FROM session WHERE id = ?1 AND deleted = 0",
-        [id],
-        |row| Ok((row.get::<_, Option<String>>(0)?, read_optional_id(row, 1)?)),
-    )?;
-    resolve(
-        connection,
-        id,
-        lease_owner,
-        resume.as_deref(),
-        last_compaction_turn,
-    )
 }
 
 /// Resolve the latest completed checkpoint using resume metadata already read with the session.

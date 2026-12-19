@@ -15,8 +15,6 @@ use serde_json::Value;
 
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-#[cfg(test)]
-use crate::broker::prepare_new_session;
 use crate::broker::{BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation};
 use crate::command::{CommandAdmission, CommandIdentity, ExecutionPermit, SessionCoordinator};
 use crate::generation::TextGenerationConfig;
@@ -1340,6 +1338,7 @@ struct SessionController {
     provider_startup: Mutex<Option<provider_lifecycle::ProviderStartupTask>>,
     provider_startup_error:
         std::sync::Mutex<Option<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>>,
+    fork_timing: std::sync::Mutex<Option<Vec<crate::provider::ProviderTimingRecord>>>,
     /// Retain the one background check of the inherited model settings against the catalog.
     inherited_model_resolution: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     goal_max_turns: u32,
@@ -1516,6 +1515,7 @@ impl SessionController {
             questions: broker.questions.clone(),
             provider_startup: Mutex::new(None),
             provider_startup_error: std::sync::Mutex::new(None),
+            fork_timing: std::sync::Mutex::new(None),
             inherited_model_resolution: std::sync::Mutex::new(None),
             stopped_plan_acceptance: std::sync::Mutex::new(None),
             task_controller: broker.task_controller.clone(),
@@ -1605,13 +1605,13 @@ impl SessionController {
     /// Only a binding that could be neither retired nor terminated fails the stop. A lease that
     /// cannot be released is reported and left to the replacement, which takes over a lease this
     /// client holds once the old broker drops its runtime lock.
-    async fn stop_failed_owner(&self) -> Result<()> {
+    async fn stop_failed_owner(&self, reported_startup_failure: bool) -> Result<()> {
         let session_id = self.observer.session_id().to_owned();
         let mut failure = None;
         if let Some(mut startup) = self.provider_startup.lock().await.take() {
             match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, &mut startup.task).await {
                 Ok(Ok(())) => {
-                    if let Some(error) = startup.failure() {
+                    if !reported_startup_failure && let Some(error) = startup.failure() {
                         retain_shutdown_failure(
                             &mut failure,
                             crate::error::HarnessError::from(error),
@@ -2291,7 +2291,7 @@ impl SessionControllerRegistry {
             return Ok(controller);
         }
         // Every phase of the stop is bounded inside it, so it cannot hold the reopen lock forever.
-        let stopped = Box::pin(controller.stop_failed_owner()).await;
+        let stopped = Box::pin(controller.stop_failed_owner(false)).await;
         // A stopping controller refuses every request whether or not it stopped cleanly, so it is
         // evicted either way, as a failed deletion evicts its controller.
         {
@@ -3043,7 +3043,7 @@ async fn publish_execution_completion(
     Ok(())
 }
 
-/// Copy the selected checkpoint before making the child discoverable.
+/// Reserve the selected fork, letting attached callers see its pinned history during the copy.
 async fn start_session_fork(
     registry: Arc<SessionControllerRegistry>,
     session_id: String,
@@ -3128,9 +3128,9 @@ async fn start_session_fork(
             prefix
         });
 
-    // The editor can attach the selected lineage while the native copy runs. Reuse compatible
-    // rendered entries or read the bounded page from the uncommitted pin.
-    if attachment.is_some() && preparation.provider_request.is_some() {
+    let native_fork = preparation.provider_request.is_some();
+    let controller = if native_fork {
+        // Both attached editors and callers collecting the completed copy use the same owner.
         let child_started = Instant::now();
         let initialize = registry.initialize.clone();
         let runtime = registry.runtime.clone();
@@ -3141,13 +3141,6 @@ async fn start_session_fork(
         .context("fork reservation worker failed")??;
         let controller = SessionController::new(broker).await?;
         let child_id = controller.observer.session_id().to_owned();
-        if let Some(prefix) = fork_prefix {
-            controller
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
-                .stage_fork_prefix(prefix);
-        }
         registry
             .controller_by_id
             .write()
@@ -3159,112 +3152,43 @@ async fn start_session_fork(
             "service.reserve_child",
             child_started,
         );
-        let publication = controller.publications.live_boundary();
-        let snapshot = controller.attachment_snapshot()?;
-        let child = snapshot.session.clone();
-        if let Some(response_id) = response_id {
-            controller
-                .send_attached(
-                    response_id,
-                    publication,
-                    crate::protocol::session::ForkSnapshot {
-                        snapshot,
-                        fork_performance: crate::protocol::session::ForkPerformance {
-                            total_ms: started.elapsed().as_secs_f64() * 1000.0,
-                            timing,
-                            provider_pending: true,
-                        },
-                    },
-                    attachment,
-                    message_sink,
-                )
-                .await?;
-        }
-        message_sink
-            .send_event(SessionEvent::new(
-                child_id,
-                forge_protocol::contract::SessionEventName::SessionCreated,
-                child,
-            )?)
-            .await?;
-        return Ok(());
-    }
-
-    // Leave both the SQLite writer and the source controller free during the native call.
-    let native = match preparation.provider_request {
-        Some(request) => {
-            let native_started = Instant::now();
-            let owner = request.target.clone();
-            let result = match provider.thread_fork_open(request).await {
-                Ok(result) => result,
-                Err(error) => {
-                    let error = crate::HarnessError::from(error)
-                        .context("copy the selected native checkpoint");
-                    return Err(close_failed_live_fork(&provider, &owner, error).await);
-                }
-            };
+        controller
+    } else {
+        // A discussion with no native source can commit its standalone reservation immediately.
+        let child_id = {
+            let lease_started = Instant::now();
+            let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
             record_fork_timing(
                 &mut timing,
                 source_session_id,
-                "provider.copy_checkpoint",
-                native_started,
+                "storage.commit_lease_wait",
+                lease_started,
             );
-            timing.extend(result.timing);
-            Some((owner, result.provider_session_id))
-        }
-        None => None,
-    };
-
-    let committed = (|| {
-        let lease_started = Instant::now();
-        let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
+            let commit_started = Instant::now();
+            let child_id =
+                store.commit_session_fork(preparation.storage, preparation.creation, None)?;
+            record_fork_timing(
+                &mut timing,
+                source_session_id,
+                "storage.commit_child",
+                commit_started,
+            );
+            child_id
+        };
+        let child_started = Instant::now();
+        let controller = registry
+            .resolve(&child_id)
+            .await
+            .context("open forked session")?;
         record_fork_timing(
             &mut timing,
-            source_session_id,
-            "storage.commit_lease_wait",
-            lease_started,
+            &child_id,
+            "service.resolve_child",
+            child_started,
         );
-        let commit_started = Instant::now();
-        let committed = store.commit_session_fork(
-            preparation.storage,
-            preparation.creation,
-            native.as_ref().map(|(_, id)| id.as_str()),
-        );
-        record_fork_timing(
-            &mut timing,
-            source_session_id,
-            "storage.commit_child",
-            commit_started,
-        );
-        committed
-    })();
-    let child_id = match (committed, native.as_ref()) {
-        (Ok(child), _) => child,
-        (Err(error), Some((owner, _))) => {
-            return Err(close_failed_live_fork(&provider, owner, error).await);
-        }
-        (Err(error), None) => return Err(error),
+        controller
     };
-    let child_started = Instant::now();
-    let controller = match registry
-        .resolve(&child_id)
-        .await
-        .context("open forked session")
-    {
-        Ok(controller) => controller,
-        Err(error) => {
-            return Err(match &native {
-                Some((owner, _)) => close_failed_live_fork(&provider, owner, error).await,
-                None => error,
-            });
-        }
-    };
-    record_fork_timing(
-        &mut timing,
-        &child_id,
-        "service.resolve_child",
-        child_started,
-    );
+    let child_id = controller.observer.session_id().to_owned();
     if let Some(prefix) = fork_prefix {
         let lock_started = Instant::now();
         let mut presentation = controller
@@ -3287,9 +3211,47 @@ async fn start_session_fork(
             stage_started,
         );
     }
+    if native_fork && attachment.is_none() {
+        if response_id.is_some() {
+            *controller
+                .fork_timing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+        }
+        let wait_started = Instant::now();
+        if let Err(error) = controller.wait_for_provider(message_sink).await {
+            let error = error.context("copy the selected native checkpoint");
+            let cleanup = controller.stop_failed_owner(true).await;
+            let mut controllers = registry.controller_by_id.write().await;
+            if controllers
+                .get(&child_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &controller))
+            {
+                controllers.remove(&child_id);
+            }
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => error.with_secondary(cleanup),
+            });
+        }
+        if let Some(records) = controller
+            .fork_timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            timing.extend(records);
+        }
+        record_fork_timing(
+            &mut timing,
+            &child_id,
+            "service.await_provider",
+            wait_started,
+        );
+    }
     let snapshot_started = Instant::now();
     let publication = controller.publications.live_boundary();
-    let snapshot = controller.observer.client_snapshot()?;
+    let snapshot = controller.attachment_snapshot()?;
     let child = snapshot.session.clone();
     if let Some(response_id) = response_id {
         record_fork_timing(&mut timing, &child_id, "service.snapshot", snapshot_started);
@@ -3298,7 +3260,7 @@ async fn start_session_fork(
             fork_performance: crate::protocol::session::ForkPerformance {
                 total_ms: started.elapsed().as_secs_f64() * 1000.0,
                 timing,
-                provider_pending: false,
+                provider_pending: native_fork && attachment.is_some(),
             },
         };
         controller
@@ -3312,7 +3274,7 @@ async fn start_session_fork(
             child,
         )?)
         .await?;
-    if attachment.is_none() {
+    if !native_fork && attachment.is_none() {
         controller.start_provider(message_sink).await;
     }
     Ok(())
@@ -3331,17 +3293,6 @@ fn record_fork_timing(
         phase: phase.into(),
         duration_ms,
     });
-}
-
-async fn close_failed_live_fork(
-    provider: &crate::provider::Provider,
-    owner: &crate::provider::ThreadOwner,
-    primary: crate::HarnessError,
-) -> crate::HarnessError {
-    match provider.session_close_owner(owner).await {
-        Ok(_) => primary,
-        Err(cleanup) => primary.with_secondary(cleanup),
-    }
 }
 
 /// Close the selected idle owner before deleting its durable session records.

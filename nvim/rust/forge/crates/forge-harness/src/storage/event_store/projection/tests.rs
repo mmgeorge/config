@@ -31,7 +31,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     let page = store
         .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
         .context("missing saved transcript")?;
-    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
+    let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
     assert_eq!(page.entries.len(), preview.entries.len());
     assert_eq!(
         page.entries
@@ -110,6 +110,22 @@ fn collapsed_root_history_skips_detail_tables() -> Result<()> {
             .iter()
             .all(|block| !block.id.0.contains("question-set:"))
     );
+    Ok(())
+}
+
+/// A one-row preview reads the newest indexed window rather than slicing a full transcript.
+#[test]
+fn saved_preview_loads_only_the_latest_window() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let page = store.indexed_preview_window("session", &WidthProfile::default(), SHOWN, 1)?;
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["1"]
+    );
+    assert!(page.before.is_some());
     Ok(())
 }
 
@@ -287,7 +303,7 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let saved = store
         .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
         .context("missing saved transcript")?;
-    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
+    let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
     let (snapshot, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert_eq!(
         saved
@@ -861,7 +877,7 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
     assert!(prompt.metadata.prompt_input_id.is_none());
     assert_eq!(
         store
-            .indexed_session_preview_with_usage("fork-full", &width, SHOWN)?
+            .indexed_preview_window("fork-full", &width, SHOWN, 8)?
             .entries
             .len(),
         2
@@ -891,7 +907,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
          INSERT INTO exchange_summary (exchange_id) VALUES (13);
          COMMIT;",
     )?;
-    let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
+    let mixed = store.indexed_preview_window("fork-full", &width, SHOWN, 8)?;
     assert_eq!(
         mixed
             .entries
@@ -920,7 +936,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     );
     assert!(
         store
-            .indexed_session_preview_with_usage("fork", &width, SHOWN)?
+            .indexed_preview_window("fork", &width, SHOWN, 8)?
             .entries
             .is_empty()
     );
