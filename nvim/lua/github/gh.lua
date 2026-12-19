@@ -842,4 +842,62 @@ function M.parse_subject(subject)
   return nil, nil, nil
 end
 
+---@class GithubIssueFields
+---@field milestone string
+---@field assignees string[]
+---@field projects string[]
+---@field issue_type string
+
+---@param cwd string
+---@param items GithubGhItem[]
+---@param callback fun(fields:table<string,GithubIssueFields>, failure?:string)
+function M.issue_fields_async(cwd, items, callback)
+  if #items == 0 then return callback({}) end
+  local query = { "query {" }
+  for index, item in ipairs(items) do
+    query[#query + 1] = ("i%d: resource(url: %s) { ...Fields }"):format(index, vim.json.encode(item.url))
+  end
+  query[#query + 1] = [[}
+    fragment Fields on Issue {
+      issueType { name }
+      milestone { title }
+      assignees(first:100) { nodes { login } }
+      projectItems(first:100) { nodes { project { number owner { ... on Organization { login } ... on User { login } } } } }
+    }]]
+  local input = vim.json.encode({ query = table.concat(query, "\n") })
+  system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
+    local decoded, failure = decode_json(result.stdout)
+    local errors = names(decoded and decoded.errors, "message")
+    if #errors > 0 then
+      failure = table.concat(errors, "\n")
+    elseif result.code ~= 0 then
+      failure = result_error(result)
+    end
+    local fields = {}
+    local data = decoded and decoded.data
+    for index, item in ipairs(items) do
+      local issue = type(data) == "table" and data["i" .. index]
+      if type(issue) == "table" then
+        local projects = {}
+        local nodes = type(issue.projectItems) == "table" and issue.projectItems.nodes
+        for _, node in ipairs(type(nodes) == "table" and nodes or {}) do
+          local project = type(node) == "table" and node.project
+          if type(project) == "table" and type(project.owner) == "table" then
+            projects[#projects + 1] = project.owner.login .. "/" .. project.number
+          end
+        end
+        fields[item.url] = {
+          projects = projects,
+          issue_type = type(issue.issueType) == "table" and issue.issueType.name or "",
+          milestone = milestone_name(issue.milestone),
+          assignees = names(type(issue.assignees) == "table" and issue.assignees.nodes, "login"),
+        }
+      else
+        failure = failure or "Missing GitHub issue fields for " .. item.url
+      end
+    end
+    callback(fields, failure)
+  end)
+end
+
 return M

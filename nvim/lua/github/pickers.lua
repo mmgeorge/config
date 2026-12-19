@@ -1,5 +1,6 @@
 local gh = require("github.gh")
 local issue_index = require("github.issue_index")
+local issue_filters = require("github.issue_filters")
 local datetime = require("forge.integrations.datetime")
 local git_columns = require("forge.views.picker.git_columns")
 local markers = require("forge.views.picker.markers")
@@ -93,21 +94,24 @@ local function before(left, right)
 end
 
 local ci_icons = {
-  passed = { "✓", "DiagnosticOk" },
-  failed = { "✗", "DiagnosticError" },
-  running = { "◉", "ForgePickerRunning" },
+  passed = { "✓", "ForgeAddRange" },
+  failed = { "✗", "ForgeDeleteRange" },
+  running = { "!", "ForgeModifyRange" },
 }
 
-local function page_rows(kind, scope, page, archived)
-  local headers = kind == "issues" and { "Activity", "#", "Title", "Labels", "Author", "Comments" }
+local function page_rows(kind, scope, page, archived, rules)
+  local headers = kind == "issues" and { "Activity", "Author", "R", "C", "W", "Type", "Issue", "Assignee" }
     or { "Activity", "Author", "C", "CI", "PR", "HEAD" }
   if scope == "all" then table.insert(headers, 2, "Repository") end
   if kind ~= "issues" then table.insert(headers, 1, " ") end
   local options = {}
   table.sort(page.entries, before)
   for _, entry in ipairs(page.entries) do
-    if entry.archived == archived then
-      local item = entry.item
+    local item = entry.item
+    local fields = page.fields and page.fields[item.url]
+    local resolved = fields and issue_filters.resolve_type(fields.issue_type, labels(item)) or ""
+    if entry.archived == archived and (not rules or not next(rules)
+      or (fields and issue_filters.matches(rules, fields, resolved))) then
       local title = vim.fn.strtrans(item.title)
       local columns, segments = {}, {}
       local function add(text, group)
@@ -117,15 +121,18 @@ local function page_rows(kind, scope, page, archived)
       if kind ~= "issues" then add(pr_worktree.column(page, item)) end
       add(datetime.relative(item.updated_at), "ForgeStatusDate")
       if scope == "all" then add(item.repo) end
+      add(item.author, "ForgeStatusBranch")
+      if kind == "issues" then add(fields and vim.fn.strtrans(fields.milestone) or "") end
+      add(tostring(item.comments_count), item.comments_count == 0 and "ForgePickerHint" or nil)
       if kind == "issues" then
-        add("#" .. item.number)
-        add(title)
-        add(labels(item))
-        add(item.author)
-        add(tostring(item.comments_count))
+        add(page.checkouts and page.checkouts[item.url] and "✓" or "", "ForgeAddRange")
+        add(resolved, resolved == "bug" and "DiagnosticError" or "DiagnosticOk")
+        local closed = item.state:lower() == "closed"
+        local icon = closed and " " or " "
+        add(icon .. title)
+        segments[#columns] = { { icon, closed and "Constant" or "DiagnosticOk" }, { title, "Normal" } }
+        add(fields and table.concat(fields.assignees, ", ") or "", "ForgeStatusBranch")
       else
-        add(item.author, "ForgeStatusBranch")
-        add(tostring(item.comments_count), item.comments_count == 0 and "ForgePickerHint" or nil)
         local status = page.statuses and page.statuses[item.url]
         local icon = status and ci_icons[status.ci]
         add(icon and icon[1] or "", icon and icon[2])
@@ -139,7 +146,8 @@ local function page_rows(kind, scope, page, archived)
       end
       options[#options + 1] = {
         id = entry.id, label = title, pinned = entry.pinned, columns = columns,
-        search_text = item.repo .. "#" .. item.number .. (item.is_draft and " draft " or " ") .. table.concat(columns, " "),
+        search_text = kind == "issues" and (title .. " #" .. item.number .. " " .. labels(item))
+          or item.repo .. "#" .. item.number .. (item.is_draft and " draft " or " ") .. table.concat(columns, " "),
         column_segments = segments,
       }
     end
@@ -158,6 +166,20 @@ local function open_picker(kind)
   local spec
   local function refresh()
     if not closed then view.update(spec) end
+  end
+  local filters = kind == "issues" and issue_filters.new(repo_cache.hostname(), refresh) or nil
+  if filters then
+    table.insert(filters.actions, 1, {
+      command = "pr_worktree", label = "worktree", desc = "Open existing issue worktree", show_hint = true,
+      callback = function(context)
+        local entry = context.option and by_id[context.option.id]
+        local checkouts = pages[context.page.id].checkouts
+        local checkout = entry and checkouts and checkouts[entry.item.url]
+        if checkout then
+          pr_worktree.open_issue(checkout, function() if not closed then picker.close(false) end end)
+        end
+      end,
+    })
   end
 
   local function load_status(page, items)
@@ -223,8 +245,32 @@ local function open_picker(kind)
         end
         page.entries[#page.entries + 1] = entry
       end
-      refresh()
-      if kind ~= "issues" then
+      if filters then
+        if vim.deep_equal(page.items, items) then return refresh() end
+        page.items = items
+        page.message = ""
+        pr_worktree.scan_issues(cwd, items, function(checkouts)
+          if closed or page.items ~= items then return end
+          page.checkouts = checkouts
+          if page.fields then refresh() end
+        end)
+        local request = {}
+        page.request = request
+        vim.defer_fn(function()
+          if closed or page.request ~= request then return end
+          page.message = "Loading issue fields…"
+          refresh()
+        end, 100)
+        gh.issue_fields_async(cwd, items, function(fields, failure)
+          if closed or page.request ~= request then return end
+          page.request = nil
+          page.fields = fields
+          page.message = failure and "Issue fields unavailable" or "No matching entries"
+          if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub Issues" }) end
+          refresh()
+        end)
+      else
+        refresh()
         page.items = items
         load_status(page, items)
       end
@@ -268,24 +314,23 @@ local function open_picker(kind)
     local page_list = {}
     for _, scope in ipairs({ "repo", "all" }) do
       local page = pages[scope]
-      local headers, options = page_rows(kind, scope, page, archived)
+      local headers, options = page_rows(kind, scope, page, archived, filters and filters.rules())
       local title = scope == "repo" and "Current" or "All Repositories"
-      if kind == "issues" then title = scope == "repo" and (repository or "Repository") or "All" end
       page_list[#page_list + 1] = {
         id = scope, title = title, column_headers = headers,
-        fixed_column = kind == "issues" and { index = scope == "all" and 4 or 3, width_ratio = 0.4 } or nil,
-        right_aligned_columns = kind ~= "issues" and { [#headers - 3] = true } or nil,
+        right_aligned_columns = { [#headers - (filters and 4 or 3)] = true },
         option_list = options, empty_text = page.message or "", wrap_selection = false,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
         confirm_description = kind == "issues" and "Open issue" or "Open PR Overview",
-        action_list = kind ~= "issues" and {
+        action_list = filters and filters.actions or {
           { command = "pr_worktree", show_hint = true, callback = function(context) branch_action(context, "open") end },
           { command = "pull_branch", show_hint = true, callback = function(context) branch_action(context, "pull") end },
-        } or nil,
+        },
       }
     end
     return {
-      owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
+      owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or "")
+        .. (filters and (filters.active() and " · Filters: On" or " · Filters: Off") or ""),
       host = view.host, width_ratio = 1, size_ratio = 0.35,
       placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
       keymaps = { feedback = false },

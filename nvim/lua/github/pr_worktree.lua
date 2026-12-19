@@ -56,6 +56,76 @@ local function repository_key(item)
   return ("https://" .. require("github.repo_cache").hostname() .. "/" .. item.repo):lower()
 end
 
+local function directories_for(cwd)
+  local directories = { cwd }
+  for path in pairs(require("forge.infra.config").options.worktree.repositories) do
+    local root = vim.fs.normalize(path)
+    if root ~= cwd then directories[#directories + 1] = root end
+  end
+  return directories
+end
+
+---@class GithubIssueCheckout
+---@field root string
+---@field path string
+---@field branch? string
+
+---@param cwd string
+---@param items GithubGhItem[]
+---@param done fun(matches:table<string,GithubIssueCheckout>)
+function M.scan_issues(cwd, items, done)
+  local directories, needed, matches = directories_for(cwd), {}, {}
+  for _, item in ipairs(items) do
+    local key = repository_key(item)
+    needed[key] = needed[key] or {}
+    needed[key][tostring(item.number)] = item.url
+  end
+  local function scan(index)
+    local directory = directories[index]
+    if not directory or not next(needed) then return done(matches) end
+    remotes(directory, function(names)
+      local targets = {}
+      for key in pairs(names) do
+        if needed[key] then targets[#targets + 1], needed[key] = needed[key], nil end
+      end
+      if #targets == 0 then return scan(index + 1) end
+      git.run_git_at_root_async(directory, { "worktree", "list", "--porcelain", "-z" }, nil, function(result)
+        if not result.ok then
+          failure(result.output)
+          return scan(index + 1)
+        end
+        local root
+        for _, record in ipairs(vim.split(result.stdout, "\0\0", { plain = true })) do
+          local path = record:match("^worktree ([^%z]+)")
+          root = root or path
+          local number = path and vim.fs.basename(path):match("^%d+")
+          if number and not record:find("\0bare", 1, true) and vim.fn.isdirectory(path) == 1 then
+            for _, issues in ipairs(targets) do
+              local url = issues[number]
+              if url and not matches[url] then
+                matches[url] = { root = root, path = path, branch = record:match("%zbranch refs/heads/([^%z]+)") }
+              end
+            end
+          end
+        end
+        scan(index + 1)
+      end)
+    end)
+  end
+  scan(1)
+end
+
+---@param checkout GithubIssueCheckout
+---@param close fun()
+function M.open_issue(checkout, close)
+  if vim.fn.isdirectory(checkout.path) ~= 1 then return failure("Missing worktree: " .. checkout.path) end
+  local settings = require("forge.infra.config").options.worktree.repositories[checkout.root]
+  terminal.open(checkout.root, checkout, function(reason)
+    if reason then return failure(reason) end
+    close()
+  end, settings and settings.layout)
+end
+
 local function branch_name(item, status)
   return status.fork and ("pr/" .. item.number .. "-" .. status.branch) or status.branch
 end
@@ -71,13 +141,9 @@ end
 ---@param statuses table<string,GithubGhPrStatus>
 ---@param done fun(matches:table<string,GithubLocalRepository>)
 function M.scan(cwd, items, statuses, done)
-  local directories, needed, matches = { cwd }, {}, {}
+  local directories, needed, matches = directories_for(cwd), {}, {}
   for _, item in ipairs(items) do
     if statuses[item.url] then needed[repository_key(item)] = true end
-  end
-  for path in pairs(require("forge.infra.config").options.worktree.repositories) do
-    local root = vim.fs.normalize(path)
-    if root ~= cwd then directories[#directories + 1] = root end
   end
   local function compare(index)
     while index <= #items do
