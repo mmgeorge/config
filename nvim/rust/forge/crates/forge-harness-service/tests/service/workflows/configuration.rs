@@ -383,7 +383,16 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
                 start.observed(1).await?;
                 loss.notified().await;
                 Err(forge_provider_api::ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable.with_cause(
+                        "fixture result delivery",
+                        forge_provider_api::ProviderError::from_failure(
+                            forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperation::TurnStart,
+                                forge_provider_api::ProviderFailureKind::Protocol,
+                            ),
+                            Some("result omitted its collection key".into()),
+                        ).with_source(std::io::Error::other("private fixture payload")),
+                    ),
                 ))
             }
         });
@@ -397,7 +406,13 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
             update
                 .text
                 .as_deref()
-                .is_some_and(|text| text.contains("native lifecycle observation is unavailable"))
+                .is_some_and(|text| {
+                    text.contains("native lifecycle observation is unavailable")
+                        && text.contains("fixture result delivery")
+                        && text.contains("TurnStart")
+                        && text.contains("result omitted its collection key")
+                        && !text.contains("private fixture payload")
+                })
         })
         .await?;
     assert_eq!(

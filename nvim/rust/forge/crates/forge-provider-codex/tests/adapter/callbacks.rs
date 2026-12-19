@@ -352,8 +352,14 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
     assert_eq!(request.thread_id, "soundings");
     assert!(request.include_turns);
     let mut answers = Vec::new();
+    let mut missing_reply = false;
     loop {
         match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+            } if warning.message.as_str().contains("no unique final answer") => {
+                missing_reply = true;
+            }
             ProviderEvent::Item {
                 thread_id,
                 event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), ..
@@ -374,6 +380,7 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
         send(&mut socket, completed("bay", "completed")).await;
     }
     assert!(matches!(completion(&mut events).await.outcome(), TurnOutcome::Completed { .. }));
+    assert_eq!(missing_reply, parent_thread_id == Some("another-parent"));
     provider.shutdown(context()).await.unwrap();
     answers
 }

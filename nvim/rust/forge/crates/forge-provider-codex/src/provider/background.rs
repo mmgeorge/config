@@ -52,7 +52,7 @@ pub(super) async fn invalidate_background_observer(
     };
     let observation = if observation.causes().next().is_none() {
         observation.with_cause(
-            "Codex background observation could not continue",
+            "Codex idle app-server event intake or delivery",
             error.clone(),
         )
     } else {
@@ -156,21 +156,13 @@ pub(super) async fn start_background_reader(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let diagnostic = crate::events::normalization::safe_diagnostic(&error)
-                        .unwrap_or("Codex background event could not be normalized");
-                    let error = Arc::new(error);
+                    let error = crate::events::normalization::decode_failure(error);
+                    let observation = forge_provider_api::ObservationFailure::Protocol
+                        .with_cause("Codex idle event normalization", error.clone());
                     return Err(invalidate_background_observer(
                         &retained,
-                        ProviderError::from_failure(
-                            ProviderFailure::new(
-                                ProviderOperation::TurnStart,
-                                ProviderFailureKind::Protocol,
-                            ),
-                            Some(diagnostic.to_owned()),
-                        )
-                        .with_source(Arc::clone(&error)),
-                        forge_provider_api::ObservationFailure::Protocol
-                            .with_cause(diagnostic, error),
+                        error,
+                        observation,
                     )
                     .await);
                 }

@@ -208,11 +208,12 @@ impl SessionIntake {
                 IntakeState::Unbound(_) => None,
             };
             if let Some(error) = result.as_ref().err().or_else(|| cleanup.as_ref().err()) {
-                let reason = match error.primary_cause() {
-                    ProviderError::Observation(reason) => reason.clone(),
-                    _ => ObservationFailure::Protocol,
+                let stage = if result.is_err() {
+                    "Copilot SDK event intake"
+                } else {
+                    "Copilot SDK subscription cleanup"
                 };
-                native.fail(reason);
+                native.fail(ObservationFailure::Protocol.at_provider_stage(stage, error));
                 let reason = native
                     .failure()
                     .expect("generation failure is sticky after publication");
@@ -412,6 +413,15 @@ async fn decode_retained(
     Ok(())
 }
 
+/// Identify malformed SDK error events without retaining their payloads in notices.
+#[derive(Debug, thiserror::Error)]
+enum SessionErrorViolation {
+    #[error("a session error changed after publication")]
+    ConflictingReplay,
+    #[error("a session error has no identity")]
+    MissingIdentity,
+}
+
 /// Deduplicate session errors without assigning them to whichever turn is currently visible.
 async fn publish_session_error(
     writer: &AdapterActivityWriter,
@@ -421,12 +431,18 @@ async fn publish_session_error(
     let digest = ReplayDigest::payload(event);
     if let Some(previous) = observed.get(&event.id) {
         if previous != &digest {
-            return Err(ProviderError::Observation(ObservationFailure::Protocol));
+            return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
+                "Copilot reused a session error ID with different contents",
+                SessionErrorViolation::ConflictingReplay,
+            )));
         }
         return Ok(());
     }
     if event.id.trim().is_empty() {
-        return Err(ProviderError::Observation(ObservationFailure::Protocol));
+        return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
+            "Copilot session error omitted its event ID",
+            SessionErrorViolation::MissingIdentity,
+        )));
     }
     writer
         .send_wait(crate::error::session_error(

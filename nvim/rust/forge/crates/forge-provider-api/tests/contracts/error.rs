@@ -231,3 +231,35 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
     assert!(!report.collected());
     assert_eq!(report.origin().unwrap().to_string(), origin.to_string());
 }
+
+/// Observation notices carry normalized evidence while native sources stay private.
+#[test]
+fn observation_notice_preserves_operation_and_safe_reason() {
+    let failure = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+    let error = ProviderError::from_failure(failure, Some("missing result owner".into()))
+        .with_source(std::io::Error::other("private transport bytes"));
+    let observation = forge_provider_api::ObservationFailure::Protocol
+        .with_cause("result decoding", error);
+    let message = observation.to_string();
+    assert!(message.contains("result decoding [TurnStart, Protocol, Observation, Uncertain]"));
+    assert!(message.ends_with("missing result owner"));
+    assert!(!message.contains("private transport bytes"));
+    assert_eq!(observation.diagnostics().collect::<Vec<_>>(), ["result decoding"]);
+    assert_eq!(serde_json::to_value(observation).unwrap(), serde_json::json!({"kind":"protocol"}));
+}
+
+/// Reclassifying a lower-level loss must preserve its reason and original category.
+#[test]
+fn observation_notice_preserves_nested_stage_without_repeating_header() {
+    let inner = forge_provider_api::ObservationFailure::Disconnected
+        .with_cause("stream ended before acknowledgement", std::io::Error::other("private"));
+    let outer = forge_provider_api::ObservationFailure::Protocol
+        .at_provider_stage("fixture event intake", &ProviderError::Observation(inner));
+    assert_eq!(outer.kind(), forge_provider_api::ObservationFailureKind::Disconnected);
+    let text = outer.to_string();
+    assert_eq!(text.matches("provider observation").count(), 1);
+    assert!(text.contains("stream ended before acknowledgement"));
+    assert!(text.contains("fixture event intake"));
+    assert!(!text.contains("private"));
+}

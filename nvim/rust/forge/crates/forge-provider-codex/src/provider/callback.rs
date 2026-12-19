@@ -3,6 +3,7 @@
 use super::session::CodexBinding;
 use super::turn::NoticeParameters;
 use crate::error::failure;
+use crate::events::normalization::protocol_error;
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::permissions::{
@@ -23,7 +24,7 @@ async fn callback_subject(
         return Ok(PermissionSubject::Unattached);
     };
     let turn_id = scope.turn_id().map_err(|source| {
-        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        protocol_error("Codex callback has no valid invocation turn").with_source(source)
     })?;
     Ok(normalization
         .lock()
@@ -67,8 +68,7 @@ pub(super) async fn handle_native_request(
         "item/tool/call" => {
             let request_call = crate::events::decode::DynamicToolCall::deserialize(message.params)
                 .map_err(|source| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                        .with_source(source)
+                    protocol_error("Codex dynamic tool request has invalid callId, tool or arguments").with_source(source)
                 })?;
             let mut call = crate::events::decode::dynamic_tool_call(request_call);
             let name = call.name.as_str();
@@ -186,16 +186,14 @@ pub(super) async fn handle_native_request(
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
             let params = NoticeParameters::deserialize(&message.params).map_err(|source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                    .with_source(source)
+                protocol_error("Codex approval request has an invalid item address").with_source(source)
             })?;
             let subject = callback_subject(normalization, scope, params.item_id).await?;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
                 .map_err(|source| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                        .with_source(source)
+                    protocol_error("Codex approval request failed subject or target validation").with_source(source)
                 })?;
             let decision = match child {
                 Some(child) => request
@@ -266,15 +264,11 @@ pub(super) async fn handle_native_request(
                     .await;
             }
             crate::tools::approval::codex_response(&message, &decision).map_err(|source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                    .with_source(source)
+                protocol_error("Codex approval decision could not be encoded for the request").with_source(source)
             })?
         }
         _ => {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
-            ));
+            return Err(protocol_error("Codex requested an unsupported callback method"));
         }
     };
     if session.is_fenced() {

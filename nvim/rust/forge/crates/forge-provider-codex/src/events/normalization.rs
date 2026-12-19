@@ -150,24 +150,54 @@ impl<'a> NativeFailure<'a> {
     }
 }
 
-fn protocol_error(diagnostic: &'static str) -> ProviderError {
+pub(crate) fn protocol_error(diagnostic: &'static str) -> ProviderError {
     ProviderError::from_failure(
-        ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+        ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
         Some(diagnostic.to_owned()),
     )
     .with_source(ProtocolViolation { diagnostic })
 }
 
-/// Return only the static diagnostic attached to a normalization invariant.
-pub(crate) fn safe_diagnostic(error: &CodexDecodeError) -> Option<&'static str> {
-    let CodexDecodeError::Provider(provider) = error else {
-        return None;
-    };
-    provider
-        .attached_sources()
-        .into_iter()
-        .find_map(|source| source.downcast_ref::<ProtocolViolation>())
-        .map(|violation| violation.diagnostic)
+/// Describe the rejected data without displaying native values from decoder errors.
+pub(crate) fn safe_diagnostic(error: &CodexDecodeError) -> &'static str {
+    match error {
+        CodexDecodeError::Json(error) => match error.classify() {
+            serde_json::error::Category::Io => "Codex event JSON read failed",
+            serde_json::error::Category::Syntax => "Codex event contains invalid JSON syntax",
+            serde_json::error::Category::Data => "Codex event fields do not match the expected schema",
+            serde_json::error::Category::Eof => "Codex event ended before its JSON value was complete",
+        },
+        CodexDecodeError::CollaborationItem(_) => "Codex collaboration item has invalid fields",
+        CodexDecodeError::ToolStatus(_) => "Codex reported an unsupported tool status",
+        CodexDecodeError::Delivery(_) => "Codex event delivery to the bound host failed",
+        CodexDecodeError::Provider(provider) => provider
+            .attached_sources()
+            .into_iter()
+            .find_map(|source| source.downcast_ref::<ProtocolViolation>())
+            .map_or("Codex event rejected during provider validation", |violation| violation.diagnostic),
+    }
+}
+
+/// Keep the original normalized reason when a decoder wraps a provider rejection.
+pub(crate) fn decode_failure(error: CodexDecodeError) -> ProviderError {
+    match error {
+        CodexDecodeError::Provider(error) => error,
+        CodexDecodeError::Delivery(error) => error.into(),
+        other => protocol_error(safe_diagnostic(&other)).with_source(other),
+    }
+}
+
+/// Preserve the admitted turn and report only the rejected observation, without native values.
+pub(crate) fn observation_warning(address: &TurnAddress, detail: &'static str) -> AdapterActivity {
+    AdapterActivity::Warning(ProviderWarning {
+        scope: WarningScope::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+        },
+        kind: ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Protocol },
+        message: SanitizedMessage::new(detail).expect("static warning is nonempty"),
+    })
 }
 
 /// Collect decoded activity before ordered delivery to the retained host owner.
@@ -839,7 +869,9 @@ impl CodexNormalization {
         }
         let mut events = Vec::new();
         let native_thread = params.primary_thread();
-        let usage_report = NativeUsageReport::deserialize(&message.params).unwrap_or_default();
+        let usage_report = NativeUsageReport::deserialize(&message.params);
+        let invalid_usage = usage_report.is_err();
+        let usage_report = usage_report.unwrap_or_default();
         if let Some(usage) = context_usage(&usage_report) {
             let thread = native_thread
                 .as_ref()
@@ -925,24 +957,21 @@ impl CodexNormalization {
             }
             return Ok(events);
         };
-        if let Some(model) = params
-            .nested
-            .as_ref()
-            .map(|turn| turn.model)
-            .unwrap_or_default()
-            .or(params.model)
-            .text()
-        {
-            let model = ResolvedModel {
-                model_id: ModelId::new(model).map_err(|source| {
-                    protocol_error("native turn reported an invalid model identity")
-                        .with_source(source)
-                })?,
-                observed_at_ms: now_ms(),
-            };
-            if let Some(event) = self.resolve_model(&address, model) {
-                events.push(event);
-            }
+        let model = params.nested.as_ref().map(|turn| turn.model).unwrap_or_default().or(params.model);
+        match model {
+            NativeField::Absent | NativeField::Null => {}
+            _ => match model.text().and_then(|value| ModelId::new(value).ok()) {
+                Some(model_id) => {
+                    let model = ResolvedModel { model_id, observed_at_ms: now_ms() };
+                    if let Some(event) = self.resolve_model(&address, model) {
+                        events.push(event);
+                    }
+                }
+                None => events.push(observation_warning(
+                    &address,
+                    "Codex reported an invalid model ID. Kept the previous model.",
+                )),
+            },
         }
         if method == "rawResponseItem/completed" {
             let raw = item_data;
@@ -950,23 +979,27 @@ impl CodexNormalization {
                 raw.kind.text(),
                 Some("function_call_output" | "custom_tool_call_output")
             ) {
-                let call = raw
-                    .call_id
-                    .text()
-                    .filter(|call| !call.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("native command output omitted its call identity")
-                    })?;
+                let Some(call) = raw.call_id.text().filter(|call| !call.is_empty()) else {
+                    events.push(observation_warning(
+                        &address,
+                        "Codex raw command output has no call ID. Skipped the output.",
+                    ));
+                    return Ok(events);
+                };
                 if let Some(item) =
                     self.items
                         .get_mut(&(address.turn_id.clone(), call.to_owned(), ItemPart::Tool))
                     && item.completed.is_none()
                     && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
                 {
-                    let output = raw.output.text().ok_or_else(|| {
-                        protocol_error("native command output omitted its text payload")
-                    })?;
-                    match native_exec_reply(output)? {
+                    let Some(output) = raw.output.text() else {
+                        events.push(observation_warning(
+                            &address,
+                            "Codex raw command output has no text. Kept the command state.",
+                        ));
+                        return Ok(events);
+                    };
+                    match native_exec_reply(output, &address, &mut events)? {
                         NativeExecReply::Yielded {
                             process_id: observed,
                         } => {
@@ -1066,6 +1099,13 @@ impl CodexNormalization {
                 }
             }
         } else if method.to_ascii_lowercase().contains("tokenusage") {
+            if invalid_usage {
+                events.push(observation_warning(
+                    &address,
+                    "Codex token usage contains invalid counters. Skipped this report.",
+                ));
+                return Ok(events);
+            }
             // Context adjustments describe occupancy and do not certify token expenditure.
             if let Some(NativeUsageObservation::Expenditure {
                 report_key,
@@ -1084,35 +1124,43 @@ impl CodexNormalization {
                 {
                     return Ok(events);
                 }
-                self.thread_usage
-                    .insert(thread, (address.turn_id.clone(), report_key.clone()));
-                let report = TurnUsageReport::tokens(
-                    UsageReportId::new(report_key).map_err(|source| {
-                        protocol_error("native usage report has an invalid identity")
-                            .with_source(source)
-                    })?,
+                let Ok(report_id) = UsageReportId::new(report_key.clone()) else {
+                    events.push(observation_warning(
+                        &address,
+                        "Codex token usage has an invalid report ID. Skipped this report.",
+                    ));
+                    return Ok(events);
+                };
+                let Ok(report) = TurnUsageReport::tokens(
+                    report_id,
                     None,
                     now_ms(),
                     Some(usage),
                     Some(cumulative),
                     cumulative_total,
-                )
-                .map_err(|source| {
-                    protocol_error("native token usage violates the shared usage contract")
-                        .with_source(source)
-                })?;
+                ) else {
+                    events.push(observation_warning(
+                        &address,
+                        "Codex token usage contains inconsistent measurements. Skipped this report.",
+                    ));
+                    return Ok(events);
+                };
                 let reports = self.usage.entry(address.turn_id.clone()).or_default();
                 if let Some(old) = reports
                     .iter_mut()
                     .find(|old| old.report_id() == report.report_id())
                 {
-                    old.merge(&report).map_err(|source| {
-                        protocol_error("replayed native usage conflicts with the retained report")
-                            .with_source(source)
-                    })?;
+                    if old.merge(&report).is_err() {
+                        events.push(observation_warning(
+                            &address,
+                            "Codex replayed token usage with conflicting measurements. Kept the original report.",
+                        ));
+                        return Ok(events);
+                    }
                 } else {
                     reports.push(report.clone());
                 }
+                self.thread_usage.insert(thread, (address.turn_id.clone(), report_key));
                 events.push(AdapterActivity::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
@@ -1168,9 +1216,13 @@ impl CodexNormalization {
         } else if method.eq_ignore_ascii_case("item/agentMessage/delta")
             || (matches!(method, "item/started" | "item/completed") && item_type == "agentMessage")
         {
-            let native = params
-                .item_identity()
-                .ok_or_else(|| protocol_error("agent message event omitted its item identity"))?;
+            let Some(native) = params.item_identity() else {
+                events.push(observation_warning(
+                    &address,
+                    "Codex message has no item ID. Skipped the unaddressed message.",
+                ));
+                return Ok(events);
+            };
             let classification = match item_data.phase.or(params.phase) {
                 NativeField::Absent | NativeField::Null => MessageClassification::Unclassified,
                 NativeField::Text("commentary") => {
@@ -1194,10 +1246,11 @@ impl CodexNormalization {
                     MessageClassification::Unclassified
                 }
                 NativeField::Invalid(_) => {
-                    return Err(protocol_error(
-                        "native message has a malformed classification field",
-                    )
-                    .into());
+                    events.push(observation_warning(
+                        &address,
+                        "Codex message phase is malformed. Preserved the text without assigning a phase.",
+                    ));
+                    MessageClassification::Unclassified
                 }
             };
             let completed = method == "item/completed";
@@ -1224,21 +1277,27 @@ impl CodexNormalization {
         } else if method.starts_with("item/reasoning/")
             || (matches!(method, "item/started" | "item/completed") && item_type == "reasoning")
         {
-            let native = params
-                .item_identity()
-                .ok_or_else(|| protocol_error("reasoning event omitted its item identity"))?;
+            let Some(native) = params.item_identity() else {
+                events.push(observation_warning(
+                    &address,
+                    "Codex reasoning has no item ID. Skipped this reasoning update.",
+                ));
+                return Ok(events);
+            };
             if method.ends_with("summaryTextDelta")
                 || method.ends_with("textDelta")
                 || method.ends_with("summaryPartAdded")
             {
                 let summary =
                     method.ends_with("summaryTextDelta") || method.ends_with("summaryPartAdded");
-                let index = if summary {
-                    params.summary_index
-                } else {
-                    params.content_index
-                }
-                .ok_or_else(|| protocol_error("reasoning event omitted its content-part index"))?;
+                let part = if summary { &params.summary_index } else { &params.content_index };
+                let Some(&index) = part.as_ref().and_then(Observation::value) else {
+                    events.push(observation_warning(
+                        &address,
+                        "Codex reasoning has a missing or invalid part index. Skipped this reasoning update.",
+                    ));
+                    return Ok(events);
+                };
                 self.message(
                     &address,
                     native,
@@ -1680,7 +1739,11 @@ enum NativeExecReply<'a> {
 }
 
 /// Parse only the pinned native generated header, never command output after its Output delimiter.
-fn native_exec_reply(output: &str) -> Result<NativeExecReply<'_>> {
+fn native_exec_reply<'a>(
+    output: &'a str,
+    address: &TurnAddress,
+    events: &mut Vec<AdapterActivity>,
+) -> Result<NativeExecReply<'a>> {
     let Some((header, _)) = output.split_once("\nOutput:\n") else {
         return Ok(NativeExecReply::Unknown);
     };
@@ -1727,9 +1790,10 @@ fn native_exec_reply(output: &str) -> Result<NativeExecReply<'_>> {
             exited = true;
         } else if let Some(count) = line.strip_prefix("Original token count: ") {
             if count.parse::<u64>().is_err() {
-                return Err(
-                    protocol_error("unified exec output contains an invalid token count").into(),
-                );
+                events.push(observation_warning(
+                    address,
+                    "Codex command output has an invalid original token count. Ignored the count.",
+                ));
             }
         } else {
             return Ok(NativeExecReply::Unknown);
@@ -1853,7 +1917,7 @@ mod tests {
         );
         assert_eq!(
             safe_diagnostic(&decoded),
-            Some("native event omitted its admitted turn identity")
+            "native event omitted its admitted turn identity"
         );
         assert_eq!(
             source.to_string(),
@@ -2102,6 +2166,49 @@ mod tests {
         let mut normalization = CodexNormalization::default();
         let address = normalization.admit_turn("native", "turn", &scope)?;
         Ok((normalization, address))
+    }
+
+    /// Rejected counters must not mask a later valid report or replace committed usage.
+    #[test]
+    fn rejected_usage_keeps_the_last_valid_accounting_boundary() -> TestResult<()> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Counts {
+            input_tokens: u64,
+            cached_input_tokens: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct Report {
+            last: Counts,
+            total: Counts,
+        }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Usage {
+            thread_id: &'static str,
+            turn_id: &'static str,
+            token_usage: Report,
+        }
+        let update = |cached| event("thread/tokenUsage/updated", Usage {
+            thread_id: "native",
+            turn_id: "turn",
+            token_usage: Report {
+                last: Counts { input_tokens: 5, cached_input_tokens: cached },
+                total: Counts { input_tokens: 11, cached_input_tokens: 4 },
+            },
+        });
+        let (mut normalization, address) = admitted_turn()?;
+        let invalid = normalization.activities(&update(6), "")?;
+        assert!(matches!(invalid.as_slice(), [AdapterActivity::Warning(_)]));
+        assert!(normalization.thread_usage.is_empty());
+        assert!(normalization.final_usage(&address).is_empty());
+        normalization.activities(&update(2), "")?;
+        let accepted = normalization.final_usage(&address);
+        assert_eq!(accepted.len(), 1);
+        let conflict = normalization.activities(&update(3), "")?;
+        assert!(matches!(conflict.as_slice(), [AdapterActivity::Warning(_)]));
+        assert_eq!(normalization.final_usage(&address), accepted);
+        Ok(())
     }
 
     /// Refine an admitted message in place and reject conflicting terminal replays.

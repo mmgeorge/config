@@ -222,9 +222,24 @@ impl ObservationFailure {
         self
     }
 
+    /// Retain the adapter stage even when a lower layer already classified the loss.
+    /// Keep the underlying observation's kind and avoid rendering its heading twice.
+    pub fn at_provider_stage(self, stage: &'static str, error: &crate::ProviderError) -> Self {
+        let classified = match error.primary_cause() {
+            crate::ProviderError::Observation(cause) => cause.clone(),
+            _ => self,
+        };
+        classified.with_cause(stage, error.clone())
+    }
+
     /// Get the observation classification independently of any attached cause.
     pub const fn kind(&self) -> ObservationFailureKind {
         self.kind
+    }
+
+    /// Visit only static operation labels for diagnostics that must exclude payloads.
+    pub fn diagnostics(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.causes.iter().map(|cause| cause.diagnostic)
     }
 
     /// Visit every retained typed cause in the order it was attached.
@@ -322,6 +337,31 @@ impl fmt::Display for ObservationFailure {
         }?;
         for cause in &self.causes {
             write!(formatter, ": {}", cause.diagnostic)?;
+            // Only normalized provider explanations are safe to forward to the editor.
+            // Native error displays can contain request payloads or credentials.
+            if let Some(error) = cause.source.downcast_ref::<crate::ProviderError>() {
+                if matches!(error.primary_cause(), crate::ProviderError::Observation(_)) {
+                    continue;
+                }
+                if let crate::ProviderError::Failure { failure, .. } = error {
+                    write!(
+                        formatter,
+                        " [{:?}, {:?}, {:?}, {:?}]",
+                        failure.operation(),
+                        failure.kind(),
+                        failure.phase(),
+                        failure.disposition()
+                    )?;
+                    if let Some(detail) = failure.terminal_inventory_error() {
+                        write!(formatter, " {detail}")?;
+                    }
+                    if let Some(message) = error.message().filter(|text| *text != cause.diagnostic) {
+                        write!(formatter, ": {message}")?;
+                    }
+                } else {
+                    write!(formatter, ": {error}")?;
+                }
+            }
         }
         Ok(())
     }

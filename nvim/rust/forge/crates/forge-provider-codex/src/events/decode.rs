@@ -207,7 +207,7 @@ enum CollaborationItem {
         status: CollabAgentToolCallStatus,
         sender_thread_id: String,
         receiver_thread_ids: Vec<String>,
-        prompt: Option<String>,
+        prompt: Option<Observation<String>>,
         #[serde(default)]
         agents_states: std::collections::HashMap<String, CollabAgentState>,
     },
@@ -215,9 +215,9 @@ enum CollaborationItem {
     SubAgentActivity {
         kind: SubAgentActivityKind,
         agent_thread_id: String,
-        agent_path: Option<String>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
+        agent_path: Option<Observation<String>>,
+        model: Option<Observation<String>>,
+        reasoning_effort: Option<Observation<String>>,
     },
 }
 
@@ -278,6 +278,7 @@ pub(crate) fn agent_lifecycle_list(
     message: &NativeMessage,
     method: &str,
     params: &NativeAddress<'_>,
+    warnings: &mut Vec<&'static str>,
 ) -> Result<Vec<NativeAgentLifecycle>> {
     if !matches!(method, "item/started" | "item/completed")
         || !matches!(
@@ -289,6 +290,16 @@ pub(crate) fn agent_lifecycle_list(
     }
     let event = CollaborationParams::deserialize(&message.params)
         .map_err(CodexDecodeError::CollaborationItem)?;
+    let mut optional = |value: Option<Observation<String>>, diagnostic: &'static str| {
+        match value {
+            Some(Observation::Known(text)) if !text.trim().is_empty() => Some(text),
+            Some(_) => {
+                warnings.push(diagnostic);
+                None
+            }
+            None => None,
+        }
+    };
     match event.item {
         CollaborationItem::SubAgentActivity {
             kind,
@@ -305,9 +316,9 @@ pub(crate) fn agent_lifecycle_list(
                 }
             };
             Ok(vec![NativeAgentLifecycle {
-                effort: reasoning_effort,
-                path: agent_path,
-                model,
+                effort: optional(reasoning_effort, "Codex child reasoning effort is invalid. Omitted the effort."),
+                path: optional(agent_path, "Codex child display path is invalid. Omitted the path."),
+                model: optional(model, "Codex child model is invalid. Omitted the model."),
                 task: None,
                 tool: None,
                 starts_child: kind == SubAgentActivityKind::Started,
@@ -324,6 +335,7 @@ pub(crate) fn agent_lifecycle_list(
             prompt,
             agents_states,
         } => {
+            let prompt = optional(prompt, "Codex delegation prompt is invalid. Omitted the task description.");
             let spawn = tool == CollabAgentTool::SpawnAgent;
             let mut lifecycle_list = Vec::new();
             for receiver_thread_id in receiver_thread_ids {
@@ -458,9 +470,9 @@ pub(crate) struct NativeAddress<'a> {
     pub phase: NativeField<'a>,
     pub stdin: NativeField<'a>,
     #[serde(rename = "summaryIndex")]
-    pub summary_index: Option<u64>,
+    pub summary_index: Option<Observation<u64>>,
     #[serde(rename = "contentIndex")]
-    pub content_index: Option<u64>,
+    pub content_index: Option<Observation<u64>>,
 }
 
 #[derive(Deserialize, Default)]

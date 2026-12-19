@@ -2,13 +2,13 @@
 
 use super::session::{CodexBinding, resolve_native_model};
 use super::turn::{NativeTurnAddress, NoticeParameters};
-use crate::error::failure;
+use crate::events::normalization::{observation_warning, protocol_error};
 use crate::events::decode::{NativeAddress, NativeAgentLifecycle};
 use crate::events::normalization::CodexNormalization;
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::{
     AgentDescription, AgentId, InvocationScope, ProviderError,
-    ProviderFailureKind, ProviderOperation, TurnResult,
+    ProviderOperation, TurnResult,
 };
 use forge_provider_runtime::agent::ObservedAgent;
 use forge_provider_runtime::error::now_ms;
@@ -91,7 +91,7 @@ impl Children {
                 || thread == root.thread_id
                 || thread == sender
             {
-                return Err(protocol());
+                return Err(protocol_error("Codex child link has an invalid parent or refers to its own thread"));
             }
             // A message to a sibling or a queued input alone does not authorize
             // work. Require the original edge and a separate turn/started frame.
@@ -117,7 +117,7 @@ impl Children {
                 awaiting_start: !interaction,
             });
             if link.parent != parent {
-                return Err(protocol());
+                return Err(protocol_error("Codex child thread was already linked to another parent invocation"));
             }
             if event.tool.is_some_and(|tool| tool.resumes_child())
                 && event.status.is_active()
@@ -176,7 +176,13 @@ impl Children {
         let Ok(request) = rpc.send_request(
             "thread/read",
             crate::transport::requests::ReadThread { thread_id: thread, include_turns: true },
-        ).await else { return Ok(false) };
+        ).await else {
+            drop(rpc);
+            child.agent.writer().send_wait(observation_warning(
+                address, "Codex could not request the child's saved reply via thread/read.",
+            )).await?;
+            return Ok(false);
+        };
         let id = request.id;
         let history = tokio::select! {
             biased;
@@ -191,14 +197,25 @@ impl Children {
                 return Ok(false);
             }
         };
-        if let Ok(Ok(history)) = history
-            && let Some((id, text)) = history.reply(started, &child.turn)
-        {
-            let events = child.normalization.lock().await.recover_child_reply(address, id, &text);
-            for event in events {
-                child.agent.writer().send_wait(event).await?;
-            }
-        }
+        drop(rpc);
+        let missing = match history {
+            Ok(Ok(history)) => match history.reply(started, &child.turn) {
+                Some((id, text)) => {
+                    let events = child.normalization.lock().await.recover_child_reply(address, id, &text);
+                    if !events.is_empty() {
+                        for event in events {
+                            child.agent.writer().send_wait(event).await?;
+                        }
+                        return Ok(false);
+                    }
+                    "Codex child history had an empty or conflicting final reply. Kept the live transcript."
+                }
+                None => "Codex child history had no unique final answer matching the linked thread and turn.",
+            },
+            Ok(Err(_)) => "Codex thread/read returned malformed child history.",
+            Err(_) => "Codex thread/read failed while recovering the child's saved reply.",
+        };
+        child.agent.writer().send_wait(observation_warning(address, missing)).await?;
         Ok(false)
     }
 
@@ -209,7 +226,9 @@ impl Children {
         thread: &str,
         message: &NativeMessage,
     ) -> Result<(), ProviderError> {
-        let params = NoticeParameters::deserialize(&message.params).map_err(|_| protocol())?;
+        let params = NoticeParameters::deserialize(&message.params).map_err(|source| {
+            protocol_error("Codex child event has an invalid thread or turn address").with_source(source)
+        })?;
         let turn = params.turn_id();
         let started = message.method == "turn/started";
         if !self.links.contains_key(thread) {
@@ -224,9 +243,13 @@ impl Children {
             return Ok(());
         }
         if started {
-            let turn = turn.filter(|id| !id.is_empty()).ok_or_else(protocol)?;
+            let turn = turn.filter(|id| !id.is_empty()).ok_or_else(|| {
+                protocol_error("Codex child turn/started omitted its turn ID")
+            })?;
             if !self.running.contains_key(thread) {
-                let link = self.links.get_mut(thread).ok_or_else(protocol)?;
+                let link = self.links.get_mut(thread).ok_or_else(|| {
+                    protocol_error("Codex child turn/started has no delegation link")
+                })?;
                 let role = self.roles.get(thread)
                     .filter(|started| started.parent_thread_id == link.sender)
                     .and_then(|started| started.agent_role.clone());
@@ -239,11 +262,13 @@ impl Children {
             return Ok(());
         };
         if turn.is_some_and(|id| id != child.turn) {
-            return Err(protocol());
+            return Err(protocol_error("Codex child event turn ID differs from the active child turn"));
         }
         let result = child.observe(session, message).await?;
         if let Some(result) = result {
-            let child = self.running.remove(thread).ok_or_else(protocol)?;
+            let child = self.running.remove(thread).ok_or_else(|| {
+                protocol_error("Codex completed child has no active turn to collect")
+            })?;
             self.completed.insert((thread.to_owned(), child.turn));
             child.agent.collected(result, now_ms()).await?;
             if let Some(link) = self.links.get_mut(thread)
@@ -384,7 +409,9 @@ impl Child {
         turn: &str,
         role: Option<String>,
     ) -> Result<Self, ProviderError> {
-        let id = AgentId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| protocol())?;
+        let id = AgentId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
+            protocol_error("Codex could not assign a local identity to the child").with_source(source)
+        })?;
         let agent = ObservedAgent::start(
             &session.sink,
             &link.parent,
@@ -425,14 +452,16 @@ impl Child {
     ) -> Result<Option<TurnResult>, ProviderError> {
         let address = self.agent.address();
         let mut normalization = self.normalization.lock().await;
-        let params = NativeAddress::deserialize(&message.params).map_err(|_| protocol())?;
+        let params = NativeAddress::deserialize(&message.params).map_err(|source| {
+            protocol_error("Codex child event has an invalid native address").with_source(source)
+        })?;
         if normalization.terminal_evidence(address).is_none() && message.method.starts_with("item/") {
             normalization.validate_callback(&params, &address.scope)?;
         }
         let events = normalization
             .normalize_retained(message, &session.workspace)
             .await
-            .map_err(|error| protocol().with_source(error))?;
+            .map_err(crate::events::normalization::decode_failure)?;
         for event in events.into_iter().flatten() {
             self.agent.writer().send_wait(event).await?;
         }
@@ -440,17 +469,13 @@ impl Child {
             return Ok(None);
         };
         if normalization.has_unresolved_sessions(address) {
-            return Err(protocol());
+            return Err(protocol_error("Codex child completed with unresolved command sessions"));
         }
         if normalization.pending_commands(address) {
             return Ok(None);
         }
         TurnResult::new(outcome, completed, None, Vec::new(), normalization.final_usage(address), None)
             .map(Some)
-            .map_err(|error| protocol().with_source(error))
+            .map_err(|error| protocol_error("Codex child completion has invalid terminal or usage evidence").with_source(error))
     }
-}
-
-fn protocol() -> ProviderError {
-    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
 }

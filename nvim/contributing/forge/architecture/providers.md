@@ -16,9 +16,13 @@ The [menu projection](../../../rust/forge/crates/forge-harness/src/provider/capa
 
 ## Transport ownership
 
+When an adapter loses observation, it attaches the failing operation or event stage and retains the typed source. The [observation formatter](../../../rust/forge/crates/forge-provider-api/src/lifecycle.rs) carries normalized provider explanations into the session notification. Native decoder errors can contain private payloads, so adapters describe the violated field or invariant separately. The session log exposes the provider, stage and failure category for correlation. Recovery still uses the structured classification.
+
 Codex speaks to an app-server, Copilot uses SDK sessions, Claude Code streams JSON through its CLI, and Antigravity uses ACP. The adapter owns the conversation on that transport. A caller that supplies an external peer retains responsibility for the peer's lifetime.
 
 ## Sessions
+
+The [Codex normalizer](../../../rust/forge/crates/forge-provider-codex/src/events/normalization.rs) rejects individual optional observations before updating the affected state. A malformed reasoning index, for example, leaves the turn address available for the next notification. A conflicting usage replay leaves the accepted counters and the thread's accounting position intact. The adapter publishes a scoped warning and keeps reading. Failure to prove execution ownership, deliver required events or establish the terminal outcome still enters recovery.
 
 A Forge session can outlive its provider process. The bridge associates the saved native conversation ID with a live binding. Calls and callbacks identify their binding so a delayed event cannot alter a replacement conversation.
 

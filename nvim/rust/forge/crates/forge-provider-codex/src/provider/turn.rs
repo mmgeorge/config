@@ -421,7 +421,7 @@ async fn observe_execution(
             if children.unlinked() {
                 return Err(lose_observation(
                     &session,
-                    &request,
+                    "Codex completed with an unlinked child thread",
                     &native_address,
                     &descendants,
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
@@ -455,7 +455,7 @@ async fn observe_execution(
             Err(error) => {
                 return Err(lose_observation(
                     &session,
-                    &request,
+                    "Codex app-server receive during active turn",
                     &native_address,
                     &descendants,
                     error,
@@ -481,10 +481,7 @@ async fn observe_execution(
                     .await
                     .normalize_retained(&message, &session.workspace)
                     .await
-                    .map_err(|source| {
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                            .with_source(source)
-                    })?
+                    .map_err(crate::events::normalization::decode_failure)?
                     .unwrap_or_default();
                 for event in events {
                     publish_event(&session, event).await?;
@@ -495,7 +492,7 @@ async fn observe_execution(
             if let Err(error) = result {
                 return Err(lose_observation(
                     &session,
-                    &request,
+                    "Codex retained activity delivery",
                     &native_address,
                     &descendants,
                     error,
@@ -506,22 +503,23 @@ async fn observe_execution(
             continue;
         }
         if id.is_none()
-            && let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params)
+            && let Ok(event_address) = crate::events::decode::NativeAddress::deserialize(&message.params)
         {
+            let mut warnings = Vec::new();
             let mut lifecycle = match crate::events::decode::agent_lifecycle_list(
                 &message,
                 &message.method,
-                &address,
+                &event_address,
+                &mut warnings,
             ) {
                 Ok(events) => events,
                 Err(source) if native_agents => {
                     return Err(lose_observation(
                         &session,
-                        &request,
+                        "Codex collaboration lifecycle decoding",
                         &native_address,
                         &descendants,
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                            .with_source(source),
+                        crate::events::normalization::decode_failure(source),
                         forge_provider_api::ObservationFailure::Protocol,
                     ).await);
                 }
@@ -537,14 +535,26 @@ async fn observe_execution(
                     &mut queued,
                 ) {
                     return Err(lose_observation(
-                        &session, &request, &native_address, &descendants, error,
+                        &session, "Codex child thread ownership validation", &native_address, &descendants, error,
                         forge_provider_api::ObservationFailure::Protocol,
                     ).await);
                 }
             }
+            if native_agents && !warnings.is_empty()
+                && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())
+            {
+                use crate::events::normalization::observation_warning;
+                for detail in warnings {
+                    if sender == native_address.thread_id && turn == native_address.turn_id.as_str() {
+                        publish_event(&session, observation_warning(&address, detail)).await?;
+                    } else if let Some(child) = children.caller(sender, turn) {
+                        child.agent.writer().send_wait(observation_warning(child.agent.address(), detail)).await?;
+                    }
+                }
+            }
             descendants.observe(
                 &message.method,
-                &address,
+                &event_address,
                 lifecycle,
                 &native_address.thread_id,
             );
@@ -578,6 +588,14 @@ async fn observe_execution(
                 continue;
             }
 
+            let callback_stage = match method {
+                Some("item/tool/call") => "Codex dynamic tool callback",
+                Some("item/commandExecution/requestApproval") => "Codex command approval callback",
+                Some("item/fileChange/requestApproval") => "Codex file change approval callback",
+                Some("item/permissions/requestApproval") => "Codex permissions approval callback",
+                Some("mcpServer/elicitation/request") => "Codex MCP elicitation callback",
+                _ => "Codex app-server request handling",
+            };
             let handled = tokio::select! {
                 biased;
                 signal = cancel.recv(), if !cancelled => {
@@ -595,7 +613,7 @@ async fn observe_execution(
             if let Err(error) = handled {
                 return Err(lose_observation(
                     &session,
-                    &request,
+                    callback_stage,
                     &native_address,
                     &descendants,
                     error,
@@ -643,14 +661,14 @@ async fn observe_execution(
                         }
                         Ok(false) => {}
                         Err(error) => return Err(lose_observation(
-                            &session, &request, &native_address, &descendants, error,
+                            &session, "Codex child completion reply recovery", &native_address, &descendants, error,
                             forge_provider_api::ObservationFailure::Protocol,
                         ).await),
                     }
                 }
                 if let Err(error) = children.observe(&session, thread_id, &message).await {
                     return Err(lose_observation(
-                        &session, &request, &native_address, &descendants, error,
+                        &session, "Codex child turn observation", &native_address, &descendants, error,
                         forge_provider_api::ObservationFailure::Protocol,
                     ).await);
                 }
@@ -675,7 +693,7 @@ async fn observe_execution(
                     if turn_id != native_address.turn_id.as_str() {
                         return Err(lose_observation(
                             &session,
-                            &request,
+                            "Codex turn/started reported a different root turn",
                             &native_address,
                             &descendants,
                             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
@@ -732,24 +750,13 @@ async fn observe_execution(
             .await
         {
             drop(normalization);
-            let diagnostic = crate::events::normalization::safe_diagnostic(&error)
-                .unwrap_or("Codex native event could not be normalized");
-            let error = Arc::new(error);
             return Err(lose_observation(
                 &session,
-                &request,
+                "Codex root event normalization",
                 &native_address,
                 &descendants,
-                ProviderError::from_failure(
-                    ProviderFailure::new(
-                        ProviderOperation::TurnStart,
-                        ProviderFailureKind::Protocol,
-                    ),
-                    Some(diagnostic.to_owned()),
-                )
-                .with_source(Arc::clone(&error)),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol
-                    .with_cause(diagnostic, error),
+                crate::events::normalization::decode_failure(error),
+                forge_provider_api::lifecycle::ObservationFailure::Protocol,
             )
             .await);
         }
@@ -761,7 +768,7 @@ async fn observe_execution(
             if let Err(error) = publish_event(&session, event).await {
                 return Err(lose_observation(
                     &session,
-                    &request,
+                    "Codex root event publication",
                     &native_address,
                     &descendants,
                     error,
@@ -791,20 +798,13 @@ async fn observe_execution(
         None => {
             return Err(lose_observation(
                 &session,
-                &request,
+                "Codex turn/completed lacked terminal evidence",
                 &native_address,
                 &descendants,
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
-                    crate::error::CodexError::ProtocolInvariant(
-                        "Codex completed a turn without retained terminal evidence",
-                    ),
+                crate::events::normalization::protocol_error(
+                    "Codex turn/completed lacked terminal evidence",
                 ),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol.with_cause(
-                    "Codex completed a turn without retained terminal evidence",
-                    crate::error::CodexError::ProtocolInvariant(
-                        "Codex completed a turn without retained terminal evidence",
-                    ),
-                ),
+                forge_provider_api::lifecycle::ObservationFailure::Protocol,
             )
             .await);
         }
@@ -869,7 +869,7 @@ async fn observe_execution(
 
 async fn lose_observation(
     session: &CodexBinding,
-    _request: &PromptRequest,
+    stage: &'static str,
     native_address: &NativeTurnAddress,
     descendants: &crate::events::descendants::DescendantTracker,
     primary: ProviderError,
@@ -886,14 +886,7 @@ async fn lose_observation(
         // context for cancellation so later shutdowns don't replay it as a cleanup failure.
         return ProviderError::Cancelled.with_source(primary);
     }
-    let mut failure_kind = if let ProviderError::Observation(observed) = &primary {
-        observed.clone()
-    } else {
-        failure_kind
-    };
-    if failure_kind.causes().next().is_none() {
-        failure_kind = failure_kind.with_cause("Codex turn observation failed", primary.clone());
-    }
+    let failure_kind = failure_kind.at_provider_stage(stage, &primary);
     let mut errors = vec![primary];
     let mut active_turns = descendants.active_turns();
     active_turns.push((

@@ -1,6 +1,62 @@
 //! Exercise turn dispatch, cancellation and settlement.
 use super::*;
 
+/// A rejected display delta must not cancel the turn or poison the next request.
+#[tokio::test]
+async fn malformed_optional_updates_warn_and_allow_native_completion() {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Delta {
+        thread_id: &'static str,
+        turn_id: &'static str,
+        item_id: &'static str,
+        summary_index: &'static str,
+        delta: &'static str,
+        model: &'static str,
+    }
+
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "atlas").await;
+    send(&mut socket, peer::Notification {
+        method: "item/reasoning/summaryTextDelta",
+        params: Delta {
+            thread_id: peer::THREAD,
+            turn_id: "atlas",
+            item_id: "map",
+            summary_index: "private invalid index",
+            delta: "private fragment",
+            model: "",
+        },
+    }).await;
+    send(&mut socket, completed("atlas", "completed")).await;
+    let mut warnings = Vec::new();
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event.unwrap().unwrap().event,
+            frame = receive(&mut socket) => panic!("unexpected native request {}", frame.method),
+        };
+        match event {
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+            } => warnings.push(warning.message.as_str().to_owned()),
+            ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(done), ..
+            } => {
+                assert!(matches!(done.result().outcome(), TurnOutcome::Completed { .. }));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(warnings.iter().any(|text| text.contains("part index")));
+    assert!(warnings.iter().any(|text| text.contains("model ID")));
+    assert!(warnings.iter().all(|text| !text.contains("private")));
+    start(&provider, &session, &mut socket, request_for(&session, "next"), "next-map").await;
+    let result = finish(&mut socket, &mut events, "next-map", "completed").await;
+    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+    provider.shutdown(context()).await.unwrap();
+}
+
 #[tokio::test]
 async fn terminating_an_active_turn_allows_adapter_shutdown() {
     let (provider, session, _events, mut socket) = open_durable().await;

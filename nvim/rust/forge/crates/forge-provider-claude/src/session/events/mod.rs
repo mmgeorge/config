@@ -27,17 +27,26 @@ use tokio_util::sync::CancellationToken;
 #[async_trait]
 impl FrameHandler for ClaudeSessionState {
     async fn frame(&self, frame: StdoutFrame) {
+        let stage = match &frame {
+            StdoutFrame::Assistant(_) => "Claude assistant message",
+            StdoutFrame::User(_) => "Claude user or tool result message",
+            StdoutFrame::Result(_) => "Claude terminal result",
+            StdoutFrame::System(_) => "Claude system notification",
+            StdoutFrame::StreamEvent(_) => "Claude streaming content update",
+            StdoutFrame::RateLimit(_) => "Claude rate limit notification",
+            StdoutFrame::ControlRequest(_) => "Claude control request",
+            StdoutFrame::ControlResponse(_) => "Claude control response",
+            StdoutFrame::ControlCancelRequest { .. } => "Claude control cancellation",
+            StdoutFrame::CommandLifecycle(_) => "Claude command lifecycle transition",
+            StdoutFrame::Recognized { .. } => "Claude unhandled schema frame",
+            StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
+        };
         if let Err(error) = self.handle_frame(frame).await {
-            let observation = match &error {
-                ProviderError::Observation(failure) => failure.clone(),
-                _ => lifecycle::ObservationFailure::Protocol
-                    .with_cause("Claude stdout frame could not be applied", error.clone()),
-            };
+            let observation = lifecycle::ObservationFailure::Protocol.at_provider_stage(stage, &error);
             if let Some(sink) = self.publication_sink().await {
-                sink.fail(events::EventDeliveryError::Observation(observation));
+                sink.fail(events::EventDeliveryError::Observation(observation.clone()));
             }
-            let cause = provider_failure(ProviderFailureKind::Protocol).with_source(error);
-            self.invalidate_binding(cause).await;
+            self.invalidate_binding(ProviderError::Observation(observation)).await;
         }
     }
 
@@ -55,9 +64,24 @@ impl FrameHandler for ClaudeSessionState {
             Some(TransportFailure::Decode(_)) => ProviderFailureKind::Protocol,
             _ => ProviderFailureKind::Transport,
         };
-        let cause = ProviderError::from(
+        use crate::transport::wire::stdout::FrameDecodeError;
+        let reason = match &failure {
+            Some(TransportFailure::Decode(error)) => match error.as_ref() {
+                FrameDecodeError::NotJson(_) => "Claude stdout contained invalid JSON",
+                FrameDecodeError::MissingType(_) => "Claude stdout frame omitted its type",
+                FrameDecodeError::InvalidPayload { .. } => "Claude stdout frame has invalid fields",
+            },
+            Some(TransportFailure::Read(_)) => "Claude stdout read failed",
+            Some(TransportFailure::Write(_)) => "Claude stdin write failed",
+            Some(TransportFailure::Waiter(_)) => "Claude control reply channel closed",
+            Some(TransportFailure::Encode(_)) => "Claude input serialization failed",
+            Some(TransportFailure::Rejected { .. }) => "Claude rejected a control request",
+            Some(TransportFailure::Closed) | None => "Claude stdout closed",
+        };
+        let cause = ProviderError::from_failure(
             ProviderFailure::new(ProviderOperation::TurnStart, kind)
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
+            Some(reason.to_owned()),
         );
         let cause = match failure {
             Some(failure) => cause.with_source(failure),

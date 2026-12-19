@@ -4425,6 +4425,15 @@ impl Driver {
         }
         self.healthy.store(false, Ordering::Release);
         self.failed = true;
+        tracing::warn!(
+            target: "forge::record",
+            event_name = "adapter.observation_failure",
+            provider = self.provider.descriptor().kind.as_str(),
+            session_id = self.owner.session_id().as_str(),
+            kind = ?failure.kind(),
+            stage = ?failure.diagnostics().collect::<Vec<_>>(),
+            error = %failure,
+        );
         self.first_failure = Some(failure.clone());
         let provider = self.provider.clone();
         let owner = self.owner.clone();

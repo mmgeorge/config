@@ -159,6 +159,15 @@ Each page contains up to `limit` complete matches, 1,000 by default. Follow
 `next_cursor` with the same arguments to read older records from the captured
 files. [Debugging Forge](../../contributing/forge/debugging.md#protocol-trace) covers log retention.
 
+When a provider observation fails, the notification includes the adapter's
+diagnostic and available operation details. Look for `adapter.observation_failure`
+in the session log to identify the provider and stage. Raw transport payloads
+stay out of the notification.
+
+Codex can also report a warning while the turn continues. A missing reasoning
+fragment, invalid usage report or unavailable child reply can leave a gap in
+the timeline. Forge uses the native turn result to determine completion.
+
 Provider cleanup errors show the retained original cause separately from cleanup
 failures when available. Terminal protocol errors identify missing or invalid
 inventory fields without exposing command text. A failed cleanup still blocks

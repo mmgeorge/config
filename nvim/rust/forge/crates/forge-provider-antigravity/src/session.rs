@@ -1894,15 +1894,31 @@ impl AcpHandler for AcpSessionState {
                     )
                 })?;
             if self.admit_update(&session_id, &kind).await? {
+                let stage = match &kind {
+                    wire::UpdateKind::ToolCall => "Antigravity tool call payload",
+                    wire::UpdateKind::ToolCallUpdate => "Antigravity tool call update payload",
+                    wire::UpdateKind::SubagentSpawned => "Antigravity subagent spawn payload",
+                    wire::UpdateKind::SubagentStateUpdate => "Antigravity subagent state payload",
+                    wire::UpdateKind::AgentMessageChunk => "Antigravity agent message chunk",
+                    wire::UpdateKind::AgentThoughtChunk => "Antigravity agent thought chunk",
+                    wire::UpdateKind::UsageUpdate => "Antigravity usage report",
+                    wire::UpdateKind::AvailableCommandsUpdate => "Antigravity available commands",
+                    wire::UpdateKind::ConfigOptionUpdate => "Antigravity config option update",
+                    wire::UpdateKind::CurrentModeUpdate => "Antigravity session mode change",
+                    wire::UpdateKind::CompactionUpdate => "Antigravity compaction update",
+                    wire::UpdateKind::CompactionSummaryChunk => "Antigravity compaction summary",
+                    wire::UpdateKind::Plan => "Antigravity plan update",
+                    wire::UpdateKind::SessionInfoUpdate => "Antigravity session metadata",
+                    wire::UpdateKind::UserMessageChunk => "Antigravity user message chunk",
+                    wire::UpdateKind::Notice => "Antigravity notice",
+                    wire::UpdateKind::Other(_) => "Antigravity extension update",
+                };
                 let update = kind.decode(parameter).map_err(|source| {
                     ProviderError::Observation(
                         ObservationFailure::new(
                             forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
                         )
-                        .with_cause(
-                            "Antigravity session update payload could not be decoded",
-                            source,
-                        ),
+                        .with_cause(stage, source),
                     )
                 })?;
                 self.apply_update(&session_id, update).await?;
@@ -1913,15 +1929,8 @@ impl AcpHandler for AcpSessionState {
         match observation {
             Ok(()) => Ok(()),
             Err(error) => {
-                let observation = match error.primary_cause() {
-                    ProviderError::Observation(failure) => failure
-                        .clone()
-                        .with_cause("Antigravity session update callback failed", error.clone()),
-                    _ => forge_provider_api::lifecycle::ObservationFailure::new(
-                        forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
-                    )
-                    .with_cause("Antigravity session update callback failed", error.clone()),
-                };
+                let observation = ObservationFailure::Protocol
+                    .at_provider_stage("Antigravity session/update callback", &error);
                 let cause = error;
                 self.invalidate_binding(cause.clone()).await;
                 if let Some(sink) = self.publication_sink().await {
