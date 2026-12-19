@@ -16,6 +16,7 @@ globs:
 - **State uncertainty directly:** Say so explicitly when confidence is low.
 - **Active voice:** Name the acting component (`DraftStore::save` invalidates the cache, not "the cache is invalidated on save"). When the owner is unknown, trace the call path or say so. Use passive voice when the actor is irrelevant or the recipient deserves the emphasis.
 - **Self-contained artifacts:** Write commit messages, code comments, and documentation for readers who have not seen this conversation, without referring to the prompt, requester, or agent.
+- **Progress updates:** Before grouped tool calls, phase transitions, or slow operations (edits, builds, test runs), send a brief one-sentence update stating what you found and what you are doing next. Skip updates for trivial single reads.
 - Never use ;
 
 ## Use plain terms
