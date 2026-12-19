@@ -164,7 +164,7 @@ fn path_pattern_score(
     };
     let root =
         normalized_path(&root).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
-    let target = normalized_path(Path::new(target))
+    let target = normalized_path(&workspace.join(target))
         .ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
     let score = root.components().count();
     if path_starts_with(&target, &root) {
@@ -262,14 +262,15 @@ impl CompiledPermissionDocument {
             invocation_list,
             failure,
         } = super::command::normalize_command_in(command, shell.unwrap_or_default());
-        if let Some(failure) = failure {
+        let dynamic = failure.is_some();
+        if let Some(failure) = failure.filter(|failure| !failure.is_dynamic_command()) {
             return Err(CommandAnalysisError {
                 shell: shell.unwrap_or_default(),
                 failure,
             }
             .into());
         }
-        invocation_list
+        let mut results = invocation_list
             .iter()
             .map(|invocation| {
                 let (decision, matched_pattern) =
@@ -319,7 +320,19 @@ impl CompiledPermissionDocument {
                     }),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, PermissionEvaluationError>>()?;
+        if dynamic {
+            results.push(TargetEvaluation {
+                target: Cow::Owned(PermissionTarget::Command {
+                    command: command.into(),
+                    shell,
+                }),
+                decision: PermissionDecision::Ask,
+                matched_pattern: None,
+                command: None,
+            });
+        }
+        Ok(results)
     }
 
     /// Evaluate the request under the compiled workspace without a session tui-test grant.

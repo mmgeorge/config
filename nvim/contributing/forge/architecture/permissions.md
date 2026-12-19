@@ -22,7 +22,9 @@ Harness recognizes built-in tools through the catalog bound to the invocation. T
 
 ## Shell command analysis
 
-Harness parses PowerShell, Bash, Zsh and Nushell before execution. Each command in a compound expression requires authorization, including nested commands in supported callbacks. Unsupported syntax fails closed because approving a visible prefix could authorize an unexamined operation.
+Harness parses PowerShell, Bash, Zsh and Nushell before execution. Each command in a compound expression requires authorization, including nested commands in supported callbacks. When the shell computes an executable name at runtime, Harness requests review of the original command and assumes an unknown write. Other unsupported syntax and malformed commands still fail analysis.
+
+The [command classifier](../../../rust/forge/crates/forge-permissions/src/command.rs) adds file targets to the provider request before Harness checks write access. It recognizes common readers and assumes other path arguments can be written. Unresolved paths require a decision for that request. The directory policy checks inferred paths alongside provider-reported paths, so a command grant cannot override a file denial. This analysis can miss implicit files and mistake ordinary arguments for paths.
 
 ## CLI adapters for command rules
 

@@ -616,9 +616,15 @@ fn normalize_nested(command: &str, shell: CommandShell, depth: usize) -> Command
         return normalize_script(script, depth, 0);
     }
     let parsed = shell::parse(command, shell);
-    if parsed.failure.is_some() {
+    if parsed
+        .failure
+        .as_ref()
+        .is_some_and(|failure| !failure.is_dynamic_command())
+    {
         return parsed;
     }
+    // A dynamic name requires review, but cannot mask an invalid nested command.
+    let mut dynamic = parsed.failure;
     let mut result = CommandNormalization::default();
     for invocation in parsed.invocation_list {
         let executable = invocation.token_list[0].to_ascii_lowercase();
@@ -643,11 +649,18 @@ fn normalize_nested(command: &str, shell: CommandShell, depth: usize) -> Command
             continue;
         };
         let nested = normalize_script(script, depth, invocation.source_range.start);
-        if result.failure.is_none() {
+        if nested
+            .failure
+            .as_ref()
+            .is_some_and(CommandAnalysisFailure::is_dynamic_command)
+        {
+            dynamic = nested.failure;
+        } else if result.failure.is_none() {
             result.failure = nested.failure;
         }
         result.invocation_list.extend(nested.invocation_list);
     }
+    result.failure = result.failure.or(dynamic);
     result
 }
 

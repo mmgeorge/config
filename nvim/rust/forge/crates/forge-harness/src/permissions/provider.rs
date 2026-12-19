@@ -489,25 +489,16 @@ impl ProviderPermissionContext {
                 "Task authority changed before permission approval: {error:#}"
             )));
         }
-        let shell_writer = request.target_list.iter().find_map(|target| match target {
-            crate::permissions::matcher::PermissionTarget::Command { command, shell } => {
-                crate::permissions::command::shell_file_writer(command, shell.unwrap_or_default())
-            }
-            _ => None,
-        });
-        // Writes-off decides first: a shell writer is still a write, and sending the model to a
-        // file-editing tool that writes-off would refuse next only delays the real answer.
-        if shell_writer.is_some()
-            || request.target_list.iter().any(|target| {
-                matches!(
-                    target,
-                    crate::permissions::matcher::PermissionTarget::Write { .. }
-                        | crate::permissions::matcher::PermissionTarget::UnknownFile {
-                            operation: crate::permissions::directory::DirectoryOperation::Write
-                        }
-                )
-            })
-        {
+        crate::permissions::command::include_file_targets(&mut request.target_list);
+        if request.target_list.iter().any(|target| {
+            matches!(
+                target,
+                PermissionTarget::Write { .. }
+                    | PermissionTarget::UnknownFile {
+                        operation: crate::permissions::directory::DirectoryOperation::Write
+                    }
+            )
+        }) {
             match self.coordinator.writes_disabled(Some(scope)) {
                 Ok(true) => return refuse(Denial::writes_off()),
                 Ok(false) => {}
@@ -517,9 +508,6 @@ impl ProviderPermissionContext {
                     )));
                 }
             }
-        }
-        if let Some(writer) = shell_writer {
-            return refuse(Denial::shell_writer(writer));
         }
         let protected = match self.coordinator.store().read() {
             Ok(store) => protected_target(&request, &store),
@@ -734,8 +722,6 @@ enum DenialSource {
 enum DenialNext {
     /// Retrying or rerouting the operation is the risk, so forbid both.
     DoNotRetry,
-    /// File edits have a permitted route; direct the model to it instead of forbidding retries.
-    UseFileEditingTool,
     /// The user refused this one call, or nobody answered it in time, so it stays refused only
     /// until the user asks for it.
     AwaitUserRequest,
@@ -806,18 +792,6 @@ impl Denial {
         }
     }
 
-    /// Refuse a shell command that writes files, because only a file-editing tool reports the
-    /// concrete path that write scopes and rules can authorize.
-    fn shell_writer(writer: &str) -> Self {
-        Self {
-            source: DenialSource::HarnessPolicy,
-            reason: Some(format!(
-                "`{writer}` writes files through the shell, where Harness cannot check the target path."
-            )),
-            next: DenialNext::UseFileEditingTool,
-        }
-    }
-
     /// Refuse a command that shell analysis cannot check, because approving it would authorize
     /// invocations nobody examined; the analysis cause names the construct.
     fn command_analysis(error: &crate::permissions::matcher::CommandAnalysisError) -> Self {
@@ -846,9 +820,6 @@ impl Denial {
             .as_deref()
             .unwrap_or("Harness policy rejected this tool call.");
         match self.next {
-            DenialNext::UseFileEditingTool => {
-                format!("{reason} The model was told to make the edit with its file-editing tool.")
-            }
             DenialNext::UseAnalyzableCommand => format!(
                 "{reason} The model was told to use commands Harness can analyze or its file-editing tool."
             ),
@@ -891,10 +862,6 @@ impl Denial {
                     parts.push(forge_provider_api::forge::REJECT_ALL_GUIDANCE.into());
                 }
             }
-            DenialNext::UseFileEditingTool => parts.push(
-                "Do not write files from the shell. Make this edit now with your file-editing tool."
-                    .into(),
-            ),
             DenialNext::AwaitUserRequest => parts.push(
                 "Do not repeat this call in this turn unless the user asks you to; if the user asks, request it again and the user can approve it."
                     .into(),

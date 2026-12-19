@@ -1640,6 +1640,13 @@ approval under `allow`. Automatic approval never saves a rule or directory grant
 Built-in Harness tools do not require opt-in, even under `/deny`. Saved tool
 rules and the tool's own access and task checks still apply.
 
+Harness checks recognizable shell paths against file permissions as well as
+checking the command itself. For example, `Get-Content ../input.txt | Out-File report.txt`
+needs read access to the input and write access to the report. Harness assumes
+that unfamiliar commands can write to their path arguments. Under `/ask`, paths
+that depend on shell variables and commands with computed names require review.
+Shell analysis is best effort and can miss files chosen by a program at runtime.
+
 Rejecting a Copilot tool request sends the model an explicit reason and states
 that the operation was not executed. The model can continue with permitted work
 or explain the blocker, but must not retry or bypass the denial. Saved-policy

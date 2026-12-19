@@ -591,7 +591,7 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
                 &request,
                 &sink,
                 PermissionTarget::Command {
-                    command: "Set-Content notes.txt hello".into(),
+                    command: "[System.IO.File]::ReadAllText('notes.txt')".into(),
                     shell: Some(forge_shell::shell::CommandShell::PowerShell),
                 },
                 &format!("{COMMAND_ITEM}-{}", request.turn_id),
@@ -622,7 +622,7 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
         feedback.notices().iter().any(|notice| matches!(
             notice,
             forge_provider_api::forge::Notice::PermissionDenied { reason }
-                if reason.contains("writes files through the shell")
+                if reason.contains("method invocation")
         )),
         "{feedback:?}"
     );
@@ -630,7 +630,7 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
     let text = client.transcript(&session).await?;
     ensure!(
         text.contains("Denied by Harness policy")
-            && text.contains("writes files through the shell")
+            && text.contains("method invocation")
             && !text.contains("fixture approval was not granted"),
         "{text}"
     );
