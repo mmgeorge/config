@@ -1250,7 +1250,14 @@ impl AcpSessionState {
     async fn start_child(&self, id: &str) -> Result<()> {
         let Some(children) = self.children.get() else { return Ok(()) };
         if id.trim().is_empty() || self.is_root(id).await {
-            return Ok(());
+            return self.notice(wire::Notice {
+                title: Some(if id.trim().is_empty() {
+                    "Antigravity omitted the child session ID. Skipped the spawn observation."
+                } else {
+                    "Antigravity identified Main as its own child. Skipped the spawn observation."
+                }),
+                description: None,
+            }).await;
         }
         let Some(sink) = self.active.read().await.as_ref().map(|active| active.sink.clone()) else {
             return Ok(());

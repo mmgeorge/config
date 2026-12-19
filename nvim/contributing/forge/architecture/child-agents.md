@@ -10,6 +10,12 @@ The [provider runtime](../../../rust/forge/crates/forge-provider-runtime/src/age
 
 The [timeline](timeline.md#exchange-content) consumes these records. A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
 
+## Child attribution
+
+Providers own delegation. An adapter can skip conflicting child metadata while preserving the original route and reporting the specific conflict. An observation alone cannot authorize a callback. Reject a request with an explicit unknown child identity at its own callback boundary. Transport failures and missing completion evidence for admitted work still require separate recovery.
+
+Codex V2 reports the recipient in an `interacted` item. Messages to Main and peers create no ownership edge or Harness message. An existing parent can reuse its child route for a follow-up when Codex also reports a child turn. Stop and callback routing must agree on which launches Forge accepted.
+
 ## Provider boundaries
 
 Interactive delegation and main-only tool isolation are separate capabilities. **Native** isolation means the provider restricts tool availability to Main. When Forge emulates that restriction, an inherited tool may still appear in a child's catalog. Forge rejects the call at dispatch if it can identify the child. A disabled isolation capability leaves native delegation available.

@@ -384,15 +384,15 @@ impl CopilotEventDecoder {
     async fn diagnostic(
         &self,
         sink: &AdapterActivityWriter,
-        kind: ProviderFailureKind,
+        detail: &'static str,
     ) -> Result<(), ProviderError> {
         sink.send_wait(AdapterActivity::Warning(
             forge_provider_api::ProviderWarning {
                 scope: forge_provider_api::WarningScope::Thread {
                     thread_id: sink.scope().thread_id().clone(),
                 },
-                kind: forge_provider_api::ProviderWarningKind::NativeNotice { category: kind },
-                message: SanitizedMessage::new("Provider reported incomplete metadata")
+                kind: forge_provider_api::ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Protocol },
+                message: SanitizedMessage::new(detail)
                     .expect("static diagnostic is nonempty"),
             },
         ))
@@ -421,7 +421,7 @@ impl CopilotEventDecoder {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         if child_event(event) {
-            return self.decode_child(event, observed_at_ms).await;
+            return self.decode_child(event, observed_at_ms, sink).await;
         }
         self.decode_addressed(event, observed_at_ms, output, sink).await
     }
@@ -459,31 +459,32 @@ impl CopilotEventDecoder {
     }
 
     /// Link child activity to a native launch and retain its actor on tool callbacks.
-    async fn decode_child(&mut self, event: &SessionEvent, at: i64) -> Result<(), ProviderError> {
+    async fn decode_child(&mut self, event: &SessionEvent, at: i64, sink: &AdapterActivityWriter) -> Result<(), ProviderError> {
         use copilot_sdk::session_events::{SubagentStartedData, SubagentCompletedData};
         let Some(callbacks) = &self.callbacks else { return Ok(()) };
         let lifecycle = matches!(event.event_type.as_str(),
             "subagent.started" | "subagent.completed" | "subagent.failed");
         if lifecycle {
             if event.id.trim().is_empty() {
-                return Err(Self::protocol("Copilot child lifecycle omitted event identity"));
+                return self.diagnostic(sink, "Copilot omitted the child lifecycle event ID. Skipped the event.").await;
             }
             if let Some(previous) = self.observed.get(&event.id) {
                 if previous != &ReplayDigest::event(event) {
-                    return Err(Self::protocol("Copilot replay changed child lifecycle"));
+                    return self.diagnostic(sink, "Copilot replay changed a child lifecycle event. Kept the original event.").await;
                 }
                 return Ok(());
             }
         }
         if event.event_type == "subagent.started" {
             let Some(actor) = event.agent_id.as_deref().filter(|id| !id.trim().is_empty()) else {
-                return Ok(());
+                return self.diagnostic(sink, "Copilot subagent.started omitted the agent ID. Skipped the launch.").await;
             };
             let data: SubagentStartedData = fields(&event.data);
-            if self.children.contains_key(actor) || data.tool_call_id.trim().is_empty()
-                || !self.tool.keys().any(|(_, call)| call == &data.tool_call_id)
-            {
-                return Ok(());
+            if self.children.contains_key(actor) {
+                return self.diagnostic(sink, "Copilot reused an active child agent ID. Kept the original launch.").await;
+            }
+            if data.tool_call_id.trim().is_empty() || !self.tool.keys().any(|(_, call)| call == &data.tool_call_id) {
+                return self.diagnostic(sink, "Copilot subagent.started had no matching tool call. Skipped the launch.").await;
             }
             let Some(agent) = callbacks.start_child(&self.scope, actor, &data, at).await? else {
                 return Ok(());
@@ -964,7 +965,7 @@ impl CopilotEventDecoder {
             .ok_or_else(|| Self::protocol("Copilot message omitted messageId"))?;
         let phase = CopilotPhaseMetadata::parse(body.phase);
         if let CopilotPhaseMetadata::Unknown(_) = &phase {
-            self.diagnostic(sink, ProviderFailureKind::Protocol).await?;
+            self.diagnostic(sink, "Copilot sent an unknown assistant message phase. Ignored the phase.").await?;
         }
         let key = (thread.into(), id.into());
         if (self.settlement.is_some() && self.root_thread.as_deref() == Some(thread)
@@ -2519,14 +2520,21 @@ mod native_agent_replay_tests {
                 page(vec![launch_ref.clone()], false)
             })
         }).await?;
-        for event in [terminal("reading"), launch, terminal("reading")] {
+        let mut missing = launch.clone();
+        missing.id.clear();
+        decoder.decode(&missing, &mut output, &writer).await?;
+        for event in [terminal("reading"), launch, terminal("reading"), terminal("changed")] {
             assert!(decoder.owns_event(&event));
             decoder.decode(&event, &mut output, &writer).await?;
         }
         let mut replies = Vec::new();
         let mut lifecycle = 0;
+        let mut warnings = Vec::new();
         while let Some(envelope) = stream.try_next()? {
             match envelope.event {
+                forge_provider_api::ProviderEvent::Provider {
+                    event: forge_provider_api::ProviderConnectionEvent::Warning(warning), ..
+                } => warnings.push(warning.message.as_str().to_owned()),
                 forge_provider_api::ProviderEvent::Item {
                     thread_id, event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), ..
                 } => {
@@ -2538,6 +2546,8 @@ mod native_agent_replay_tests {
             }
         }
         assert_eq!(replies, ["High tide"]);
+        assert!(warnings.iter().any(|text| text.contains("omitted the child lifecycle event ID")));
+        assert!(warnings.iter().any(|text| text.contains("replay changed a child lifecycle event")));
         assert_eq!(lifecycle, 2);
         Ok(())
     }

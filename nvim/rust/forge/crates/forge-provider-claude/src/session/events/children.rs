@@ -52,12 +52,18 @@ pub(super) async fn assistant(session: &ClaudeSessionState, frame: AssistantFram
         return Ok(());
     }
     let mut root = session.decoder.lock().await;
+    let mut ambiguous = false;
     for block in &frame.message.content {
-        if let ContentBlock::ToolUse(tool) = block {
-            if root.tools.contains_key(&tool.id) || !root.child_calls.insert(tool.id.clone()) {
-                return Err(conflict());
-            }
+        if let ContentBlock::ToolUse(tool) = block
+            && (root.tools.contains_key(&tool.id) || !root.child_calls.insert(tool.id.clone()))
+        {
+            root.ambiguous_calls.insert(tool.id.clone());
+            ambiguous = true;
         }
+    }
+    if ambiguous {
+        drop(root);
+        return session.notice("Claude reused a tool call ID in a child message. Skipped the message and blocked callbacks for the ambiguous ID.").await;
     }
     if let Some(model) = frame.message.model.as_deref()
         && let Some(role) = root.tools.get(&parent).and_then(|tool| tool.delegation.as_ref())
@@ -71,7 +77,10 @@ pub(super) async fn assistant(session: &ClaudeSessionState, frame: AssistantFram
             }
         }
     }
-    let child = root.children.get_mut(&parent).ok_or_else(conflict)?;
+    let Some(child) = root.children.get_mut(&parent) else {
+        drop(root);
+        return session.notice("Claude child message arrived after its Agent call was collected. Skipped the message.").await;
+    };
     let address = child.agent.address();
     let decoder = &mut child.decoder;
     let mut events = Vec::new();
@@ -111,7 +120,8 @@ pub(super) async fn user(session: &ClaudeSessionState, frame: UserFrame) -> Resu
     let mut root = session.decoder.lock().await;
     let Some(child) = root.children.get_mut(&parent) else { return Ok(()) };
     if let Some(id) = frame.agent_id && child.native_id.as_ref().is_some_and(|native| *native != id) {
-        return Err(conflict());
+        drop(root);
+        return session.notice("Claude child tool result named a different agent for the same Agent call. Skipped the result.").await;
     }
     let mut events = Vec::new();
     let mut changed = false;
@@ -170,13 +180,26 @@ pub(super) async fn notification(session: &ClaudeSessionState, task: TaskFrame) 
 async fn register(
     session: &ClaudeSessionState, parent: &str, id: Option<&str>, task: Option<&str>,
 ) -> Result<bool, ProviderError> {
-    let active = session.active.read().await;
-    let Some(active) = active.as_ref() else { return Ok(false) };
+    let guard = session.active.read().await;
+    let Some(active) = guard.as_ref() else { return Ok(false) };
     let mut root = session.decoder.lock().await;
     if !root.native_agents { return Ok(false) }
     if let Some(child) = root.children.get_mut(parent) {
-        bind(&mut child.native_id, id)?;
-        bind(&mut child.task_id, task)?;
+        let reason = if child.native_id.as_deref().zip(id).is_some_and(|(old, new)| old != new) {
+            Some("Claude reported a different agent ID for an existing Agent call. Skipped the conflicting event.")
+        } else if child.task_id.as_deref().zip(task).is_some_and(|(old, new)| old != new) {
+            Some("Claude reported a different task ID for an existing Agent call. Skipped the conflicting event.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            drop(root);
+            drop(guard);
+            session.notice(reason).await?;
+            return Ok(false);
+        }
+        if let Some(id) = id { child.native_id.get_or_insert_with(|| id.to_owned()); }
+        if let Some(task) = task { child.task_id.get_or_insert_with(|| task.to_owned()); }
         return Ok(true);
     }
     let Some(tool) = root.tools.get(parent) else { return Ok(false) };
@@ -206,14 +229,6 @@ async fn register(
         agent, native_id: id.map(str::to_owned), task_id: task.map(str::to_owned), decoder: TurnDecoder::default(),
     });
     Ok(true)
-}
-
-/// Reject a reassignment of the same native execution.
-fn bind(slot: &mut Option<String>, value: Option<&str>) -> Result<(), ProviderError> {
-    if let Some(value) = value && slot.get_or_insert_with(|| value.to_owned()).as_str() != value {
-        return Err(conflict());
-    }
-    Ok(())
 }
 
 /// Publish one terminal result with only the accounting supplied by Claude.

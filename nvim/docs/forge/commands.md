@@ -1837,6 +1837,10 @@ The **Thought** entry also links to the child. Its heading shows the child's
 model and thinking level when reported. A missing child transcript can limit
 the view to the invocation and its result.
 
+If a provider reports conflicting child identities, Forge can warn and skip
+the affected activity while Main continues. The child timeline may have gaps.
+Codex messages between agents do not appear as separate timeline entries.
+
 After Stop, **Incomplete** means Forge stopped receiving updates before it saw
 a final child result. Open the child to inspect its last reported state. A
 last state of **running** records what the provider reported at that time.

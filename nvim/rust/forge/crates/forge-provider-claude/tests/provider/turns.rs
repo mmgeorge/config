@@ -103,9 +103,12 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
     provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
     let mut main = Vec::new();
     let mut child = Vec::new();
+    let mut conflict = false;
     loop {
         let event = opened.events.recv().await.unwrap().unwrap().event;
         match &event {
+            ProviderEvent::Provider { event: forge_provider_api::ProviderConnectionEvent::Warning(warning) }
+                if warning.message.as_str().contains("different agent ID") => conflict = true,
             ProviderEvent::Turn { thread_id, event: TurnEvent::Completed(_), .. } if thread_id == &root => break,
             ProviderEvent::Item { thread_id, .. } if thread_id == &root => main.push(event),
             ProviderEvent::Item { .. } => child.push(event),
@@ -113,6 +116,7 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
         }
     }
     provider.shutdown(operation_context()).await.unwrap();
+    assert_eq!(conflict, forwarded.is_some());
     (streamed_text(&main), streamed_text(&child))
 }
 

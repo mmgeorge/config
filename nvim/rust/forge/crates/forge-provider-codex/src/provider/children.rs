@@ -48,12 +48,17 @@ impl Children {
         self.running.get(thread).filter(|child| child.turn == turn)
     }
 
+    /// An event from another turn cannot update this child's transcript or Stop target.
+    pub(super) fn mismatched_turn(&self, thread: &str, turn: &str) -> bool {
+        self.running.get(thread).is_some_and(|child| child.turn != turn)
+    }
+
     /// Wait for an actual terminal on each admitted native execution.
     pub(super) fn settled(&self) -> bool {
         self.running.is_empty() && self.links.values().all(|link| !link.awaiting_start)
     }
 
-    /// Fail closed when a native turn began without any trusted parent relationship.
+    /// Report buffered activity that never received a matching launch.
     pub(super) fn unlinked(&self) -> bool {
         !self.early.is_empty()
     }
@@ -65,40 +70,55 @@ impl Children {
         root: &NativeTurnAddress,
         scope: &InvocationScope,
         params: &NoticeParameters<'_>,
-        events: &mut [NativeAgentLifecycle],
+        events: &mut Vec<NativeAgentLifecycle>,
         queued: &mut VecDeque<NativeMessage>,
-    ) -> Result<(), ProviderError> {
+        warnings: &mut Vec<&'static str>,
+    ) {
         let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id()) else {
-            return Ok(());
+            events.clear();
+            return;
         };
         let (parent, parent_agent) = if sender == root.thread_id && turn == root.turn_id.as_str() {
             (scope.clone(), None)
         } else if let Some(child) = self.caller(sender, turn) {
             (child.agent.address().scope.clone(), Some(child.id.clone()))
         } else {
-            return Ok(());
+            events.clear();
+            return;
         };
-        for event in events {
+        // Stop must see the same accepted links as callback routing.
+        events.retain_mut(|event| {
             let Some(thread) = event.provider_thread_id.as_deref() else {
-                continue;
+                return true;
             };
             let interaction = matches!(event.status, crate::events::decode::NativeAgentStatus::Interacted);
             if !interaction && !event.starts_child && !event.tool.is_some_and(|tool| tool.resumes_child()) {
-                continue;
+                return true;
             }
-            if event.parent_thread_id.as_deref() != Some(sender)
-                || thread.trim().is_empty()
-                || thread == root.thread_id
-                || thread == sender
-            {
-                return Err(protocol_error("Codex child link has an invalid parent or refers to its own thread"));
+            // Codex reports the recipient of a message, including Main or a sibling.
+            // Only a known child can resume work through an interaction.
+            if interaction && self.parents.get(thread).map(String::as_str) != Some(sender) {
+                return false;
             }
-            // A message to a sibling or a queued input alone does not authorize
-            // work. Require the original edge and a separate turn/started frame.
+            let reason = if event.parent_thread_id.as_deref() != Some(sender) {
+                Some("Codex child link skipped because the reported parent differs from the sender.")
+            } else if thread.trim().is_empty() {
+                Some("Codex child link skipped because the target thread ID is empty.")
+            } else if thread == root.thread_id {
+                Some("Codex child link skipped because the target is Main.")
+            } else if thread == sender {
+                Some("Codex child link skipped because the target is the sender.")
+            } else if self.links.get(thread).is_some_and(|link| link.parent != parent)
+                || self.parents.get(thread).is_some_and(|owner| owner != sender) {
+                Some("Codex child link skipped because the thread already has a different parent.")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                warnings.push(reason);
+                return false;
+            }
             if interaction {
-                if self.parents.get(thread).map(String::as_str) != Some(sender) {
-                    continue;
-                }
                 if self.running.contains_key(thread) || self.early.contains_key(thread) {
                     event.starts_child = true;
                     event.status = crate::events::decode::NativeAgentStatus::Active;
@@ -116,9 +136,6 @@ impl Children {
                 model: None,
                 awaiting_start: !interaction,
             });
-            if link.parent != parent {
-                return Err(protocol_error("Codex child thread was already linked to another parent invocation"));
-            }
             if event.tool.is_some_and(|tool| tool.resumes_child())
                 && event.status.is_active()
                 && !self.running.contains_key(thread)
@@ -142,8 +159,8 @@ impl Children {
                     queued.push_front(message);
                 }
             }
-        }
-        Ok(())
+            true
+        });
     }
 
     /// Fill a missing reply before collection. Live traffic and Stop take precedence
@@ -261,9 +278,6 @@ impl Children {
         let Some(child) = self.running.get(thread) else {
             return Ok(());
         };
-        if turn.is_some_and(|id| id != child.turn) {
-            return Err(protocol_error("Codex child event turn ID differs from the active child turn"));
-        }
         let result = child.observe(session, message).await?;
         if let Some(result) = result {
             let child = self.running.remove(thread).ok_or_else(|| {

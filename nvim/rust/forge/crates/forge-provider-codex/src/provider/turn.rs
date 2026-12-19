@@ -419,15 +419,9 @@ async fn observe_execution(
             && let Some(terminal) = parent_terminal.take()
         {
             if children.unlinked() {
-                return Err(lose_observation(
-                    &session,
-                    "Codex completed with an unlinked child thread",
-                    &native_address,
-                    &descendants,
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                    forge_provider_api::ObservationFailure::UnexpectedExecution,
-                )
-                .await);
+                publish_event(&session, crate::events::normalization::observation_warning(
+                    &address, "Codex child activity omitted because no matching launch arrived before Main completed.",
+                )).await?;
             }
             if native_agents {
                 *session.child_parents.lock().await = children.parents;
@@ -468,6 +462,15 @@ async fn observe_execution(
         let method = (!message.method.is_empty()).then_some(message.method.as_str());
         let id = message.id.clone();
         let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
+        if native_agents && id.is_none()
+            && let (Some(thread), Some(turn)) = (params.thread_id, params.turn_id())
+            && children.mismatched_turn(thread, turn)
+        {
+            publish_event(&session, crate::events::normalization::observation_warning(
+                &address, "Codex child event named a different turn on an active child thread. Skipped the event.",
+            )).await?;
+            continue;
+        }
         if native_agents && method == Some("thread/started") && id.is_none() {
             children.thread_started(&message);
         }
@@ -513,32 +516,22 @@ async fn observe_execution(
                 &mut warnings,
             ) {
                 Ok(events) => events,
-                Err(source) if native_agents => {
-                    return Err(lose_observation(
-                        &session,
-                        "Codex collaboration lifecycle decoding",
-                        &native_address,
-                        &descendants,
-                        crate::events::normalization::decode_failure(source),
-                        forge_provider_api::ObservationFailure::Protocol,
-                    ).await);
+                Err(_) if native_agents => {
+                    warnings.push("Codex collaboration item could not be decoded. Skipped child attribution for this item.");
+                    Vec::new()
                 }
                 Err(_) => Vec::new(),
             };
             if native_agents && !lifecycle.is_empty() {
                 session.normalization.lock().await.replay_sensitive = true;
-                if let Err(error) = children.link(
+                children.link(
                     &native_address,
                     &request.scope,
                     &params,
                     &mut lifecycle,
                     &mut queued,
-                ) {
-                    return Err(lose_observation(
-                        &session, "Codex child thread ownership validation", &native_address, &descendants, error,
-                        forge_provider_api::ObservationFailure::Protocol,
-                    ).await);
-                }
+                    &mut warnings,
+                );
             }
             if native_agents && !warnings.is_empty()
                 && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())

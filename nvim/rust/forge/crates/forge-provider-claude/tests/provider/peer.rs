@@ -301,6 +301,8 @@ pub(super) enum Reply {
     },
     Assistant {
         message: Message,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_id: Option<&'static str>,
         parent_tool_use_id: Option<&'static str>,
         uuid: Uuid,
     },
@@ -370,6 +372,15 @@ impl Reply {
             message.content.push(Block::Text { text: text.into() });
             replies.push(Self::Assistant {
                 message,
+                agent_id: Some("artist"),
+                parent_tool_use_id: Some("toolu_1"),
+                uuid: Uuid::new_v4(),
+            });
+            let mut other = Message::start("sketch", None);
+            other.content.push(Block::Text { text: "Unrelated".into() });
+            replies.push(Self::Assistant {
+                message: other,
+                agent_id: Some("sculptor"),
                 parent_tool_use_id: Some("toolu_1"),
                 uuid: Uuid::new_v4(),
             });
@@ -831,6 +842,7 @@ impl Message {
         self.content.push(block);
         Reply::Assistant {
             message: self,
+            agent_id: None,
             parent_tool_use_id: None,
             uuid: Uuid::new_v4(),
         }

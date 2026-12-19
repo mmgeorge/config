@@ -1022,6 +1022,11 @@ async fn native_child_records_only_linked_activity() {
     let directory = tempfile::tempdir().unwrap();
     state.enable_child_observation(directory.path());
     let spawn = || FixtureEvent::SubagentSpawned { subagent_session_id: "orchard" };
+    session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: "root" }).await;
+    assert!(drain(&mut stream).iter().any(|event| matches!(event,
+        ProviderEvent::Provider { event: forge_provider_api::ProviderConnectionEvent::Warning(warning) }
+            if warning.message.as_str().contains("Main as its own child")
+    )));
     session_update(&state, spawn()).await;
     let address = state.address("orchard").await.unwrap();
     assert_ne!(address.thread_id, state.address("root").await.unwrap().thread_id);

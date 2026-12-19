@@ -97,6 +97,57 @@ async fn open_v2() -> (impl Provider + Clone, Session, ProviderEventStream, Sock
     (provider, session, opened.events, socket)
 }
 
+/// A stray turn and an invalid launch cannot authorize tools or cancel Main.
+#[tokio::test]
+async fn native_child_unlinked_activity_warns_and_rejects_only_its_callback() {
+    let (provider, session, mut events, mut socket) = open_v2().await;
+    let mut input = request(&session);
+    input.permissions = Arc::new(DelegationAuthority);
+    input.provider_tools = Arc::new(UnreachableChildCallbacks);
+    start(&provider, &session, &mut socket, input, "dock").await;
+    let mut stray = completed("signal", "inProgress");
+    stray.method = "turn/started";
+    stray.params.thread_id = "beacon";
+    send(&mut socket, stray).await;
+    send(&mut socket, peer::Notification {
+        method: "item/completed",
+        params: Delegation {
+            thread_id: peer::THREAD,
+            turn_id: "dock",
+            item: Child {
+                id: "loop",
+                kind: "started",
+                agent_thread_id: peer::THREAD,
+                model: None,
+                reasoning_effort: None,
+            },
+        },
+    }).await;
+    no_background_terminals(&mut socket).await;
+    send(&mut socket, tool_call(17, "beacon", "signal", "scan", "survey")).await;
+    let reply = receive(&mut socket).await;
+    assert_eq!(reply.id, Some(17));
+    assert!(reply.error.is_some());
+    send(&mut socket, completed("dock", "completed")).await;
+    let mut warnings = Vec::new();
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+            } => warnings.push(warning.message.as_str().to_owned()),
+            ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(done), .. } => {
+                assert!(matches!(done.result().outcome(), TurnOutcome::Completed { .. }));
+                break;
+            }
+            ProviderEvent::Agent { .. } => panic!("unexpected child attribution"),
+            _ => {}
+        }
+    }
+    assert!(warnings.iter().any(|reason| reason.contains("target is Main")));
+    assert!(warnings.iter().any(|reason| reason.contains("no matching launch")));
+    provider.shutdown(context()).await.unwrap();
+}
+
 async fn observe_role_settings(announced: bool) {
     let (provider, session, mut events, mut socket) = open_v2().await;
     let role = surveyor(&provider, &session).await;
@@ -143,6 +194,24 @@ async fn observe_role_settings(announced: bool) {
         },
     }).await;
     no_background_terminals(&mut socket).await;
+    // A report to Main and a message to a peer neither spawn nor reparent the recipient.
+    for (id, target) in [("report", peer::THREAD), ("compare", "buoy")] {
+        send(&mut socket, peer::Notification {
+            method: "item/completed",
+            params: Delegation {
+                thread_id: "sonar",
+                turn_id: "depth",
+                item: Child {
+                    id,
+                    kind: "interacted",
+                    agent_thread_id: target,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            },
+        }).await;
+        no_background_terminals(&mut socket).await;
+    }
     send(&mut socket, tool_call(32, "sonar", "depth", "measure", "survey")).await;
     let frame = socket.next().await.unwrap().unwrap();
     let reply: ChildReply = serde_json::from_str(frame.to_text().unwrap()).unwrap();

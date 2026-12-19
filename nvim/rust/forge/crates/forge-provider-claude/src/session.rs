@@ -128,6 +128,7 @@ struct ToolItem {
 struct TurnDecoder {
     children: HashMap<String, events::children::Child>,
     child_calls: HashSet<String>,
+    ambiguous_calls: HashSet<String>,
     native_agents: bool,
     agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
     observed_agent_settings: std::collections::BTreeMap<String, AgentOverride>,
@@ -1514,6 +1515,9 @@ impl TurnDecoder {
             return Some((None, id.and_then(|id| self.tools.get(id)).map(|t| t.item_id.clone())));
         }
         let id = id?;
+        if self.ambiguous_calls.contains(id) {
+            return None;
+        }
         if self.child_calls.contains(id) {
             if self.tools.contains_key(id) || name == "Agent" { return None }
             let child = self.children.values().find(|run| run.decoder.tools.contains_key(id))?;
