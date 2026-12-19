@@ -6,6 +6,7 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
@@ -197,26 +198,48 @@ T["issue_index"] = function()
   issue_index.sync_repo(test_root, repo, { on_complete = function(result) sync_result = result end })
   wait_until(function() return sync_result ~= nil end, "automatic fresh sync did not complete", 2000)
   eq(#notice, 0, { fail_reason = "automatic freshness skip displayed progress" })
+  local tick, hidden
+  stub(require("forge.infra.render_loop"), "every", function(interval, draw, start)
+    tick = function(frame) draw(start + frame * interval) end
+    return function() tick = nil end
+  end)
+  stub(require("forge.infra.notifications"), "withdraw", function(id) hidden = id end)
   notice = {}
   sync_result = nil
   issue_index._set_sync_runner_for_test(function(params, callback, progress)
     assert(params.progress, "progress was not requested")
+    progress({ phase = "reading", fetched = 0, total = 2000, pages = 0, unknown_offset = true })
+    tick(0)
+    tick(1)
     progress({ phase = "reading", fetched = 2, total = 2000, pages = 0 })
+    if tick then tick(2) end
     progress({ phase = "indexing", fetched = 2, total = 2000, pages = 0 })
     progress({ phase = "publishing", fetched = 2, total = 2000, pages = 1 })
     progress({ phase = "rate_limited", fetched = 2, total = 2000, pages = 1, retry_after_ms = 60000 })
+    if tick then tick(3) end
     callback({ refreshed = true, fetched = 2, pages = 1 }, nil)
     progress({ phase = "reading", fetched = 9999, total = 9999, pages = 1 })
   end)
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })
   wait_until(function() return sync_result ~= nil end, "progress sync did not finish", 2000)
-  local seen = {}
-  for _, notification in ipairs(notice) do seen[notification.message] = notification.options end
-  assert(seen["Syncing issues 2/2000"], "reading progress lost its count")
-  assert(seen["Indexing issues 2/2000"], "indexing progress was lost")
-  assert(seen["Writing issue snapshot 2/2000"], "publication progress was lost")
-  eq(seen["Issues synced 2/2000"].timeout, 1200, { fail_reason = "success progress did not dismiss" })
-  assert(not seen["Syncing issues 9999/9999"], "late progress was rendered")
+  eq(#notice, 3)
+  for index, notification in ipairs(notice) do
+    eq(notification.message, index == 1 and "Syncing Issues" or "Syncing Issues 2/2000")
+    eq(notification.options.id, hidden)
+    eq(notification.options.timeout, false)
+  end
+  assert(notice[1].options.icon ~= notice[2].options.icon)
+  local preview = vim.api.nvim_create_buf(false, true)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, preview, { force = true }) end)
+  local ns = vim.api.nvim_create_namespace("IssueSyncTest")
+  local frame = notice[2]
+  frame.options.style(preview, { msg = frame.message, icon = frame.options.icon }, {
+    ns = ns, opts = { wo = { winhighlight = "Normal:NormalFloat" } }, hl = { msg = "NormalFloat", icon = "Title" },
+  })
+  local mark = vim.api.nvim_buf_get_extmarks(preview, ns, 0, -1, { details = true })[1][4]
+  eq(mark.virt_text_pos, "right_align")
+  eq(mark.virt_text[1][1] .. mark.virt_text[2][1], frame.options.icon .. " Syncing Issues 2/2000")
+  eq(tick, nil)
   vim.notify = function() error("simulated notifier failure") end
   sync_result = nil
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })

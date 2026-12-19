@@ -62,7 +62,7 @@ local titles = { issues = "GitHub Issues", reviews = "GitHub Review Requests", p
 
 local function list_issues(cwd, repository, receive)
   local function cached()
-    return issue_index.list(repository, { limit = 100 })
+    return issue_index.list(repository)
   end
   local items = cached()
   if #items > 0 then receive({ ok = true, items = items }) end

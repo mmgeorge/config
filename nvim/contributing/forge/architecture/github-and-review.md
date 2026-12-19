@@ -16,7 +16,7 @@ Repository data is partitioned by host, owner and repository. Ordinary operation
 
 ## Issue synchronization
 
-The first sync commits each page, its cursor and the number of records fetched together. Open and all-issue imports have separate counters because their rows overlap. When an older cursor has no count, the editor reports only records fetched since resuming.
+The first sync commits each page, its cursor and the number of records fetched together. Open and all-issue imports have separate counters because their rows overlap. When an older cursor has no count, the editor omits the fraction rather than guessing from cached rows.
 
 Incremental sync sends two lists in one GraphQL request, both filtered by the last completed update timestamp. Open issues include the description and picker fields. Closed issues include only the number and update time. Each list has its own cursor, so subsequent requests omit a list once it finishes.
 

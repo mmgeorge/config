@@ -768,13 +768,13 @@ In both PR pickers, `Tab` switches between **Current** and **All Repositories**.
 **Repository** between **Activity** and **Author**.
 In issues, `Tab` switches between **Current** and **All Repositories**.
 The latter searches across repositories for open issues involving you. Press
-`/` to search the loaded rows. The lists show the most recent activity first
+`/` to search the loaded rows. In **Current**, `oni` searches all synced
+open issues that match the active filters. The lists show the most recent activity first
 within pinned and unpinned entries.
 
 The first repository sync indexes open issues. If interrupted, it resumes
-at the last committed page with its saved count. For imports started before
-Forge saved counts, progress shows only issues fetched since resuming.
-Later syncs check recent
+at the last committed page with its saved count. The spinner shows
+**Syncing Issues** and the count when known. Later syncs check recent
 changes to both open and closed issues. For closed issues Forge requests
 only the number and update time, so they leave the picker without another
 description download. Automatic checks can reuse results for ten minutes.

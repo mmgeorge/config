@@ -14,7 +14,6 @@ use crate::service::{GithubService, IssueOperation};
 const MAX_RATE_RETRIES: usize = 3;
 const REMOTE_DEADLINE: Duration = Duration::from_secs(120);
 const RATE_DELAY: Duration = Duration::from_secs(60);
-const PAGE_DELAY: Duration = Duration::from_millis(150);
 
 /// One repository refresh using the existing scope and snapshot-path contract.
 #[derive(Clone, Debug, Deserialize)]
@@ -233,27 +232,10 @@ pub(crate) async fn run(
         include_closed = next_closed.is_some();
         cursor = next_cursor;
         closed_cursor = next_closed;
-        progress.publish(
-            if page.rate_remaining == Some(0) {
-                SyncPhase::RateLimited
-            } else {
-                SyncPhase::Reading
-            },
-            Some(if page.rate_remaining == Some(0) {
-                60_000
-            } else {
-                150
-            }),
-        );
-        pause(
-            &service,
-            if page.rate_remaining == Some(0) {
-                RATE_DELAY
-            } else {
-                PAGE_DELAY
-            },
-        )
-        .await?;
+        if page.rate_remaining == Some(0) {
+            progress.publish(SyncPhase::RateLimited, Some(60_000));
+            pause(&service, RATE_DELAY).await?;
+        }
     }
 }
 
