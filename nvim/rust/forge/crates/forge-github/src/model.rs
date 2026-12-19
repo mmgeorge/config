@@ -134,6 +134,8 @@ pub struct LabelRecord {
 /// Store picker fields without retaining the issue discussion.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct IssueMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memberships: Vec<IssueProject>,
     pub node_id: String,
     pub author: String,
     pub assignees: Vec<String>,
@@ -148,7 +150,37 @@ pub struct IssueMetadata {
     pub sub_issues_count: usize,
 }
 
-/// Cached issue metadata and optional body in the existing redb format.
+/// A project membership and its assigned field values at sync time.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IssueProject {
+    pub item_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub number: u64,
+    pub title: String,
+    pub fields: Vec<ProjectValue>,
+}
+
+/// One value per scalar field or selected option.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProjectValue {
+    pub id: String,
+    pub name: String,
+    pub kind: ProjectValueKind,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectValueKind {
+    Text(String),
+    Number(f64),
+    Date(String),
+    SingleSelect { id: String, name: String },
+    MultiSelect { id: String, name: String },
+    Iteration { id: String, name: String },
+}
+
+/// Cached issue metadata and optional Markdown description.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IssueRecord {
     /// Repository owner/name stored in lowercase by IssueStore.

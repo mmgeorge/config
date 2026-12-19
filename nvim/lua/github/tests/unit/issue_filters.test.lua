@@ -29,4 +29,16 @@ T["filters match any line and preserve quoted milestone punctuation"] = function
   eq(filters.parse({ "type:task" }), nil)
 end
 
+T["project field conditions stay together and quoted names retain spaces"] = function()
+  local rules = assert(require("github.issue_filters").parse({
+    'project:Farm/2 "Due Date":>=2026-01-01 status:"In season"',
+    "label:harvest author:robin",
+  }))
+  eq(rules, {
+    { { field = "project", value = "farm/2" }, { field = "due date", value = ">=2026-01-01" },
+      { field = "status", value = "in season" } },
+    { { field = "label", value = "harvest" }, { field = "author", value = "robin" } },
+  })
+end
+
 return T

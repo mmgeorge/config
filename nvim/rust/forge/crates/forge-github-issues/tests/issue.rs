@@ -200,7 +200,7 @@ fn edit(id: &DocumentId, base: u64, sequence: u64, text: &str) -> RegionEdit {
 #[tokio::test]
 async fn issue_preview_uses_index_without_replacing_open_editor() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("issues.redb");
+    let database = directory.path().join("issues.sqlite");
     let store = IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap();
     let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
     let remote = Arc::new(Remote::default());
@@ -306,7 +306,7 @@ fn cache_conversation(store: &IssueStore) -> String {
 async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let recovery_directory = directory.path().join("forge/recovery/github/v1");
-    let database = directory.path().join("issues.redb");
+    let database = directory.path().join("issues.sqlite");
     let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
     let remote = Arc::new(Remote::default());
     let github = GithubService::default();
@@ -396,7 +396,7 @@ struct Conversation {
 impl Conversation {
     fn new(outcome: SaveOutcome) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("issues.redb");
+        let database = directory.path().join("issues.sqlite");
         Self {
             directory,
             store: IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap(),

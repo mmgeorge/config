@@ -115,7 +115,17 @@ local M = {}
 ---| 'open'
 ---| 'all'
 
+---@class ForgeIssueSearch
+---@field query string
+---@field filters GithubIssueRules
+---@field offset integer
+---@field hostname string
+---@field pinned string[]
+---@field archived string[]
+---@field show_archived boolean
+
 ---@alias ForgeGithubIssueOperation
+---| { operation: 'search', search: ForgeIssueSearch }
 ---| { operation: 'upsert_page', scope: ForgeGithubSyncScope, page: ForgeGithubPageInput }
 ---| { operation: 'state' }
 ---| { operation: 'delete_cache' }
@@ -167,6 +177,7 @@ local M = {}
 ---@field details ForgeGithubDetailOutput[]
 
 ---@alias ForgeGithubIssueResult
+---| { issues: ForgeGithubIssueRecord[], more: boolean, revision: integer }
 ---| ForgeGithubSnapshotRecovery
 ---| ForgeGithubUpsertOutput
 ---| ForgeGithubRepoSyncState

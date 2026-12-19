@@ -768,11 +768,14 @@ In both PR pickers, `Tab` switches between **Current** and **All Repositories**.
 **Repository** between **Activity** and **Author**.
 In issues, `Tab` switches between **Current** and **All Repositories**.
 The latter searches across repositories for open issues involving you. Press
-`/` to search the loaded rows. In **Current**, `oni` searches all synced
-open issues that match the active filters. The lists show the most recent activity first
-within pinned and unpinned entries.
+`/` to search. In **Current**, `oni` searches titles across all synced open
+issues and loads 100 results at a time as you scroll. For example, `pea har`
+matches “Pear harvest”. If there are no word-prefix matches, Forge tries
+the letters in order. Labels and descriptions do not affect title matches.
+**All Repositories** searches the loaded GitHub results.
 
-The first repository sync indexes open issues. If interrupted, it resumes
+The first SQLite sync rebuilds the index from GitHub without importing or
+deleting the old cache. It indexes open issues. If interrupted, it resumes
 at the last committed page with its saved count. The spinner shows
 **Syncing Issues** and the count when known. Later syncs check recent
 changes to both open and closed issues. For closed issues Forge requests
@@ -784,8 +787,18 @@ In `oni`, **R** shows the milestone and **C** the comment count. **Type**
 shows `feat` or `bug`. Only issues without a GitHub type fall back to labels
 containing `feat` or `bug`, in that order. The right side of the header
 shows **Filters: On** or **Filters: Off**. Press `Ctrl-f` to edit filters
-and `F` to toggle them. Each line adds matches, for example `project:org/2`,
-`assignee:fern`, `milestone:"Fall release"` or `type:feat`.
+and `F` to toggle them. Each line adds matches. Conditions on the same
+line must all match. For example:
+
+```text
+project:org/2 status:"In Progress" priority:High
+assignee:fern milestone:"Fall release"
+label:bug type:bug
+```
+
+In **Current**, project fields on a line must match the same membership.
+Quote names with spaces, as in `"Due Date":<2027-01-01`. Use `estimate:>=5`
+for numeric comparisons. Project fields reflect the last sync of that issue.
 
 **W** marks an existing worktree whose directory starts with the issue
 number. `G` opens it without starting a conversation. Press `O` to choose

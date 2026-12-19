@@ -868,7 +868,7 @@ end
 
 local function issue_database(repository)
   local name = repository.owner .. "/" .. repository.name
-  return vim.fs.joinpath(require("github.repo_cache").repo_dir(name, repository.hostname), "issues", "issues.redb")
+  return vim.fs.joinpath(require("github.repo_cache").repo_dir(name, repository.hostname), "issues", "issues.sqlite")
 end
 
 ---Render a detached snapshot without acquiring the editable issue's document lease.

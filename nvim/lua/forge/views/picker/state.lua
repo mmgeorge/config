@@ -116,6 +116,7 @@ end
 --- Get the current searchable rows without changing selection or page ownership.
 local function page_options(state, page)
   if not page.search then return page.option_list end
+  if page.search.on_query then return page.option_list end
   return picker_filter.apply(page.option_list, state.query_by_page[page.id] or "", page.search.preserve_sections)
 end
 
@@ -163,8 +164,10 @@ end
 ---@param query string
 function PickerState.set_query(state, spec, query)
   local page = spec.page_list[state.page_index]
+  local changed = state.query_by_page[page.id] ~= query
   state.query_by_page[page.id] = query
   state.selected_index_by_page[page.id] = 1
+  if changed and page.search.on_query then page.search.on_query(query) end
 end
 
 ---@param state ForgePickerState
@@ -330,7 +333,9 @@ function PickerState.restore(state, spec, resume_state)
     local options = page_options(state, page)
     local selected_index = resume_state.selected_index_by_page[page_id] or page.selected_index or 1
     local selected_id = resume_state.selected_option_id_by_page[page_id]
-    if selected_id then
+    if page.search and page.search.reset_selection then
+      selected_index = 1
+    elseif selected_id then
       for index, option in ipairs(options) do
         if option_identity(option) == selected_id then selected_index = index break end
       end

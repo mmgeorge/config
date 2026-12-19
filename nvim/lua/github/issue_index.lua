@@ -144,7 +144,7 @@ end
 ---@param repo string
 ---@param number integer|string
 ---@param record table
----@param source "memory"|"redb"
+---@param source "memory"|"sqlite"
 ---@return table?
 local function detail_result_from_record(repo, number, record, source)
   local repo = normalize_repo(repo)
@@ -160,7 +160,7 @@ local function detail_result_from_record(repo, number, record, source)
     fetched_at = fetched_at,
     cached = true,
     memory = source == "memory",
-    redb = source == "redb",
+    sqlite = source == "sqlite",
     stale = os.time() - fetched_at >= detail_stale_after_seconds,
   }
 end
@@ -175,17 +175,17 @@ local function remember_detail_output(output, fallback_repo, fallback_number)
   local number = tonumber(output.number or fallback_number)
   if not (repo and number) then return nil end
   remember_detail(repo, number, output.item, output.fetched_at)
-  return detail_result_from_record(repo, number, detail_memory_cache[detail_key(repo, number)], "redb")
+  return detail_result_from_record(repo, number, detail_memory_cache[detail_key(repo, number)], "sqlite")
 end
 
 function M.db_path(repo)
   local repo = normalize_repo(repo) or repo
-  return vim.fs.joinpath(issue_dir(repo), "issues.redb")
+  return vim.fs.joinpath(issue_dir(repo), "issues.sqlite")
 end
 
 function M.snapshot_path(repo)
   local repo = normalize_repo(repo) or repo
-  return vim.fs.joinpath(issue_dir(repo), "open-snapshot.json")
+  return vim.fs.joinpath(issue_dir(repo), "open-sqlite.json")
 end
 
 function M.log_path(repo)
@@ -363,6 +363,7 @@ local function resolve_hostname_async(cwd, callback)
 end
 
 ---@alias GithubIssueStorageOperation
+---| { operation: "search", search: ForgeIssueSearch }
 ---| { operation: "detail", number: integer }
 ---| { operation: "details", number: integer[] }
 ---| { operation: "upsert_detail", number: integer, detail: table }
@@ -397,7 +398,7 @@ local function request_storage(repo, operation, callback)
     if storage_runner_for_test then
       storage_runner_for_test(params, finish)
     else
-      require("forge.client").request({ method = "github.issue.list", params = params }, finish)
+      require("forge.rpc").github.issue_list(params, finish)
     end
   end)
   if not ok then
@@ -502,6 +503,24 @@ local function issue_result(repo, issue)
     body = tostring(issue.body or ""),
     labels = vim.deepcopy(issue.labels or {}),
   }
+end
+
+---@param repo string
+---@param search ForgeIssueSearch
+---@param callback fun(result:{ok:boolean,items?:GithubGhItem[],message?:string,more?:boolean,revision?:integer})
+function M.search_page(repo, search, callback)
+  request_storage(repo, { operation = "search", search = search }, function(result)
+    if not result.ok then return callback(result) end
+    local page = result.value
+    if not vim.islist(page.issues) or type(page.more) ~= "boolean" or type(page.revision) ~= "number" then
+      return callback({ ok = false, message = "Invalid issue search page" })
+    end
+    local items = {}
+    for index, issue in ipairs(page.issues) do
+      items[index] = issue_result(repo, issue)
+    end
+    callback({ ok = true, items = items, more = page.more, revision = page.revision })
+  end)
 end
 
 ---@param repo string
@@ -707,7 +726,7 @@ function M.detail_async(cwd, repo, number, opts, callback)
       local value = cache_result.value
       local fetched_at = tonumber(value.fetched_at or 0) or 0
       remember_detail(repo, number, value.item, fetched_at)
-      local cached_result = detail_result_from_record(repo, number, detail_memory_cache[key], "redb")
+      local cached_result = detail_result_from_record(repo, number, detail_memory_cache[key], "sqlite")
       local age = os.time() - fetched_at
       if cached_result then
         callback(cached_result)

@@ -150,7 +150,7 @@ impl GithubRemote for BlockedRemote {
 fn request(root: &std::path::Path) -> Result<(IssueStore, SyncRequest)> {
     let directory = root.join("repo/issues");
     Ok((
-        IssueStore::new(directory.join("issues.redb"), "owner/repo", Duration::ZERO)?,
+        IssueStore::new(directory.join("issues.sqlite"), "owner/repo", Duration::ZERO)?,
         SyncRequest {
             repository: GithubRepositoryId::new("github.com", "Owner", "Repo").unwrap(),
             scope: SyncScope::Open,

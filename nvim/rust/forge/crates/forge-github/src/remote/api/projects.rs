@@ -476,7 +476,7 @@ fn connection(name: &str, selection: &str) -> String {
 }
 
 /// Retry only if schema validation rejected the new fragments on an older GitHub server.
-fn unsupported_multi_select(response: &ApiResponse) -> bool {
+pub(super) fn unsupported_multi_select(response: &ApiResponse) -> bool {
     if !(response.status.is_success() || response.status == reqwest::StatusCode::BAD_REQUEST) {
         return false;
     }

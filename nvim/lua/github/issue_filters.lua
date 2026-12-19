@@ -14,24 +14,34 @@ function M.resolve_type(name, labels)
   return lower:find("bug", 1, true) and "bug" or ""
 end
 
----@alias GithubIssueRules table<string,table<string,boolean>>
+---@alias GithubIssueCondition {field:string,value:string}
+---@alias GithubIssueRules GithubIssueCondition[][]
+
+local function token(text, pattern)
+  if text:sub(1, 1) == '"' then return text:match('^"([^"]+)"(.*)$') end
+  return text:match(pattern)
+end
+
 ---@param lines string[]
 ---@return GithubIssueRules?, string?
 function M.parse(lines)
   local rules = {}
   for index, line in ipairs(lines) do
-    line = vim.trim(line):lower()
-    if line ~= "" then
-      local field, value = line:match("^(%a+):%s*(.+)$")
-      if value then value = value:match('^"([^"]+)"$') or value:match('^[^"]+$') end
-      if not value or not (field == "milestone" or field == "assignee"
-        or (field == "type" and (value == "feat" or value == "bug"))
-        or (field == "project" and value:match("^[^/%s]+/%d+$"))) then
+    local rest, conditions = vim.trim(line):lower(), {}
+    while rest ~= "" do
+      local field, tail = token(rest, '^([^%s:"]+)(.*)$')
+      local input = tail and tail:match("^:%s*(.+)$")
+      local value, remaining
+      if input then value, remaining = token(input, '^([^%s"]+)(.*)$') end
+      if not value or (remaining ~= "" and not remaining:match("^%s"))
+        or (field == "type" and value ~= "feat" and value ~= "bug")
+        or (field == "project" and not value:match("^[^/%s]+/%d+$")) then
         return nil, "Invalid issue filter on line " .. index .. ": " .. line
       end
-      rules[field] = rules[field] or {}
-      rules[field][value] = true
+      conditions[#conditions + 1] = { field = field, value = value }
+      rest = vim.trim(remaining)
     end
+    if #conditions > 0 then rules[#rules + 1] = conditions end
   end
   return rules
 end
@@ -40,14 +50,27 @@ end
 ---@param fields GithubIssueFields
 ---@param resolved string
 ---@return boolean
-function M.matches(rules, fields, resolved)
-  if not next(rules) or (rules.type and rules.type[resolved])
-    or (rules.milestone and rules.milestone[fields.milestone:lower()]) then return true end
-  for _, user in ipairs(fields.assignees) do
-    if rules.assignee and rules.assignee[user:lower()] then return true end
+function M.matches(rules, fields, resolved, item)
+  if not next(rules) then return true end
+  local function contains(list, value)
+    for _, name in ipairs(list or {}) do
+      if (type(name) == "table" and name.name or name):lower() == value then return true end
+    end
+    return false
   end
-  for _, project in ipairs(fields.projects) do
-    if rules.project and rules.project[project:lower()] then return true end
+  for _, line in ipairs(rules) do
+    local matches = true
+    for _, condition in ipairs(line) do
+      local key, value = condition.field, condition.value
+      local hit = (key == "type" and resolved == value)
+        or (key == "milestone" and fields.milestone:lower() == value)
+        or (key == "assignee" and contains(fields.assignees, value))
+        or (key == "project" and contains(fields.projects, value))
+        or (key == "label" and item and contains(item.labels, value))
+        or (key == "author" and item and item.author:lower() == value)
+      if not hit then matches = false break end
+    end
+    if matches then return true end
   end
   return false
 end

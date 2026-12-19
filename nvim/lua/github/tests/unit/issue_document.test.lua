@@ -203,7 +203,7 @@ T["issue_document"] = function()
   assert(vim.startswith(vim.api.nvim_buf_get_name(state.replica.buffer), "Issue://"),
     "issue buffer lacks a name for native write commands")
   assert(captured.repository.name == "other" and captured.repository.hostname == "enterprise.example")
-  assert(captured.database:gsub("\\", "/"):find("enterprise.example/repos/owner/other/issues/issues.redb", 1, true))
+  assert(captured.database:gsub("\\", "/"):find("enterprise.example/repos/owner/other/issues/issues.sqlite", 1, true))
   eq(vim.b[state.replica.buffer].github_user_completion, true, { fail_reason = "native issue did not enable assignee completion" })
   eq(vim.b[state.replica.buffer].github_repo, "owner/other", { fail_reason = "native issue completion lost repository identity" })
   eq(vim.bo[state.replica.buffer].filetype, "ForgeGithubIssue", { fail_reason = "native issue lost the issue filetype" })

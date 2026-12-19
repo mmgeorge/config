@@ -612,7 +612,7 @@ T["repo_cache"] = function()
       deleted = count
       deletion_failure = failure
     end)
-    assert(deletion_params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.redb"),
+    assert(deletion_params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.sqlite"),
       "deletion changed the cache path contract")
     vim.fn.delete(cache.repo_dir(normalized_repo), "rf")
     deletion_callback({ deleted = true }, nil)

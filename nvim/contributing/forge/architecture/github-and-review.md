@@ -22,7 +22,7 @@ Incremental sync sends two lists in one GraphQL request, both filtered by the la
 
 Forge advances the checkpoint to the newest timestamp across both lists only after both finish. An interrupted refresh can replay earlier pages without skipping closures. A closure updates only the state and timestamp of an indexed issue. Forge ignores unknown closures and excludes closed rows from the open snapshot.
 
-The issue index stores descriptions and metadata but no comments. The completion snapshot omits descriptions. On first access the host removes the old conversation table and resets sync progress in one transaction, keeping existing issue rows available during the backfill. Preload compares the published snapshot with committed data in case publication was interrupted.
+Each repository has an independent `issues.sqlite` cache. The host commits issue rows, labels, assignees, project memberships, typed field values, FTS5 entries and sync progress together. Field values belong to a membership so conditions on one project cannot match a different project's status. Comments stay outside the cache. A separate completion snapshot omits descriptions and uses the database revision to detect interrupted publication. The first SQLite sync starts from GitHub rather than importing a previous cache or its cursor.
 
 ## GitHub pickers
 
@@ -32,7 +32,9 @@ terminal so GitHub CLI owns browser authorization and credential storage.
 The picker reads status again when the command exits. It does not change
 the editor's environment or keep its own host list.
 
-The repository issue picker reads synchronized data. The cross-repository search supplies its own descriptions. Selecting an issue renders a local snapshot without fetching comments or project fields. The picker stays visible until the editable document can replace it. For indexed issues the editor then requests a refresh, which merges remote changes with local edits. An unindexed issue needs a remote read before opening. Review requests and open pull requests use the asynchronous `gh` adapter and the [review document](pull-request-review.md#review-documents) renderer.
+The repository issue picker requests 100 rows at a time. SQLite applies filters and marker membership before pagination. FTS5 indexes titles, labels and descriptions, but the picker restricts matching to title prefixes. If no titles match, the host scores ordered character matches in the filtered titles. The editor discards superseded queries and restarts pagination when the database revision changes.
+
+The cross-repository search supplies its own descriptions. Selecting an issue renders a local snapshot without fetching comments or project fields. The picker stays visible until the editable document can replace it. For indexed issues the editor then requests a refresh, which merges remote changes with local edits. An unindexed issue needs a remote read before opening. Review requests and open pull requests use the asynchronous `gh` adapter and the [review document](pull-request-review.md#review-documents) renderer.
 
 The issue picker matches the GitHub remote before reading local actions.
 It captures the selected issue when opening the action list, then loads
