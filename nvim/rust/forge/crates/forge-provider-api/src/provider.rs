@@ -352,6 +352,17 @@ pub trait Provider: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Return the provider's role catalog. None means the protocol cannot report
+    /// definitions for this target. An empty list is an authoritative answer.
+    async fn agent_definition_list(
+        &self,
+        context: OperationContext,
+        _query: QueryContext,
+    ) -> Result<Option<Vec<crate::catalog::AgentDefinition>>, ProviderError> {
+        context.check_admission(ProviderOperation::Inspect)?;
+        Ok(None)
+    }
+
     /// Read normalized native skill definitions and availability for the explicit query target.
     /// Keep enablement writes exclusively in thread_configure; reading cannot mutate an active
     /// binding. Unsupported discovery rejects rather than claiming an empty successful catalog.

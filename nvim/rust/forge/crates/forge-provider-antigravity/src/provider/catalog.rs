@@ -2,6 +2,10 @@ use super::{AcpProvider, runtime_unavailable};
 use crate::AcpKind;
 use crate::session::AcpSessionState;
 use agent_client_protocol::schema::v1 as acp;
+use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+use forge_provider_api::catalog::{
+    AgentDefinition, McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
+};
 use forge_provider_api::retained_operation::{Interruption, without_cleanup};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
@@ -28,50 +32,71 @@ impl AcpProvider {
         session.conversation.models().await
     }
 
-    async fn list_skills(
+    /// Run only the bundled CLI's catalog subcommands. A custom ACP peer need not
+    /// support them, and a binding must never fall back to the host's workspace.
+    async fn catalog_output(
         &self,
-        request: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let binding = match request {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
-            forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapability(
-                    forge_provider_api::capability::ProviderFeature::SkillCatalog,
-                )
-                .into());
-            }
-        };
-        let session = self.binding(&binding, ProviderOperation::SkillList)?;
-        session
-            .state
-            .ensure_admission(ProviderOperation::SkillList)?;
-        let mut skills = session.selection.skills.clone();
-        for skill in &mut skills {
-            if let Some(enabled) = session.selection.skill_overrides.get(&skill.name) {
-                skill.enabled = *enabled;
-            }
-        }
-        Ok(skills)
-    }
-
-    /// Read the launch definitions for the exact binding without claiming live readiness.
-    async fn list_mcp(
-        &self,
-        query: forge_provider_api::catalog::McpQuery,
-    ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        use forge_provider_api::catalog::{McpQuery, QueryContext};
-        let mut definitions = match query.context() {
+        context: &OperationContext,
+        query: &QueryContext,
+        operation: ProviderOperation,
+    ) -> Result<Option<String>, ProviderError> {
+        let output = match query {
             QueryContext::Binding(binding) => {
-                let session = self.binding(binding, ProviderOperation::McpList)?;
-                session.state.ensure_admission(ProviderOperation::McpList)?;
-                let mut definitions = session.native_servers.clone();
-                definitions.extend(mcp_definitions(&session.selection));
-                definitions
+                let session = self.binding(binding, operation)?;
+                session.state.ensure_admission(operation)?;
+                let Some(launch) = session.conversation.cli_launch() else {
+                    return Ok(None);
+                };
+                let output = launch
+                    .query(operation, context, session.state.admission_closed(), &session.cleanup)
+                    .await?;
+                session.state.ensure_admission(operation)?;
+                output
             }
             QueryContext::Workspace(workspace) => {
-                crate::profile::mcp_catalog(&workspace.workspace)?
+                if self.connector.is_some() {
+                    return Ok(None);
+                }
+                let runtime = self
+                    .runtime
+                    .resolve()
+                    .map_err(|error| runtime_unavailable(operation, error))?;
+                let launch = crate::AcpLaunch {
+                    connector: None,
+                    process_owner: None,
+                    command: &runtime.command,
+                    environment: &runtime.environment,
+                    workspace: &workspace.workspace,
+                    profile: None,
+                };
+                let Some(launch) = launch.cli_spec() else {
+                    return Ok(None);
+                };
+                launch
+                    .query(operation, context, std::future::pending(), &self.cleanup)
+                    .await?
             }
         };
+        output
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| {
+                    ProviderError::failure(operation, ProviderFailureKind::Protocol)
+                })
+            })
+            .transpose()
+    }
+
+    /// The CLI reports configured servers only. Never infer readiness or tools
+    /// from enabled status, or retain the command column, which can contain secrets.
+    async fn list_mcp(
+        &self,
+        context: &OperationContext,
+        query: McpQuery,
+    ) -> Result<Vec<McpDefinition>, ProviderError> {
+        let output = self.catalog_output(context, query.context(), ProviderOperation::McpList)
+            .await?
+            .ok_or(UnsupportedCapability(ProviderFeature::McpCatalog))?;
+        let mut definitions = parse_servers(&output)?;
         if let McpQuery::Details { name, .. } = query {
             definitions.retain(|server| server.name == name);
         }
@@ -146,42 +171,60 @@ impl AcpProvider {
     }
 }
 
-/// Describe the resources sent on open without implying that the native agent connected.
-fn mcp_definitions(
-    selection: &forge_provider_api::session::ResourceOverrides,
-) -> Vec<forge_provider_api::catalog::McpDefinition> {
-    selection
-        .mcp
-        .iter()
-        .map(|launch| forge_provider_api::catalog::McpDefinition {
-            resource_id: None,
+/// Read the columns preceding COMMAND/URL. Refuse unknown table layouts rather
+/// than treating an error message as a list of servers.
+fn parse_servers(output: &str) -> Result<Vec<McpDefinition>, ProviderError> {
+    let malformed = || {
+        ProviderError::failure(ProviderOperation::McpList, ProviderFailureKind::Protocol)
+    };
+    let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(header) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if header == "No MCP servers configured." && lines.next().is_none() {
+        return Ok(Vec::new());
+    }
+    if !header
+        .split_whitespace()
+        .eq(["NAME", "TYPE", "STATUS", "COMMAND/URL"])
+    {
+        return Err(malformed());
+    }
+    let mut servers = Vec::new();
+    for line in lines {
+        let mut columns = line.split_whitespace();
+        let name = columns.next().ok_or_else(malformed)?;
+        let transport = match columns.next().ok_or_else(malformed)? {
+            "stdio" => McpTransportKind::Stdio,
+            "http" => McpTransportKind::Http,
+            "sse" => McpTransportKind::Sse,
+            _ => McpTransportKind::Unknown,
+        };
+        let enabled = match columns.next() {
+            Some("enabled") => true,
+            Some("disabled") => false,
+            _ => return Err(malformed()),
+        };
+        servers.push(McpDefinition {
+            resource_id: Some(format!("native:antigravity:{name}")),
             scope: None,
             source_path: None,
-            name: launch.name.clone(),
-            transport: match &launch.transport {
-                forge_provider_api::session::McpTransport::Stdio { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Stdio
-                }
-                forge_provider_api::session::McpTransport::Http { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Http
-                }
-                forge_provider_api::session::McpTransport::Sse { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Sse
-                }
-            },
-            enabled: selection.mcp_overrides.get(&launch.name) != Some(&false),
-            status: if selection.mcp_overrides.get(&launch.name) == Some(&false) {
-                forge_provider_api::catalog::McpStatus::Disabled
+            name: name.to_owned(),
+            transport,
+            enabled,
+            status: if enabled {
+                McpStatus::Unavailable
             } else {
-                forge_provider_api::catalog::McpStatus::Unavailable
+                McpStatus::Disabled
             },
             status_detail: None,
             token_count: None,
             token_estimated: false,
             tools: Vec::new(),
             tool_error: None,
-        })
-        .collect()
+        });
+    }
+    Ok(servers)
 }
 
 pub(super) async fn model_list(
@@ -217,23 +260,37 @@ pub(super) async fn model_list(
         .await
 }
 
-pub(super) async fn skill_list(
+pub(super) async fn agent_definition_list(
     adapter: &AcpProvider,
     context: OperationContext,
-    query: forge_provider_api::catalog::QueryContext,
-) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
+    query: QueryContext,
+) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
     let provider = adapter.clone();
-    let payload = query.clone();
+    let operation = ProviderOperation::Inspect;
+    let worker = context.clone();
     adapter
         .operations
-        .skills
+        .agents
         .observe(
             context,
-            ProviderOperation::SkillList,
-            payload,
-            async move { provider.list_skills(query).await },
+            operation,
+            query.clone(),
+            async move {
+                let output = provider.catalog_output(&worker, &query, operation).await?;
+                Ok(output.map(|names| {
+                    names
+                        .lines()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| AgentDefinition {
+                            name: name.to_owned(),
+                            ..AgentDefinition::default()
+                        })
+                        .collect()
+                }))
+            },
             without_cleanup(
-                ProviderOperation::SkillList,
+                operation,
                 ProviderPhase::Observation,
                 FailureDisposition::Unchanged,
             ),
@@ -246,6 +303,7 @@ pub(super) async fn mcp_list(
     context: OperationContext,
     query: forge_provider_api::catalog::McpQuery,
 ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
+    let worker = context.clone();
     let provider = adapter.clone();
     let payload = query.clone();
     adapter
@@ -255,7 +313,7 @@ pub(super) async fn mcp_list(
             context,
             ProviderOperation::McpList,
             payload,
-            async move { provider.list_mcp(query).await },
+            async move { provider.list_mcp(&worker, query).await },
             without_cleanup(
                 ProviderOperation::McpList,
                 ProviderPhase::Observation,
@@ -263,4 +321,28 @@ pub(super) async fn mcp_list(
             ),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ACP peers cannot supply the CLI-only table. Keep launch columns and
+    /// malformed lines out of both catalog metadata and user-facing errors.
+    #[test]
+    fn mcp_listing_separates_disabled_state_from_runtime_status() {
+        let header = "NAME  TYPE  STATUS  COMMAND/URL";
+        let servers = parse_servers(&format!(
+            "{header}\r\ncanvas  stdio  enabled   paint --palette blue\r\nink  http  disabled  https://ink.invalid\r\n"
+        )).unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].name, "canvas");
+        assert_eq!(servers[0].status, McpStatus::Unavailable);
+        assert_eq!(servers[1].transport, McpTransportKind::Http);
+        assert_eq!(servers[1].status, McpStatus::Disabled);
+        assert!(!servers[1].enabled);
+        assert!(parse_servers("No MCP servers configured.").unwrap().is_empty());
+        let error = parse_servers(&format!("{header}\nink http unknown private-path")).unwrap_err();
+        assert!(!error.to_string().contains("private-path"));
+    }
 }

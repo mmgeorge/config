@@ -1,8 +1,10 @@
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::settings::{
-    ApplyImport, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled, SetSkillEnabled,
+    ApplyImport, GetSettings, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
+    UpdateSettings,
 };
-use forge_harness::settings::{SettingScope, SettingsStore};
+use forge_harness::settings::{PortableSettings, SettingScope, SettingsStore};
+use forge_provider_api::catalog::{McpDefinition, McpStatus, McpTransportKind};
 use forge_provider_api::session::{McpToolSelection, McpTransport};
 use forge_test::{
     client::Client,
@@ -108,7 +110,24 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
     );
 }
 
-/// Keep explicit choices across native regeneration without claiming newly added servers.
+fn reported_server(name: &str, enabled: bool) -> McpDefinition {
+    McpDefinition {
+        name: name.into(),
+        enabled,
+        status: if enabled { McpStatus::Connected } else { McpStatus::Disabled },
+        transport: McpTransportKind::Stdio,
+        resource_id: None,
+        scope: None,
+        source_path: None,
+        status_detail: None,
+        token_count: None,
+        token_estimated: false,
+        tools: Vec::new(),
+        tool_error: None,
+    }
+}
+
+/// Preserve overrides at launch, including ones the provider no longer reports.
 #[tokio::test]
 async fn native_overrides_follow_names_after_regeneration() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -125,6 +144,10 @@ async fn native_overrides_follow_names_after_regeneration() -> Result<()> {
 
     let providers = MockProvider::default();
     let (provider, _turns) = held_provider(descriptor());
+    provider.with_skills(Vec::new());
+    provider.with_mcp_answer(|_| async {
+        Ok(vec![reported_server("archive", false), reported_server("search", true)])
+    });
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     provider.with_session_open(move |request| {
         let _ = sent.send(request.configuration.resources);
@@ -139,9 +162,20 @@ async fn native_overrides_follow_names_after_regeneration() -> Result<()> {
             .is_success(),
         "services failed to start"
     );
-    let disable = |name: &str| ResourceSelection::new(SettingScope::Workspace, name, None, false);
-    client.rpc(None, SetSkillEnabled(disable("summary"))).await?;
-    client.rpc(None, SetMcpEnabled(disable("archive"))).await?;
+    let current = client.rpc(None, GetSettings::default()).await?.settings()?;
+    assert!(current.catalog.skill.is_empty());
+    assert!(current.catalog.mcp.is_empty());
+    let choices = PortableSettings {
+        skill: [("native:mock:summary".into(), false)].into(),
+        mcp: [
+            ("native:mock:archive".into(), false),
+            ("native:mock:retired".into(), true),
+        ].into(),
+        ..PortableSettings::default()
+    };
+    client
+        .rpc(None, UpdateSettings::portable(SettingScope::Workspace, current.revision, choices))
+        .await?;
     assert_eq!(std::fs::read(&source)?, serde_json::to_vec(&native)?);
 
     native
@@ -150,19 +184,31 @@ async fn native_overrides_follow_names_after_regeneration() -> Result<()> {
     native
         .servers
         .insert("search", NativeServer::new(Path::new("searcher")));
+    native
+        .servers
+        .insert("unreported", NativeServer::new(Path::new("local-only")));
     let regenerated = serde_json::to_vec(&native)?;
     std::fs::write(&source, &regenerated)?;
     let (session, _) = client.open_session(&root).await?;
     let resources = received.recv().await.context("missing provider open")?;
-    assert_eq!(resources.mcp_overrides, [("archive".into(), false)].into());
+    assert_eq!(
+        resources.mcp_overrides,
+        [("archive".into(), false), ("retired".into(), true)].into()
+    );
     assert_eq!(resources.skill_overrides, [("summary".into(), false)].into());
+    assert!(resources.skills.is_empty());
     assert!(resources.mcp.is_empty());
+    let skills = client
+        .rpc(Some(&session), forge_harness::protocol::settings::ListSkills {})
+        .await?;
+    assert!(skills.is_empty(), "{skills:?}");
     let catalog = client
         .rpc(
             Some(&session),
             forge_harness::protocol::settings::ListMcp::default(),
         )
         .await?;
+    assert_eq!(catalog.len(), 2, "{catalog:?}");
     assert!(catalog.iter().any(|row| row.name == "search" && row.enabled));
     assert!(catalog.iter().any(|row| row.name == "archive" && !row.enabled));
     assert_eq!(std::fs::read(source)?, regenerated);
@@ -207,6 +253,7 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
     std::fs::write(&source, serde_json::to_vec(&document)?)?;
     let providers = MockProvider::default();
     let (native, _turns) = held_provider(descriptor());
+    native.with_mcp_answer(|_| async { Ok(vec![reported_server("restricted", true)]) });
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     native.with_session_open(move |request| {
         let _ = sent.send(request.configuration.resources.mcp);
@@ -261,31 +308,10 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
             forge_harness::protocol::settings::ListMcp { details: None },
         )
         .await?;
-    assert_rejected_changes(&status)?;
+    // A rejected import cannot add a synthetic server to the provider's report.
+    assert_eq!(status.len(), 1, "{status:?}");
+    assert_eq!(status[0].name, "restricted");
     host.sessions.shutdown(Duration::from_secs(2)).await
-}
-
-fn assert_rejected_changes(servers: &[forge_provider_api::catalog::McpDefinition]) -> Result<()> {
-    for (name, reason) in [
-        ("changed", "launch structure changed"),
-        ("policy", "disabled_tools"),
-    ] {
-        let row = servers
-            .iter()
-            .find(|row| row.name == name)
-            .with_context(|| format!("missing status for {name}"))?;
-        assert_eq!(
-            row.status,
-            forge_provider_api::catalog::McpStatus::Unavailable
-        );
-        assert!(
-            row.status_detail
-                .as_ref()
-                .is_some_and(|detail| detail.to_string().contains(reason)),
-            "{row:?}"
-        );
-    }
-    Ok(())
 }
 
 #[tokio::test]

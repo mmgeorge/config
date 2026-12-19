@@ -46,6 +46,39 @@ pub(super) enum ForkCut {
     Tip,
 }
 
+fn skill_definition(skill: Skill) -> SkillDefinition {
+    SkillDefinition {
+        scope: match skill.source {
+            SkillSource::Project => Some(ResourceScope::Workspace),
+            SkillSource::PersonalCopilot | SkillSource::PersonalAgents => {
+                Some(ResourceScope::Global)
+            }
+            _ => None,
+        },
+        resource_id: None,
+        name: skill.name,
+        description: skill.description,
+        enabled: skill.enabled,
+        user_invocable: skill.user_invocable,
+        path: skill.path,
+        source: Some(
+            match skill.source {
+                SkillSource::Project => "project",
+                SkillSource::Inherited => "inherited",
+                SkillSource::PersonalCopilot => "personal-copilot",
+                SkillSource::PersonalAgents => "personal-agents",
+                SkillSource::Plugin => "plugin",
+                SkillSource::Custom => "custom",
+                SkillSource::Builtin => "builtin",
+                SkillSource::Sdk => "sdk",
+                SkillSource::Unknown => "Unknown",
+            }
+            .to_owned(),
+        ),
+        argument_hint: skill.argument_hint,
+    }
+}
+
 impl CopilotClient {
     /// Bind a native transport to its single shared health generation.
     pub(super) fn new(
@@ -99,6 +132,52 @@ impl CopilotClient {
             )
         })
     }
+
+    /// Workspace discovery has no session-specific overrides or selected skill roots.
+    pub async fn discover_skills(
+        &self,
+        workspace: String,
+    ) -> Result<Vec<SkillDefinition>, ProviderError> {
+        let reply = crate::transport::request::typed(
+            "skills.discover",
+            self.inner.rpc().skills().discover(SkillsDiscoverRequest {
+                project_paths: Some(vec![workspace]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|error| {
+            if error.rpc_code() == Some(-32601) {
+                forge_provider_api::capability::UnsupportedCapability(
+                    forge_provider_api::capability::ProviderFeature::SkillCatalog,
+                )
+                .into()
+            } else {
+                crate::error::sdk_failure(
+                    ProviderOperation::SkillList,
+                    ProviderFailureKind::Transport,
+                    error,
+                )
+            }
+        })?;
+        Ok(reply
+            .skills
+            .into_iter()
+            .map(|skill| {
+                skill_definition(Skill {
+                    name: skill.name,
+                    description: skill.description,
+                    enabled: skill.enabled,
+                    user_invocable: skill.user_invocable,
+                    path: skill.path,
+                    source: skill.source,
+                    argument_hint: skill.argument_hint,
+                    ..Default::default()
+                })
+            })
+            .collect())
+    }
+
     pub async fn discover_mcp(&self, workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
         let result: Result<Vec<McpDefinition>> = async {
             let discovery = crate::transport::request::typed(
@@ -512,36 +591,7 @@ impl CopilotSession {
             Ok(skill_list
                 .skills
                 .into_iter()
-                .map(|skill| SkillDefinition {
-                    scope: match skill.source {
-                        SkillSource::Project => Some(ResourceScope::Workspace),
-                        SkillSource::PersonalCopilot | SkillSource::PersonalAgents => {
-                            Some(ResourceScope::Global)
-                        }
-                        _ => None,
-                    },
-                    resource_id: None,
-                    name: skill.name,
-                    description: skill.description,
-                    enabled: skill.enabled,
-                    user_invocable: skill.user_invocable,
-                    path: skill.path,
-                    source: Some(
-                        match skill.source {
-                            SkillSource::Project => "project",
-                            SkillSource::Inherited => "inherited",
-                            SkillSource::PersonalCopilot => "personal-copilot",
-                            SkillSource::PersonalAgents => "personal-agents",
-                            SkillSource::Plugin => "plugin",
-                            SkillSource::Custom => "custom",
-                            SkillSource::Builtin => "builtin",
-                            SkillSource::Sdk => "sdk",
-                            SkillSource::Unknown => "Unknown",
-                        }
-                        .to_owned(),
-                    ),
-                    argument_hint: skill.argument_hint,
-                })
+                .map(skill_definition)
                 .collect())
         }
         .await;

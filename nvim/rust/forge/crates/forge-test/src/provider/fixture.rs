@@ -305,6 +305,7 @@ pub struct EventFixtureProvider {
     shutdown: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
     thread_close: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     mcp: std::sync::RwLock<Option<Arc<McpHandler>>>,
+    skills: std::sync::RwLock<Option<Vec<catalog::SkillDefinition>>>,
     sessions: Mutex<HashMap<BindingId, Arc<FixtureSession>>>,
     owners: Mutex<HashMap<ThreadOwner, BindingId>>,
     closed_bindings: Mutex<HashSet<BindingId>>,
@@ -344,6 +345,7 @@ impl EventFixtureProvider {
             shutdown: Default::default(),
             thread_close: Default::default(),
             mcp: Default::default(),
+            skills: Default::default(),
             sessions: Default::default(),
             owners: Default::default(),
             closed_bindings: Default::default(),
@@ -411,6 +413,12 @@ impl EventFixtureProvider {
             .write()
             .expect("fixture steering lock is not poisoned") =
             Some(Arc::new(move |request| Box::pin(handler(request))));
+        self.clone()
+    }
+
+    /// Advertise a skill list independent of the host's requested resources.
+    pub fn with_skills(self: &Arc<Self>, skills: Vec<catalog::SkillDefinition>) -> Arc<Self> {
+        *self.skills.write().expect("fixture skill lock is not poisoned") = Some(skills);
         self.clone()
     }
 
@@ -1751,13 +1759,14 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<catalog::SkillDefinition>, ProviderError> {
+        let skills = self.skills.read().expect("fixture skill lock is not poisoned").clone();
         self.operations
             .skills
             .observe(
                 context,
                 ProviderOperation::SkillList,
                 query,
-                async { Err(UnsupportedCapability(ProviderFeature::SkillCatalog).into()) },
+                async move { skills.ok_or_else(|| UnsupportedCapability(ProviderFeature::SkillCatalog).into()) },
                 without_cleanup(
                     ProviderOperation::SkillList,
                     ProviderPhase::Admission,

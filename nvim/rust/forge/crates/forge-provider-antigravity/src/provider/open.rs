@@ -156,11 +156,7 @@ impl AcpProvider {
                 session_id: request.history.resume_id().map(ToString::to_string),
                 control_endpoint: request.tool_endpoint.clone(),
                 mcp_servers,
-                native_servers: native_servers
-                    .iter()
-                    .filter(|server| server.enabled)
-                    .map(|server| server.name.clone())
-                    .collect(),
+                native_servers,
                 system_instructions: request.system_instructions.clone(),
             },
             &cleanup,
@@ -231,7 +227,6 @@ impl AcpProvider {
             sink,
             cleanup: cleanup.clone(),
             selection,
-            native_servers,
             native_model: Mutex::new(forge_provider_api::ModelSelection::default()),
             operation: Mutex::new(()),
             steering: RwLock::new(()),

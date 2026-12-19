@@ -79,7 +79,7 @@ pub(super) enum ConfigurationOutcome {
 
 /// Own the connection, negotiated capabilities, and native session configuration.
 pub struct AcpConversation {
-    usage_launch: Option<crate::transport::AcpUsageLaunch>,
+    cli_launch: Option<crate::transport::AcpCliLaunch>,
     usage_plan: Option<String>,
     id: String,
     transport: AcpConnection,
@@ -100,7 +100,7 @@ impl AcpConversation {
     ) -> Result<Self, ProviderError> {
         let requirement = runtime_requirement(options.kind, launch.command);
         let profile = launch.profile;
-        let usage_launch = launch.usage_spec();
+        let cli_launch = launch.cli_spec();
         let transport = AcpConnection::launch_retained(launch, state.clone(), cleanup)
             .await
             .map_err(|source| {
@@ -208,7 +208,7 @@ impl AcpConversation {
         .await;
         match result {
             Ok((id, initialized, initial_model, instructions, usage_plan)) => Ok(Self {
-                usage_launch,
+                cli_launch,
                 usage_plan,
                 transcript: profile
                     .and_then(|profile| crate::events::transcript::path(profile, &id)),
@@ -257,9 +257,9 @@ impl AcpConversation {
         }
     }
 
-    /// Get the quota launch associated with the authenticated conversation.
-    pub(super) fn usage_launch(&self) -> Option<&crate::transport::AcpUsageLaunch> {
-        self.usage_launch.as_ref()
+    /// Get the native CLI context associated with this conversation.
+    pub(super) fn cli_launch(&self) -> Option<&crate::transport::AcpCliLaunch> {
+        self.cli_launch.as_ref()
     }
 
     /// Get the subscription label reported by this conversation.

@@ -119,7 +119,7 @@ pub(crate) struct ServerResource {
     /// Native state before applying a Forge preference.
     pub(crate) enabled: bool,
     #[serde(skip)]
-    definition: Option<ImportedServer>,
+    definition: ImportedServer,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -183,17 +183,13 @@ impl ServerResource {
             scope: None,
             transport,
             enabled: true,
-            definition: Some(definition),
+            definition,
         })
-    }
-
-    pub(super) fn is_native(&self) -> bool {
-        self.definition.is_none()
     }
 
     /// Only manually added servers require Harness to resolve a launch.
     pub(crate) fn launch(&self) -> Result<McpLaunch> {
-        let server = self.definition.as_ref().context("native servers launch in the provider")?;
+        let server = &self.definition;
         let tools = server.tools.clone()
             .map(forge_provider_api::session::McpToolSelection::from_names)
             .transpose()?;
@@ -253,94 +249,30 @@ impl ServerResource {
     }
 }
 
-/// Read native sources for the editor without changing provider configuration.
-pub(crate) struct ResourceCatalog;
-
-impl ResourceCatalog {
-    pub(crate) fn skills(
-        sources: &forge_provider_api::discovery::NativeSources,
-        provider: &str,
-    ) -> Result<Vec<SkillResource>> {
-        let mut skills = BTreeMap::new();
-        for (path, scope) in &sources.skills {
-            for skill in Self::skill_sources(vec![(path.clone(), Some(*scope))], provider)? {
-                skills.insert((skill.name.clone(), *scope == ResourceScope::Workspace), skill);
-            }
+/// Inspect only a directory explicitly selected for import.
+pub(super) fn import_skills(source: std::path::PathBuf) -> Result<Vec<SkillResource>> {
+    let mut pending = vec![source];
+    let mut visited = std::collections::HashSet::new();
+    let mut resources = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let directory = dunce::canonicalize(directory)?;
+        if !visited.insert(directory.clone()) {
+            continue;
         }
-        Ok(skills.into_values().rev().collect())
-    }
-
-    /// Inspect native skill metadata without importing it into shared configuration.
-    pub(crate) fn native_skills(directory: Vec<std::path::PathBuf>) -> Result<Vec<SkillResource>> {
-        Self::skill_sources(
-            directory.into_iter().map(|path| (path, None)).collect(),
-            "native",
-        )
-    }
-
-    fn skill_sources(
-        mut pending: Vec<(std::path::PathBuf, Option<ResourceScope>)>,
-        namespace: &str,
-    ) -> Result<Vec<SkillResource>> {
-        let mut visited = std::collections::HashSet::new();
-        let mut resource = Vec::new();
-        while let Some((directory, scope)) = pending.pop() {
-            if !directory.is_dir() {
-                continue;
-            }
-            let directory = dunce::canonicalize(directory)?;
-            if !visited.insert(directory.clone()) {
-                continue;
-            }
-            let source = directory.join("SKILL.md");
-            if source.is_file() {
-                let text = std::fs::read_to_string(&source)?;
-                let source = dunce::canonicalize(source)?;
-                match SkillResource::parse(&source, &text, scope, namespace) {
-                    Ok(mut skill) => {
-                        if scope.is_some() {
-                            skill.id = format!("native:{namespace}:{}", skill.name);
-                        }
-                        resource.push(skill);
-                    }
-                    Err(_) if scope.is_some() => continue,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                for entry in std::fs::read_dir(directory)? {
-                    let path = entry?.path();
-                    if path.is_dir() {
-                        pending.push((path, scope));
-                    }
+        let source = directory.join("SKILL.md");
+        if source.is_file() {
+            let text = std::fs::read_to_string(&source)?;
+            let source = dunce::canonicalize(source)?;
+            resources.push(SkillResource::parse(&source, &text, None, "native")?);
+        } else {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
                 }
             }
         }
-        resource.sort_by(|first, second| first.source.cmp(&second.source));
-        Ok(resource)
     }
-
-    pub(crate) fn servers(
-        sources: &forge_provider_api::discovery::NativeSources,
-        provider: &str,
-        workspace: &Path,
-    ) -> Result<Vec<ServerResource>> {
-        let mut servers = BTreeMap::new();
-        for (path, scope) in &sources.mcp {
-            if !path.is_file() {
-                continue;
-            }
-            for (name, transport, enabled) in super::import::native_servers(path, workspace)? {
-                servers.insert(name.clone(), ServerResource {
-                    id: format!("native:{provider}:{name}"),
-                    name,
-                    source: path.display().to_string(),
-                    scope: Some(*scope),
-                    transport,
-                    enabled,
-                    definition: None,
-                });
-            }
-        }
-        Ok(servers.into_values().collect())
-    }
+    resources.sort_by(|first, second| first.source.cmp(&second.source));
+    Ok(resources)
 }

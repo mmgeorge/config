@@ -65,7 +65,7 @@ pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources
 fn capability() -> ProviderCapability {
     let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
     let catalog = CatalogCapability {
-        skill: true,
+        skill: false,
         mcp: true,
     };
     ProviderCapability {
@@ -88,18 +88,6 @@ fn capability() -> ProviderCapability {
                     support: Support::Limited {
                         restrictions: vec![CapabilityRestriction::EnterpriseTerminalPolicy],
                     },
-                    application: None,
-                },
-                FeatureLimitation {
-                    id: CapabilityId::SkillCatalog,
-                    support: Support::Limited {
-                        restrictions: vec![CapabilityRestriction::InheritedSkills],
-                    },
-                    application: None,
-                },
-                FeatureLimitation {
-                    id: CapabilityId::SkillMutation,
-                    support: Support::Unsupported,
                     application: None,
                 },
                 FeatureLimitation {

@@ -759,6 +759,9 @@ impl HarnessBroker {
                 .iter()
                 .filter_map(|entry| Some((entry.resource_id.clone()?, entry.enabled)))
                 .collect();
+            let key = |name: &str| format!("native:{}:{name}", self.session.provider);
+            effective.skill.extend(resources.native_skills.iter().map(|(name, enabled)| (key(name), *enabled)));
+            effective.mcp.extend(resources.native_servers.iter().map(|(name, enabled)| (key(name), *enabled)));
         }
         effective.access = Some(self.session.access.clone());
         effective.shell = Some(self.session.shell);

@@ -1490,20 +1490,6 @@ impl ProviderBridge {
         &self,
         request: &super::ProviderCatalogRequest,
     ) -> Result<forge_provider_api::QueryContext, ProviderError> {
-        Ok(self.catalog_binding(request).await?.0)
-    }
-
-    /// Sample the binding identity and its resource snapshot at the same boundary.
-    async fn catalog_binding(
-        &self,
-        request: &super::ProviderCatalogRequest,
-    ) -> Result<
-        (
-            forge_provider_api::QueryContext,
-            Option<Arc<crate::settings::SessionResources>>,
-        ),
-        ProviderError,
-    > {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let owner = request.owner().map_err(|error| {
             failure_with_source(
@@ -1515,42 +1501,36 @@ impl ProviderBridge {
         let sessions = self.sessions.lock().await;
         Ok(
             match sessions.get(&owner).and_then(|host| host.initialized.get()) {
-                Some(bound) if !bound.retiring.load(std::sync::atomic::Ordering::Acquire) => (
-                    forge_provider_api::QueryContext::Binding(bound.binding.id.clone()),
-                    bound.resources.clone(),
-                ),
+                Some(bound) if !bound.retiring.load(std::sync::atomic::Ordering::Acquire) => {
+                    forge_provider_api::QueryContext::Binding(bound.binding.id.clone())
+                }
                 Some(_) => {
                     return Err(failure(
                         ProviderOperation::Inspect,
                         ProviderFailureKind::BindingClosed,
                     ));
                 }
-                None => (
-                    forge_provider_api::QueryContext::Workspace(
-                        forge_provider_api::WorkspaceContext {
-                            workspace: request.workspace.clone(),
-                        },
-                    ),
-                    None,
+                None => forge_provider_api::QueryContext::Workspace(
+                    forge_provider_api::WorkspaceContext {
+                        workspace: request.workspace.clone(),
+                    },
                 ),
             },
         )
     }
 
-    /// Get the resource catalog applied to this binding or the selection for its next open.
-    pub(crate) async fn configured_resources(
+    /// Inspect available roles without launching a child or enumerating agent files.
+    pub(crate) async fn agent_definition_list(
         &self,
-        request: &super::ProviderCatalogRequest,
-    ) -> crate::error::Result<(
-        forge_provider_api::QueryContext,
-        Option<Arc<crate::settings::SessionResources>>,
-    )> {
-        let (context, bound_resources) = self.catalog_binding(request).await?;
-        let resources = match bound_resources {
-            Some(resources) => Some(resources),
-            None => self.desired_resources(request.into())?,
-        };
-        Ok((context, resources))
+        query: forge_provider_api::QueryContext,
+    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
+        self.ensure_admission(ProviderOperation::Inspect)?;
+        let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
+        self.register_query_operation(&context, &query).await?;
+        self.binding_collection
+            .adapter()
+            .agent_definition_list(context, query)
+            .await
     }
 
     /// Capture applied resources for settings confirmation and notice publication.
@@ -1974,6 +1954,25 @@ impl ProviderBridge {
             .await
     }
 
+    /// Assign override keys only to rows returned by this provider.
+    pub(crate) async fn reported_skills(
+        &self,
+        context: forge_provider_api::QueryContext,
+    ) -> crate::error::Result<Vec<super::SkillDefinition>> {
+        let mut skills = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.skill_list(context),
+        )
+        .await
+        .map_err(|_| crate::error::HarnessError::Rejected("skill discovery exceeded 30 seconds".into()))??;
+        for skill in &mut skills {
+            skill.resource_id.get_or_insert_with(|| {
+                format!("native:{}:{}", self.descriptor().kind, skill.name)
+            });
+        }
+        Ok(skills)
+    }
+
     /// Inspect or save a future instruction exclusion for the current Copilot binding.
     pub(crate) async fn instruction_catalog(
         &self,
@@ -2016,15 +2015,13 @@ impl ProviderBridge {
         Ok(sources)
     }
 
-    /// Capture one live binding and its applied resource catalog for inspection.
+    /// Capture one live binding for inspection.
     pub(crate) async fn context_target(
         &self,
         request: &super::ProviderCatalogRequest,
-    ) -> Result<Option<(BindingId, Option<Arc<crate::settings::SessionResources>>)>, ProviderError>
-    {
-        let (query, resources) = self.catalog_binding(request).await?;
-        Ok(match query {
-            forge_provider_api::QueryContext::Binding(binding) => Some((binding, resources)),
+    ) -> Result<Option<BindingId>, ProviderError> {
+        Ok(match self.query_context(request).await? {
+            forge_provider_api::QueryContext::Binding(binding) => Some(binding),
             forge_provider_api::QueryContext::Workspace(_) => None,
         })
     }

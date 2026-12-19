@@ -228,18 +228,31 @@ function CommandSource:get_completions(context, callback)
   end
   local edit_start = prefix:match("^%s*/agents%s+edit%s+()([^%s]*)$")
   local spawn_start = prefix:match("^%s*/agents%s+spawn%s+()([^%s]*)$")
-  local profile_action, profile_start = edit_start and "edit" or "spawn", edit_start or spawn_start
+  local profile_start = edit_start or spawn_start
   if profile_start then
     local selected = state.session
-    rpc.agent_profile_get(selected and selected.id, {}, function(snapshot, failure)
-      if not failure and snapshot and snapshot.document then
+    local session_id, provider = selected and selected.id, selected and selected.provider
+    rpc.agent_profile_get(session_id, edit_start and { reported = true } or {}, function(snapshot, failure)
+      if (state.session and state.session.id) ~= session_id or (state.session and state.session.provider) ~= provider
+        or (not editor and state ~= session.harness) then
+        callback({ items = {}, is_incomplete_backward = false, is_incomplete_forward = false })
+        return
+      end
+      if failure then
+        notifications.error(failure, "Subagents")
+      elseif edit_start and snapshot then
+        for _, source in ipairs(snapshot.sources) do
+          local detail = type(source.description) == "string" and source.description or ""
+          items[#items + 1] = value_completion(source.name, detail, row, profile_start - 1, cursor_column)
+        end
+      elseif snapshot and snapshot.document then
         for name, profile in pairs(snapshot.document.profiles) do
-          if profile.enabled or profile_action == "edit" then
+          if profile.enabled then
             items[#items + 1] = value_completion(name, profile.description, row, profile_start - 1, cursor_column)
           end
         end
-        table.sort(items, function(left, right) return left.label < right.label end)
-      elseif failure then notifications.error(failure, "Subagents") end
+      end
+      table.sort(items, function(left, right) return left.label < right.label end)
       callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
     end)
     return

@@ -321,6 +321,9 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
 
 #[tokio::test]
 async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
+    use forge_harness::protocol::settings::{ApplyImport, PreviewImport, ResourceSelection, SetSkillEnabled};
+    use forge_harness::settings::{ImportKind, SettingScope};
+
     let root = forge_test::TestState::new()?;
     let skill = root.path().join(".mock/skills/review-draft");
     std::fs::create_dir_all(&skill)?;
@@ -331,6 +334,25 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
     std::fs::write(root.path().join("review-source.txt"), "Selected evidence")?;
     std::fs::write(root.path().join("replacement.txt"), "Replacement evidence")?;
     let mut test = Test::new().state(root).await?;
+    // Review annotations are text-only. Supply their expansion source explicitly.
+    let preview = PreviewImport {
+        target: Default::default(),
+        kind: ImportKind::Skills,
+        source: skill,
+        scope: SettingScope::Workspace,
+    };
+    let report = test.client.rpc(None, preview.clone()).await?;
+    let id = report.candidate.first().context("missing review skill")?.id.clone();
+    test.client.rpc(None, ApplyImport {
+        preview,
+        fingerprint: report.fingerprint,
+        selected: vec![id.clone()],
+        expected_revision: report.revision,
+        operation_id: None,
+    }).await?;
+    test.client.rpc(None, SetSkillEnabled(ResourceSelection::new(
+        SettingScope::Workspace, "review-draft", Some(id), true,
+    ))).await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
 
@@ -583,6 +605,12 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     assert!(store.list_plan_execution(session)?.is_empty());
     let hold = client.hold(session).await?;
     client.release(session, "submitted").await?;
+    if automatic {
+        while !store.list_exchange(session)?[1].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, Some(2));
+    }
     client.wait(session, &hold).await?;
     let revised = store.load_plan(&plan.id)?.context("plan missing")?;
     assert!(revised.review_questions().is_none());
@@ -733,6 +761,10 @@ async fn amendment(decision: Decision) -> Result<()> {
         assert_eq!(history[1].id, review.id);
         assert_eq!(history[1].turn.len(), review.turn.len());
     } else {
+        while !store.list_exchange(session)?[1].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, Some(2));
         client.wait(session, &hold).await?;
     }
     let expected = if matches!(decision, Decision::Rejected) {

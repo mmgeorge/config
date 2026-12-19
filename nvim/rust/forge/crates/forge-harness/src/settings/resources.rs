@@ -7,18 +7,18 @@ use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, Pr
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-/// Resolves one provider's shared catalog while retaining credentials only in launch payloads.
+/// Keeps native overrides separate from resources explicitly supplied for launch.
 #[derive(Default)]
 pub(crate) struct SessionResources {
     pub(crate) native_skills: BTreeMap<String, bool>,
     pub(crate) native_servers: BTreeMap<String, bool>,
-    /// Contains every applicable skill with its effective enabled state.
+    /// Imported or embedded skills with their effective enabled state.
     pub(crate) skill: Vec<SkillDefinition>,
     /// Explain which workspace sources displaced enabled global skills.
     pub(crate) skill_overrides: Vec<String>,
     /// Scope temporary bundle access to these resolved sources.
     pub(crate) selected_skill: Vec<SkillResource>,
-    /// Contains every applicable server with credential failures isolated to its row.
+    /// Imported servers with credential failures isolated to their own rows.
     pub(crate) mcp: Vec<McpDefinition>,
     /// Contains typed launch requests with ephemeral credentials, never persisted in history.
     pub(crate) launch: Vec<McpLaunch>,
@@ -85,9 +85,7 @@ impl SessionResources {
             let enabled = settings.mcp.get(&definition.id)
                 .copied()
                 .unwrap_or(definition.enabled);
-            let (status, status_detail) = if enabled && definition.is_native() {
-                (McpStatus::Loading, None)
-            } else if enabled {
+            let (status, status_detail) = if enabled {
                 match definition.launch() {
                     Ok(payload) => {
                         if let Some(first) =

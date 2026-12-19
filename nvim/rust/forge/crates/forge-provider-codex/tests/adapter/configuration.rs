@@ -21,16 +21,49 @@ struct SkillQuery {
     cwds: Vec<String>,
 }
 
+/// Resolve editable role files without implying the running thread accepted them.
+#[tokio::test]
+async fn agent_files_follow_workspace_layers_and_refresh_for_bindings() {
+    use forge_provider_api::catalog::{QueryContext, WorkspaceContext};
+    let (provider, session, _events, _socket) = open_durable().await;
+    let directory = std::path::Path::new(&session.workspace).join(".codex/agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("charts.toml");
+    std::fs::write(&path, "name = 'tide-reader'\ndeveloper_instructions = 'Read charts.'\nmodel = 'coastal'").unwrap();
+    std::fs::write(directory.join("bad.toml"), "name = [").unwrap();
+    let query = QueryContext::Workspace(WorkspaceContext { workspace: session.workspace.clone() });
+    let roles = provider.agent_definition_list(context(), query).await.unwrap().unwrap();
+    let role = roles.iter().find(|role| role.name == "tide-reader").unwrap();
+    assert_eq!(role.path.as_ref(), Some(&path));
+    assert_eq!(role.model.as_deref(), Some("coastal"));
+    assert_eq!(role.enabled, None);
+    std::fs::remove_file(&path).unwrap();
+    let binding = QueryContext::Binding(session.binding.id.clone());
+    let roles = provider.agent_definition_list(context(), binding).await.unwrap().unwrap();
+    assert!(!roles.iter().any(|role| role.path.as_ref() == Some(&path)));
+}
+
 /// Resolve native skills in the requested workspace even when the server's cwd differs.
 #[tokio::test]
 async fn skill_discovery_queries_the_binding_workspace() {
     let (provider, session, _events, mut socket) = open_durable().await;
     let binding = forge_provider_api::catalog::QueryContext::Binding(session.binding.id.clone());
-    let workspace = peer::WorkspaceSkills {
-        skills: vec![peer::SkillChoice {
-            name: "barometer".into(),
-            enabled: false,
-        }],
+    #[derive(Serialize)]
+    struct Report {
+        skills: Vec<ReportedSkill>,
+    }
+    #[derive(Serialize)]
+    struct ReportedSkill {
+        name: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    }
+    let workspace = Report {
+        skills: vec![
+            ReportedSkill { name: "barometer", enabled: Some(false) },
+            ReportedSkill { name: "wind", enabled: None },
+            ReportedSkill { name: "rainfall", enabled: Some(true) },
+        ],
     };
     let reply = Reply::Result(peer::Page {
         data: vec![workspace],
@@ -43,6 +76,10 @@ async fn skill_discovery_queries_the_binding_workspace() {
     let skills = skills.unwrap();
     assert_eq!(skills[0].name, "barometer");
     assert!(!skills[0].enabled);
+    assert_eq!(
+        skills.iter().filter(|skill| skill.enabled).map(|skill| skill.name.as_str()).collect::<Vec<_>>(),
+        ["rainfall"]
+    );
     provider.shutdown(context()).await.unwrap();
 }
 

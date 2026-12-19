@@ -529,6 +529,14 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         self.query_models(context, query).await
     }
 
+    async fn agent_definition_list(
+        &self,
+        context: OperationContext,
+        query: forge_provider_api::catalog::QueryContext,
+    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
+        self.query_agents(context, query).await
+    }
+
     async fn skill_list(
         &self,
         context: OperationContext,

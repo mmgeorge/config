@@ -69,7 +69,7 @@ pub(super) fn save(
     Ok(())
 }
 
-fn workspace_adapter(
+pub(super) fn workspace_adapter(
     registry: &SessionControllerRegistry,
     provider: &str,
 ) -> Result<Arc<crate::provider::Provider>> {
@@ -98,7 +98,7 @@ fn workspace_adapter(
     )
 }
 
-fn workspace_context(workspace: &str) -> forge_provider_api::QueryContext {
+pub(super) fn workspace_context(workspace: &str) -> forge_provider_api::QueryContext {
     forge_provider_api::QueryContext::Workspace(forge_provider_api::WorkspaceContext {
         workspace: workspace.to_owned(),
     })
@@ -147,31 +147,12 @@ pub(super) async fn skills(
     provider: &str,
     workspace: &str,
 ) -> Result<Vec<crate::provider::SkillDefinition>> {
-    let id = registry.runtime.providers.select(provider)?;
-    let descriptor = registry.runtime.providers.descriptor(&id)?;
-    if descriptor.capability.integration.native_resources {
-        let configured = crate::settings::SessionResources::load(
-            registry.runtime.providers,
-            Path::new(&registry.initialize.data_root),
-            crate::provider::ResourceCatalogScope {
-                workspace,
-                session_id: "",
-            },
-            provider,
-        )?;
-        return Ok(configured.skill);
-    }
     let adapter = workspace_adapter(registry, provider)?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(30),
-        adapter.skill_list(workspace_context(workspace)),
-    )
-    .await
-    .context("workspace skill catalog exceeded 30 seconds");
+    let result = adapter.reported_skills(workspace_context(workspace)).await;
     let cleanup = tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
         .await
         .context("workspace skill catalog cleanup exceeded 30 seconds");
-    let skills = result??;
+    let skills = result?;
     cleanup??;
     Ok(skills)
 }

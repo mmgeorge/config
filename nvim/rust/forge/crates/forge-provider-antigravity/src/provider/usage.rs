@@ -22,9 +22,9 @@ impl AcpProvider {
         context.check_admission(operation)?;
         session.state.ensure_admission(operation)?;
         let plan = session.conversation.usage_plan();
-        if let Some(launch) = session.conversation.usage_launch()
+        if let Some(launch) = session.conversation.cli_launch()
             && let Some(output) = launch
-                .query(context, session.state.admission_closed(), &session.cleanup)
+                .query(operation, context, session.state.admission_closed(), &session.cleanup)
                 .await?
         {
             let catalog = session.state.catalog().await;

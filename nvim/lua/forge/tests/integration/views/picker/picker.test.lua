@@ -1830,7 +1830,9 @@ T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
   keymap.invoke("<Space>", { buffer = picker_buffer })
   local toggle = mock:take(rpc.settings_mcp_set_enabled)
   eq(toggle.spec.params, { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = true })
+  eq(buffer.find_row(picker_buffer, "○ fixture.*Workspace", { pattern = true }) ~= nil, true)
   toggle:reply({ name = "fixture", enabled = true })
+  eq(buffer.find_row(picker_buffer, "○ fixture.*Workspace", { pattern = true }) ~= nil, true)
   mock:take(rpc.active.provider_mcp_list):reply({
     global, vim.tbl_extend("force", workspace, { enabled = true, status = "connected" }),
   })
@@ -1865,21 +1867,52 @@ T["mcp_rows_show_only_enablement_and_errors"] = function()
   end
 end
 
-T["mcp_toggle_reverses_the_saved_choice_for_the_next_open"] = function()
+T["resource pickers distinguish unavailable discovery from empty reports"] = function()
+  vim.o.columns, vim.o.lines = 120, 38
+  local picker = setup_picker()
+  local catalog = require("forge.views.harness.provider_picker")
+  local rpc = require("forge.rpc")
+  local window = vim.api.nvim_get_current_win()
+  local mock = mock_client.new()
+  local function check(open, method, empty_text)
+    mock:defer(method)
+    for _, case in ipairs({ { vim.NIL, "discovery is unavailable" }, { {}, empty_text } }) do
+      open({
+        host = { window_list = { window }, control_win = window }, session_id = "demo",
+        is_current = function() return true end,
+      })
+      mock:take(method):reply(case[1])
+      local view = picker._state_for_test()
+      eq(buffer.find_row(view.buf, case[2]) ~= nil, true)
+      eq(#(view.spec.action_list or {}), 0)
+      picker.close(false)
+    end
+  end
+  check(catalog.open_instructions, rpc.active.provider_instructions_list, "no instruction sources")
+  check(catalog.open_skills, rpc.active.provider_skill_list, "no user-invocable skills")
+  check(catalog.open_mcp, rpc.active.provider_mcp_list, "no MCP servers")
+end
+
+T["mcp defaults list only reported servers and toggle the reported selection"] = function()
   local picker = setup_picker()
   local rpc = require("forge.rpc")
   local window = vim.api.nvim_get_current_win()
   local mock = mock_client.new()
-  mock:respond(rpc.settings_get, {
-    catalog = { mcp = { { id = "orchard", name = "fruit", scope = "global", enabled = true } } },
-    desired = { mcp = { orchard = false } },
-  })
+  mock:defer(rpc.settings_get)
   mock:defer(rpc.settings_mcp_set_enabled)
   require("forge.views.harness.provider_picker").open_mcp({
     host = { window_list = { window }, control_win = window },
     state = { session = { provider = "mock" } }, workspace = vim.fn.getcwd(), future_defaults = true,
   })
+  local request = mock:take(rpc.settings_get)
+  eq(request.spec.params.include_mcp, true)
+  request:reply({
+    mcp_catalog = { { resource_id = "orchard", name = "fruit", scope = "global", enabled = false } },
+    catalog = { mcp = { { id = "barn", name = "grain", scope = "global", enabled = true } } },
+    desired = { mcp = { orchard = true, barn = true } },
+  })
   local view = picker._state_for_test()
+  eq(buffer.find_row(view.buf, "grain"), nil)
   eq(buffer.find_row(view.buf, "○ fruit") ~= nil, true)
   eq(#view.spec.action_list, 1)
   keymap.invoke("<Space>", { buffer = view.buf })

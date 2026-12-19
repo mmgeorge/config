@@ -111,7 +111,7 @@ impl UnstartedSessions {
 /// returns that failure to its caller, which may launch another process for the same
 /// conversation, so the exit must not invalidate the session state both processes share.
 struct ProcessFrames {
-    skills: Arc<Mutex<Vec<String>>>,
+    skills: Arc<Mutex<Option<Vec<String>>>>,
     usage: Arc<Mutex<ClaudeUsage>>,
     session_id: Option<String>,
     state: Arc<ClaudeSessionState>,
@@ -193,7 +193,7 @@ pub(crate) struct ConversationOptions {
 
 /// The process currently serving a conversation.
 struct LiveProcess {
-    skills: Arc<Mutex<Vec<String>>>,
+    skills: Arc<Mutex<Option<Vec<String>>>>,
     usage: Arc<Mutex<ClaudeUsage>>,
     transport: Arc<ClaudeTransport>,
     initialized: InitializeResponse,
@@ -523,7 +523,7 @@ impl ClaudeConversation {
     }
 
     /// Only the current process can attest to the skills it loaded at turn start.
-    pub(crate) async fn skills(&self) -> Vec<String> {
+    pub(crate) async fn skills(&self) -> Option<Vec<String>> {
         self.live.read().await.skills.lock_unpoisoned().clone()
     }
 
@@ -782,6 +782,11 @@ impl ClaudeConversation {
         .await
     }
 
+    /// Read the catalog from the process currently serving the binding.
+    pub(crate) async fn agents(&self) -> Option<Vec<super::wire::control::AgentInfo>> {
+        self.live.read().await.initialized.agents.clone()
+    }
+
     /// Get the models the CLI offers.
     pub(crate) async fn models(&self) -> Vec<ProviderModel> {
         let selected = self.state.selected_model().await;
@@ -879,7 +884,7 @@ async fn launch(
             Some(session_id.clone())
         }
         SessionStart::Fork { target_id, .. } => Some(target_id.clone()),
-        SessionStart::Ephemeral => None,
+        SessionStart::Ephemeral | SessionStart::AgentCatalog => None,
     };
     let usage = Arc::new(Mutex::new(ClaudeUsage::default()));
     let frames = Arc::new(ProcessFrames {
@@ -1386,7 +1391,7 @@ fn launch_spec(
     start: SessionStart,
 ) -> Result<LaunchSpec, ProviderError> {
     let mut servers = options.mcp_servers.clone();
-    if !matches!(start, SessionStart::Ephemeral) {
+    if !matches!(start, SessionStart::Ephemeral | SessionStart::AgentCatalog) {
         servers.insert(
             crate::tools::targets::HOST_TOOL_SERVER.to_owned(),
             McpServer::Sdk {
@@ -1434,7 +1439,7 @@ fn launch_spec(
 }
 
 fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize {
-    let isolated = matches!(start, SessionStart::Ephemeral);
+    let isolated = matches!(start, SessionStart::Ephemeral | SessionStart::AgentCatalog);
     Initialize {
         hooks: (!isolated).then_some(Hooks {
             instructions_loaded: [Hook {
@@ -1486,12 +1491,13 @@ pub(crate) fn provider_models(
         .collect()
 }
 
-/// Read the model list with a disposable process that writes no transcript.
-pub(crate) async fn workspace_models(
+/// Read the native catalogs with a disposable process that writes no transcript.
+pub(crate) async fn workspace_catalog(
     launcher: &dyn ClaudeLauncher,
     workspace: &str,
     cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
-) -> Result<Vec<ProviderModel>, ProviderError> {
+    start: SessionStart,
+) -> Result<InitializeResponse, ProviderError> {
     let state = Arc::new(ClaudeSessionState::new(Arc::new(
         std::sync::atomic::AtomicBool::new(true),
     )));
@@ -1506,18 +1512,9 @@ pub(crate) async fn workspace_models(
         effort: None,
         planning: false,
     };
-    let live = launch(launcher, &state, &options, SessionStart::Ephemeral, cleanup).await;
-    let result = live.map(|live| {
-        let models = provider_models(&live.initialized, "default");
-        (models, live.transport)
-    });
-    match result {
-        Ok((models, transport)) => {
-            transport.shutdown().await?;
-            Ok(models)
-        }
-        Err(error) => Err(error),
-    }
+    let live = launch(launcher, &state, &options, start, cleanup).await?;
+    live.transport.shutdown().await?;
+    Ok(live.initialized)
 }
 
 /// Normalize a transport failure at its requesting operation.

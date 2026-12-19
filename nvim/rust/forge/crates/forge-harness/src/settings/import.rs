@@ -1,4 +1,4 @@
-use super::catalog::{ResourceCatalog, ServerResource, SkillResource};
+use super::catalog::{ServerResource, SkillResource, import_skills};
 use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -134,7 +134,7 @@ impl NativeImport {
         match kind {
             ImportKind::Skills => {
                 ensure!(source.is_dir(), "skill import requires a directory");
-                let resource = ResourceCatalog::native_skills(vec![source])?;
+                let resource = import_skills(source)?;
                 for mut skill in resource {
                     digest.update(skill.source.as_bytes());
                     digest.update(std::fs::read(&skill.source)?);
@@ -660,33 +660,6 @@ fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
     }
 }
 
-/// Read server names and transport metadata without resolving native credentials.
-pub(super) fn native_servers(
-    source: &Path,
-    workspace: &Path,
-) -> Result<Vec<(String, super::catalog::ServerTransport, bool)>> {
-    use super::catalog::ServerTransport;
-    let file = std::fs::read(source)?;
-    let content = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&file);
-    Ok(document(source, content)?
-        .definitions(workspace)?
-        .into_iter()
-        .filter_map(|(name, (server, _))| {
-            let server = server.value()?;
-            let transport = match server.transport.value().as_deref() {
-                Some("sse") => ServerTransport::Sse,
-                _ if server.url.value().is_some() || server.server_url.value().is_some() => {
-                    ServerTransport::Http
-                }
-                _ => ServerTransport::Stdio,
-            };
-            let enabled = server.enabled.value().unwrap_or(true)
-                && !server.disabled.value().unwrap_or(false);
-            Some((name, transport, enabled))
-        })
-        .collect())
-}
-
 fn variable_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -697,6 +670,26 @@ fn variable_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rejected launches have no provider catalog row. Verify their private
+    /// diagnostics before the provider sees only the surviving launches.
+    #[test]
+    fn imported_server_explains_policy_and_command_drift() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("sources.toml");
+        std::fs::write(&file, "[mcp_servers.labels]\ncommand = 'printer'\n")?;
+        let preview = NativeImport::read(ImportKind::Mcp, &file, "workspace", directory.path())?;
+        let server = preview.resource[0].server()?.context("missing server")?;
+        for (definition, reason) in [
+            ("command = 'scanner'", "launch structure changed"),
+            ("command = 'printer'\ndisabled_tools = ['stamp']", "disabled_tools"),
+        ] {
+            std::fs::write(&file, format!("[mcp_servers.labels]\n{definition}\n"))?;
+            let error = server.launch().err().context("accepted a changed import")?;
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_document_retains_parser_error_without_exposing_native_secrets() {

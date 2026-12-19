@@ -54,7 +54,7 @@ local function request_catalog(cache, method, force, callback, owner)
   method(owner_session_id, {}, function(value, request_error)
     local callback_list = entry.callback_list
     entry.callback_list = {}
-    if not request_error then entry.value = type(value) == "table" and value or {} end
+    if not request_error and type(value) == "table" then entry.value = value end
     for _, pending_callback in ipairs(callback_list) do
       pending_callback(entry.value and vim.deepcopy(entry.value) or nil, request_error)
     end
@@ -74,20 +74,11 @@ function M.mcp(force, callback, owner)
   request_catalog(mcp_cache, rpc.active.provider_mcp_list, force, callback, owner)
 end
 
----Read the next conversation's choices independently of the open binding.
+---Use the provider's workspace catalog even when editing future defaults.
 function M.mcp_defaults(provider, workspace, callback)
-  rpc.settings_get(nil, { provider = provider, workspace = workspace }, function(snapshot, failure)
+  rpc.settings_get(nil, { provider = provider, workspace = workspace, include_mcp = true }, function(snapshot, failure)
     if failure then callback(nil, failure) return end
-    local rows = {}
-    for _, server in ipairs(snapshot.catalog.mcp) do
-      local enabled = snapshot.desired.mcp[server.id]
-      if enabled == nil then enabled = server.enabled end
-      rows[#rows + 1] = {
-        resource_id = server.id, scope = server.scope, name = server.name,
-        transport = server.transport, enabled = enabled,
-      }
-    end
-    callback(rows)
+    callback(snapshot and snapshot.mcp_catalog)
   end)
 end
 

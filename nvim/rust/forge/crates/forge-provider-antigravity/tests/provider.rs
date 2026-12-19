@@ -1253,10 +1253,10 @@ fn disabled_workspace_server(fixture: &WireFixture) -> std::path::PathBuf {
     source
 }
 
-/// Discover a disabled workspace server without launching it or inferring live readiness.
+/// An opaque ACP peer cannot answer bundled CLI queries. A workspace file must
+/// never turn this into a supported catalog or a successful empty list.
 #[tokio::test]
-async fn workspace_mcp_details_preserve_the_native_disabled_state() {
-    use forge_provider_api::catalog::{McpStatus, McpTransportKind};
+async fn custom_connector_cannot_advertise_local_files_as_provider_resources() {
     use forge_provider_api::provider::Provider;
     use forge_provider_api::{McpQuery, QueryContext, WorkspaceContext};
 
@@ -1266,15 +1266,23 @@ async fn workspace_mcp_details_preserve_the_native_disabled_state() {
     let context = QueryContext::Workspace(WorkspaceContext {
         workspace: fixture.directory.path().to_string_lossy().into_owned(),
     });
+    let agents = provider
+        .agent_definition_list(operation_context(), context.clone())
+        .await
+        .unwrap();
+    assert!(agents.is_none());
+    assert!(matches!(
+        provider.skill_list(operation_context(), context.clone()).await,
+        Err(ProviderError::Unsupported(_))
+    ));
     let query = McpQuery::Details {
         context,
         name: "palette".into(),
     };
-    let rows = provider.mcp_list(operation_context(), query).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].status, McpStatus::Disabled);
-    assert_eq!(rows[0].transport, McpTransportKind::Stdio);
-    assert!(!rows[0].enabled);
+    assert!(matches!(
+        provider.mcp_list(operation_context(), query).await,
+        Err(ProviderError::Unsupported(_))
+    ));
     assert!(fixture.peer.requests().is_empty());
     provider.shutdown(operation_context()).await.unwrap();
 }

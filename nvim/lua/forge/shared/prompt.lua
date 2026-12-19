@@ -184,7 +184,7 @@ function M.skills(editor, callback)
   local state = target.session
   if state and state.session and (not target.provider or target.provider == state.session.provider) then
     local capability = state.capability or {}
-    if not (capability.catalog and capability.catalog.skill) then callback({}) return end
+    if not (capability.catalog and capability.catalog.skill) then callback(nil) return end
     require("forge.views.harness.provider_catalog").skills(false, callback, state)
     return
   end
@@ -195,7 +195,7 @@ function M.skills(editor, callback)
   }, function(result, failure)
     if not current() then callback({}) return end
     if failure then callback(nil, failure) return end
-    editor.skill_catalog = result and result.skill_catalog or {}
+    editor.skill_catalog = result and type(result.skill_catalog) == "table" and result.skill_catalog or nil
     callback(editor.skill_catalog)
   end)
 end

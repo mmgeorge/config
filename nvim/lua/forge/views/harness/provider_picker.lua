@@ -104,7 +104,7 @@ function M.open_instructions(options)
   local owner = owner .. "-instructions-" .. instructions_generation
   ---@type ForgeInstructionSource[]
   local sources = {}
-  local pending, saved = true, false
+  local pending, saved, available = true, false, true
   local host_win = options.host and (options.host.transcript_win or options.host.window_list[1])
     or vim.api.nvim_get_current_win()
   local preview_win, preview_path
@@ -187,9 +187,10 @@ function M.open_instructions(options)
         flexible_column = 2,
         wrap_column = 2,
         option_list = option_list,
-        empty_text = pending and "Loading instructions..." or "Copilot reported no instruction sources.",
+        empty_text = pending and "Loading instructions..." or (available and "Copilot reported no instruction sources."
+          or "Instruction discovery is unavailable."),
       } },
-      action_list = { {
+      action_list = #sources > 0 and { {
         id = "toggle-instruction",
         command = "toggle_field",
         label = "toggle",
@@ -210,7 +211,7 @@ function M.open_instructions(options)
             refresh()
           end)
         end,
-      } },
+      } } or {},
       on_change = preview,
       on_close = hide_preview,
       on_confirm = function(result)
@@ -232,7 +233,8 @@ function M.open_instructions(options)
       notifications.error(failure, "Harness instructions")
       return
     end
-    sources = result
+    available = type(result) == "table"
+    sources = available and result or {}
     refresh()
   end)
 end
@@ -254,7 +256,8 @@ function M.open_skills(options)
       return
     end
     local pending_by_id = {}
-    local current_skill_list = skill_list or {}
+    local available = type(skill_list) == "table"
+    local current_skill_list = available and skill_list or {}
     local expanded_by_id = {}
     local default_notice
     local function spec()
@@ -281,10 +284,11 @@ function M.open_skills(options)
             subtitle = next(pending_by_id) and "Changes pending" or default_notice,
             column_headers = { "Skill", "Source", "Description" },
             option_list = option_list,
-            empty_text = "The provider advertised no user-invocable skills.",
+            empty_text = available and "The provider advertised no user-invocable skills."
+              or "Skill discovery is unavailable.",
           },
         },
-        action_list = not options.load and resource_actions(options, "skill", {
+        action_list = #option_list > 0 and not options.load and resource_actions(options, "skill", {
             id = "toggle-skill",
             key = "<Space>",
             desc = "Enable or disable provider skill",
@@ -292,11 +296,11 @@ function M.open_skills(options)
               local skill = context.option and context.option.value
               if not skill or (options.is_current and not options.is_current()) then return end
               local id = skill.resource_id or skill.name
+              if pending_by_id[id] then return end
               local change = {}
               pending_by_id[id] = change
-              skill.enabled = not skill.enabled
               picker.update(spec())
-              provider_catalog.set_skill_enabled(skill.name, skill.enabled, function(_, toggle_error)
+              provider_catalog.set_skill_enabled(skill.name, not skill.enabled, function(_, toggle_error)
                 if pending_by_id[id] ~= change then return end
                 pending_by_id[id] = nil
                 if toggle_error then
@@ -312,7 +316,8 @@ function M.open_skills(options)
                     return
                   end
                   if next(pending_by_id) then return end
-                  current_skill_list = refreshed or {}
+                  available = type(refreshed) == "table"
+                  current_skill_list = available and refreshed or {}
                   if picker.is_open(owner) then picker.update(spec()) end
                 end, options.state)
               end, skill.resource_id, skill.scope, options.state)
@@ -332,7 +337,7 @@ function M.open_skills(options)
             if not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
             default_notice = message
             picker.update(spec())
-          end),
+          end) or {},
         on_confirm = function(result)
           if options.is_current and not options.is_current() then return false end
           local skill = result.option and result.option.value
@@ -371,6 +376,7 @@ function M.open_mcp(options)
     local server = context.option and context.option.value
     if not server or not current() then return end
     local id = server.resource_id or server.name
+    if pending_by_id[id] then return end
     if options.future_defaults and (not server.resource_id or (server.scope ~= "global" and server.scope ~= "workspace")) then
       notifications.error("This server has no editable global or workspace default", "Harness MCP")
       return
@@ -379,13 +385,11 @@ function M.open_mcp(options)
     local change = {}
     pending_by_id[id] = change
     if options.on_mutation_start then options.on_mutation_start(server, enabled) end
-    server.enabled = enabled
     render()
     local function complete(result, toggle_error)
       if pending_by_id[id] ~= change then return end
       pending_by_id[id] = nil
       if toggle_error then
-        server.enabled = not enabled
         if options.on_mutation_error then options.on_mutation_error(toggle_error) end
         notifications.error(toggle_error, "Harness MCP")
       elseif options.on_mutation then
@@ -433,7 +437,10 @@ function M.open_mcp(options)
         option_list = rows,
         empty_text = loading and "Loading MCP servers..." or failure or "The provider advertised no MCP servers.",
       } },
-      action_list = { { id = "toggle-mcp", key = "<Space>", desc = "Enable or disable MCP server", callback = toggle } },
+      action_list = vim.iter(servers):any(function(server)
+        return not options.future_defaults or server.resource_id ~= nil
+          and (server.scope == "global" or server.scope == "workspace")
+      end) and { { id = "toggle-mcp", key = "<Space>", desc = "Enable or disable MCP server", callback = toggle } } or {},
       on_confirm = function() return false end,
       on_close = stop_poll,
     }
@@ -454,8 +461,11 @@ function M.open_mcp(options)
       failure = request_error
       if failure then
         notifications.error(failure, "Harness MCP")
+      elseif type(rows) ~= "table" then
+        failure = "MCP server discovery is unavailable."
+        servers = {}
       else
-        servers = rows or {}
+        servers = rows
       end
       render()
       if failure or options.future_defaults or poll then return end

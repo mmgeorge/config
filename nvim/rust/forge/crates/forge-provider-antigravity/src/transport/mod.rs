@@ -310,40 +310,40 @@ pub struct AcpLaunch<'a> {
 }
 
 /// Retain the process context needed to query the same account as the ACP session.
-pub(super) struct AcpUsageLaunch {
-    command: Vec<String>,
+pub(super) struct AcpCliLaunch {
+    program: String,
     environment: BTreeMap<String, String>,
     workspace: String,
-    profile: std::path::PathBuf,
+    profile: Option<std::path::PathBuf>,
     process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
 }
 
-/// Fence quota launch against removal of the profile it needs.
-#[derive(Default)]
-struct AcpUsageProcess {
+/// Fence CLI launch against removal of the profile it needs.
+struct AcpCliProcess {
+    operation: forge_provider_api::ProviderOperation,
     process: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
     collected: std::sync::atomic::AtomicBool,
 }
 
-/// Retain a quota command's exit status without exposing its stderr contents.
+/// Retain a CLI command's exit status without exposing its stderr contents.
 #[derive(Debug, thiserror::Error)]
-#[error("Antigravity quota command exited with status {status}")]
-struct UsageCommandExit {
+#[error("Antigravity CLI command exited with status {status}")]
+struct CliCommandExit {
     status: std::process::ExitStatus,
 }
 
 #[async_trait]
-impl forge_provider_runtime::resource_cleanup::NativeResource for AcpUsageProcess {
+impl forge_provider_runtime::resource_cleanup::NativeResource for AcpCliProcess {
     async fn shutdown(&self) -> Result<(), forge_provider_api::ProviderError> {
         let mut process = self.process.lock().await;
         if let Some(child) = process.as_mut() {
             Box::into_pin(child.kill()).await.map_err(|source| {
                 crate::error::acp(
                     AcpConnectionError::Process {
-                        operation: "collect ACP quota query",
+                        operation: "collect Antigravity CLI query",
                         source,
                     },
-                    forge_provider_api::ProviderOperation::UsageRead,
+                    self.operation,
                 )
             })?;
             *process = None;
@@ -358,8 +358,8 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for AcpUsageProces
 }
 
 impl AcpLaunch<'_> {
-    /// Prepare a quota launch only for the bundled CLI with recognized ACP arguments.
-    pub(super) fn usage_spec(&self) -> Option<AcpUsageLaunch> {
+    /// Prepare a CLI launch only for the bundled CLI with recognized ACP arguments.
+    pub(super) fn cli_spec(&self) -> Option<AcpCliLaunch> {
         if self.connector.is_some() {
             return None;
         }
@@ -373,20 +373,21 @@ impl AcpLaunch<'_> {
         {
             return None;
         }
-        Some(AcpUsageLaunch {
-            command: vec![program.clone(), "usage".into(), "--json".into()],
+        Some(AcpCliLaunch {
+            program: program.clone(),
             environment: self.environment.clone(),
             workspace: self.workspace.to_owned(),
-            profile: self.profile?.to_owned(),
+            profile: self.profile.map(Path::to_owned),
             process_owner: self.process_owner.clone(),
         })
     }
 }
 
-impl AcpUsageLaunch {
-    /// Read quota with the original profile, retaining collection on interruption or failure.
+impl AcpCliLaunch {
+    /// Retain process collection on interruption or failure.
     pub(super) async fn query(
         &self,
+        operation: forge_provider_api::ProviderOperation,
         context: &forge_provider_api::OperationContext,
         binding_closed: impl Future<Output = ()>,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
@@ -396,19 +397,36 @@ impl AcpUsageLaunch {
             ProviderPhase,
         };
         use forge_provider_runtime::resource_cleanup::NativeResource;
-        let operation = ProviderOperation::UsageRead;
         let runtime_failure = || ProviderFailure::new(operation, ProviderFailureKind::Runtime);
         let binding_closed_failure =
             || ProviderFailure::new(operation, ProviderFailureKind::BindingClosed);
-        let mut command = forge_process::process::command(&self.command[0], &self.command[1..]);
-        profile_arguments(&mut command, &self.profile);
+        let arguments = match operation {
+            ProviderOperation::Inspect => vec!["agents".into()],
+            ProviderOperation::McpList => vec!["mcp".into(), "list".into()],
+            ProviderOperation::UsageRead => vec!["usage".into(), "--json".into()],
+            _ => return Err(runtime_failure().into()),
+        };
+        let mut command = forge_process::process::command(&self.program, &arguments);
+        if let Some(profile) = &self.profile {
+            if operation == ProviderOperation::UsageRead {
+                profile_arguments(&mut command, profile);
+            } else {
+                // Catalog subcommands reject --gemini-dir. Use the same profile
+                // through the CLI's configuration directory setting.
+                command.env("ANTIGRAVITY_GEMINI_DIR", profile);
+            }
+        }
         command
             .envs(&self.environment)
             .current_dir(&self.workspace)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let resources = Arc::new(AcpUsageProcess::default());
+        let resources = Arc::new(AcpCliProcess {
+            operation,
+            process: Mutex::new(None),
+            collected: std::sync::atomic::AtomicBool::new(false),
+        });
         let mut process = resources.process.lock().await;
         // Register while holding the slot so cleanup sees either the admitted child or no launch.
         cleanup.retain_native(resources.clone());
@@ -455,7 +473,7 @@ impl AcpUsageLaunch {
                 return Ok(None);
             }
             Err(forge_provider_api::ProviderError::from(runtime_failure())
-                .with_source(UsageCommandExit { status }))
+                .with_source(CliCommandExit { status }))
         };
         let result = tokio::select! {
             biased;

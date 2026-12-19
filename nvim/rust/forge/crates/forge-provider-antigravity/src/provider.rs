@@ -53,7 +53,6 @@ struct AcpBinding {
     sink: ProviderEventSink,
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
     selection: forge_provider_api::session::ResourceOverrides,
-    native_servers: Vec<forge_provider_api::catalog::McpDefinition>,
     native_model: Mutex<forge_provider_api::ModelSelection>,
     operation: Mutex<()>,
     steering: RwLock<()>,
@@ -497,12 +496,12 @@ impl forge_provider_api::provider::Provider for AcpProvider {
         usage::usage_read(self, context, binding).await
     }
 
-    async fn skill_list(
+    async fn agent_definition_list(
         &self,
         context: OperationContext,
         query: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        catalog::skill_list(self, context, query).await
+    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
+        catalog::agent_definition_list(self, context, query).await
     }
 
     async fn mcp_list(

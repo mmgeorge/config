@@ -47,7 +47,7 @@ pub(super) fn parse_skill_catalog(result: SkillCatalog) -> Vec<SkillDefinition> 
                 resource_id: None,
                 name: skill.name?,
                 description: skill.description.unwrap_or_default(),
-                enabled: skill.enabled.unwrap_or(true),
+                enabled: skill.enabled.unwrap_or(false),
                 user_invocable: skill.user_invocable.unwrap_or(true),
                 path: skill.path,
                 source: skill.scope,
@@ -221,22 +221,6 @@ impl ServerConfig {
         self.config.skills.as_ref().and_then(|skills| skills.config.clone()).unwrap_or_default()
     }
 
-    /// Apply binding overrides to native definitions before interpreting their runtime status.
-    pub(super) fn apply(&mut self, overrides: &BTreeMap<String, bool>) {
-        if let Some(servers) = self
-            .config
-            .mcp_servers
-            .as_mut()
-            .or(self.config.legacy_servers.as_mut())
-        {
-            for (name, enabled) in overrides {
-                if let Some(server) = servers.get_mut(name) {
-                    server.enabled = Some(*enabled);
-                }
-            }
-        }
-    }
-
     /// Get configured server names without exposing transport settings.
     pub(super) fn server_names(&self) -> impl Iterator<Item = &String> {
         self.config
@@ -325,9 +309,8 @@ pub(super) fn parse_mcp_catalog(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let auth_text = server.auth_status.unwrap_or_default().to_ascii_lowercase();
-                let enabled = config
-                    .and_then(|config| config.enabled)
-                    .or(server.enabled)
+                let enabled = server.enabled
+                    .or_else(|| config.and_then(|config| config.enabled))
                     .unwrap_or(!status_text.contains("disabled"));
                 let tool_error = server.tools_error.or(server.tool_error).map(|error| {
                     diagnostic(error, "Provider reported an MCP tool discovery error")

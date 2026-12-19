@@ -43,6 +43,8 @@ pub(crate) enum SessionStart {
     },
     /// Run without writing a transcript.
     Ephemeral,
+    /// Load user and workspace agent definitions without submitting a prompt.
+    AgentCatalog,
 }
 
 /// Describe a Claude server without exposing credentials in debug output.
@@ -242,12 +244,15 @@ impl LaunchSpec {
                     arguments.push(format!("--resume-session-at={entry}"));
                 }
             }
-            SessionStart::Ephemeral => {
-                arguments.push("--setting-sources=project,local".to_owned());
+            SessionStart::Ephemeral | SessionStart::AgentCatalog => {
+                // Safe mode hides custom agent definitions. Keep it on for all background work.
+                if matches!(self.start, SessionStart::Ephemeral) {
+                    arguments.push("--setting-sources=project,local".to_owned());
+                    arguments.push("--safe-mode".to_owned());
+                }
                 arguments.push("--strict-mcp-config".to_owned());
                 arguments.push("--no-session-persistence".to_owned());
                 arguments.push("--tools=".to_owned());
-                arguments.push("--safe-mode".to_owned());
                 arguments.push("--permission-prompts=none".to_owned());
                 arguments.push(
                     "--settings={\"disableAllHooks\":true,\"autoMemoryEnabled\":false}".to_owned(),

@@ -90,6 +90,63 @@ async fn workspace_models_use_an_unpersisted_process() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+#[tokio::test]
+async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization() {
+    use forge_provider_api::catalog::{AgentDefinition, QueryContext, WorkspaceContext};
+    for count in [None, Some(0), Some(1)] {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = PeerLauncher::new(move || {
+            Box::new(move |frame| {
+                let count = count?;
+                (frame.request.subtype == "initialize").then(|| {
+                    vec![success(
+                        frame.request_id.clone(),
+                        ControlResult::Agents {
+                            agents: vec![peer::Agent {
+                                name: "painter",
+                                description: "Mix pigments",
+                                model: "small",
+                            }; count],
+                            claude_code_version: "2.1.317",
+                        },
+                    )]
+                })
+            })
+        });
+        let provider =
+            ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+        let expected = count.map(|count| {
+            vec![AgentDefinition {
+                name: "painter".into(),
+                description: Some("Mix pigments".into()),
+                model: Some("small".into()),
+                ..Default::default()
+            }; count]
+        });
+        let workspace = QueryContext::Workspace(WorkspaceContext {
+            workspace: directory.path().to_string_lossy().into_owned(),
+        });
+        assert_eq!(
+            provider.agent_definition_list(operation_context(), workspace).await.unwrap(),
+            expected
+        );
+        let launches = launcher.record.lock().unwrap().launches.clone();
+        assert_eq!(launches.len(), 1);
+        assert!(launches[0].iter().any(|arg| arg == "--no-session-persistence"));
+        assert!(launches[0].iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(!launches[0].iter().any(|arg| arg == "--safe-mode" || arg.starts_with("--setting-sources")));
+        let opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
+        let binding = QueryContext::Binding(opened.binding.id);
+        assert_eq!(
+            provider.agent_definition_list(operation_context(), binding).await.unwrap(),
+            expected
+        );
+        assert_eq!(launcher.record.lock().unwrap().launches.len(), 2);
+        assert!(launcher.frames("user").is_empty());
+        provider.shutdown(operation_context()).await.unwrap();
+    }
+}
+
 async fn open_mcp(
     launcher: Arc<PeerLauncher>,
     workspace: &std::path::Path,
@@ -173,9 +230,29 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// Keep skills hidden at launch available for re-enabling alongside newly observed skills.
 #[tokio::test]
-async fn native_skill_discovery_retains_disabled_skills() {
+async fn configured_server_without_a_native_status_row_is_absent() {
+    use forge_provider_api::catalog::{McpQuery, QueryContext};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        Box::new(|frame| {
+            (frame.request.subtype == "mcp_status").then(|| {
+                vec![success(
+                    frame.request_id.clone(),
+                    ControlResult::Servers { mcp_servers: vec![] },
+                )]
+            })
+        })
+    });
+    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
+    let query = McpQuery::Observed(QueryContext::Binding(opened.binding.id));
+    assert!(provider.mcp_list(operation_context(), query).await.unwrap().is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Only a provider report admits a skill, including one injected by the caller.
+#[tokio::test]
+async fn native_skill_discovery_requires_provider_confirmation() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         let mut peer = answering_peer(&["ready"]);
@@ -199,10 +276,28 @@ async fn native_skill_discovery_retains_disabled_skills() {
         .resources
         .skill_overrides
         .insert("report".into(), false);
+    request.configuration.resources.skills.push(forge_provider_api::catalog::SkillDefinition {
+        name: "curate".into(),
+        description: "Prepare an exhibition".into(),
+        enabled: true,
+        user_invocable: true,
+        resource_id: None,
+        scope: None,
+        path: None,
+        source: None,
+        argument_hint: None,
+    });
     let mut opened = provider
         .thread_open(operation_context(), request)
         .await
         .unwrap();
+    assert!(matches!(
+        provider.skill_list(
+            operation_context(),
+            forge_provider_api::QueryContext::Binding(opened.binding.id.clone()),
+        ).await,
+        Err(ProviderError::Unsupported(UnsupportedCapability(ProviderFeature::SkillCatalog)))
+    ));
     start_prompt(&provider, &opened.binding.id, "turn-1").await;
     let _ = until_completed(&mut opened.events).await;
     let skills = provider
@@ -213,7 +308,7 @@ async fn native_skill_discovery_retains_disabled_skills() {
         .await
         .unwrap();
     assert!(skills.iter().any(|skill| skill.name == "archive" && skill.enabled));
-    assert!(skills.iter().any(|skill| skill.name == "report" && !skill.enabled));
+    assert_eq!(skills.len(), 1);
     provider.shutdown(operation_context()).await.unwrap();
 }
 

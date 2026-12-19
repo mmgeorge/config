@@ -89,6 +89,10 @@ struct Operations {
         QueryContext,
         Vec<forge_provider_api::ProviderModel>,
     >,
+    agents: forge_provider_api::retained_operation::Store<
+        QueryContext,
+        Option<Vec<forge_provider_api::catalog::AgentDefinition>>,
+    >,
     skills: forge_provider_api::retained_operation::Store<
         QueryContext,
         Vec<forge_provider_api::catalog::SkillDefinition>,
@@ -136,6 +140,7 @@ impl Operations {
             rewind: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             shutdown: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             models: forge_provider_api::retained_operation::Store::registered(identities.clone()),
+            agents: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             skills: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             mcp: forge_provider_api::retained_operation::Store::registered(identities.clone()),
             usage: forge_provider_api::retained_operation::Store::registered(identities.clone()),
@@ -190,6 +195,9 @@ impl Operations {
             failures.push(error);
         }
         if let Err(error) = self.models.join_all_except(excluded).await {
+            failures.push(error);
+        }
+        if let Err(error) = self.agents.join_all_except(excluded).await {
             failures.push(error);
         }
         if let Err(error) = self.skills.join_all_except(excluded).await {
@@ -933,6 +941,23 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             payload,
             resource,
             async move { provider.models(query).await },
+        )
+        .await
+    }
+
+    async fn agent_definition_list(
+        &self,
+        context: OperationContext,
+        query: QueryContext,
+    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
+        let provider = self.clone();
+        self.observe(
+            &self.operations.agents,
+            context,
+            ProviderOperation::Inspect,
+            query.clone(),
+            InterruptedResource::Observe,
+            async move { provider.agents(query).await },
         )
         .await
     }

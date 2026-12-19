@@ -25,7 +25,7 @@ M.completions = {
   { label = "/agents", detail = "Inspect and manage Main and child-agent timelines" },
   { label = "/agents on", detail = "Enable subagent tools" },
   { label = "/agents off", detail = "Disable subagent tools" },
-  { label = "/agents edit", detail = "Manage native agents and their saved settings" },
+  { label = "/agents edit", detail = "Inspect agents reported by the active provider" },
   { label = "/agents spawn", detail = "Delegate an assignment to an enabled native agent" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/detach", detail = "Remove a file from the composer" },

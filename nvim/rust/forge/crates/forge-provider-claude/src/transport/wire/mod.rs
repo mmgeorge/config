@@ -56,12 +56,17 @@ where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
 {
+    Ok(reported_rows(deserializer)?.unwrap_or_default())
+}
+
+/// Preserve the difference between an omitted catalog and a reported empty catalog.
+pub(crate) fn reported_rows<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
     let rows: Option<Vec<OptionalField<T>>> = optional_field(deserializer)?;
-    Ok(rows
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(OptionalField::known)
-        .collect())
+    Ok(rows.map(|rows| rows.into_iter().filter_map(OptionalField::known).collect()))
 }
 
 /// Read a projected string from a borrowed frame without copying large file contents.

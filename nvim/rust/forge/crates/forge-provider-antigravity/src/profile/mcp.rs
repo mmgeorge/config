@@ -1,7 +1,7 @@
-//! Keep native MCP launches under CLI ownership and record only permission and picker metadata.
+//! Prepare private MCP overrides and retain server names for permission routing.
 
 use crate::tools::permission::HOST_TOOL_SERVER;
-use forge_provider_api::catalog::{McpDefinition, McpStatus, McpTransportKind, ResourceScope};
+use forge_provider_api::catalog::ResourceScope;
 use forge_provider_api::session::ResourceOverrides;
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use serde::{Deserialize, Serialize};
@@ -33,49 +33,15 @@ struct Server {
     extensions: BTreeMap<String, serde_json::Value>,
 }
 
-impl Server {
-    /// Describe transport and configuration without inferring connection readiness.
-    fn definition(&self, source: &Path, scope: ResourceScope, name: String) -> McpDefinition {
-        let enabled = !self.disabled.unwrap_or_default();
-        McpDefinition {
-            resource_id: Some(format!("native:antigravity:{name}")),
-            scope: Some(scope),
-            source_path: Some(source.to_string_lossy().into_owned()),
-            name,
-            transport: if self.command.is_some() {
-                McpTransportKind::Stdio
-            } else if self.server_url.is_some() || self.url.is_some() {
-                McpTransportKind::Http
-            } else {
-                McpTransportKind::Unknown
-            },
-            enabled,
-            status: if enabled {
-                McpStatus::Unavailable
-            } else {
-                McpStatus::Disabled
-            },
-            status_detail: None,
-            token_count: None,
-            token_estimated: false,
-            tools: Vec::new(),
-            tool_error: None,
-        }
-    }
-}
-
-/// Discover native sources in precedence order. Only a thread open supplies an override target.
-pub(super) fn discover(
+/// Check reserved names and record enabled servers for the permission boundary.
+pub(super) fn prepare(
     workspace: &str,
-    target: Option<(&Path, &ResourceOverrides)>,
-) -> Result<Vec<McpDefinition>, ProviderError> {
+    profile: &Path,
+    overrides: &ResourceOverrides,
+) -> Result<Vec<String>, ProviderError> {
     let sources = forge_provider_antigravity_definition::native_sources(Path::new(workspace), None);
-    let operation = if target.is_some() {
-        ProviderOperation::ThreadOpen
-    } else {
-        ProviderOperation::McpList
-    };
-    let mut definitions = BTreeMap::new();
+    let operation = ProviderOperation::ThreadOpen;
+    let mut enabled = BTreeMap::new();
     for (path, scope) in sources.mcp {
         let mut config = match read(&path) {
             Ok(Some(config)) => config,
@@ -87,14 +53,12 @@ pub(super) fn discover(
                 ));
             }
         };
-        if let Some((profile, overrides)) = target {
-            apply(&mut config, &path, scope, profile, overrides)?;
-        }
+        apply(&mut config, &path, scope, profile, overrides)?;
         for (name, server) in config.servers {
-            definitions.insert(name.clone(), server.definition(&path, scope, name));
+            enabled.insert(name, !server.disabled.unwrap_or_default());
         }
     }
-    Ok(definitions.into_values().collect())
+    Ok(enabled.into_iter().filter_map(|(name, allowed)| allowed.then_some(name)).collect())
 }
 
 /// Omit absent files and keep diagnostic messages free of credentials.

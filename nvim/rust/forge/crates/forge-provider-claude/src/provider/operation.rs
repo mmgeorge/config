@@ -89,6 +89,10 @@ pub(super) struct Operations {
     pub(super) usage: Store<BindingId, Option<forge_provider_api::usage::ProviderUsage>>,
     pub(super) models:
         Store<forge_provider_api::catalog::QueryContext, Vec<forge_provider_api::ProviderModel>>,
+    pub(super) agents: Store<
+        forge_provider_api::catalog::QueryContext,
+        Option<Vec<forge_provider_api::catalog::AgentDefinition>>,
+    >,
     pub(super) skills: Store<
         forge_provider_api::catalog::QueryContext,
         Vec<forge_provider_api::catalog::SkillDefinition>,
@@ -118,6 +122,7 @@ impl Operations {
             shutdown: Store::registered(identities.clone()),
             usage: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
+            agents: Store::registered(identities.clone()),
             skills: Store::registered(identities.clone()),
             mcp: Store::registered(identities.clone()),
             terminals: Store::registered(identities.clone()),
@@ -145,6 +150,7 @@ impl Operations {
             self.retract.join_all_except(id).await,
             self.usage.join_all_except(id).await,
             self.models.join_all_except(id).await,
+            self.agents.join_all_except(id).await,
             self.skills.join_all_except(id).await,
             self.mcp.join_all_except(id).await,
             self.terminals.join_all_except(id).await,

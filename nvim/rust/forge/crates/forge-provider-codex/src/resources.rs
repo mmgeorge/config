@@ -2,7 +2,7 @@ use crate::transport::requests::{ListSkills, ReadConfig};
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::{
     ProviderError,
-    catalog::{McpDefinition, McpStatus, McpTransportKind, ResourceScope},
+    catalog::McpDefinition,
     error::{ProviderFailureKind, ProviderOperation},
     session::{McpLaunch, McpTransport, ResourceOverrides},
 };
@@ -142,7 +142,6 @@ impl CodexResources {
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        self.native.apply(&self.selection.mcp_overrides);
         let mut servers = BTreeMap::new();
         for name in self.native.server_names() {
             if self.native_name.values().any(|alias| alias == name)
@@ -223,15 +222,6 @@ impl CodexResources {
         })
     }
 
-    /// Reflect per-thread skill choices over the workspace-level app-server response.
-    pub(super) fn apply_skills(&self, skills: &mut [forge_provider_api::catalog::SkillDefinition]) {
-        for skill in skills {
-            if let Some(enabled) = self.selection.skill_overrides.get(&skill.name) {
-                skill.enabled = *enabled;
-            }
-        }
-    }
-
     /// Resolve an enabled, user-invocable skill through native discovery before encoding its item.
     pub(super) async fn skill_path(
         &self,
@@ -249,11 +239,14 @@ impl CodexResources {
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        let mut skills = crate::catalog::parse_skill_catalog(catalog);
-        self.apply_skills(&mut skills);
-        skills
+        crate::catalog::parse_skill_catalog(catalog)
             .into_iter()
-            .find(|skill| skill.name == name && skill.enabled && skill.user_invocable)
+            .find(|skill| {
+                skill.name == name
+                    && skill.enabled
+                    && skill.user_invocable
+                    && self.selection.skill_overrides.get(name) != Some(&false)
+            })
             .and_then(|skill| skill.path)
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))
     }
@@ -268,8 +261,6 @@ impl CodexResources {
             let alias = &self.native_name[&selection.name];
             if let Some(row) = rows.iter_mut().find(|row| &row.name == alias) {
                 row.name.clone_from(&selection.name);
-            } else {
-                rows.push(configured(selection));
             }
         }
         rows
@@ -340,29 +331,4 @@ fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
         enabled_tools,
         tool_timeout_sec,
     })
-}
-
-fn configured(resource: &McpLaunch) -> McpDefinition {
-    let transport = match &resource.transport {
-        McpTransport::Stdio { .. } => McpTransportKind::Stdio,
-        McpTransport::Http { .. } => McpTransportKind::Http,
-        McpTransport::Sse { .. } => McpTransportKind::Sse,
-    };
-    McpDefinition {
-        resource_id: None,
-        scope: Some(ResourceScope::Workspace),
-        source_path: resource
-            .working_directory
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        name: resource.name.clone(),
-        transport,
-        enabled: true,
-        status: McpStatus::Unavailable,
-        status_detail: None,
-        token_count: None,
-        token_estimated: false,
-        tools: Vec::new(),
-        tool_error: None,
-    }
 }

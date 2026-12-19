@@ -502,6 +502,8 @@ struct CatalogResponse<'a> {
     model_catalog: Option<crate::protocol::settings::ModelCatalog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skill_catalog: Option<Vec<crate::provider::SkillDefinition>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_catalog: Option<Vec<crate::provider::McpDefinition>>,
 }
 
 #[derive(serde::Serialize)]
@@ -600,6 +602,7 @@ async fn settings(
             application: settings.application(session_key)?,
             model_catalog: None,
             skill_catalog: None,
+            mcp_catalog: None,
         };
         if query.include_models {
             ensure!(
@@ -611,6 +614,18 @@ async fn settings(
                 settings.initial_model(&workspace, provider, &value.settings, model, effort)?;
             value.model_catalog =
                 Some(settings_defaults::catalog(&registry, provider, &workspace, initial).await?);
+        }
+        if query.include_mcp {
+            ensure!(session_id.is_none(), "workspace MCP catalog does not accept a session");
+            value.mcp_catalog = Some(query_catalog(
+                &registry,
+                None,
+                provider,
+                &workspace,
+                |adapter, query| async move {
+                    crate::provider::mcp::snapshot(&adapter, query, None, None).await
+                },
+            ).await?);
         }
         if query.include_skills {
             ensure!(
@@ -759,73 +774,56 @@ async fn settings(
                     let name = selection.name.as_str();
                     let requested_id = selection.resource_id.as_deref();
                     let enabled = selection.enabled;
-                    let source = if method == RuntimeMethod::SettingsSkillSetEnabled {
-                        settings
-                            .skills(registry.runtime.providers, &workspace, provider)?
-                            .into_iter()
-                            .map(|entry| (entry.id, entry.name))
-                            .collect::<Vec<_>>()
-                    } else {
-                        let servers = settings.servers(registry.runtime.providers, &workspace, provider)?;
-                        let sources = registry.runtime.providers.native_sources(
+                    let native_id = format!("native:{provider}:{name}");
+                    let id = if requested_id.is_none() || requested_id == Some(native_id.as_str()) {
+                        let workspace_read_only = method == RuntimeMethod::SettingsMcpSetEnabled
+                            && registry.runtime.providers.native_sources(
+                                provider, Path::new(&workspace), None,
+                            ).workspace_mcp_read_only;
+                        query_catalog(
+                            &registry,
+                            controller.as_deref(),
                             provider,
-                            Path::new(&workspace),
-                            settings.catalog_root()?.as_deref(),
-                        );
-                        if sources.runtime_mcp_read_only
-                            && requested_id == Some(&format!("native:{provider}:{name}"))
-                            && !servers.iter().any(|entry| entry.name == name)
-                        {
-                            // Only the adapter knows the full configuration used at open.
-                            // Plugin startup events can contribute additional status rows.
-                            let configured = if let Some(controller) = &controller {
-                                let adapter = controller.provider_handle();
-                                let request = controller.catalog_request.read().await.clone();
-                                let context = adapter.query_context(&request).await?;
-                                adapter
-                                    .mcp_list(forge_provider_api::catalog::McpQuery::Configured(context))
-                                    .await?
-                                    .iter()
-                                    .any(|entry| entry.name == name)
-                            } else {
-                                false
-                            };
-                            ensure!(
-                                configured,
-                                "MCP server {name:?} cannot be toggled in Forge. It isn't in the provider's configured server list. Plugin-only servers are read-only."
-                            );
-                        }
-                        if sources.workspace_mcp_read_only && servers.iter().any(|server| {
-                            server.name == name
-                                && server.scope == Some(crate::provider::ResourceScope::Workspace)
-                                && server.id.starts_with("native:")
-                                && server.enabled != enabled
-                        }) {
-                            crate::error::bail!(
-                                "{provider} requires changing the workspace MCP configuration to toggle {name}"
-                            );
-                        }
-                        servers
-                            .into_iter()
-                            .map(|entry| (entry.id, entry.name))
-                            .collect::<Vec<_>>()
-                    };
-                    let matching: std::collections::BTreeSet<_> = source
-                        .into_iter()
-                        .filter(|(id, candidate)| {
-                            candidate == name && requested_id.is_none_or(|requested| requested == id)
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    let id = match matching.len() {
-                        1 => matching.into_iter().next().expect("one matching resource"),
-                        0 if requested_id == Some(&format!("native:{provider}:{name}"))
-                            && !name.trim().is_empty() => {
-                            // Runtime-only entries (for example plugins) have no source file.
-                            // The provider resolves this name against its own catalog.
-                            format!("native:{provider}:{name}")
-                        }
-                        _ => crate::error::bail!("Select one resource from the current provider catalog"),
+                            &workspace,
+                            |adapter, context| async move {
+                                if method == RuntimeMethod::SettingsSkillSetEnabled {
+                                    let skills = adapter.reported_skills(context).await?;
+                                    ensure!(
+                                        skills.iter().any(|skill| skill.name == name),
+                                        "Skill {name:?} is no longer reported by {provider}"
+                                    );
+                                } else {
+                                    let servers = adapter
+                                        .mcp_list(forge_provider_api::catalog::McpQuery::Configured(context))
+                                        .await?;
+                                    let server = servers.iter().find(|server| server.name == name)
+                                        .with_context(|| format!(
+                                            "MCP server {name:?} cannot be toggled in Forge. The provider does not list it as configured."
+                                        ))?;
+                                    ensure!(
+                                        !workspace_read_only
+                                            || server.scope == Some(crate::provider::ResourceScope::Global)
+                                            || server.enabled == enabled,
+                                        "The provider must report a global source to toggle {name}"
+                                    );
+                                }
+                                Ok(())
+                            },
+                        ).await?;
+                        native_id
+                    } else {
+                        // Explicit import IDs refer to saved launch preferences, never to
+                        // the set of resources the provider currently reports.
+                        let id = requested_id.context("missing import identity")?;
+                        let present = if method == RuntimeMethod::SettingsSkillSetEnabled {
+                            settings.skills(registry.runtime.providers, &workspace, provider)?
+                                .iter().any(|entry| entry.id == id && entry.name == name)
+                        } else {
+                            settings.servers(registry.runtime.providers, &workspace, provider)?
+                                .iter().any(|entry| entry.id == id && entry.name == name)
+                        };
+                        ensure!(present, "Select one resource from the current provider catalog");
+                        id.to_owned()
                     };
                     let mut desired = previous.clone();
                     if method == RuntimeMethod::SettingsSkillSetEnabled {
@@ -921,6 +919,78 @@ async fn commit_resource_settings<T>(
     commit()
 }
 
+/// A reported role may lack a file or an enablement signal. Its presence does
+/// not establish that it can run as a managed assignment.
+fn reported_profiles(
+    definitions: Option<Vec<forge_provider_api::catalog::AgentDefinition>>,
+) -> Value {
+    let discovery = definitions.is_some();
+    let sources = definitions
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, role)| {
+            serde_json::json!({
+                "id": format!("reported:{index}:{}", role.name),
+                "scope": "provider",
+                "name": role.name,
+                "description": role.description,
+                "path": role.path,
+                "enabled": role.enabled,
+                "defaults": { "model": role.model },
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "capabilities": { "discovery": discovery },
+        "sources": sources,
+    })
+}
+
+/// Keep workspace probes disposable and reject replies from a replaced binding.
+async fn query_catalog<T, F>(
+    registry: &SessionControllerRegistry,
+    controller: Option<&SessionController>,
+    provider: &str,
+    workspace: &str,
+    read: impl FnOnce(Arc<crate::provider::Provider>, forge_provider_api::QueryContext) -> F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let (adapter, query) = if let Some(controller) = controller {
+        let adapter = controller.provider_handle();
+        ensure!(adapter.descriptor().kind.as_str() == provider, "session provider changed");
+        let request = controller.catalog_request.read().await.clone();
+        let query = adapter.query_context(&request).await?;
+        (adapter, query)
+    } else {
+        (
+            settings_defaults::workspace_adapter(registry, provider)?,
+            settings_defaults::workspace_context(workspace),
+        )
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        read(adapter.clone(), query.clone()),
+    )
+    .await
+    .context("provider discovery exceeded 30 seconds");
+    if let Some(controller) = controller {
+        let request = controller.catalog_request.read().await.clone();
+        ensure!(
+            Arc::ptr_eq(&adapter, &controller.provider_handle())
+                && adapter.query_context(&request).await? == query,
+            "provider changed during discovery"
+        );
+    } else {
+        tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
+            .await
+            .context("provider discovery cleanup exceeded 30 seconds")??;
+    }
+    result?
+}
+
 async fn profiles(
     registry: Arc<SessionControllerRegistry>,
     session_id: Option<String>,
@@ -928,6 +998,28 @@ async fn profiles(
     message_sink: &MessageSender,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
+    if method == RuntimeMethod::AgentProfileGet
+        && request.params.get("reported").and_then(Value::as_bool) == Some(true)
+    {
+        let controller = match &session_id {
+            Some(id) => Some(registry.owner(id).await?),
+            None => None,
+        };
+        let provider = controller.as_ref()
+            .map(|owner| owner.provider_handle().descriptor().kind.clone())
+            .unwrap_or_else(|| registry.initialize.provider.kind.clone());
+        let catalog = query_catalog(
+            &registry,
+            controller.as_deref(),
+            provider.as_str(),
+            &registry.initialize.workspace,
+            |adapter, query| async move {
+                Ok(reported_profiles(adapter.agent_definition_list(query).await?))
+            },
+        ).await?;
+        message_sink.send_response(Response::success(request.id, catalog)?).await?;
+        return Ok(());
+    }
     let data_root = PathBuf::from(&registry.initialize.data_root);
     let (workspace, provider) = if let Some(id) = session_id {
         let session = crate::storage::HistoryReader::current(&data_root)?

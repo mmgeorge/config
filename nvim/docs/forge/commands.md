@@ -77,16 +77,16 @@ no model turn.
 
 Use `/skills` and `/mcp` to inspect the current provider's resources. Install
 or update resources in the provider's own configuration. If you generate those
-files, run your generator before opening a new conversation. Forge reads the
-provider files and leaves them in place when you change a preference.
+files, run your generator before opening a new conversation. Forge asks the
+provider which resources it recognizes and saves preferences separately.
 
 In `/skills`, press Space to toggle a skill and Tab to see its source. For
 providers that only accept changes on open, use `e` or `d` to enable or disable
 a future default where the skill has an editable scope.
 
-In `/mcp`, ● means enabled and ○ means disabled. Press Space to toggle the
-selected server. If the provider applies changes on the next open, the picker
-shows the saved selection for that conversation. Codex can also report servers
+In `/mcp`, ● means enabled and ○ means disabled. Where supported, press Space
+to toggle the selected server. The indicator changes when the provider reports
+the new state, which may require reopening. Codex can also report servers
 supplied only by a plugin. Pressing Space on one explains why Forge cannot
 toggle it and leaves your preferences unchanged.
 
@@ -145,7 +145,7 @@ After steering an Antigravity response, separate replies may first stream togeth
 
 If Antigravity ends a prompt immediately after a denied tool call, Forge sends the decision and its reason once in the same conversation so the agent can finish permitted work. Forge leaves the original request and the denied command in history without resending them.
 
-Antigravity applies skill and MCP changes the next time Forge opens a native conversation. Use Space in `/mcp` or `e` and `d` in `/skills` to change the defaults.
+Antigravity reports configured MCP servers through its CLI. It does not report live readiness or a skill list.
 
 The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db` and permission rules in place. It moves incompatible settings databases and older provider selection, logging, and JSON subagent files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
 
@@ -1413,10 +1413,10 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
-When enabled workspace and global skills share a name, Forge prefers the
-workspace source for completion and warns once per session with both paths.
-Native enablement overrides apply by skill name. To choose which file supplies
-a duplicate name, update the provider's configuration.
+`/skills`, skill completion, `/instructions` and `/mcp` use the provider's
+reports. Saving a preference or importing a resource does not add it to these
+lists. A provider may need an open conversation or a first turn before it can
+report a catalog. MCP readiness and tool details depend on the provider.
 
 Run `/debug` in the affected chat to open a fresh tab and immediately ask
 an agent to reproduce, fix and test a Forge issue. The original chat can keep
@@ -1850,7 +1850,7 @@ write access from both the session and the agent definition. The model can
 request the same access with `agent_spawn`. Omitting access uses the definition's
 limits within the parent's permissions.
 
-Forge lists native agent definitions from the current provider's **User** and
+`/agents spawn` uses definitions from the current provider's **User** and
 **Workspace** directories. To add an agent to a workspace, put its definition
 in the directory for the active provider.
 
@@ -1864,12 +1864,12 @@ enabled definitions have the same name, Forge uses the workspace definition.
 When the model omits `profile`, Forge prefers an enabled `explore` agent and
 otherwise picks the first enabled name in alphabetical order.
 
-Run `/agents edit` to compare the **Native**, **Saved** and **Effective**
-values for each definition. Press Space to toggle enablement. Tab cycles
-through the supported fields, which can include **Enabled**, **Model**,
-**Effort** and **Speed**. Press Enter to change the selected field or
-Backspace to clear just that override. Press `.` to open the definition file.
-`/agents edit <name>` opens the named definition directly.
+Run `/agents edit` to inspect the agents the provider reports, including
+built-ins when available. Press Enter to open a reported source path.
+`/agents edit <name>` selects that agent or opens its file directly.
+Entries without a source path are read-only. Codex supplies no structured
+agent catalog. Its adapter lists custom TOML files in the Codex home and
+workspace agent directories. A file does not confirm that Codex loaded it.
 
 Forge stores overrides in `settings.db` for that provider and definition.
 New children use the current settings. Follow-ups keep the child's conversation

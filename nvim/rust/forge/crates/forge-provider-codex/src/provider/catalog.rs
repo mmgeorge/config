@@ -6,11 +6,54 @@ use super::session::CodexBinding;
 use crate::error::{connection_failure, failure};
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::catalog::{McpQuery, QueryContext};
+use forge_provider_api::catalog::{AgentDefinition, McpQuery, QueryContext};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderModel};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// Codex exposes no resolved role catalog. Files identify editable definitions
+/// but cannot establish which roles the current thread loaded.
+pub(super) fn agent_files(workspace: &str) -> std::io::Result<Vec<AgentDefinition>> {
+    #[derive(serde::Deserialize)]
+    struct Role {
+        name: String,
+        description: Option<String>,
+        model: Option<String>,
+        developer_instructions: String,
+    }
+
+    let sources = (crate::REGISTRATION.native_sources)(std::path::Path::new(workspace), None);
+    let mut roles = std::collections::BTreeMap::new();
+    for (path, _) in sources.agent_definition_list()? {
+        let document = match std::fs::read_to_string(&path) {
+            Ok(document) => document,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(role) = toml::from_str::<Role>(&document) else {
+            continue;
+        };
+        let name = role.name.trim();
+        if name.is_empty() || role.developer_instructions.trim().is_empty() {
+            continue;
+        }
+        // First definition in a directory wins. Deeper workspace layers take precedence.
+        if roles.get(name).is_some_and(|existing: &AgentDefinition| {
+            existing.path.as_deref().and_then(std::path::Path::parent) == path.parent()
+        }) {
+            continue;
+        }
+        roles.insert(name.to_owned(), AgentDefinition {
+            name: name.to_owned(),
+            description: role.description,
+            model: role.model,
+            path: Some(path),
+            enabled: None,
+        });
+    }
+    Ok(roles.into_values().collect())
+}
 
 impl CodexProvider {
     /// Initialize catalog discovery independently of any conversation or prompt.
@@ -106,11 +149,9 @@ impl CodexProvider {
                 ProviderOperation::SkillList,
             )
             .await?;
-        let mut skills = crate::catalog::parse_skill_catalog(catalog);
-        if let Some(session) = session {
-            session.resources.lock().await.apply_skills(&mut skills);
-        }
-        Ok(skills)
+        // skills/list reports workspace state. A thread preference cannot confirm
+        // that the provider accepted or enabled a skill.
+        Ok(crate::catalog::parse_skill_catalog(catalog))
     }
 
     /// Read configured definitions or observe readiness without applying resource configuration.

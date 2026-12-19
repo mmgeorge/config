@@ -5173,57 +5173,63 @@ T["session_preview_preserves_transcript_view"] = function()
   eq({ restored_view.topline, restored_view.lnum, restored_view.col }, { india_view.topline, india_view.lnum, india_view.col })
   tabs.failures:assert_none()
 end
-T["native agent edits preserve other overrides and reset enablement independently"] = function()
+T["agent inspection shows reported built-ins without saved edits or guessed enablement"] = function()
   require("forge.infra.config").setup({})
   vim.o.columns, vim.o.lines = 140, 45
   local picker = require("forge.views.picker")
+  local profiles = require("forge.views.harness.subagent_profiles")
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local source = {
-    id = "user/report", scope = "user", name = "report", provider = "mock", description = "Prepare a report",
-    enabled = false, enabled_override = false, defaults = { model = "compact", effort = "low" },
-    effective = { model = "large", effort = "low" }, model_override = { model = "large", effort = vim.NIL },
-  }
-  local snapshot = { sources = { source }, capabilities = {
-    discovery = true, enablement = true, model = true, effort = true, service_tier = false,
-  } }
-  host:respond(rpc.agent_profile_get, snapshot)
-  host:respond(rpc.active.agent_model_list, { models = { { id = "large", reasoning = { "high" } } } })
-  host:defer(rpc.agent_profile_save)
+  host:defer(rpc.agent_profile_get)
   local state = require("forge.session").new_harness_state()
   state.session = { id = "test", provider = "mock" }
   local window = vim.api.nvim_get_current_win()
-  require("forge.views.harness.subagent_profiles").open(state, { control_win = window, window_list = { window } })
   MiniTest.finally(function() pcall(picker.close, false) end)
-  local function press(key) keymap.invoke(key, { buffer = picker._state_for_test().buf }) end
-  local function row()
-    local buf = picker._state_for_test().buf
-    return buffer.line(buf, assert(buffer.find_row(buf, "report")))
+  local function inspect(discovery, sources)
+    profiles.open(state, { control_win = window, window_list = { window } })
+    local request = host:take(rpc.agent_profile_get)
+    eq(request.spec.params, { reported = true })
+    request:reply({ capabilities = { discovery = discovery }, sources = sources })
+    return picker._state_for_test()
   end
-  assert(row():match("compact%s+large%s+large"), row())
-  press("<Tab>")
-  press("<CR>")
-  press("<Down>")
-  press("<CR>")
-  local save = host:take(rpc.agent_profile_save)
-  eq(save.spec.params, { id = source.id, model_override = { model = "large", effort = "high" } })
-  source.model_override.effort, source.effective.effort = "high", "high"
-  save:reply(snapshot)
-  assert(row():match("low%s+high%s+high"), row())
-  press("<BS>")
-  save = host:take(rpc.agent_profile_save)
-  eq(save.spec.params, { id = source.id, model_override = { model = "large" } })
-  source.model_override.effort, source.effective.effort = nil, "low"
-  save:reply(snapshot)
-  press("<Tab>")
-  press("<BS>")
-  save = host:take(rpc.agent_profile_save)
-  eq(save.spec.params, { id = source.id, reset_enabled = true })
-  source.enabled_override, source.enabled = nil, true
-  save:reply(snapshot)
-  assert(row():find("● report", 1, true), row())
-  press("<Space>")
-  eq(host:take(rpc.agent_profile_save).spec.params, { id = source.id, enabled = false })
+  local view = inspect(true, {
+    { id = "a", scope = "provider", name = "surveyor", description = "Map trails",
+      path = vim.NIL, enabled = vim.NIL, defaults = { model = vim.NIL } },
+    { id = "b", scope = "provider", name = "mapper", enabled = false, defaults = { model = "compact" } },
+  })
+  local line = buffer.line(view.buf, assert(buffer.find_row(view.buf, "surveyor")))
+  assert(line:find("Map trails", 1, true) and not line:find("○") and not line:find("●"), line)
+  eq(buffer.find_row(view.buf, "○ mapper.*compact", { pattern = true }) ~= nil, true)
+  eq(#(view.spec.action_list or {}), 0)
+  keymap.invoke("<CR>", { buffer = view.buf })
+  eq(picker.is_open("subagent-profiles"), true)
+  picker.close(false)
+  view = inspect(false, {})
+  eq(buffer.find_row(view.buf, "Agent discovery is unavailable") ~= nil, true)
+  picker.close(false)
+  view = inspect(true, {})
+  eq(buffer.find_row(view.buf, "The provider reported no agents") ~= nil, true)
+end
+
+T["agent completion separates inspected definitions from spawnable profiles"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.agent_profile_get)
+  local source = require("forge.views.harness.completion.command_source").new()
+  local function complete(line, reported)
+    local items
+    source:get_completions({ line = line, cursor = { 1, #line } }, function(reply) items = reply.items end)
+    local request = host:take(rpc.agent_profile_get)
+    eq(request.spec.params, reported and { reported = true } or {})
+    request:reply({
+      sources = { { name = "teller", enabled = false, description = "Count parcels" } },
+      document = { profiles = { sorter = { enabled = true, description = "Sort parcels" } } },
+    })
+    eq(#items, 1)
+    return items[1].label
+  end
+  eq(complete("/agents edit ", true), "teller")
+  eq(complete("/agents spawn ", false), "sorter")
 end
 
 T["subagent_spawn_access"] = function()

@@ -596,8 +596,8 @@ pub(crate) struct InitFrame {
     pub tools: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<InitMcpServer>,
-    #[serde(default, deserialize_with = "super::optional_rows")]
-    pub skills: Vec<String>,
+    #[serde(default, deserialize_with = "super::reported_rows")]
+    pub skills: Option<Vec<String>>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }

@@ -10,6 +10,8 @@ The parent can finish a provider turn while children are active. Its [exchange](
 
 ## Agent definitions
 
+The inspection picker and its completion use the provider's role catalog. A row can represent a built-in with no file, and an omitted enablement field leaves invocation eligibility unknown. Managed assignments use a separate source of instructions and access limits because a reported role name alone cannot supply them.
+
 The root provider determines which [native agent files](../../../rust/forge/crates/forge-provider-api/src/discovery.rs) Harness reads. Harness extracts instructions and model defaults from Markdown or TOML and skips definitions that exclude subagent use. When directories in one scope define the same name, the last directory in the adapter's search order wins. Conflicting definitions in one directory are unavailable. An enabled workspace definition takes precedence over an enabled user definition of the same name.
 
 Harness stores enablement and model preferences by provider, scope, file path and agent name. At launch it combines the native definition with the saved choices and validates the selection against the root provider. Follow-ups keep the child's original conversation and model selection. Harness checks that the name is still enabled before accepting work.

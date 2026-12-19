@@ -1,9 +1,10 @@
-//! Discover models, skills, instructions and MCP servers.
+//! Discover models, agents, skills, instructions and MCP servers.
 
 use super::CopilotProvider;
 use crate::error::native_failure;
 use forge_provider_api::catalog::{
-    InstructionSource, McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
+    AgentDefinition, InstructionSource, McpDefinition, McpQuery, McpStatus, McpTransportKind,
+    QueryContext,
 };
 use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 use std::path::PathBuf;
@@ -62,6 +63,67 @@ impl CopilotProvider {
         Ok(crate::workspace_config::catalog(&workspace, sources))
     }
 
+    /// Workspace discovery reports configured agents. Only a session can report which built-ins
+    /// are available under its tool and agent policies.
+    pub(super) async fn agents(
+        &self,
+        context: QueryContext,
+    ) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
+        use github_copilot_sdk::rpc::{AgentListRequest, AgentsDiscoverRequest};
+        crate::operation::check()?;
+        let result = match context {
+            QueryContext::Binding(binding) => {
+                let state = self.binding(&binding, ProviderOperation::Inspect).await?;
+                let session = state.session.read().await.clone();
+                session.generation.ensure_healthy()?;
+                crate::transport::request::typed(
+                    "session.agent.list",
+                    session.inner.rpc().agent().list_with_params(AgentListRequest {
+                        include_built_in_agents: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(|reply| reply.agents)
+            }
+            QueryContext::Workspace(workspace) => {
+                let client = self.runtime.client(&workspace.workspace).await?;
+                crate::transport::request::typed(
+                    "agents.discover",
+                    client.inner.rpc().agents().discover(AgentsDiscoverRequest {
+                        project_paths: Some(vec![workspace.workspace]),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(|reply| reply.agents)
+            }
+        };
+        let agents = match result {
+            Ok(agents) => agents,
+            Err(error) if error.rpc_code() == Some(-32601) => return Ok(None),
+            Err(error) => {
+                return Err(crate::error::sdk_failure(
+                    ProviderOperation::Inspect,
+                    ProviderFailureKind::Transport,
+                    error,
+                ));
+            }
+        };
+        Ok(Some(
+            agents
+                .into_iter()
+                .map(|agent| AgentDefinition {
+                    name: agent.name,
+                    description: Some(agent.description),
+                    model: agent.model,
+                    path: agent.path.map(PathBuf::from),
+                    enabled: agent.disable_model_invocation.map(|disabled| !disabled),
+                })
+                .collect(),
+        ))
+    }
+
     pub(super) async fn skills(
         &self,
         context: QueryContext,
@@ -73,11 +135,12 @@ impl CopilotProvider {
                 let session = state.session.read().await.clone();
                 session.skills().await
             }
-            QueryContext::Workspace(_) => {
-                Err(forge_provider_api::capability::UnsupportedCapability(
-                    forge_provider_api::capability::ProviderFeature::SkillCatalog,
-                )
-                .into())
+            QueryContext::Workspace(workspace) => {
+                self.runtime
+                    .client(&workspace.workspace)
+                    .await?
+                    .discover_skills(workspace.workspace)
+                    .await
             }
         }
     }
@@ -106,7 +169,7 @@ impl CopilotProvider {
         };
         let session = state.session.read().await.clone();
         session.generation.ensure_healthy()?;
-        let mut configured = crate::transport::request::typed(
+        let configured = crate::transport::request::typed(
             "session.mcp.listConfigured",
             session.inner.rpc().mcp().list_configured(),
         )
@@ -118,33 +181,6 @@ impl CopilotProvider {
                 error,
             )
         })?;
-        // Explicit launches can still be starting or can fail before SDK registration.
-        // Keep their status visible alongside the native session catalog.
-        let mut transport = std::collections::HashMap::new();
-        {
-            let request = state.request.lock().await;
-            let resources = &request.configuration.resources;
-            for launch in &resources.mcp {
-                use forge_provider_api::McpTransport;
-                let kind = match launch.transport {
-                    McpTransport::Stdio { .. } => McpTransportKind::Stdio,
-                    McpTransport::Http { .. } => McpTransportKind::Http,
-                    McpTransport::Sse { .. } => McpTransportKind::Sse,
-                };
-                transport.insert(launch.name.clone(), kind);
-                if !configured.servers.iter().any(|server| server.name == launch.name) {
-                    configured.servers.push(github_copilot_sdk::rpc::McpConfiguredServer {
-                        name: launch.name.clone(),
-                        enabled: resources.mcp_overrides.get(&launch.name) != Some(&false),
-                        live: github_copilot_sdk::rpc::McpConfiguredServerState {
-                            status: github_copilot_sdk::session_events::McpServerStatus::Pending,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
-                }
-            }
-        }
         let mut definitions = Vec::new();
         {
             let statuses = session.events.mcp.lock().expect("MCP status lock poisoned");
@@ -167,7 +203,7 @@ impl CopilotProvider {
                     resource_id: None,
                     scope: server.source.as_ref().and_then(crate::mcp::scope),
                     source_path: None,
-                    transport: transport.remove(&server.name).unwrap_or(McpTransportKind::Unknown),
+                    transport: McpTransportKind::Unknown,
                     name: server.name,
                     enabled: server.enabled,
                     status,

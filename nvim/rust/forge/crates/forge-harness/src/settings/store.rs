@@ -772,9 +772,9 @@ impl SettingsApplication {
 pub(crate) struct CatalogSnapshot {
     /// Contains the preference revision governing this catalog.
     pub(crate) settings: SettingsSnapshot,
-    /// Contains shared and explicitly imported skill sources.
+    /// Contains only explicitly imported skill sources.
     pub(crate) skill: Vec<super::SkillResource>,
-    /// Contains shared and explicitly imported MCP definitions without resolved credentials.
+    /// Contains only explicitly imported MCP definitions without resolved credentials.
     pub(crate) server: Vec<super::catalog::ServerResource>,
 }
 
@@ -903,14 +903,14 @@ impl SettingsStore {
         })
     }
 
-    /// Resolve shared and explicitly imported skills for one workspace.
-    pub(crate) fn skills(&self, providers: forge_provider_api::registry::ProviderCatalog, workspace: &str, provider: &str) -> Result<Vec<super::SkillResource>> {
-        let sources = providers.native_sources(
-            provider,
-            Path::new(workspace),
-            self.catalog_root()?.as_deref(),
-        );
-        let mut skill = super::ResourceCatalog::skills(&sources, provider)?;
+    /// Resolve explicitly imported skills for one workspace.
+    pub(crate) fn skills(
+        &self,
+        _providers: forge_provider_api::registry::ProviderCatalog,
+        workspace: &str,
+        _provider: &str,
+    ) -> Result<Vec<super::SkillResource>> {
+        let mut skill = Vec::new();
         for (scope, resource) in self.imported(workspace)? {
             if let super::ImportedResource::Skill { mut resource } = resource {
                 resource.scope = Some(scope);
@@ -920,14 +920,14 @@ impl SettingsStore {
         Ok(skill)
     }
 
-    /// Resolve shared and explicitly imported MCP definitions without credential values.
-    pub(crate) fn servers(&self, providers: forge_provider_api::registry::ProviderCatalog, workspace: &str, provider: &str) -> Result<Vec<super::catalog::ServerResource>> {
-        let sources = providers.native_sources(
-            provider,
-            Path::new(workspace),
-            self.catalog_root()?.as_deref(),
-        );
-        let mut server = super::ResourceCatalog::servers(&sources, provider, Path::new(workspace))?;
+    /// Resolve explicitly imported MCP definitions without credential values.
+    pub(crate) fn servers(
+        &self,
+        _providers: forge_provider_api::registry::ProviderCatalog,
+        workspace: &str,
+        _provider: &str,
+    ) -> Result<Vec<super::catalog::ServerResource>> {
+        let mut server = Vec::new();
         for (scope, resource) in self.imported(workspace)? {
             if let Some(mut resource) = resource.server()? {
                 resource.scope = Some(scope);

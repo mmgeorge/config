@@ -465,6 +465,10 @@ pub(super) enum ControlResult {
         commands: [String; 0],
         claude_code_version: &'static str,
     },
+    Agents {
+        agents: Vec<Agent>,
+        claude_code_version: &'static str,
+    },
     #[serde(rename_all = "camelCase")]
     Servers {
         mcp_servers: Vec<Server>,
@@ -791,6 +795,13 @@ fn launch_refusal(reason: &str) -> Reply {
     result.terminal_reason = None;
     result.errors.push(reason.into());
     reply
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Agent {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub model: &'static str,
 }
 
 /// Answer configuration controls with success and the initialize request with a model catalog.

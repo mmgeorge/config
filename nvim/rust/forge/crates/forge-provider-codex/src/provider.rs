@@ -654,6 +654,31 @@ impl Provider for CodexProvider {
             .await
     }
 
+    async fn agent_definition_list(
+        &self,
+        context: OperationContext,
+        query: QueryContext,
+    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
+        context.check_admission(ProviderOperation::Inspect)?;
+        let workspace = match query {
+            QueryContext::Workspace(target) => target.workspace,
+            QueryContext::Binding(id) => {
+                let session = self.binding(&id).await?;
+                if session.is_fenced() {
+                    return Err(failure(ProviderOperation::Inspect, ProviderFailureKind::SessionMissing));
+                }
+                session.workspace.clone()
+            }
+        };
+        let read_failure = || failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected);
+        let roles = tokio::task::spawn_blocking(move || catalog::agent_files(&workspace))
+            .await
+            .map_err(|error| read_failure().with_source(error))?
+            .map_err(|error| read_failure().with_source(error))?;
+        context.check_admission(ProviderOperation::Inspect)?;
+        Ok(Some(roles))
+    }
+
     async fn skill_list(
         &self,
         context: OperationContext,

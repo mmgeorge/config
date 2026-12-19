@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// A role advertised by the provider. Missing fields are unknown, including
+/// whether a listed role is currently invocable.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentDefinition {
+    pub name: String,
+    pub description: Option<String>,
+    pub model: Option<String>,
+    pub path: Option<std::path::PathBuf>,
+    pub enabled: Option<bool>,
+}
+
 /// One discovered instruction and its saved workspace exclusion.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct InstructionSource {

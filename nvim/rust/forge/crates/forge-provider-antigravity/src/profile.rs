@@ -1,4 +1,3 @@
-use forge_provider_api::catalog::McpDefinition;
 use forge_provider_api::session::{ResourceOverrides, SessionMode, SessionRequest};
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SessionHistory,
@@ -63,7 +62,7 @@ struct ManifestEntry {
 pub(crate) fn create(
     root: &Path,
     request: &SessionRequest,
-) -> Result<(ResourceProfile, Vec<McpDefinition>), ProviderError> {
+) -> Result<(ResourceProfile, Vec<String>), ProviderError> {
     let interactive = request.mode != SessionMode::Background
         && matches!(request.history, SessionHistory::Durable { .. });
     let profile = antigravity(root, interactive, &request.history)
@@ -81,17 +80,13 @@ pub(crate) fn create(
         let overrides = &request.configuration.resources;
         customizations(profile.path(), native.as_deref(), overrides)
             .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
-        mcp::discover(&request.workspace, Some((profile.path(), overrides)))?
+        mcp::prepare(&request.workspace, profile.path(), overrides)?
     } else {
         Vec::new()
     };
     Ok((profile, servers))
 }
 
-/// Read configured servers without preparing a profile or connecting to the CLI.
-pub(super) fn mcp_catalog(workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
-    mcp::discover(workspace, None)
-}
 
 /// Get the CLI data path relative to Antigravity's application-data directory.
 pub(super) fn cli_data_argument() -> PathBuf {

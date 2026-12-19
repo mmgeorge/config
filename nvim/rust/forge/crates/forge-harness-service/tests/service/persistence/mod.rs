@@ -62,49 +62,65 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     test.shutdown().await
 }
 
-/// Bind only the workspace source and report both paths in the startup warning.
+/// An unsupported adapter must not populate the inspection picker from local files.
 #[tokio::test]
-async fn workspace_skill_overrides_global_at_provider_open() -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Notice {
-        text: String,
-        data: Option<Details>,
+async fn unavailable_agent_catalog_does_not_fall_back_to_files() -> Result<()> {
+    #[derive(Serialize)]
+    struct InspectAgents {
+        reported: bool,
     }
-    #[derive(serde::Deserialize)]
-    struct Details {
-        severity: String,
+    impl forge_protocol::RpcRequest for InspectAgents {
+        const METHOD: &'static str = "agent.profile.get";
+        type Response = serde_json::Value;
     }
     let root = tempfile::tempdir()?;
-    let global = root.path().join("mock").join("skills").join("global");
+    let agents = root.path().join(".mock/agents");
+    std::fs::create_dir_all(&agents)?;
+    std::fs::write(
+        agents.join("cartographer.md"),
+        "---\nname: cartographer\ndescription: Read a map.\n---\nCompare the route.",
+    )?;
+    let (mut client, session, _opening) = resource_session(&root, crate::descriptor()).await?;
+    let catalog = client.rpc(Some(&session), InspectAgents { reported: true }).await?;
+    assert_eq!(catalog["capabilities"]["discovery"], false);
+    assert_eq!(catalog["sources"], serde_json::json!([]));
+    client.service.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+/// A file or a requested override does not establish provider acceptance.
+#[tokio::test]
+async fn skill_catalog_excludes_unreported_workspace_and_global_sources() -> Result<()> {
+    use forge_harness::protocol::settings::ListSkills;
+    let root = tempfile::tempdir()?;
+    let global = root.path().join("mock/skills/global");
     std::fs::create_dir_all(&global)?;
     std::fs::write(global.join("SKILL.md"), "---\nname: shared\n---\nGlobal")?;
-    let (mut client, _, mut opening) = resource_session(&root, crate::descriptor()).await?;
-    let notice = client
-        .wait_for_event::<Notice>(|name, notice| {
-            name == "provider_event" && notice.text.contains("shared")
-        })
-        .await?;
-    let warning = notice.text;
-    assert_eq!(
-        notice.data.context("missing warning details")?.severity,
-        "warning"
-    );
-    assert!(warning.contains("overrides"), "{warning}");
-    let local = root.path().join(".mock").join("skills").join("shared");
-    for path in [global, local] {
-        let path = path.join("SKILL.md");
-        assert!(warning.contains(path.to_str().unwrap()), "{warning}");
-    }
-    let launch = opening.try_recv().context("missing resource selection")?;
-    let mut enabled = launch.skills.iter().filter(|skill| skill.enabled);
-    assert_eq!(enabled.next().unwrap().description, "Shared fixture");
-    assert!(enabled.next().is_none());
+    let (mut client, session, mut opening) = resource_session(&root, crate::descriptor()).await?;
+    let launch = opening.recv().await.context("missing resource selection")?;
+    assert!(launch.skills.is_empty());
     assert!(launch.skill_overrides.is_empty());
-    client
-        .service
-        .sessions
-        .shutdown(Duration::from_secs(2))
-        .await
+    let rows = client.rpc(Some(&session), ListSkills {}).await?;
+    assert!(rows.is_empty(), "{rows:?}");
+    client.service.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+/// Only this row is advertised by the fixture's native configuration protocol.
+pub(super) fn reported_server(name: &str) -> McpDefinition {
+    use forge_provider_api::catalog::{McpStatus, McpTransportKind, ResourceScope};
+    McpDefinition {
+        name: name.into(),
+        enabled: true,
+        status: McpStatus::Connected,
+        transport: McpTransportKind::Unknown,
+        resource_id: None,
+        scope: Some(ResourceScope::Workspace),
+        source_path: None,
+        status_detail: None,
+        token_count: None,
+        token_estimated: false,
+        tools: Vec::new(),
+        tool_error: None,
+    }
 }
 
 /// Discover native metadata without passing the provider's credentials through Harness.
@@ -325,6 +341,8 @@ async fn resource_session(
     let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
         Err(forge_provider_api::ProviderError::Cancelled)
     })
+    .with_skills(Vec::new())
+    .with_mcp_answer(|_| async { Ok(vec![reported_server("selected")]) })
     .with_session_open(move |request| {
         let _ = sent.send(request.configuration.resources);
         async { Ok(()) }

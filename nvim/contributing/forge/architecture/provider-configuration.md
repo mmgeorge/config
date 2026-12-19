@@ -18,7 +18,9 @@ Providers differ in how they discover instructions. Copilot resolves additional 
 
 ## Resources
 
-Before a conversation opens, Harness reads metadata from the provider's user and workspace files. That gives the editor a catalog before a native session exists and lets Harness identify skill bundles for [permission checks](permissions.md). The same discovery layer locates [agent definitions](child-agents.md#agent-definitions). Providers resolve their own MCP launch settings and credentials.
+The editor lists provider-reported skills, MCP servers, instructions and agent definitions. The Codex adapter discovers custom agents from TOML files because the app server lacks a role catalog. It leaves enablement unknown. Harness queries the current binding when one exists. A workspace query can return a different catalog or lack discovery support. An unavailable catalog is distinct from a successful empty reply.
+
+Saved overrides and explicit imports describe what Harness requests at launch. They supply no evidence that a provider accepted a resource. A provider can report a configured MCP server without reporting readiness or tool details. Harness keeps that configuration separate from observations about the running server. Explicitly imported skill bundles remain available for [permission checks](permissions.md).
 
 For interactive sessions, Harness sends explicit skill and MCP choices keyed by provider and resource name. An empty set of overrides leaves native defaults in effect, so a newly installed resource can appear without a Forge configuration change. Tool-free background work retains its separate isolation policy.
 

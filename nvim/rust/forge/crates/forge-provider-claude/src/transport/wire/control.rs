@@ -338,6 +338,8 @@ pub(crate) struct InitializeResponse {
     pub account: Option<AccountUsageInfo>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
+    #[serde(default, deserialize_with = "super::reported_rows")]
+    pub agents: Option<Vec<AgentInfo>>,
     #[serde(default)]
     pub commands: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
@@ -346,6 +348,14 @@ pub(crate) struct InitializeResponse {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub claude_code_version: Option<String>,
+}
+
+/// Initialization describes available agent types without certifying permission to invoke them.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct AgentInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Account metadata needed to display tier or billing mode.

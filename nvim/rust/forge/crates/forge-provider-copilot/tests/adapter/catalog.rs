@@ -33,6 +33,89 @@ async fn catalog_peer(
 }
 
 #[tokio::test]
+async fn workspace_catalog_reads_agent_and_skill_reports_without_opening_a_session() {
+    use github_copilot_sdk::rpc::{
+        AgentInfo, AgentsDiscoverRequest, ServerAgentList, ServerSkill, ServerSkillList,
+        SkillsDiscoverRequest,
+    };
+    let (provider, query, root, peer) = catalog_peer(|request| {
+        vec![match request.method.as_str() {
+            "agents.discover" => test_peer::response(request, ServerAgentList {
+                agents: vec![AgentInfo {
+                    name: "printer".into(),
+                    description: "Prepare the press".into(),
+                    path: Some("press.md".into()),
+                    model: Some("paper".into()),
+                    disable_model_invocation: Some(true),
+                    ..Default::default()
+                }],
+            }),
+            "skills.discover" => test_peer::response(request, ServerSkillList {
+                skills: vec![ServerSkill {
+                    name: "typeset".into(),
+                    enabled: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            _ => panic!("unexpected catalog request {}", request.method),
+        }]
+    }).await;
+    let agents = provider.agent_definition_list(context("roles"), query.clone()).await.unwrap().unwrap();
+    assert_eq!(agents, [forge_provider_api::catalog::AgentDefinition {
+        name: "printer".into(),
+        description: Some("Prepare the press".into()),
+        model: Some("paper".into()),
+        path: Some("press.md".into()),
+        enabled: Some(false),
+    }]);
+    let skills = provider.skill_list(context("skills"), query).await.unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "typeset");
+    assert!(!skills[0].enabled);
+    let requests = peer.requests();
+    let projects = Some(vec![root.path().to_string_lossy().into_owned()]);
+    let agents = requests.iter().find(|request| request.method == "agents.discover").unwrap();
+    let skills = requests.iter().find(|request| request.method == "skills.discover").unwrap();
+    assert_eq!(agents.params::<AgentsDiscoverRequest>().project_paths, projects);
+    assert_eq!(skills.params::<SkillsDiscoverRequest>().project_paths, projects);
+    provider.shutdown(context("shutdown")).await.unwrap();
+    peer.collected().await;
+}
+
+#[tokio::test]
+async fn binding_agent_catalog_requests_builtins_and_distinguishes_missing_from_empty() {
+    use github_copilot_sdk::rpc::{AgentInfo, AgentList, AgentListRequest};
+    let mut call = 0;
+    let (provider, opened, _root, peer) =
+        crate::support::open(tempfile::tempdir().unwrap(), None, move |request| {
+            if request.method != "session.agent.list" {
+                return crate::support::session_reply(request);
+            }
+            let params = request.params::<AgentListRequest>();
+            assert_eq!(params.include_built_in_agents, Some(true));
+            assert_ne!(params.include_prompt, Some(true));
+            call += 1;
+            vec![match call {
+                1 => test_peer::response(request, AgentList {
+                    agents: vec![AgentInfo { name: "binder".into(), ..Default::default() }],
+                }),
+                2 => test_peer::response(request, AgentList::default()),
+                _ => test_peer::failure(request, -32601, "Method not found", None),
+            }]
+        }).await;
+    let query = QueryContext::Binding(opened.binding.id);
+    let agents = provider.agent_definition_list(context("roles"), query.clone()).await.unwrap().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].name, "binder");
+    assert_eq!(agents[0].enabled, None);
+    assert_eq!(provider.agent_definition_list(context("empty"), query.clone()).await.unwrap(), Some(vec![]));
+    assert_eq!(provider.agent_definition_list(context("missing"), query).await.unwrap(), None);
+    provider.shutdown(context("shutdown")).await.unwrap();
+    peer.collected().await;
+}
+
+#[tokio::test]
 async fn native_mcp_server_reports_tools_without_a_host_launch() {
     use github_copilot_sdk::rpc::{
         McpConfiguredServer, McpConfiguredServerList, McpListToolsResult, McpTools,
@@ -127,6 +210,17 @@ async fn session_overrides_target_only_named_native_resources() {
     let root = tempfile::tempdir().unwrap();
     let mut request = crate::support::session_request(root.path());
     request.configuration.resources.skill_overrides = [("chart".into(), true)].into();
+    request.configuration.resources.skills.push(forge_provider_api::catalog::SkillDefinition {
+        name: "drift".into(),
+        description: "Summarize currents".into(),
+        enabled: true,
+        user_invocable: true,
+        resource_id: None,
+        scope: None,
+        path: None,
+        source: None,
+        argument_hint: None,
+    });
     request.configuration.resources.mcp_overrides = [("tides".into(), false)].into();
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     provider
@@ -138,6 +232,7 @@ async fn session_overrides_target_only_named_native_resources() {
     let skills = provider.skill_list(context("skills"), binding.clone()).await.unwrap();
     assert_eq!(skills.len(), 2);
     assert!(skills.iter().all(|skill| skill.enabled));
+    assert!(!skills.iter().any(|skill| skill.name == "drift"));
     let servers = provider.mcp_list(context("servers"), McpQuery::Observed(binding)).await.unwrap();
     assert_eq!(servers[0].status, McpStatus::Disabled);
     assert!(servers[1].enabled);

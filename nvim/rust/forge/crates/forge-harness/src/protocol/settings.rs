@@ -29,6 +29,15 @@ pub struct ProviderChoice {
     pub selectable: bool,
 }
 
+/// Read the skill catalog from the current provider.
+#[derive(Serialize)]
+pub struct ListSkills {}
+
+impl RpcRequest for ListSkills {
+    const METHOD: &'static str = "session.active.provider.skill.list";
+    type Response = Vec<crate::provider::SkillDefinition>;
+}
+
 /// List configured servers and their observed availability.
 #[derive(Default, Deserialize, Serialize)]
 pub struct ListMcp {
@@ -162,6 +171,11 @@ pub struct GetSettings {
         deserialize_with = "optional"
     )]
     pub include_skills: bool,
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "optional"
+    )]
+    pub include_mcp: bool,
     #[serde(
         skip_serializing_if = "std::ops::Not::not",
         deserialize_with = "optional"

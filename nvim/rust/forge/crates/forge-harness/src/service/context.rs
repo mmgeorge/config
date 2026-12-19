@@ -3,7 +3,6 @@ use crate::broker::{Clock, SystemClock};
 use crate::error::{Context, Result, ensure};
 use crate::provider::{Provider, ProviderCatalogRequest, mcp};
 use crate::session::{ContextRead, ContextUsage};
-use crate::settings::SessionResources;
 use crate::storage::HistoryReader;
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
@@ -154,7 +153,7 @@ pub(super) async fn inspect(
 
     // Sample the applied selection before issuing any native reads.
     let revision = controller.mcp_revision.load(Ordering::Acquire);
-    let (binding, applied) = match provider.context_target(&request).await {
+    let binding = match provider.context_target(&request).await {
         Ok(Some(target)) => target,
         Ok(None) => {
             if let Some(error) = controller
@@ -183,7 +182,7 @@ pub(super) async fn inspect(
             let breakdown = provider.context_breakdown(&request, &catalog.binding).await;
             (breakdown, SystemClock.now_ms())
         },
-        collect_resources(&provider, &catalog.binding, applied.as_deref()),
+        collect_resources(&provider, &catalog.binding),
     );
     if let Err(error) = verify_current_target(controller, &provider, &request, &catalog).await {
         snapshot.notices.push(error.to_string());
@@ -209,10 +208,10 @@ pub(super) async fn inspect_mcp_server(
     let provider = controller.provider_handle();
     let request = controller.catalog_request.read().await.clone();
     verify_current_target(controller, &provider, &request, &catalog).await?;
-    let (binding, applied) = provider
+    let binding = provider
         .context_target(&request)
         .await?
-        .filter(|(binding, _)| binding == &catalog.binding)
+        .filter(|binding| binding == &catalog.binding)
         .context("Provider changed while inspecting context")?;
     let integration = &provider.descriptor().capability.integration;
     ensure!(
@@ -221,7 +220,7 @@ pub(super) async fn inspect_mcp_server(
     );
 
     let query = QueryContext::Binding(binding);
-    let configured = configured_mcp(&provider, &query, applied.as_deref()).await?;
+    let configured = configured_mcp(&provider, &query).await?;
     let selected = configured
         .into_iter()
         .find(|server| server.name == name && server.enabled)
@@ -259,21 +258,20 @@ async fn verify_current_target(
 async fn collect_resources(
     provider: &Provider,
     binding: &BindingId,
-    applied: Option<&SessionResources>,
 ) -> (Vec<ContextResource>, Vec<String>) {
     let descriptor = provider.descriptor();
     let query = QueryContext::Binding(binding.clone());
     let (skills, servers) = tokio::join!(
         async {
-            if descriptor.capability.catalog.skill && descriptor.kind.as_str() != "antigravity" {
+            if descriptor.capability.catalog.skill {
                 provider.skill_list(query.clone()).await
             } else {
                 Ok(Vec::new())
             }
         },
         async {
-            if applied.is_some() || descriptor.capability.catalog.mcp {
-                configured_mcp(provider, &query, applied).await
+            if descriptor.capability.catalog.mcp {
+                configured_mcp(provider, &query).await
             } else {
                 Ok(Vec::new())
             }
@@ -300,25 +298,6 @@ async fn collect_resources(
         }
         Err(error) => notices.push(error.to_string()),
     }
-    if let Some(applied) = applied {
-        for skill in applied.skill.iter().filter(|skill| skill.enabled) {
-            if resources
-                .iter()
-                .any(|resource| resource.label == skill.name)
-            {
-                continue;
-            }
-            resources.push(ContextResource {
-                kind: ContextResourceKind::Skill,
-                label: skill.name.clone(),
-                path: skill.path.clone(),
-                presence: ContextResourcePresence::Selected,
-                status: None,
-                can_list_tools: false,
-            });
-        }
-    }
-
     // Keep the selected server rows when readiness is unavailable.
     match servers {
         Ok(configured) => {
@@ -365,10 +344,6 @@ async fn collect_resources(
 async fn configured_mcp(
     provider: &Provider,
     query: &QueryContext,
-    applied: Option<&SessionResources>,
 ) -> Result<Vec<McpDefinition>, forge_provider_api::ProviderError> {
-    if let Some(applied) = applied {
-        return Ok(applied.mcp.clone());
-    }
     provider.mcp_list(McpQuery::Configured(query.clone())).await
 }

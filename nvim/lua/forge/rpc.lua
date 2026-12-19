@@ -14,8 +14,9 @@ function M.method_name(operation)
 end
 
 ---@class ForgeRpcProfiles
----@field mode string
+---@field capabilities { discovery: boolean }
 ---@field sources table[]
+---@field document? { profiles: table<string, { enabled: boolean, description: string }>, default_profile?: string }
 ---@field error? string
 
 ---@class ForgeRpcTrace
@@ -27,6 +28,8 @@ end
 ---@field revision integer
 ---@field desired? table
 ---@field models? table[]
+---@field skill_catalog? table[]
+---@field mcp_catalog? table[]
 ---@field provider_features? table[]
 
 ---@class ForgeRpcResourceChange
@@ -45,7 +48,7 @@ end
 ---@field revision? integer
 ---@field id? string
 
----@type fun(session_id:string?, params:{}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string?, params:{reported?:boolean}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.agent_profile_get = bind("agent.profile.get")
 
 ---@type fun(session_id:string?, params:{id?:string, set_mode?:string, provider?:string, model?:string, history?:string}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
@@ -81,7 +84,7 @@ M.provider_model_pin_set = bind("provider.model.pin.set")
 ---@type fun(params:{}, callback:fun(result:ForgeHarnessProviderRegistry?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.provider_registry_list = bind("provider.registry.list")
 
----@type fun(session_id:string?, params:{workspace?:string, provider?:string, include_models?:boolean, provider_features_only?:boolean}, callback:fun(result:ForgeRpcSettings?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string?, params:{workspace?:string, provider?:string, include_models?:boolean, include_skills?:boolean, include_mcp?:boolean, provider_features_only?:boolean}, callback:fun(result:ForgeRpcSettings?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.settings_get = bind("settings.get")
 
 ---@type fun(session_id:string?, params:{expected_revision:integer, provider?:string, workspace?:string, scope?:string, operation_id?:string}, callback:fun(result:ForgeRpcSettingsReceipt?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?

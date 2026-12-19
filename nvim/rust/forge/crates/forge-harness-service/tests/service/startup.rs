@@ -268,7 +268,7 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
 }
 
 #[tokio::test]
-async fn workspace_mcp_shadows_global_without_blocking_provider_open() -> Result<()> {
+async fn provider_mcp_answer_takes_precedence_over_workspace_and_global_files() -> Result<()> {
     let providers = crate::MockProvider::default();
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -279,13 +279,16 @@ async fn workspace_mcp_shadows_global_without_blocking_provider_open() -> Result
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(
             path,
-            super::persistence::local_mcp_config("play-mcp", command)?,
+            super::persistence::local_mcp_config("unreported-mcp", command)?,
         )?;
     }
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let (native, _turns) = forge_test::provider::held_provider(crate::descriptor());
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    native.with_mcp_answer(|_| async {
+        Ok(vec![super::persistence::reported_server("play-mcp")])
+    });
     native.with_session_open(move |request| {
         let _ = sent.send(request.configuration.resources);
         async { Ok(()) }

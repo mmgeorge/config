@@ -18,6 +18,11 @@ pub(crate) async fn snapshot(
                 .await?
         }
     };
+    for row in &mut configured {
+        row.resource_id.get_or_insert_with(|| {
+            format!("native:{}:{}", provider.descriptor().kind, row.name)
+        });
+    }
     if let Some(name) = &details {
         configured.retain(|row| row.name == *name);
     }
@@ -99,10 +104,11 @@ fn merge_configured(
     let mut rows: Vec<_> = configured
         .into_iter()
         .map(|mut row| {
+            let observation = observed.remove(&row.name);
             if !can_observe(&row) {
                 return row;
             }
-            match observed.remove(&row.name) {
+            match observation {
                 Some(live) => {
                     row.enabled = live.enabled;
                     row.status = live.status;
