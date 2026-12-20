@@ -1,11 +1,11 @@
---- Owns keymaps, hints, winbars, and help for native Forge views.
+--- Owns keymaps, hints and winbars for native Forge views.
 --- Status, PR, and review command dispatch belongs to their native document owners.
 ---@class ForgeKeymapsModule
 local M = {}
 
 local config = require("forge.infra.config")
-local popup_window = require("forge.infra.popup_window")
 local command_specs = require("forge.shared.command_specs")
+local mappings = require("keyhelp.mappings")
 
 ---@type { text: string, group: string }
 M.winbar_separator = { text = " · ", group = "ForgeStatusHint" }
@@ -76,18 +76,20 @@ function M.bind_commands(buf, group, specs, handlers, options)
       end
     end
   end
+  -- A complete local action wins immediately unless it starts another
+  -- command. Apply the same rule to all buffers and to user overrides.
   local prefixes = {}
-  if group == "status" then
-    -- Keep global o shortcuts available even when installed after this view opens.
-    prefixes.n = { o = true }
-    for _, binding in ipairs(owner.binding) do
-      local modes = binding.spec.modes
-      for _, mode in ipairs(type(modes) == "table" and modes or { modes or "n" }) do
-        prefixes[mode] = prefixes[mode] or {}
-        for _, key in ipairs(binding.keys) do
-          local sequence = vim.keycode(key)
-          for i = 1, #sequence - 1 do prefixes[mode][sequence:sub(1, i)] = true end
-        end
+  for mode, roots in pairs(mappings.triggers) do
+    prefixes[mode] = {}
+    for _, root in ipairs(roots) do prefixes[mode][vim.keycode(root)] = true end
+  end
+  for _, binding in ipairs(owner.binding) do
+    local modes = binding.spec.modes
+    for _, mode in ipairs(type(modes) == "table" and modes or { modes or "n" }) do
+      prefixes[mode] = prefixes[mode] or {}
+      for _, key in ipairs(binding.keys) do
+        local sequence = vim.keycode(key)
+        for i = 1, #sequence - 1 do prefixes[mode][sequence:sub(1, i)] = true end
       end
     end
   end
@@ -100,15 +102,14 @@ function M.bind_commands(buf, group, specs, handlers, options)
         local handle = handlers[spec.id]
         local mapping = { key = key, mode = mode, callback = options.pass_key and function() handle(key) end or handle, prior = prior,
           command = spec.id, active = true, desc = spec.desc,
-          nowait = prefixes[mode] ~= nil and not prefixes[mode][vim.keycode(key)] }
+          nowait = not prefixes[mode][vim.keycode(key)] }
         owner.mapping[#owner.mapping + 1] = mapping
+        mappings.label(mapping.callback, spec.label)
         vim.keymap.set(mode, key, mapping.callback, { buffer = buf, silent = true, nowait = mapping.nowait,
           desc = spec.desc })
       end
     end
   end
-  local clue = package.loaded["mini.clue"]
-  if clue and clue.ensure_buf_triggers then clue.ensure_buf_triggers(buf) end
   return owner
 end
 
@@ -124,7 +125,8 @@ function M.setup_view_keymaps(buf, group, command_set, context)
   for _, command_id in ipairs(command_set.order or {}) do
     local action, spec = command_set.action_by_id[command_id], spec_by_id[command_id]
     if action and spec and (action.bind_while_disabled or not action.enabled or action.enabled(context)) then
-      specs[#specs + 1] = spec
+      local description = context.descriptions and context.descriptions[command_id]
+      specs[#specs + 1] = description and vim.tbl_extend("force", spec, { desc = description, label = description }) or spec
       local primary = spec.gap_open and M.gap_open_key(group, command_id, context.keymaps)
       handlers[command_id] = function(key)
         local event = context
@@ -179,29 +181,18 @@ local function render_segments(segments)
   return table.concat(rendered), vim.fn.strdisplaywidth(table.concat(text))
 end
 
----Render the title and view status with the configured help shortcut on the right.
+---Render the title and view status.
 ---@param width integer
 ---@param title string
----@param help? ForgeCommandBinding
 ---@param status? string|ForgeWinbarSegment[]
 ---@param right_status? ForgeWinbarSegment[]
 ---@param narrow_title? string
 ---@return string
-function M.render_view_winbar(width, title, help, status, right_status, narrow_title)
+function M.render_view_winbar(width, title, status, right_status, narrow_title)
   local status_segments = type(status) == "table" and status
     or { { text = status or "", group = title == "" and "ForgeStatusLabel" or "ForgeStatusHint" } }
   local rendered_status, status_width = render_segments(status_segments)
   local right, right_width = render_segments(right_status or {})
-  local key = help and help.keys[1]
-  if key then
-    local label = " " .. help.spec.label
-    if right ~= "" then
-      right = right .. highlight(M.winbar_separator.text, M.winbar_separator.group)
-      right_width = right_width + vim.fn.strdisplaywidth(M.winbar_separator.text)
-    end
-    right = right .. highlight(key, "ForgeStatusHintKey") .. highlight(label, "ForgeStatusHint")
-    right_width = right_width + vim.fn.strdisplaywidth(key .. label)
-  end
   local title_width = vim.fn.strdisplaywidth(title)
   local left = title == "" and rendered_status or highlight(title, "ForgeStatusLabel")
   local center = title == "" and "" or rendered_status
@@ -215,72 +206,34 @@ function M.render_view_winbar(width, title, help, status, right_status, narrow_t
   return "%<" .. left .. (right ~= "" and "%=" .. right or "")
 end
 
----@param group string
----@param command_set ForgeViewCommandSet
----@param command_id string
----@param context table
----@return ForgeCommandBinding?
-local function view_binding(group, command_set, command_id, context)
-  local action = command_set.action_by_id[command_id]
-  local spec = (command_specs.view_spec_by_id[group] or {})[command_id]
-  if not action or not spec or (action.enabled and not action.enabled(context)) then return end
-  local keys = M.view_keys_for(spec.keymap or group, command_id, context.keymaps)
-  if #keys > 0 then return { keys = keys, spec = spec } end
-end
-
 ---@param win integer
 ---@param title string
----@param group string
----@param command_set ForgeViewCommandSet
 ---@param status? string|ForgeWinbarSegment[]
 ---@param right_status? ForgeWinbarSegment[]
-function M.apply_view_winbar(win, title, group, command_set, status, right_status)
+function M.apply_view_winbar(win, title, status, right_status)
   if not (win and vim.api.nvim_win_is_valid(win)) then return end
-  local help = view_binding(group, command_set, "help", {})
-  local value = M.render_view_winbar(vim.api.nvim_win_get_width(win), title, help, status, right_status)
+  local value = M.render_view_winbar(vim.api.nvim_win_get_width(win), title, status, right_status)
   -- Assigning an equal value still schedules a redraw of the window's status area.
   if vim.wo[win].winbar ~= value then vim.wo[win].winbar = value end
 end
 
----@param group string
----@param command_set ForgeViewCommandSet
----@param title string
----@param context? table
-function M.show_view_help(group, command_set, title, context)
-  context = context or {}
-  local bindings = {}
-  for _, command_id in ipairs(command_set.order or {}) do
-    local binding = view_binding(group, command_set, command_id, context)
-    if binding then bindings[#bindings + 1] = binding end
+-- Both commit editors expose the same commands with different completion callbacks.
+function M.bind_commit(buf, action, submit, abort, regenerate)
+  local keys = command_specs.controls
+  local function bind(modes, key, callback, desc)
+    vim.keymap.set(modes, key, callback, { buffer = buf, nowait = true, silent = true, desc = desc })
   end
-  M.show_bindings_help(bindings, title)
-end
-
----Show registered bindings with the shared Forge help layout.
----@param bindings {keys: string[], spec: {desc: string}}[]
----@param title string
----@param options? {zindex?: integer, wrap?: boolean}
----@return integer
-function M.show_bindings_help(bindings, title, options)
-  options = options or {}
-  local lines, key_width, width = {}, 0, 1
-  for _, binding in ipairs(bindings) do
-    key_width = math.max(key_width, vim.fn.strdisplaywidth(table.concat(binding.keys, ", ")))
+  local modes = { "n", "i" }
+  local regen = action == "amend" and "regenerate commit" or "regenerate staged"
+  bind(modes, keys.commit, submit, action)
+  bind(modes, keys.abort_commit, abort, "Abort commit")
+  bind("n", keys.close, abort, "Abort commit")
+  bind(modes, keys.regenerate, regenerate, regen)
+  local function hint(key, label)
+    return "%#Comment#" .. key:gsub("%%", "%%%%") .. "%* " .. label
   end
-  for _, binding in ipairs(bindings) do
-    local keys = table.concat(binding.keys, ", ")
-    local padding = string.rep(" ", key_width - vim.fn.strdisplaywidth(keys) + 2)
-    lines[#lines + 1] = "  " .. keys .. padding .. binding.spec.desc
-    width = math.max(width, vim.fn.strdisplaywidth(lines[#lines]) + 2)
-  end
-  local buf, win = popup_window.open({ title = title, relative = "editor",
-    width = math.max(1, math.min(width, vim.o.columns - 4)), height = math.max(1, math.min(#lines, vim.o.lines - 4)),
-    filetype = "ForgeHelp", zindex = options.zindex, wrap = options.wrap })
-  vim.api.nvim_buf_set_lines(buf, 0, -1, true, lines)
-  vim.bo[buf].modifiable = false
-  vim.keymap.set("n", "q", function() popup_window.close(win) end,
-    { buffer = buf, silent = true, nowait = true, desc = "Close help" })
-  return win
+  return " " .. table.concat({ hint(keys.commit, action), hint(keys.abort_commit, "abort"),
+    hint(keys.regenerate, regen) }, "   ") .. " "
 end
 
 return M

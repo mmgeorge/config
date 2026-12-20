@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.status_render")
@@ -1818,7 +1819,7 @@ function M.open(options)
       M.demand(state)
     end,
   })
-  vim.keymap.set("n", "zR", function()
+  vim.keymap.set("n", control_keys.open_folds, function()
     state.fold_open = state.fold_open or { window = {}, command = "zR" }
     state.fold_open.window[vim.api.nvim_get_current_win()] = true
     M.demand(state)

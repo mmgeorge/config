@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local popup = require("forge.infra.popup_window")
 local prompt = require("forge.shared.prompt")
@@ -185,21 +186,21 @@ function M.open(target, question, save, harness, options)
       desc = discussion and "Send discussion prompt and close" or confirm_label })
   end
   if discussion then
-    vim.keymap.set("n", "<CR>", function() prompt.dispatch_command(model.editor) end,
+    vim.keymap.set("n", control_keys.confirm, function() prompt.dispatch_command(model.editor) end,
       { buffer = buf, desc = "Run a discussion prompt command" })
   else
-    vim.keymap.set("n", "<CR>", function() finish(options.plain == true or options.session_model == true) end, { buffer = buf,
+    vim.keymap.set("n", control_keys.confirm, function() finish(options.plain == true or options.session_model == true) end, { buffer = buf,
       desc = (options.plain or options.session_model) and confirm_label or "Keep draft in plan review" })
   end
   if model then
     local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
     vim.keymap.set("i", prompt_command, function() prompt.dispatch_command(model.editor) end, { buffer = buf })
-    vim.keymap.set("i", "<CR>", function()
+    vim.keymap.set("i", control_keys.confirm, function()
       return prompt.supports_command(model.editor, vim.trim(vim.api.nvim_get_current_line())) and prompt_command or "<CR>"
     end, { buffer = buf, expr = true, desc = "Run a review prompt command or insert a newline" })
   end
-  vim.keymap.set("n", "<Esc>", cancel, { buffer = buf, desc = "Cancel draft" })
-  vim.keymap.set({ "n", "i" }, "<C-c>", cancel, { buffer = buf, desc = "Cancel draft" })
+  vim.keymap.set("n", control_keys.escape, cancel, { buffer = buf, desc = "Cancel draft" })
+  vim.keymap.set({ "n", "i" }, control_keys.cancel, cancel, { buffer = buf, desc = "Cancel draft" })
   local lines = options.initial_text and vim.split(options.initial_text, "\n", { plain = true })
     or quoted_lines and require("forge.document_commands").quote_lines(quoted_lines)
   if lines then

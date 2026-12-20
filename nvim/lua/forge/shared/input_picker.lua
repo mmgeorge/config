@@ -77,11 +77,10 @@ function InputPicker.open(options)
   -- The picker owns Insert-mode Enter. A deferred completion fallback can
   -- otherwise run after the following Apply mapping has closed this buffer.
   vim.b[buffer].completion = false
-  vim.b[buffer].miniclue_disable = true
   for _, value in ipairs(options.selected) do self.selection[value] = true end
   local primary = multi and (hint("apply") .. " Apply") or (hint("choose") .. " Select")
   local footer = (multi and hint("choose") .. " Toggle   " or "") .. primary .. "   " .. hint("cancel") .. " Cancel"
-  for _, label in ipairs({ footer, primary .. "  " .. hint("help") .. " Help", primary, hint("help") .. " Help" }) do
+  for _, label in ipairs({ footer, primary }) do
     if vim.fn.strdisplaywidth(label) + 2 <= width then
       vim.api.nvim_win_set_config(window, { footer = " " .. label .. " " })
       break
@@ -114,14 +113,10 @@ function InputPicker.open(options)
       end, 120)
     end
   end
-  local bindings, help
-  actions.help = function()
-    help = keymaps.show_bindings_help(bindings.binding, options.title, { zindex = 100 })
-  end
-  bindings = keymaps.bind_commands(buffer, "input_picker", specs, actions)
+  keymaps.bind_commands(buffer, "input_picker", specs, actions)
   vim.api.nvim_create_autocmd("WinLeave", {
     buffer = buffer, callback = vim.schedule_wrap(function()
-      if vim.api.nvim_get_current_win() == window or help and vim.api.nvim_win_is_valid(help) then return end
+      if vim.api.nvim_get_current_win() == window then return end
       if vim.api.nvim_win_is_valid(window) then popup.close(window, false) end
     end),
   })

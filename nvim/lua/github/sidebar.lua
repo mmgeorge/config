@@ -86,7 +86,7 @@ local function open(document, width)
     choose = function() require("github.field_editor").pick(document) end,
     next_field = actions.next_field, previous_field = actions.previous_field,
     sync = not document.mode and save or nil, refresh = in_main(actions.refresh), close = in_main(actions.close),
-    browse = in_main(actions.browse), review = actions.review and in_main(actions.review), help = actions.help,
+    browse = in_main(actions.browse), review = actions.review and in_main(actions.review),
   })
   if document.mode then
     keymaps.bind_commands(buffer, "review", specs.specs, { sync = save }, { view = "pr" })

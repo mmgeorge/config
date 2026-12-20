@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local context = require("forge.text.context")
 local transaction = require("forge.text.transaction")
@@ -21,7 +22,7 @@ function M.invalidate(buffer)
 end
 
 local function fallback(mapping)
-  if not mapping or vim.tbl_isempty(mapping) then return vim.api.nvim_replace_termcodes("<BS>",true,false,true) end
+  if not mapping or vim.tbl_isempty(mapping) then return vim.api.nvim_replace_termcodes(control_keys.backspace,true,false,true) end
   local value
   if mapping.callback then
     if mapping.expr~=1 then
@@ -32,7 +33,7 @@ local function fallback(mapping)
   elseif mapping.expr==1 then
     value=vim.api.nvim_eval(mapping.rhs)
   else
-    return vim.api.nvim_replace_termcodes(mapping.rhs or "<BS>",true,false,true)
+    return vim.api.nvim_replace_termcodes(mapping.rhs or control_keys.backspace,true,false,true)
   end
   if type(value)~="string" then return "" end
   -- Expression mappings already return encoded keys unless they opt into replacement.
@@ -177,7 +178,7 @@ function M.attach(buffer,owner)
   owners[buffer]=state
   local group=vim.api.nvim_create_augroup("ForgeText"..buffer,{clear=true})
   state.group=group
-  state.previous=vim.api.nvim_buf_call(buffer,function() return vim.fn.maparg("<BS>","i",false,true) end)
+  state.previous=vim.api.nvim_buf_call(buffer,function() return vim.fn.maparg(control_keys.backspace,"i",false,true) end)
   state.backspace=function()
     if state.armed and transaction.current(state,state.armed) then
       vim.schedule(function() transaction.reject(state) end)
@@ -189,7 +190,7 @@ function M.attach(buffer,owner)
     state.last_occurrence=nil
     return fallback(state.previous)
   end
-  vim.keymap.set("i","<BS>",state.backspace,{buffer=buffer,expr=true,replace_keycodes=false,remap=state.previous.noremap==0,desc="Reject last text correction or Backspace"})
+  vim.keymap.set("i",control_keys.backspace,state.backspace,{buffer=buffer,expr=true,replace_keycodes=false,remap=state.previous.noremap==0,desc="Reject last text correction or Backspace"})
   vim.api.nvim_create_autocmd("InsertCharPre",{group=group,buffer=buffer,callback=function()
     if not require("forge.text.prose").word_character(vim.v.char) and vim.v.char~="'" and vim.v.char~="’" then boundary(state,vim.v.char)
     else invalidate(state) state.boundary=nil state.last_occurrence=nil end
@@ -224,7 +225,7 @@ function M.detach(buffer)
   if vim.api.nvim_buf_is_valid(buffer) then
     for _,mapping in ipairs(vim.api.nvim_buf_get_keymap(buffer,"i")) do
       if mapping.callback==state.backspace then
-        vim.keymap.del("i","<BS>",{buffer=buffer})
+        vim.keymap.del("i",control_keys.backspace,{buffer=buffer})
         if state.previous.buffer==1 then
           local options={}
           for _,name in ipairs({"expr","noremap","nowait","silent","script","replace_keycodes"}) do

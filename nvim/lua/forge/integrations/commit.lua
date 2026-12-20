@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 --- Commit flow for Forge, modelled on Neogit.
 ---
 --- Forge's commit action runs `git commit` as a job with a headless "fake editor" wired to
@@ -191,9 +192,6 @@ function M.editor(target, client_addr, merging)
   vim.bo[buf].modifiable = true
 
   vim.api.nvim_win_set_buf(st.win, buf)
-  winbar(st.win, st.amend
-    and " %#Comment#<C-c><C-c>%* amend   %#Comment#<C-q>%* abort   %#Comment#<C-a>%* regenerate commit "
-    or " %#Comment#<C-c><C-c>%* commit   %#Comment#<C-q>%* abort   %#Comment#<C-a>%* regenerate staged ")
 
   local finished = false
   local leave_autocmd
@@ -231,14 +229,12 @@ function M.editor(target, client_addr, merging)
   end
   leave_autocmd = vim.api.nvim_create_autocmd("VimLeavePre", { once = true, callback = function() finish(true) end })
 
-  local map = { buffer = buf, nowait = true, silent = true }
-  vim.keymap.set({ "n", "i" }, "<C-c><C-c>", function() finish(false) end, map)
-  vim.keymap.set({ "n", "i" }, "<C-q>", function() finish(true) end, map)
-  vim.keymap.set("n", "q", function() finish(true) end, map)
-  vim.keymap.set({ "n", "i" }, "<C-a>", function()
+  local hints = require("forge.shared.keymaps").bind_commit(buf, st.amend and "amend" or "commit",
+    function() finish(false) end, function() finish(true) end, function()
     if finished then return end
     require("forge.integrations.ai_commit").populate_commit_buffer_when_ready(buf, st.root or vim.fn.getcwd(), true, st.amend and "latest_commit" or nil)
-  end, map)
+  end)
+  winbar(st.win, hints)
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = buf, once = true, callback = function() finish(true) end })
 
   vim.api.nvim_set_current_win(st.win)
@@ -317,7 +313,7 @@ function M._finish(code)
     winbar(st.win, " %#ErrorMsg# Commit failed %* — %#Comment#q%* dismiss ")
     pcall(vim.api.nvim_set_current_win, st.win)
   end
-  for _, key in ipairs({ "q", "<Esc>" }) do
+  for _, key in ipairs(control_keys.dismiss) do
     vim.keymap.set("n", key, function()
       winbar(st.win, st.prev_winbar or "")
       restore_preview(st)

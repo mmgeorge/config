@@ -81,13 +81,10 @@ function M.open(win, workspace, merge, files, submit)
     end
     if message then submit(message) end
   end
-  local map = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set({ "n", "i" }, "<C-c><C-c>", function() vim.cmd("stopinsert") finish(true) end, map)
-  vim.keymap.set({ "n", "i" }, "<C-q>", function() vim.cmd("stopinsert") finish(false) end, map)
-  vim.keymap.set("n", "q", function() finish(false) end, map)
-  vim.keymap.set({ "n", "i" }, "<C-a>", function()
-    ai.populate_commit_buffer_when_ready(buf, workspace, true)
-  end, map)
+  local hints = require("forge.shared.keymaps").bind_commit(buf, "queue commit",
+    function() vim.cmd("stopinsert") finish(true) end,
+    function() vim.cmd("stopinsert") finish(false) end,
+    function() ai.populate_commit_buffer_when_ready(buf, workspace, true) end)
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = buf, once = true, callback = function()
     if not finished then
       finished = true
@@ -96,7 +93,7 @@ function M.open(win, workspace, merge, files, submit)
     end
   end })
   vim.api.nvim_win_set_buf(win, buf)
-  vim.wo[win].winbar = " %#Comment#<C-c><C-c>%* queue commit   %#Comment#<C-q>%* abort   %#Comment#<C-a>%* regenerate staged "
+  vim.wo[win].winbar = hints
   if not merge then ai.populate_commit_buffer_when_ready(buf, workspace) end
 end
 

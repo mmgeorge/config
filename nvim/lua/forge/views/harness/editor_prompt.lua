@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 
 local client = require("forge.client")
@@ -256,8 +257,8 @@ local function open_editor(title, target, send)
   for _, key in ipairs(require("forge.shared.keymaps").view_keys_for("harness", "submit")) do
     vim.keymap.set({ "n", "i" }, key, submit_draft, { buffer = buffer, desc = "Send editor prompt" })
   end
-  vim.keymap.set("n", "<CR>", submit_draft, { buffer = buffer, desc = "Send editor prompt" })
-  vim.keymap.set("n", "<Esc>", function() popup.close(window) end, { buffer = buffer, desc = "Cancel editor prompt" })
+  vim.keymap.set("n", control_keys.confirm, submit_draft, { buffer = buffer, desc = "Send editor prompt" })
+  vim.keymap.set("n", control_keys.escape, function() popup.close(window) end, { buffer = buffer, desc = "Cancel editor prompt" })
   vim.cmd("startinsert")
 end
 

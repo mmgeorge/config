@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local editable = require("forge.editable")
 local field_renderer = require("forge.views.picker.field")
 local keymaps = require("forge.shared.keymaps")
@@ -93,7 +94,7 @@ function Form:refresh()
   end
   vim.bo[self.buffer].modifiable = editing == true
   vim.bo[self.buffer].modified = not vim.deep_equal(values, self.baseline)
-  keymaps.apply_view_winbar(self.window, self.options.title, "form", self.commands,
+  keymaps.apply_view_winbar(self.window, self.options.title,
     self.pending and "Saving…" or (vim.bo[self.buffer].modified and "Unsaved" or ""))
 end
 
@@ -234,8 +235,7 @@ function Form.open(options)
   self.commands = command_set.new()
   for _, command in ipairs({ { "save", function() self:save() end },
     { "previous_value", function() self:cycle(-1) end }, { "next_value", function() self:cycle(1) end },
-    { "reload", function() self:reload() end }, { "close", function() self:close() end },
-    { "help", function() keymaps.show_view_help("form", self.commands, self.options.title) end } }) do
+    { "reload", function() self:reload() end }, { "close", function() self:close() end } }) do
     command_set.register(self.commands, command[1], command[2])
   end
   keymaps.setup_view_keymaps(self.buffer, "form", self.commands)
@@ -250,15 +250,15 @@ function Form.open(options)
     editable.detach(self.editable)
     pcall(vim.api.nvim_del_augroup_by_id, self.group)
   end })
-  vim.keymap.set("i", "<CR>", function()
+  vim.keymap.set("i", control_keys.confirm, function()
     local field = self:selected()
     return field and field.multiline and "<CR>" or ""
   end, { buffer = self.buffer, expr = true, desc = "Insert a line in multiline fields" })
-  vim.keymap.set("n", "i", function()
+  vim.keymap.set("n", control_keys.edit, function()
     local field = self:selected()
     return field and not field.multiline and "0i" or "i"
   end, { buffer = self.buffer, expr = true, desc = "Insert at field input" })
-  for _, key in ipairs({ "o", "O" }) do
+  for _, key in ipairs(control_keys.open_line) do
     vim.keymap.set("n", key, function()
       local field = self:selected()
       if not field or not field.multiline then return "" end

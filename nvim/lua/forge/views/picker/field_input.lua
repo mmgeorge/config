@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local FieldInput = {}
 
 local popup_window = require("forge.infra.popup_window")
@@ -83,19 +84,18 @@ function FieldInput.open(parent_window, frame, context, callbacks)
     filetype = "ForgePickerFieldInput", zindex = 95, wrap = false, winfixbuf = true })
   local editor = { buffer = buffer, window = window, page_id = context.page.id,
     option_id = context.option.id, field_id = context.field.id, pending = false, minimum_width = minimum_width, choice = choice }
-  vim.b[buffer].miniclue_disable = true
   vim.wo[window].winhighlight = "Normal:Visual"
   local text = choice and (input.initial or tostring(context.field.value)) or tostring(context.field.value)
   if choice and not vim.tbl_contains(input.values, text) then text = input.values[1] end
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { text })
   vim.api.nvim_win_set_cursor(window, { 1, #text })
-  vim.keymap.set({ "n", "i" }, "<CR>", callbacks.submit, { buffer = buffer, silent = true, desc = "Save setting" })
-  vim.keymap.set({ "n", "i" }, "<Esc>", callbacks.cancel, { buffer = buffer, silent = true, desc = "Cancel setting edit" })
-  vim.keymap.set({ "n", "i" }, "<C-c>", callbacks.cancel, { buffer = buffer, silent = true, desc = "Cancel setting edit" })
-  for _, key in ipairs({ "<Tab>", "<S-Tab>" }) do
+  vim.keymap.set({ "n", "i" }, control_keys.confirm, callbacks.submit, { buffer = buffer, silent = true, desc = "Save setting" })
+  vim.keymap.set({ "n", "i" }, control_keys.escape, callbacks.cancel, { buffer = buffer, silent = true, desc = "Cancel setting edit" })
+  vim.keymap.set({ "n", "i" }, control_keys.cancel, callbacks.cancel, { buffer = buffer, silent = true, desc = "Cancel setting edit" })
+  for _, key in ipairs(control_keys.field_tabs) do
     vim.keymap.set({ "n", "i" }, key, "<Nop>", { buffer = buffer, silent = true })
   end
-  for _, movement in ipairs({ { "<Up>", 1 }, { "<Down>", -1 } }) do
+  for _, movement in ipairs(control_keys.change_value) do
     if choice then
       vim.keymap.set({ "n", "i" }, movement[1], function()
         if editor.pending then return end

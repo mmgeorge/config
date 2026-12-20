@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local client = require("forge.client")
 local rpc = require("forge.rpc")
@@ -118,9 +119,9 @@ function M.open(options)
     group = owner.group, buffer = owner.replica.buffer, callback = owner.demand,
   })
   vim.api.nvim_create_autocmd("BufWipeout", { group = owner.group, buffer = owner.replica.buffer, once = true, callback = owner.close })
-  vim.keymap.set("n", "q", owner.close, { buffer = owner.replica.buffer, silent = true, desc = "Close tool output" })
-  vim.keymap.set("n", "E", function() owner.export() end, { buffer = owner.replica.buffer, silent = true, desc = "Export complete tool output" })
-  vim.keymap.set("n", "r", owner.retry, { buffer = owner.replica.buffer, silent = true, desc = "Retry tool output delivery" })
+  vim.keymap.set("n", control_keys.close, owner.close, { buffer = owner.replica.buffer, silent = true, desc = "Close tool output" })
+  vim.keymap.set("n", control_keys.export, function() owner.export() end, { buffer = owner.replica.buffer, silent = true, desc = "Export complete tool output" })
+  vim.keymap.set("n", control_keys.retry, owner.retry, { buffer = owner.replica.buffer, silent = true, desc = "Retry tool output delivery" })
   request({ operation = "tool_open", document = owner.document, input = options.input }, function(opened, failure)
     if owner.closed then
       if opened then request({ operation = "close", document = owner.document }, function(_, close_error) if close_error then notice(close_error) end end) end

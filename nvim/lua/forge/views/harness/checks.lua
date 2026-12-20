@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local Checks = {}
 local client = require("forge.client")
 local rpc = require("forge.rpc")
@@ -358,7 +359,7 @@ function Checks.open(state, host)
     end,
   }
 
-  local delete_action = { id = "delete", key = "J", label = "delete", show_hint = true, desc = "Delete selected check", callback = function(context)
+  local delete_action = { id = "delete", key = control_keys.delete_entry, label = "delete", show_hint = true, desc = "Delete selected check", callback = function(context)
     local check = context.option and context.option.value
     if busy or load_error or not check or not check.category then return end
     local params = { check_id = check.id, expected_revision = catalog.revision }
@@ -412,7 +413,7 @@ function Checks.open(state, host)
           option_list = rows,
           empty_text = "No checks configured. Enable /checks edit on, then request configuration in chat.",
           action_list = explicit and { ignore_action, delete_action } or {
-            { id = "toggle", key = "<Space>", desc = "Enable or disable selected check", callback = function() change("enabled", 1) end },
+            { id = "toggle", key = control_keys.enable, desc = "Enable or disable selected check", callback = function() change("enabled", 1) end },
             { id = "previous", command = "previous_value", desc = "Toggle automatic selection", callback = function() change(active_field, -1) end },
             { id = "next", command = "next_value", desc = "Toggle automatic selection", callback = function() change(active_field, 1) end },
             delete_action,
@@ -441,9 +442,9 @@ function Checks.open(state, host)
         return false
       end,
       action_list = {
-        { id = "details", key = "<Tab>", label = "details", show_hint = true, desc = "Expand or collapse selected details",
+        { id = "details", key = control_keys.details, label = "details", show_hint = true, desc = "Expand or collapse selected details",
           callback = function(context) if context.option then expanded[context.option.id] = not expanded[context.option.id] picker.update(build_spec()) end end },
-        { id = "refresh", key = "R", desc = "Refresh project checks", callback = function() refresh() end },
+        { id = "refresh", key = control_keys.refresh, desc = "Refresh project checks", callback = function() refresh() end },
       },
     }
   end

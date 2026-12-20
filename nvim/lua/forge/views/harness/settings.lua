@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
@@ -351,9 +352,9 @@ local function open_log(status, session_id)
   vim.bo[buffer].modifiable = false
   vim.bo[buffer].swapfile = false
   vim.bo[buffer].filetype = "text"
-  vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = buffer, silent = true })
+  vim.keymap.set("n", control_keys.close, "<Cmd>tabclose<CR>", { buffer = buffer, silent = true, desc = "Close settings" })
   vim.wo.winbar = title
-  vim.keymap.set("n", "R", function()
+  vim.keymap.set("n", control_keys.refresh, function()
     request(session_id, rpc.host_trace_status, {}, function()
       if vim.api.nvim_buf_is_valid(buffer) then refresh_log(status.path, buffer) end
     end)

@@ -503,8 +503,8 @@ T["counter_tracks_overflow_and_updated_totals"] = function()
   picker.open(overflow_spec)
   local active = picker._state_for_test()
   local function title() return vim.inspect(vim.api.nvim_win_get_config(active.win).title) end
-  local function border_footer() return vim.trim(vim.api.nvim_win_get_config(active.win).footer[1][1]) end
-  eq(border_footer(), "? help")
+  local function border_footer() return vim.api.nvim_win_get_config(active.win).footer end
+  eq(border_footer(), nil)
   eq(buffer.find_row(active.buf, "? help"), nil,
     { fail_reason = "overflowing picker duplicated its footer in scrollable content" })
   eq(buffer.line(active.buf, vim.api.nvim_win_get_height(active.win)), "",
@@ -514,11 +514,11 @@ T["counter_tracks_overflow_and_updated_totals"] = function()
   eq(picker_state.selected_index(active.state, active.spec), 50)
   assert(title():find("50 of 50", 1, true),
     "counter did not follow selection outside the initial viewport")
-  eq(border_footer(), "? help")
+  eq(border_footer(), nil)
   overflow_spec.page_list[1].option_list = { { label = "Only option" } }
   picker.update(overflow_spec)
   active = picker._state_for_test()
-  eq(border_footer(), "? help")
+  eq(border_footer(), nil)
   eq(buffer.find_row(active.buf, "? help"), nil,
     { fail_reason = "short picker duplicated its border footer in the buffer" })
   eq(buffer.line(active.buf, vim.api.nvim_win_get_height(active.win)), "",
@@ -1015,18 +1015,20 @@ T["tab_navigation_survives_resize"] = function()
   picker.open(spec)
   local wide = picker._state_for_test()
   local wide_footer = vim.api.nvim_win_get_config(wide.win).footer[1][1]
-  eq(vim.trim(wide_footer), "K " .. action_label .. "  ? help")
+  eq(vim.trim(wide_footer), "K " .. action_label)
   vim.api.nvim_win_set_width(host, 52)
   vim.api.nvim_win_set_height(host, 14)
   picker.update(spec)
   local instance = picker._state_for_test()
   eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { "Configuration · 模型 · Tools", "模型" })
   local footer = vim.api.nvim_win_get_config(instance.win).footer
-  eq(vim.trim(footer[1][1]), "? help", { fail_reason = "narrow layout clipped its help shortcut" })
+  eq(footer, nil)
   eq(buffer.find_row(instance.buf, action_label), nil)
-  keymap.invoke("?", { buffer = instance.buf })
-  eq(buffer.find_row(0, action_label) ~= nil, true, { fail_reason = "narrow footer hid the action from help" })
-  keymap.invoke("q")
+  eq(require("keyhelp.mappings").collect(instance.buf, "n").K.desc, action_label)
+  require("keyhelp").open()
+  keymap.invoke("<F2>")
+  assert(buffer.find_row(0, "show advanced"))
+  keymap.invoke("<Esc>")
   assert(#instance.frame.lines <= vim.api.nvim_win_get_height(instance.win), "footer displaced visible content outside the popup")
   assert(instance.frame.option_scroll_max > 0, "long field became unreachable")
   keymap.invoke("<PageDown>", { buffer = picker._state_for_test().buf })
@@ -1119,7 +1121,7 @@ T["category_navigation_does_not_edit_values"] = function()
   keymap.invoke("{", { buffer = picker._state_for_test().buf })
   eq(picker._state_for_test().state.page_index, 1)
   local footer = vim.api.nvim_win_get_config(picker._state_for_test().win).footer
-  eq(vim.trim(footer[1][1]), "? help")
+  eq(footer, nil)
   picker.close(false)
 end
 
@@ -1176,20 +1178,20 @@ T["help_preserves_navigation_and_uses_overrides"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
   local spec = field_spec(function() end)
-  spec.keymaps = { help = "g?", page_previous = "{", page_next = "}" }
+  spec.keymaps = { page_previous = "{", page_next = "}" }
   spec.page_list[1].option_list[1].fields[1].value = string.rep("value ", 100)
   picker.open(spec)
   picker.update(spec)
   local instance = picker._state_for_test()
   local footer = vim.api.nvim_win_get_config(instance.win).footer
-  eq(vim.trim(footer[1][1]), "g? help", { fail_reason = "long values exposed inline commands" })
+  eq(footer, nil)
   local before = picker.capture_state()
-  keymap.invoke("g?", { buffer = picker._state_for_test().buf })
-  local help_window = vim.api.nvim_get_current_win()
-  eq(vim.bo.filetype, "ForgeHelp")
-  local text = buffer.text(0)
-  assert(text:find("}", 1, true) and text:find("{", 1, true), "help ignored category overrides")
-  assert(text:find("g?", 1, true), "help ignored its own override")
+  local maps = require("keyhelp.mappings").collect(instance.buf, "n")
+  assert(maps["}"].local_map and maps["{"].local_map, "missing category overrides")
+  assert(not maps["?"] or not maps["?"].local_map)
+  local help_window = require("keyhelp").open()
+  eq(vim.bo.filetype, "Keyhelp")
+  eq(vim.api.nvim_win_get_config(0).anchor, "SE")
   picker.update(spec)
   eq(vim.api.nvim_get_current_win(), help_window, { fail_reason = "redraw stole focus from help" })
   eq(picker.capture_state(), before, { fail_reason = "help changed navigation state" })
@@ -2933,12 +2935,13 @@ end
 
 T["issue help lists thread commands and returns to the issue"] = function()
   local issue = issue_picker_editor()
-  keymap.invoke("?")
-  eq(vim.bo.filetype, "ForgeHelp")
+  require("keyhelp").open()
+  eq(vim.bo.filetype, "Keyhelp")
+  keymap.invoke("<F2>")
   for _, key in ipairs({ "A", "E", "J" }) do
-    assert(buffer.find_row(0, "^%s*" .. key .. "%s+", { pattern = true }), "missing issue help for " .. key)
+    assert(buffer.find_row(0, " " .. key .. " %S", { pattern = true }), "missing issue help for " .. key)
   end
-  keymap.invoke("q")
+  keymap.invoke("<Esc>")
   eq(vim.api.nvim_get_current_buf(), issue)
 end
 

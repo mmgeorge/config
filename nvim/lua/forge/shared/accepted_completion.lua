@@ -1,8 +1,9 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local namespace = vim.api.nvim_create_namespace("ForgeAcceptedCompletion")
 local delete_completion = "<Plug>(ForgeDeleteAcceptedCompletion)"
 local insert_delete_keys = vim.keycode("<C-g>u" .. delete_completion .. "<C-g>u")
-local backspace = vim.keycode("<BS>")
+local backspace = vim.keycode(control_keys.backspace)
 
 ---@alias ForgeCompletionEdit { newText: string, range: { start: { line: integer, character: integer } } }
 
@@ -54,7 +55,7 @@ end
 function M.attach(buffer, allowed)
   vim.b[buffer].forge_atomic_completion = true
   vim.keymap.set("i", delete_completion, function() remove_completion(buffer, false) end, { buffer = buffer })
-  vim.keymap.set("i", "<BS>", function()
+  vim.keymap.set("i", control_keys.backspace, function()
     if allowed and not allowed() then return "" end
     return completion_at_cursor(buffer, false) and insert_delete_keys or backspace
   end, { buffer = buffer, expr = true, replace_keycodes = false, desc = "Delete an accepted completion or Backspace" })

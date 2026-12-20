@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local markers = require("forge.views.picker.markers")
 local notifications = require("forge.infra.notifications")
 local popup = require("forge.infra.popup_window")
@@ -85,8 +86,8 @@ function M.load(root, refresh)
       vim.keymap.set({ "n", "i" }, key, save, { buffer = buffer, desc = "Save branch filters" })
     end
     if keys[1] then vim.api.nvim_win_set_config(window, { footer = " " .. keys[1] .. " save " }) end
-    vim.keymap.set("n", "q", close, { buffer = buffer })
-    vim.keymap.set({ "n", "i" }, "<C-c>", close, { buffer = buffer })
+    vim.keymap.set("n", control_keys.close, close, { buffer = buffer, desc = "Close" })
+    vim.keymap.set({ "n", "i" }, control_keys.cancel, close, { buffer = buffer, desc = "Cancel" })
     if #values == 0 then vim.cmd.startinsert() end
   end
   return {

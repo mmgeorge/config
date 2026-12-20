@@ -282,7 +282,7 @@ local function attach_view(state, window)
   end
   local hint = {}
   for _, binding in ipairs(state.bindings.binding) do
-    if vim.tbl_contains({ "sync", "close", "help", "refresh" }, binding.spec.id) then
+    if vim.tbl_contains({ "sync", "close", "refresh" }, binding.spec.id) then
       hint[#hint + 1] = binding.keys[1] .. " " .. binding.spec.label
     end
   end

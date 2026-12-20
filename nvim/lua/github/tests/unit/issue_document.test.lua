@@ -209,13 +209,14 @@ T["issue_document"] = function()
   eq(vim.bo[state.replica.buffer].filetype, "ForgeGithubIssue", { fail_reason = "native issue lost the issue filetype" })
   assert(vim.wo[0].wrap and vim.wo[0].linebreak and vim.wo[0].breakindent, "native issue lost wrapped display options")
   assert(vim.wo[0].number and vim.wo[0].statuscolumn == "%l %=%s", "native issue lost inherited editor columns")
-  assert(not vim.wo[0].winbar:find("Issue #7", 1, true),
-    "native issue retained its title when the command hints consume the available width")
+  assert(vim.wo[0].winbar:find("Issue #7", 1, true) and not vim.wo[0].winbar:find("? help", 1, true),
+    "removing local help should leave room for the issue title")
   assert(vim.wo[0].winbar:find("<C-s> sync", 1, true) and vim.wo[0].winbar:find("q close", 1, true),
     "native issue command bar omitted its save and close actions")
   eq(keymap.get("<C-s>", { mode = "i" }).desc, "Save issue", { fail_reason = "native issue lost insert save" })
   eq(keymap.get("<CR>", { mode = "i" }).expr, 1, { fail_reason = "native issue lost scalar newline guard" })
-  eq(keymap.get("?").desc, "Show document commands", { fail_reason = "native issue lost command help" })
+  local help = keymap.find("?")
+  assert(not help or help.buffer == 0, "issue shadows global Keyhelp")
   wait_until(function() return #views >= 1 end, "native issue did not register its input view")
   eq(keymap.get("R").desc, "Refresh GitHub document")
   eq(keymap.get("<leader>R").desc, "Resolve save recovery")

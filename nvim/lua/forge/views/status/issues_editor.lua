@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local key = "status:context:issues"
 
@@ -101,7 +102,7 @@ function M.attach(replica, save)
   vim.api.nvim_create_autocmd("BufWriteCmd", { group = group, buffer = buffer, callback = editor.save })
   vim.api.nvim_create_autocmd("BufWipeout", { group = group, buffer = buffer, once = true,
     callback = function() vim.api.nvim_del_augroup_by_id(group) end })
-  vim.keymap.set("i", "<CR>", function() return on_row() and "" or "\r" end, { buffer = buffer, expr = true })
+  vim.keymap.set("i", control_keys.confirm, function() return on_row() and "" or "\r" end, { buffer = buffer, expr = true })
   vim.bo[buffer].buftype = "acwrite"
   editor.sync()
   return editor

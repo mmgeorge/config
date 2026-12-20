@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local buffer = require("forge.buffer")
@@ -202,9 +203,9 @@ function M.attach_selection(session, options)
     session.gutter_selection = nil
     if not vim.api.nvim_buf_is_valid(session.buffer) then return end
     vim.api.nvim_buf_call(session.buffer, function()
-      local current = vim.fn.maparg("<Space>l", "x", false, true)
+      local current = vim.fn.maparg(control_keys.copy_selection, "x", false, true)
       if current.buffer == 1 and current.callback == clipboard_callback then
-        pcall(vim.api.nvim_buf_del_keymap, session.buffer, "x", "<Space>l")
+        pcall(vim.api.nvim_buf_del_keymap, session.buffer, "x", control_keys.copy_selection)
         if prior_clipboard and prior_clipboard.buffer == 1 then vim.fn.mapset("x", false, prior_clipboard) end
       end
     end)
@@ -213,7 +214,7 @@ function M.attach_selection(session, options)
   function owner.start()
     if owner.closed or session.status ~= "Applied" or session.applying then return end
     clear_selection()
-    prior_clipboard = vim.fn.maparg("<Space>l", "x", false, true)
+    prior_clipboard = vim.fn.maparg(control_keys.copy_selection, "x", false, true)
     owner.selection = true
     vim.cmd("normal! V")
     normalize()
@@ -224,7 +225,7 @@ function M.attach_selection(session, options)
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
       clear_selection()
     end
-    vim.keymap.set("x", "<Space>l", clipboard_callback,
+    vim.keymap.set("x", control_keys.copy_selection, clipboard_callback,
       { buffer = session.buffer, silent = true, desc = "Copy selected source with gutters" })
   end
   vim.api.nvim_create_autocmd("ModeChanged", { group = group, buffer = session.buffer, callback = function()
@@ -279,12 +280,7 @@ function M.attach(session, options)
     end,
   }, options.handler or {})
   local diff_filters = handler.toggle_presentation ~= nil or options.view == "diff"
-  local prior_clue_disable = vim.b[session.buffer].miniclue_disable
   if diff_filters then
-    -- Let the local type filter win immediately over global <leader>t prefixes.
-    local clue = package.loaded["mini.clue"]
-    if clue and clue.disable_buf_triggers then clue.disable_buf_triggers(session.buffer) end
-    vim.b[session.buffer].miniclue_disable = true
     session.diff_filter_controls = true
     for _, filter in ipairs({ "imports", "adds", "deletes", "modified", "comments", "types" }) do
       local name = "toggle_" .. filter
@@ -328,14 +324,11 @@ function M.attach(session, options)
   end
   local selection = M.attach_selection(session, { normalize = normalize_gutter })
   handler.visual_line_with_gutter = handler.visual_line_with_gutter or selection.start
-  handler.help = handler.help or function()
-    keymaps.show_bindings_help(owner.binding, "Forge Commands")
-  end
   local callbacks = {}
   for _, spec in ipairs(specs.specs) do
     if handler[spec.id] then
       callbacks[spec.id] = function(key)
-        if spec.id ~= "close" and spec.id ~= "help"
+        if spec.id ~= "close"
           and (session.status ~= "Applied" or session.applying) then return end
         local mode = vim.api.nvim_get_mode().mode
         if options.expand_gap and mode == "n" and (spec.id == "toggle" or spec.id == "open" and key == gap_open)
@@ -372,7 +365,6 @@ function M.attach(session, options)
       end
     end
   end
-  local help = vim.iter(owner.binding):find(function(binding) return binding.spec.id == "help" end)
   function owner.release_window(window)
     local previous = owner.window[window]
     if previous and vim.api.nvim_win_is_valid(window) and vim.wo[window].winbar == previous.value then
@@ -401,7 +393,7 @@ function M.attach(session, options)
         local title, narrow_title = options.title, options.narrow_title
         if type(title) == "function" then title = title() end
         if type(narrow_title) == "function" then narrow_title = narrow_title() end
-        local value = keymaps.render_view_winbar(vim.api.nvim_win_get_width(window), title or "", help, nil, nil, narrow_title)
+        local value = keymaps.render_view_winbar(vim.api.nvim_win_get_width(window), title or "", nil, nil, narrow_title)
         if value ~= previous.value then
           previous.value = value
           vim.wo[window].winbar = value
@@ -434,11 +426,6 @@ function M.attach(session, options)
       end)
     end
     owner.mapping = {}
-    if diff_filters and vim.api.nvim_buf_is_valid(session.buffer) then
-      vim.b[session.buffer].miniclue_disable = prior_clue_disable
-      local clue = package.loaded["mini.clue"]
-      if clue and clue.ensure_buf_triggers then clue.ensure_buf_triggers(session.buffer) end
-    end
   end
   owner.sync_editing()
   return owner

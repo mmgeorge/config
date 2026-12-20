@@ -37,7 +37,7 @@ local settle_namespace = vim.api.nvim_create_namespace("ForgePickerInputSettle")
 local input_settle = nil
 
 local function settle_pass_keys(instance)
-  local pass_keys = { [vim.keycode("<C-c>")] = true }
+  local pass_keys = { [vim.keycode(command_specs.controls.cancel)] = true }
   for _, key in ipairs(keymaps.view_keys_for("picker", "close", instance.spec.keymaps)) do
     pass_keys[vim.keycode(key)] = true
   end
@@ -312,9 +312,9 @@ function Picker._border_footer(instance, page, width)
     local specs = command_specs.view_spec_by_id.picker
     if instance.spec.show_close_hint then add(picker_keys(instance, "close")[1], specs.close.label) end
     local actions = action_list(instance, false)
-    local function add_actions(after_help)
+    local function add_actions(after_search)
       for _, action in ipairs(actions) do
-        if action.show_hint and (action.show_hint == "after_help") == after_help then
+        if action.show_hint and (action.show_hint == "after_search") == after_search then
           local command = action.command and specs[action.command]
           local key = action.command and picker_keys(instance, action.command)[1] or action.key
           add(key, action.label or (command and command.label) or action.desc or action.id or "action", action.pin_hint)
@@ -322,12 +322,10 @@ function Picker._border_footer(instance, page, width)
       end
     end
     add_actions(false)
-    add(picker_keys(instance, "help")[1], specs.help.label, true)
     if page.search and page.search.show_hint then add(picker_keys(instance, "search")[1], specs.search.label) end
     add_actions(true)
   end
 
-  -- Reserve space for help before deciding which contextual hints fit.
   local included, segments = {}, {}
   local available = width - 2
   local count = 0
@@ -449,7 +447,7 @@ function Picker._navigation_keys(instance)
   local reserved = {}
   local result = vim.tbl_extend("force", {}, instance.spec.keymaps or {}, { page_previous = {}, page_next = {} })
   local page = picker_state.page(instance.state, instance.spec)
-  local command_list = { "previous", "next", "select", "scroll_previous", "scroll_next", "focus_input", "close", "help" }
+  local command_list = { "previous", "next", "select", "scroll_previous", "scroll_next", "focus_input", "close" }
   if page.search then command_list[#command_list + 1] = "search" end
   if page.allow_input and not page.read_only and not page.field_navigation then
     command_list[#command_list + 1] = "feedback"
@@ -476,43 +474,6 @@ function Picker._navigation_keys(instance)
     end
   end
   return result
-end
-
---- Show the effective Normal-mode bindings, including aliases and caller actions.
-local function show_help(instance)
-  if valid_window(instance.help_win) then
-    vim.api.nvim_set_current_win(instance.help_win)
-    return
-  end
-  local page = picker_state.page(instance.state, instance.spec)
-  local bindings, by_description = {}, {}
-  local hidden_description = {}
-  for _, action in ipairs(action_list(instance, false)) do
-    if action.show_help == false then hidden_description[action.desc or action.label or action.id] = true end
-  end
-  local confirm_keys = picker_keys(instance, "select")
-  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(instance.buf, "n")) do
-    local description = mapping.desc
-    if page.toggle_on_confirm and vim.tbl_contains(confirm_keys, mapping.lhs) then
-      description = "Toggle, edit, or open the selected setting"
-    end
-    if page.confirm_description and vim.tbl_contains(confirm_keys, mapping.lhs) then
-      description = page.confirm_description
-    end
-    if description and description ~= "" and not hidden_description[description] then
-      local binding = by_description[description]
-      if not binding then
-        binding = { keys = {}, spec = { desc = description } }
-        by_description[description] = binding
-        bindings[#bindings + 1] = binding
-      end
-      binding.keys[#binding.keys + 1] = mapping.lhs == " " and "<Space>" or mapping.lhs
-    end
-  end
-  table.sort(bindings, function(first, second) return first.spec.desc < second.spec.desc end)
-  for _, binding in ipairs(bindings) do table.sort(binding.keys) end
-  instance.help_win = keymaps.show_bindings_help(bindings, (instance.spec.title or page.title or "Picker") .. " help",
-    { zindex = 100, wrap = true })
 end
 
 render_view = function(instance)
@@ -971,9 +932,8 @@ end
 ---@field desc? string
 ---@field input? boolean Apply this action inside the freeform editor, overriding matching input bindings.
 ---@field label? string Short label used in picker footers.
----@field show_hint? boolean|"after_help" Include the effective binding and label before help by default, or after help.
+---@field show_hint? boolean|"after_search" Include the effective binding and label before or after search.
 ---@field pin_hint? boolean Reserve footer space before optional hints.
----@field show_help? boolean Include this action in expanded picker help. Defaults to true.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
 ---@field callback? fun(context: ForgePickerSelectionContext, picker: table) Omit to show a hint for an existing command.
 
@@ -1005,7 +965,6 @@ end
 install_keymaps = function(instance)
   local set = command_set.new()
   local page = picker_state.page(instance.state, instance.spec)
-  command_set.register(set, "help", function() show_help(instance) end)
   if page.search then
     command_set.register(set, "search", function()
       if not valid_window(instance.search_win) then
@@ -1062,11 +1021,11 @@ install_keymaps = function(instance)
       preserve_mapping(instance, instance.buf, key)
     end
   end
-  keymaps.setup_view_keymaps(instance.buf, "picker", set, { keymaps = navigation_keys })
+  local confirm_description = page.confirm_description or (page.toggle_on_confirm and "Toggle, edit, or open the selected setting")
+  keymaps.setup_view_keymaps(instance.buf, "picker", set, {
+    keymaps = navigation_keys, descriptions = { select = confirm_description },
+  })
   instance.page_key_set = {}
-  for _, key in ipairs(picker_keys(instance, "help")) do
-    instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)] = true
-  end
   if #instance.spec.page_list > 1 then
     for _, command in ipairs({ "page_previous", "page_next" }) do
       local keys = keymaps.view_keys_for("picker", command, navigation_keys)
@@ -1188,7 +1147,7 @@ function Picker.present_from_prompt(buffer, present)
 end
 
 local function hide_picker(instance, hidden)
-  for _, window in pairs({ instance.win, instance.input_win, instance.search_win, instance.help_win }) do
+  for _, window in pairs({ instance.win, instance.input_win, instance.search_win }) do
     if valid_window(window) then vim.api.nvim_win_set_config(window, { hide = hidden }) end
   end
 end
@@ -1263,7 +1222,6 @@ function Picker.open(spec)
   }
   instance.buf, instance.win = picker_window.open(spec.host, width, height, title_chunks(instance, width), origin,
     spec.placement or (spec.size_ratio and "center" or nil))
-  vim.b[instance.buf].miniclue_disable = true
   active = instance
   if spec.input_settle_ms then
     vim.uv.update_time()
@@ -1330,8 +1288,9 @@ end
 ---@param spec ForgePickerSpec
 function Picker.update(spec)
   if not active then return end
-  local search_focused = valid_window(active.search_win) and vim.api.nvim_get_current_win() == active.search_win
-  local help_focused = valid_window(active.help_win) and vim.api.nvim_get_current_win() == active.help_win
+  local focused = vim.api.nvim_get_current_win()
+  local overlay = vim.api.nvim_win_get_config(focused).zindex
+  local search_focused = valid_window(active.search_win) and focused == active.search_win
   local editor_focused = active.field_editor and valid_window(active.field_editor.window)
     and vim.api.nvim_get_current_win() == active.field_editor.window
   if active.field_editor and spec.owner ~= active.spec.owner then close_field_editor(active) end
@@ -1380,8 +1339,10 @@ function Picker.update(spec)
       if spec.initial_input_kind then open_input(active, spec.initial_input_kind) end
     end
   end
-  if help_focused and valid_window(active.help_win) then vim.api.nvim_set_current_win(active.help_win) end
   if editor_focused and active.field_editor then field_input.focus(active.field_editor) end
+  if overlay and overlay > (vim.api.nvim_win_get_config(active.win).zindex or 0) and valid_window(focused) then
+    vim.api.nvim_set_current_win(focused)
+  end
 end
 
 ---Callbacks waiting for a moment when no picker is open, in registration order.
@@ -1428,7 +1389,6 @@ function Picker.close(notify, reason, origin_mode)
   vim.api.nvim_del_augroup_by_id(instance.resize_group)
   clear_modal_keymaps(instance)
   close_field_editor(instance)
-  popup_window.close(instance.help_win, false)
   close_input(instance)
   close_search(instance)
   popup_window.close(instance.win, not (instance.parent and not instance.replaced))

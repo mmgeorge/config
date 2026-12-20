@@ -57,7 +57,7 @@ function M.attach(state)
   local owner = { window = {}, mapping = {} }
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessWorkspace" .. state.transcript_buf, { clear = true })
   owner_by_state[state] = owner
-  local keys = { "ZZ", "ZQ" }
+  local keys = vim.deepcopy(require("forge.shared.command_specs").controls.protected_quit)
   for _, mapping in ipairs(vim.api.nvim_get_keymap("n")) do
     local command = (mapping.rhs or ""):match("^<[Cc][Mm][Dd]>(.-)<[Cc][Rr]>$")
     if command and blocked(command) then keys[#keys + 1] = mapping.lhs end

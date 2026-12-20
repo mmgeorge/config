@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = { views = {} }
 local client = require("forge.client")
@@ -62,10 +63,10 @@ function M.open(session_id, workspace)
           if alive() and owner and vim.api.nvim_get_current_tabpage() == vim.api.nvim_win_get_tabpage(window) then owner.sync() end
         end))
       end)
-      vim.keymap.set("n", "q", function() close() if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end end, { buffer = buffer })
-      vim.keymap.set("n", "<Tab>", function() if owner then owner.toggle_heading(window) end end, { buffer = buffer })
-      vim.keymap.set("n", "R", function() if owner then owner.sync() end end, { buffer = buffer })
-      vim.keymap.set("n", "H", function()
+      vim.keymap.set("n", control_keys.close, function() close() if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end end, { buffer = buffer, desc = "Close background session" })
+      vim.keymap.set("n", control_keys.toggle, function() if owner then owner.toggle_heading(window) end end, { buffer = buffer, desc = "Toggle heading" })
+      vim.keymap.set("n", control_keys.refresh, function() if owner then owner.sync() end end, { buffer = buffer, desc = "Refresh session" })
+      vim.keymap.set("n", control_keys.history, function()
         vim.ui.select(snapshot.sessions, { prompt = "Background history", format_item = function(item)
           return item.model .. " · " .. item.id
         end }, function(selected)
@@ -75,8 +76,8 @@ function M.open(session_id, workspace)
             M.open(selected.id, workspace)
           end
         end)
-      end, { buffer = buffer })
-      vim.keymap.set("n", "c", function()
+      end, { buffer = buffer, desc = "Session history" })
+      vim.keymap.set("n", control_keys.configure, function()
         local policy = vim.deepcopy(snapshot.settings.desired.auto_compaction ~= vim.NIL and snapshot.settings.desired.auto_compaction
           or snapshot.session.auto_compaction)
         vim.ui.select({ "Auto compact: " .. (policy.enabled and "On" or "Off"), "Compact at tokens: " .. policy.threshold_tokens }, { prompt = "Background /config" }, function(choice, selected_index)
@@ -94,7 +95,7 @@ function M.open(session_id, workspace)
             policy.threshold_tokens = amount save()
           end) end
         end)
-      end, { buffer = buffer })
+      end, { buffer = buffer, desc = "Configure compaction" })
       vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = close })
     end)
   end)

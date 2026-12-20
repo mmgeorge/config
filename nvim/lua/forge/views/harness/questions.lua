@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 
@@ -248,7 +249,7 @@ local function page(state, question)
     wrap_column = 1, allow_input = true, question_input = pending and { allow_ask = true } or nil,
     input_height = config.options.picker.input_height, prompt_target = prompt_target,
     action_list = pending and not required and {
-      { id = "dismiss", key = "d", label = "ignore", desc = "Ignore optional question",
+      { id = "dismiss", key = control_keys.dismiss_question, label = "ignore", desc = "Ignore optional question",
         callback = function() stage_answer(state, question, { kind = "dismiss" }) end },
     } or {},
   }
@@ -281,7 +282,7 @@ build_spec = function(state, host)
         authored = type(draft) == "table" and draft or nil, kind = kind, option_id = option and option.id,
         revision = by_id[id].content.revision }
     end,
-    action_list = { { id = "history", key = "H", desc = "Toggle question history", callback = function()
+    action_list = { { id = "history", key = control_keys.history, desc = "Toggle question history", callback = function()
       state.question_show_history = not state.question_show_history
       refresh_picker(state)
     end } },

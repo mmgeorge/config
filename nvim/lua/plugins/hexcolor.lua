@@ -11,7 +11,7 @@ return {
           excludes = {
             "forge", "ForgeStatus", "ForgeWalkthrough",
             "ForgeHarness", "ForgeHarnessInput", "ForgeHarnessTool",
-            "ForgeHelp", "ForgePopup", "ForgeChoicePopup", "ForgeReviewRecovery",
+            "Keyhelp", "ForgePopup", "ForgeChoicePopup", "ForgeReviewRecovery",
             "ForgePicker", "ForgePickerInput", "ForgePickerSearch",
           },
           lsp = false

@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.buffer")
@@ -336,7 +337,7 @@ function M.open(options)
   vim.api.nvim_create_autocmd("WinClosed", { group = state.group, callback = function() M.demand(state) end })
   vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer, once = true,
     callback = function() vim.schedule(function() M.close(state) end) end })
-  vim.keymap.set("n", "q", function() M.close(state) end, { buffer = state.replica.buffer, silent = true, desc = "Close file revision" })
+  vim.keymap.set("n", control_keys.close, function() M.close(state) end, { buffer = state.replica.buffer, silent = true, desc = "Close file revision" })
   local function open_native()
   local params = options.walkthrough_input and { operation = "change", document = state.document, annotation_document = options.annotation_document, input = options.walkthrough_input, review = options.walkthrough_review }
     or options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }

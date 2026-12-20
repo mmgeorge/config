@@ -5,6 +5,44 @@ describes the current local plugin configuration. The source registration define
 argument parsing and completion. Contributor documentation starts at
 [Contributing to Forge](../../contributing/forge/README.md).
 
+## Keyboard help
+
+Press `?` in Normal mode to open Keyhelp at the bottom right. This global
+mapping replaces backward search. Insert mode still accepts a literal question
+mark. Keyhelp reads the active buffer's mappings and shows local actions in
+preference to global ones. Other plugins can bind their own buffer-local `?`.
+
+Each group of five keys corresponds to one hand on one keyboard row. Dim keys
+have no mapping on this layer. A plus sign marks a prefix.
+
+| Key | In Keyhelp |
+| --- | --- |
+| Tab / Shift+Tab | Cycle Base, Leader, Ctrl and Meta |
+| F2 | Toggle shifted keys on the current layer, including Leader |
+| Letter or punctuation | Inspect a binding or follow a prefix |
+| Backspace | Go back one prefix |
+| Page Down / Page Up | Cycle additional shortcuts in the footer |
+| Escape or `?` | Close |
+
+Pause after Leader in Normal or Visual mode, or `o` in Normal mode, to see
+the next keys after 200 ms. The preview leaves focus in the source window.
+Continue typing to run the command or press Escape to cancel. An existing
+buffer-local mapping on the trigger itself takes priority.
+
+The setup call in `nvim/init.lua` selects `apt3` with the Angle modification.
+Other built-ins are `qwerty`, `colemak`, and `dvorak`. For a custom layout,
+give `layout` three strings of ten distinct keys in physical QWERTY order.
+This changes the display order only.
+
+```lua
+require("keyhelp").setup({
+  layout = { "wgdfbqluoy", "rsthkjneai", "cmpvxz;,./" },
+  delay = 200,
+})
+```
+
+## Picker layout
+
 Forge pickers show at least 12 content rows when space allows. In shorter
 windows, they fit the available space. Bottom-aligned pickers place their lower
 border over the status line. The top border shows the picker name and highlights
@@ -340,7 +378,7 @@ or discussion message on the same screen row where possible. If an edit removes
 the line, Status keeps the preceding row still and moves to the replacement or
 the next surviving line. When a discussion disappears, the cursor returns to
 its source. If the source disappeared too, the same line and file rules apply.
-The winbar shows the help shortcut. Press `?` to see all configured Status commands.
+Press `?` to see the current Status mappings.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
 stage them or `U` to unstage them. Each selected added or deleted row counts as a
@@ -2373,8 +2411,8 @@ nonzero spend. Copilot shows **Credits** in thousands with two decimal places.
 Positive amounts that round to zero display as `<0.01` in that unit.
 Earned resets are grouped by local expiry date. Use the picker’s scroll keys
 (Page Up and Page Down by default) when the content exceeds the window height.
-Account limits appear only in the picker. Open `/usage` again to refresh them. Press Escape to close the picker. The bottom border
-shows the configured help shortcut, which defaults to `?`.
+Account limits appear only in the picker. Open `/usage` again to refresh them.
+Press Escape to close the picker or `?` to see its mappings.
 
 Enter `/health` to compare median turn timings for the models used in this
 session. **Session** includes subagents. **Day**, **Wk**, and **Month** compare the same
@@ -3359,7 +3397,7 @@ PlanReview has three independent filters. `<leader>v` switches between All and P
 Configure the keys through `keymaps.diff.toggle_visibility`, `keymaps.plan_review.toggle_tests`,
 and `keymaps.plan_review.toggle_imports`.
 
-The PlanReview winbar shows the number of requested changes next to `? help` when
+The PlanReview winbar shows the number of requested changes when
 there is at least one `C` comment. Draft and saved comments both count, including
 follow-ups. `A` questions, answers, and walkthrough cards do not count.
 

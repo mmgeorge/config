@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local SessionPicker = {}
 
@@ -397,24 +398,24 @@ build_spec = function(instance)
   local page_list = {}
   local active_rows, running = {}, false
   local row_action_list = {
-    { id = "fork", key = "f", desc = "Fork selected session",
+    { id = "fork", key = control_keys.fork, desc = "Fork selected session",
       callback = function(context)
         local entry = context.option and context.option.value
         if entry and not stopping[entry.id] then dispatch_selection(instance, entry, "fork", "tab") end
       end },
-    { command = "toggle_pin", desc = "Pin or unpin selected session", show_hint = "after_help",
+    { command = "toggle_pin", desc = "Pin or unpin selected session", show_hint = "after_search",
       callback = function(context) toggle_pin(instance, context) end },
-    { command = "select", show_hint = "after_help" },
-    { command = "select_tab", show_hint = "after_help",
+    { command = "select", show_hint = "after_search" },
+    { command = "select_tab", show_hint = "after_search",
       callback = function(context) select_session(instance, context.option and context.option.value, "tab") end },
-    { command = "archive_entry", label = instance.show_archived and "unarchive" or "archive", show_hint = "after_help",
+    { command = "archive_entry", label = instance.show_archived and "unarchive" or "archive", show_hint = "after_search",
       desc = instance.show_archived and "Unarchive selected session" or "Archive selected session",
       callback = function(context) toggle_archive(instance, context.option and context.option.value) end },
-    { command = "delete_entry", show_hint = "after_help",
+    { command = "delete_entry", show_hint = "after_search",
       desc = "Delete selected Harness session",
       callback = function(context) delete_session(instance, context.option and context.option.value) end },
     { command = "show_archived", label = instance.show_archived and "unarchived" or "archived",
-      show_hint = "after_help", desc = "Toggle viewing archived sessions",
+      show_hint = "after_search", desc = "Toggle viewing archived sessions",
       callback = function()
         instance.show_archived = not instance.show_archived
         picker.update(build_spec(instance))
@@ -422,7 +423,7 @@ build_spec = function(instance)
   }
   if instance.manage_sessions then
     row_action_list[#row_action_list + 1] = {
-      id = "terminate", key = "S", label = "terminate", show_hint = "after_help",
+      id = "terminate", key = control_keys.terminate, label = "terminate", show_hint = "after_search",
       desc = "Terminate selected active session",
       callback = function(context) terminate_session(instance, context.option and context.option.value) end,
     }

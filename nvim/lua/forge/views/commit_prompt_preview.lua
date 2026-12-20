@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 
@@ -55,7 +56,7 @@ function M.open(options)
   end
   publish(vim.list_extend(vim.deepcopy(heading), { "Preparing prompt…" }))
   vim.api.nvim_win_set_buf(0, buffer)
-  vim.keymap.set("n", "q", function()
+  vim.keymap.set("n", control_keys.close, function()
     if vim.api.nvim_buf_is_valid(buffer) then vim.api.nvim_buf_delete(buffer, { force = true }) end
   end, { buffer = buffer, nowait = true, desc = "Close commit prompt preview" })
   local attempts = 0

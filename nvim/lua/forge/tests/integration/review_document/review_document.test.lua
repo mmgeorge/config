@@ -718,9 +718,10 @@ T["PR picker anchors to the value even when opened from the label and survives h
   local col = vim.fn.screenpos(0, 1, 14).col - 1
   open_field("Title:", 0)
   eq(vim.api.nvim_win_get_config(0).col, col)
-  keymap.invoke("?")
-  eq(vim.bo.filetype, "ForgeHelp")
-  keymap.invoke("q")
+  require("keyhelp").open()
+  eq(vim.bo.filetype, "Keyhelp")
+  isolation.drain_scheduled_work()
+  keymap.invoke("<Esc>")
   isolation.drain_scheduled_work()
   eq(vim.bo.filetype, "ForgeInputPicker")
   keymap.invoke("q")

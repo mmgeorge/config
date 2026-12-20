@@ -90,13 +90,13 @@
 --- (status / pr / diff / branch-diff) share one consistent vocabulary from
 --- `keymaps.status`; review mode redefines keys and has its own `keymaps.review`.
 --- Which commands appear in which view is data in shared/command_specs.lua (the
---- `views` field), and the in-buffer `?` help lists the live bindings per view.
+--- `views` field), and global `?` help lists the live bindings per view.
 --- Defaults:
 ---   status:  close=q  refresh=R  toggle=<Tab>  collapse_parent=N
 ---            visual_line_with_gutter=W  stage=S  unstage=U  discard=j
 ---            open={o,<CR>,.}  commit=cc  push=opp  pull=opP  pr=opr
 ---            branch_create=bc  worktree_new=wn  worktree_branch=wb  worktree_open=wo
----            browse=b  walkthrough=ow  review=or  help=?
+---            browse=b  walkthrough=ow  review=or
 ---   review:  viewed=S  unviewed=U  comment=C  delete=J  next_comment=y
 ---            prev_comment=z  sync=<C-s>  submit=cc
 ---

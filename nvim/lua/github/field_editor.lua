@@ -35,7 +35,6 @@ local editors = {}
 ---@field submitted? table[]
 ---@field mode? string
 ---@field replies? table[]
----@field show_help? fun()
 ---@field project_rows? table<integer, table>
 ---@field project_saving? boolean
 ---@field sidebar? table
@@ -618,23 +617,10 @@ function M.bind(document, actions)
   end
   actions.next_field = function() move(1) end
   actions.previous_field = function() move(-1) end
-  local bindings
-  actions.help = function()
-    local rows = vim.list_extend({}, bindings.binding)
-    if document.commands then
-      local present = {}
-      for _, binding in ipairs(rows) do present[binding.spec.id] = true end
-      for _, binding in ipairs(document.commands.binding) do
-        if not present[binding.spec.id] then rows[#rows + 1] = binding end
-      end
-    end
-    keymaps.show_bindings_help(rows, "GitHub document")
-  end
-  document.show_help = actions.help
   document.field_actions = vim.tbl_extend("keep", actions, {
     sync = function() require("forge.review_document").save(document) end,
   })
-  bindings = keymaps.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
+  local bindings = keymaps.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
   return bindings
 end
 

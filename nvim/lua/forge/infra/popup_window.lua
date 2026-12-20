@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 ---@type boolean? Suppresses repository refresh while a popup returns to its origin.
 M.restoring_origin = nil
@@ -269,12 +270,12 @@ function M.incremental_input(options, callback)
     if not finished then finished = true callback(nil) end
   end })
   local function confirm() finish(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
-  vim.keymap.set({ "n", "i" }, "<CR>", confirm, { buffer = buf })
+  vim.keymap.set({ "n", "i" }, control_keys.confirm, confirm, { buffer = buf, desc = "Confirm" })
   for _, key in ipairs(options.confirm_keys or {}) do
-    vim.keymap.set({ "n", "i" }, key, confirm, { buffer = buf })
+    vim.keymap.set({ "n", "i" }, key, confirm, { buffer = buf, desc = "Confirm" })
   end
-  vim.keymap.set({ "n", "i" }, "<Esc>", function() finish(nil) end, { buffer = buf })
-  vim.keymap.set({ "n", "i" }, "<C-c>", function() finish(nil) end, { buffer = buf })
+  vim.keymap.set({ "n", "i" }, control_keys.escape, function() finish(nil) end, { buffer = buf, desc = "Cancel" })
+  vim.keymap.set({ "n", "i" }, control_keys.cancel, function() finish(nil) end, { buffer = buf, desc = "Cancel" })
   vim.cmd("startinsert!")
 end
 

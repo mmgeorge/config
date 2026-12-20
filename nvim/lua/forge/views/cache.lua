@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 
@@ -64,8 +65,8 @@ function M.open()
 
   publish({ "Reading Forge caches…" })
   vim.api.nvim_win_set_buf(0, buffer)
-  vim.keymap.set("n", "r", refresh, { buffer = buffer, nowait = true, desc = "Refresh cache counts" })
-  vim.keymap.set("n", "q", function()
+  vim.keymap.set("n", control_keys.refresh_cache, refresh, { buffer = buffer, nowait = true, desc = "Refresh cache counts" })
+  vim.keymap.set("n", control_keys.close, function()
     vim.api.nvim_buf_delete(buffer, { force = true })
   end, { buffer = buffer, nowait = true, desc = "Close cache counts" })
   refresh()

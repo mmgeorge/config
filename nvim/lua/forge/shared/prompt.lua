@@ -473,7 +473,6 @@ local function register_controls(editor)
   commands.register(set, "effort_down", function() change_effort(editor, -1) end)
   commands.register(set, "effort_up", function() change_effort(editor, 1) end)
   commands.register(set, "delete_completed_path", M.delete_path_or_character)
-  commands.register(set, "help", function() keymaps.show_view_help("harness", set, "Forge prompt") end)
   if target.kind == "discussion" and target.standalone then
     commands.register(set, "provider", function() select_provider(editor) end)
     commands.register(set, "config", function()

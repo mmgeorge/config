@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 ---@class HarnessStatusOptions
 ---@field transcript table
 ---@field transcript_window integer
@@ -388,7 +389,7 @@ function StatusView:open_details()
   vim.wo[window].wrap = true
   vim.wo[window].winbar = "Harness status"
   self.details = { window = window, origin = origin, buffer = buffer }
-  vim.keymap.set("n", "q", function()
+  vim.keymap.set("n", control_keys.close, function()
     if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end
     self.details = nil
     if vim.api.nvim_win_is_valid(origin) then vim.api.nvim_set_current_win(origin) end

@@ -397,7 +397,7 @@ function M.open(repository, window, parent_alive, select_checkout, workspaces, s
             end
             show_preview(context, windows)
           end },
-          { command = "pull_branch", show_hint = "after_help", callback = function(context)
+          { command = "pull_branch", show_hint = "after_search", callback = function(context)
             local entry = context.option and by_path[context.option.id]
             if not entry or removing then return end
             local target = entry.checkout
@@ -417,18 +417,18 @@ function M.open(repository, window, parent_alive, select_checkout, workspaces, s
             end)
           end },
           { command = "toggle_pin", desc = "Pin or unpin selected worktree",
-            show_hint = "after_help", callback = function(context) toggle(context, "pinned") end },
+            show_hint = "after_search", callback = function(context) toggle(context, "pinned") end },
           { command = "archive_entry", label = archived and "unarchive" or "archive",
-            desc = "Archive or restore selected worktree", show_hint = "after_help",
+            desc = "Archive or restore selected worktree", show_hint = "after_search",
             callback = function(context) toggle(context, "archived") end },
           { command = "show_archived", label = archived and "unarchived" or "archived",
-            desc = "Toggle archived worktrees", show_hint = "after_help",
+            desc = "Toggle archived worktrees", show_hint = "after_search",
             callback = function()
               archived = not archived
               refresh()
             end },
           { command = "delete_entry", desc = "Delete checkout with or without its local branch",
-            show_hint = "after_help", callback = delete },
+            show_hint = "after_search", callback = delete },
         },
       } },
       on_change = function(context)

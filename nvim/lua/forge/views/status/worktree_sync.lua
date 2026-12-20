@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local notifications = require("forge.infra.notifications")
 local rpc = require("forge.rpc")
 local M = {}
@@ -103,8 +104,8 @@ function M.failure(message)
   })
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
   vim.bo[buffer].modifiable = false
-  for _, key in ipairs({ "y", "q", "<Esc>" }) do
-    vim.keymap.set("n", key, function() popup.close(window) end, { buffer = buffer, nowait = true })
+  for _, key in ipairs(control_keys.acknowledge) do
+    vim.keymap.set("n", key, function() popup.close(window) end, { buffer = buffer, nowait = true, desc = "Dismiss" })
   end
 end
 

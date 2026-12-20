@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 
 local notifications = require("forge.infra.notifications")
@@ -55,7 +56,7 @@ function M.open(plan, review)
   vim.bo[buf].filetype = "json"
   vim.bo[buf].modifiable = false
   vim.bo[buf].readonly = true
-  vim.keymap.set("n", "q", function() return_to_review(review, buf) end, {
+  vim.keymap.set("n", control_keys.close, function() return_to_review(review, buf) end, {
     buffer = buf,
     silent = true,
     nowait = true,

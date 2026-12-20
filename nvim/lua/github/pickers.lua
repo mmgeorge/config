@@ -436,16 +436,16 @@ local function open_picker(kind)
       keymaps = { feedback = false },
       action_list = {
         { command = "switch_scope", desc = "Switch between this repository and all repositories",
-          show_hint = "after_help", callback = function(context)
+          show_hint = "after_search", callback = function(context)
             local next_spec = spec()
             next_spec.initial_page = context.page.id == "repo" and 2 or 1
             picker.update(next_spec)
           end },
-        { command = "toggle_pin", show_hint = "after_help", callback = function(context) toggle(context, "pinned") end },
+        { command = "toggle_pin", show_hint = "after_search", callback = function(context) toggle(context, "pinned") end },
         { command = "archive_entry", label = archived and "unarchive" or "archive",
-          show_hint = "after_help", callback = function(context) toggle(context, "archived") end },
+          show_hint = "after_search", callback = function(context) toggle(context, "archived") end },
         { command = "show_archived", label = archived and "unarchived" or "archived",
-          show_hint = "after_help", callback = function()
+          show_hint = "after_search", callback = function()
             archived = not archived
             if filters then reload_issues() else refresh() end
           end },

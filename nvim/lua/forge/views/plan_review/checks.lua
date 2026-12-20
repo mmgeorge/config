@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local picker = require("forge.views.picker")
 local field = require("forge.views.picker.field")
@@ -69,9 +70,9 @@ function M.open(review, update)
         option_list = options, empty_text = "This plan has no configured checks.",
         subtitle = busy and "Saving plan checks…" or (editable and "Changes apply to this plan only." or "Read-only plan") } },
       action_list = explicit and {
-        { id = "toggle", key = "<Space>", desc = actions.invocation, callback = function(context) change(context, false) end },
+        { id = "toggle", key = control_keys.enable, desc = actions.invocation, callback = function(context) change(context, false) end },
       } or {
-        { id = "toggle", key = "<Space>", desc = actions.toggle, callback = function(context) change(context, false) end },
+        { id = "toggle", key = control_keys.enable, desc = actions.toggle, callback = function(context) change(context, false) end },
         { id = "previous_scope", command = "previous_value", desc = actions.previous_scope, callback = function(context) change(context, true) end },
         { id = "next_scope", command = "next_value", desc = actions.next_scope, callback = function(context) change(context, true) end },
       },

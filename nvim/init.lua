@@ -62,6 +62,7 @@ require("lazy").setup("plugins", {
 
 require("vim_options")
 require("keymap");
+require("keyhelp").setup({ layout = "apt3" })
 require("diagnostics");
 require("autosnippets");
 require("session_log").setup()

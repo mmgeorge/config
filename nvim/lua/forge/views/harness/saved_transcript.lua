@@ -226,7 +226,6 @@ local function commands(view, retry)
     end)
   end)
   command_set.register(set, "close", function() if view.quit then view.quit() end end)
-  command_set.register(set, "help", function() keymaps.show_view_help("harness", set, "ForgeHarness") end)
   return set
 end
 
@@ -252,7 +251,7 @@ function M.attach(view, window, retry)
     end)
     status = status .. " (" .. key .. " " .. hint.label .. ")"
   end
-  keymaps.apply_view_winbar(window, "", "harness", view.commands,
+  keymaps.apply_view_winbar(window, "",
     { { text = status, group = "ForgeTimelineStatus" } })
   view.winbar = vim.wo[window].winbar
   view.quit = function()

@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local popup = require("forge.infra.popup_window")
 local prompt = require("forge.shared.prompt")
@@ -43,7 +44,8 @@ function M.open(options, callback)
   local settle_ms = require("forge.views.picker").focus_taking_settle_ms
   vim.uv.update_time()
   local settle_until = vim.uv.now() + settle_ms
-  local pass_keys = { [vim.keycode("<Esc>")] = true, [vim.keycode("<C-c>")] = true }
+  local pass_keys = {}
+  for _, key in ipairs(control_keys.cancel_review) do pass_keys[vim.keycode(key)] = true end
   vim.on_key(function(_, typed)
     if not settle_until or (typed and pass_keys[typed]) then return end
     if vim.api.nvim_get_current_buf() ~= buffer then return end
@@ -70,10 +72,10 @@ function M.open(options, callback)
     end)
   end
   local function cancel() complete(nil) end
-  for _, key in ipairs({ "<CR>", "<C-s>" }) do
+  for _, key in ipairs(control_keys.submit_review) do
     vim.keymap.set({ "n", "i" }, key, submit, { buffer = buffer, desc = "Submit plan review comment" })
   end
-  for _, key in ipairs({ "<Esc>", "<C-c>" }) do
+  for _, key in ipairs(control_keys.cancel_review) do
     vim.keymap.set({ "n", "i" }, key, cancel, { buffer = buffer, desc = "Cancel plan review decision" })
   end
   parent_closed = vim.api.nvim_create_autocmd("WinClosed", {

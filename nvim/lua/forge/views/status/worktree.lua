@@ -293,10 +293,10 @@ local function branch_picker(repository, window, alive, selected, title, confirm
       if option.id == selected then index = i end
     end
     local actions = {
-      { command = "toggle_pin", desc = "Pin or unpin branch", show_hint = "after_help", callback = pin },
+      { command = "toggle_pin", desc = "Pin or unpin branch", show_hint = "after_search", callback = pin },
     }
     if id == "local" then
-      actions[#actions + 1] = { command = "pull_branch", show_hint = "after_help", callback = function(context)
+      actions[#actions + 1] = { command = "pull_branch", show_hint = "after_search", callback = function(context)
         if not context.option or pending then return end
         local base = context.option.value
         sync.pull(repository, context.option.label, base.commit, "worktree_branches", function(updated)
@@ -306,7 +306,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
           refresh()
         end)
       end }
-      actions[#actions + 1] = { command = "delete_entry", desc = "Delete local branch", show_hint = "after_help",
+      actions[#actions + 1] = { command = "delete_entry", desc = "Delete local branch", show_hint = "after_search",
         callback = function(context)
           if not pending and context.option and vim.startswith(context.option.id, "refs/heads/") then
             remove(context.option.value)

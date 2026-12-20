@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local markdown_preview = require("forge.render.markdown_preview")
 local notifications = require("forge.infra.notifications")
 local popup_window = require("forge.infra.popup_window")
@@ -35,7 +36,7 @@ local function attach_close_lifecycle(popup_buf, popup_win, source_buf, source_w
     end,
     desc = "Close PlanReview entity information after moving from its opening cursor position",
   })
-  for _, key in ipairs({ "q", "<Esc>" }) do
+  for _, key in ipairs(control_keys.dismiss) do
     vim.keymap.set("n", key, function()
       close_popup()
     end, {

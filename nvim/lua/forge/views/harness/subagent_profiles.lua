@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local Profiles = {}
 local rpc = require("forge.rpc")
 local client = require("forge.client")
@@ -90,7 +91,7 @@ function Profiles.open(state, host, selected_name)
     }
     if visit then
       spec.action_list[#spec.action_list + 1] = {
-        id = "open-source", key = ".", label = "open file", show_hint = "after_help",
+        id = "open-source", key = control_keys.open_source, label = "open file", show_hint = "after_search",
         desc = "Open the reported agent source", callback = visit,
       }
     end
@@ -215,7 +216,7 @@ function Profiles.open(state, host, selected_name)
     end, has_path(source) and function()
       if current() then open_source(source) end
     end or nil, editable and { {
-      id = "reset-field", key = "<BS>", label = "reset field", show_hint = true,
+      id = "reset-field", key = control_keys.reset_field, label = "reset field", show_hint = true,
       desc = "Reset the selected agent preference",
       callback = function(context)
         local field = context.option and context.option.value.key
@@ -299,7 +300,7 @@ function Profiles.open(state, host, selected_name)
           callback = function(context) open(context.option and context.option.value, true) end,
         }
         actions[#actions + 1] = {
-          id = "reset-model", key = "<BS>", label = "reset model", show_hint = true,
+          id = "reset-model", key = control_keys.reset_field, label = "reset model", show_hint = true,
           desc = "Reset the model and thinking level to provider defaults",
           callback = function(context)
             local source = context.option and context.option.value

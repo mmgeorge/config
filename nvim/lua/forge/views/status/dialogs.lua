@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local popup_window = require("forge.infra.popup_window")
 
@@ -28,17 +29,17 @@ function M.branch_name(prefix, on_submit, worktree_root)
     popup_window.close(window)
     on_submit(value)
   end
-  vim.keymap.set({ "i", "n" }, "<CR>", function()
+  vim.keymap.set({ "i", "n" }, control_keys.confirm, function()
     vim.cmd("stopinsert")
     if vim.api.nvim_buf_line_count(buffer) ~= 1 then
       require("forge.infra.notifications").error("A branch name must fit on one line")
       return
     end
     finish(vim.api.nvim_buf_get_lines(buffer, 0, -1, false)[1] or "")
-  end, { buffer = buffer })
-  vim.keymap.set("i", "<C-c>", function() finish(nil) end, { buffer = buffer })
-  for _, key in ipairs({ "<Esc>", "q" }) do
-    vim.keymap.set("n", key, function() finish(nil) end, { buffer = buffer, nowait = true })
+  end, { buffer = buffer, desc = "Confirm" })
+  vim.keymap.set("i", control_keys.cancel, function() finish(nil) end, { buffer = buffer, desc = "Cancel" })
+  for _, key in ipairs(control_keys.dismiss) do
+    vim.keymap.set("n", key, function() finish(nil) end, { buffer = buffer, nowait = true, desc = "Cancel" })
   end
   vim.api.nvim_create_autocmd("BufLeave", { buffer = buffer, once = true, callback = function() finish(nil) end })
   return buffer

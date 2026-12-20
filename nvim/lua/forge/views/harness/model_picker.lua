@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local ModelPicker = {}
 
 local picker = require("forge.views.picker")
@@ -238,7 +239,7 @@ local function show(options, owner, pinned_id_set)
     }
     spec.action_list = {
       {
-        key = "p",
+        key = control_keys.pin,
         id = "toggle-pin",
         desc = "Pin or unpin selected model",
         callback = function()
@@ -255,7 +256,7 @@ local function show(options, owner, pinned_id_set)
         end,
       },
       {
-        key = "<Tab>",
+        key = control_keys.next_field,
         id = "next-field",
         callback = function()
           local model = find_model(model_list, selected_model_id)

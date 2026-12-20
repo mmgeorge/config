@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
@@ -290,7 +291,7 @@ function M.open_skills(options)
         },
         action_list = #option_list > 0 and not options.load and resource_actions(options, "skill", {
             id = "toggle-skill",
-            key = "<Space>",
+            key = control_keys.enable,
             desc = "Enable or disable provider skill",
             callback = function(context)
               local skill = context.option and context.option.value
@@ -325,7 +326,7 @@ function M.open_skills(options)
             end,
           }, {
             id = "toggle-source",
-            key = "<Tab>",
+            key = control_keys.toggle_source,
             desc = "Fold skill source path",
             callback = function(context)
               local skill = context.option and context.option.value
@@ -447,7 +448,7 @@ function M.open_mcp(options)
       action_list = vim.iter(servers):any(function(server)
         return not options.future_defaults or server.resource_id ~= nil
           and (server.scope == "global" or server.scope == "workspace")
-      end) and { { id = "toggle-mcp", key = "<Space>", desc = "Enable or disable MCP server", callback = toggle } } or {},
+      end) and { { id = "toggle-mcp", key = control_keys.enable, desc = "Enable or disable MCP server", callback = toggle } } or {},
       on_confirm = function() return false end,
       on_close = stop_poll,
     }

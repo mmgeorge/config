@@ -232,9 +232,9 @@ function M.open()
       { command = "toggle_read", show_hint = true, callback = function(context) change(context, "read") end },
       { command = "toggle_pin", show_hint = true, callback = toggle_pin },
       { command = "show_done", label = archived and "inbox" or "archived",
-        show_hint = "after_help", callback = toggle_archive },
-      { command = "unsubscribe", show_hint = "after_help", callback = function(context) change(context, "unsubscribe") end },
-      { command = "select_tab", desc = "Open in background tab", show_hint = "after_help", callback = function(context)
+        show_hint = "after_search", callback = toggle_archive },
+      { command = "unsubscribe", show_hint = "after_search", callback = function(context) change(context, "unsubscribe") end },
+      { command = "select_tab", desc = "Open in background tab", show_hint = "after_search", callback = function(context)
         local entry = selected(context)
         if entry then subject.open(entry.item, cwd, true) end
       end },

@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 
 ---@class ForgeJumpOrigin
@@ -70,17 +71,17 @@ end
 
 local function bind_return()
   local buffer = vim.api.nvim_get_current_buf()
-  local previous = vim.fn.maparg(",", "n", false, true)
+  local previous = vim.fn.maparg(control_keys.return_to_view, "n", false, true)
   if previous.desc == "Return to the Forge view" then return end
   local function restore()
-    if vim.fn.maparg(",", "n", false, true).desc ~= "Return to the Forge view" then return end
-    vim.keymap.del("n", ",", { buffer = buffer })
+    if vim.fn.maparg(control_keys.return_to_view, "n", false, true).desc ~= "Return to the Forge view" then return end
+    vim.keymap.del("n", control_keys.return_to_view, { buffer = buffer })
     if previous.buffer == 1 then vim.fn.mapset("n", false, previous) end
   end
   local hidden = vim.api.nvim_create_autocmd("BufHidden", {
     buffer = buffer, once = true, callback = restore,
   })
-  vim.keymap.set("n", ",", function()
+  vim.keymap.set("n", control_keys.return_to_view, function()
     local window = vim.api.nvim_get_current_win()
     local other = vim.iter(vim.fn.win_findbuf(buffer)):any(function(candidate)
       local history = vim.w[candidate].forge_jump_history

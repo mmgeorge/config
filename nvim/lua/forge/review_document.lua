@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 local rpc = require("forge.rpc")
 local buffer = require("forge.buffer")
@@ -1203,9 +1204,9 @@ function M.begin_batched(state, callback)
     require("forge.infra.choice_popup").open({
       title = "Unsaved PR changes",
       options = {
-        { key = "s", value = "save", label = "Save and start Review" },
-        { key = "d", value = "discard", label = "Discard local edits and start Review" },
-        { key = "c", value = "cancel", label = "Cancel" },
+        { key = control_keys.save, value = "save", label = "Save and start Review" },
+        { key = control_keys.discard, value = "discard", label = "Discard local edits and start Review" },
+        { key = control_keys.cancel_review_start, value = "cancel", label = "Cancel" },
       },
       on_choice = function(choice)
         if not state.active or state.replica ~= replica or state.mode ~= "overview" then return end
@@ -1362,7 +1363,7 @@ function M.open_final_comment(state)
     vim.keymap.set({ "n", "i" }, key, save, { buffer = buf, desc = "Save final review comment locally" })
   end
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = save })
-  vim.keymap.set({ "n", "i" }, "<Esc>", function()
+  vim.keymap.set({ "n", "i" }, control_keys.escape, function()
     vim.cmd("stopinsert")
     popup.close(win)
   end, { buffer = buf, desc = "Close final review comment" })
@@ -1548,17 +1549,17 @@ local function pick_mutation_recovery(state, comment)
       M.comment(state, { operation = "recover", comment = comment.comment, resolution = resolution })
     elseif resolution then M.recover_batched_submission(state, resolution) end
   end
-  vim.keymap.set("n", "l", function()
+  vim.keymap.set("n", control_keys.link, function()
     popup.input({ prompt = "Confirmed " .. resource .. " ID: " }, function(value)
       local remote_id = tonumber(value)
       if remote_id and remote_id > 0 and remote_id % 1 == 0 then finish({ resolution = "link", remote_id = remote_id }) end
     end)
-  end, { buffer = buffer, nowait = true })
-  if comment then vim.keymap.set("n", "o", function() finish(nil, true) end, { buffer = buffer, nowait = true }) end
-  vim.keymap.set("n", "r", function() finish({ resolution = "not_dispatched" }) end, { buffer = buffer, nowait = true })
-  vim.keymap.set("n", "c", function() finish({ resolution = "close_unknown" }) end, { buffer = buffer, nowait = true })
-  for _, key in ipairs({ "q", "<Esc>" }) do
-    vim.keymap.set("n", key, function() finish(nil) end, { buffer = buffer, nowait = true })
+  end, { buffer = buffer, nowait = true, desc = "Link by remote ID" })
+  if comment then vim.keymap.set("n", control_keys.observe, function() finish(nil, true) end, { buffer = buffer, nowait = true, desc = "Observe comment" }) end
+  vim.keymap.set("n", control_keys.retry_review, function() finish({ resolution = "not_dispatched" }) end, { buffer = buffer, nowait = true, desc = "Mark as not dispatched" })
+  vim.keymap.set("n", control_keys.resolve, function() finish({ resolution = "close_unknown" }) end, { buffer = buffer, nowait = true, desc = "Close unresolved" })
+  for _, key in ipairs(control_keys.dismiss) do
+    vim.keymap.set("n", key, function() finish(nil) end, { buffer = buffer, nowait = true, desc = "Cancel" })
   end
 end
 
@@ -2300,9 +2301,6 @@ function M.open(options)
         elseif location and location.target and closed ~= true then M.activate(state, "expand") end
       end,
       handler = {
-        help = function()
-          if state.show_help then state.show_help() end
-        end,
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
         toggle_context = function() M.toggle_diff(state, "toggle_context") end,
@@ -2381,7 +2379,7 @@ function M.open(options)
         else M.begin_batched(state) end
       end,
     })
-    vim.keymap.set("n", "gB", function() pick_mutation_recovery(state) end,
+    vim.keymap.set("n", control_keys.recover, function() pick_mutation_recovery(state) end,
       { buffer = state.replica.buffer, desc = "Resolve review submission" })
     if preview then
       mount_editor(state)

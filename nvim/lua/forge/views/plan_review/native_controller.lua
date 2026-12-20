@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
@@ -121,7 +122,7 @@ local function show_document(review, snapshot, title, filetype)
     popup.close(window, true)
     buffer.close(replica)
   end
-  for _, key in ipairs({ "q", "<Esc>" }) do vim.keymap.set("n", key, close, { buffer = native_buffer, silent = true }) end
+  for _, key in ipairs(control_keys.dismiss) do vim.keymap.set("n", key, close, { buffer = native_buffer, silent = true, desc = "Close" }) end
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = native_buffer, once = true, callback = close })
 end
 
@@ -152,7 +153,7 @@ local function refresh_winbar(review)
   if count and count > 0 then
     right_status = { { text = ("%d %s requested"):format(count, count == 1 and "change" or "changes"), group = "ForgeStatusHint" } }
   end
-  keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail, right_status)
+  keymaps.apply_view_winbar(review.win, "PlanReview", detail, right_status)
 end
 
 local function adopt_revision(review, result)
@@ -520,7 +521,6 @@ local function commands(review)
   command_set.register(set, "effort_down", function() change_effort(-1) end)
   command_set.register(set, "effort_up", function() change_effort(1) end)
   command_set.register(set, "close", function() close_review(review) end)
-  command_set.register(set, "help", function() keymaps.show_view_help("plan_review", set, "PlanReview") end)
   if review.plan.state == "execution_report" then
     for _, name in ipairs({ "accept", "request_changes", "rename_entity", "delete_tests", "checks" }) do
       command_set.unregister(set, name)
@@ -632,7 +632,7 @@ function M.open(plan, options)
   local loading_commands = command_set.new()
   command_set.register(loading_commands, "close", function() close_review(review) end)
   keymaps.setup_view_keymaps(native_buffer, "plan_review", loading_commands)
-  keymaps.apply_view_winbar(window, "PlanReview", "plan_review", loading_commands, "Loading review")
+  keymaps.apply_view_winbar(window, "PlanReview", "Loading review")
   review.owner = require("forge.views.plan_review.document").attach({ plan = plan, session_id = review.session_id,
     harness = session.harness,
     on_change_request_count = function() refresh_winbar(review) end,

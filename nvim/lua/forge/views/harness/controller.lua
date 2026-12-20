@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local M = {}
 
 local client = require("forge.client")
@@ -481,7 +482,7 @@ local function write_winbar(state)
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
   local status = status_text()
   for attached in pairs(window) do
-    keymaps.apply_view_winbar(attached, "", "harness", state.command_set, status, right_status)
+    keymaps.apply_view_winbar(attached, "", status, right_status)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
@@ -1809,7 +1810,7 @@ function M.open_timeline_entry()
         vim.bo[declaration_buffer].readonly = true
         vim.wo.winbar = ("Plan declaration • revision %d • %s"):format(action.revision, action.path)
         vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(action.line or 1, vim.api.nvim_buf_line_count(0))), 0 })
-        vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = declaration_buffer, silent = true })
+        vim.keymap.set("n", control_keys.close, "<Cmd>tabclose<CR>", { buffer = declaration_buffer, silent = true, desc = "Close declaration" })
       end)
     elseif action.kind == "file" then
       require("forge.views.harness.source_actions").open_file(state.session.workspace, action)
@@ -2381,10 +2382,9 @@ function M.open_info_picker()
         read_only = true,
       } },
       action_list = { {
-        key = "l",
+        key = control_keys.copy_id,
         label = copied and "copied!" or "copy",
         desc = "Copy session ID",
-        show_help = false,
         callback = function(_, active_picker)
           vim.fn.setreg('"', session_id, "v")
           vim.fn.setreg("+", session_id, "v")
@@ -3955,7 +3955,6 @@ function M.command_set(pane)
       command_set.unregister(set, id)
     end
   end
-  command_set.register(set, "help", function() keymaps.show_view_help("harness", set, "ForgeHarness") end)
   return set
 end
 

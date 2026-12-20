@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 --- Owns the standalone diff:// buffer view: a real, navigable buffer that previews one file's
 --- unified diff, plus the gutter visual-line yank overlay and the cursor normalization that keeps
 --- the caret off the inline gutter virtual text in both diff and status buffers.
@@ -155,7 +156,7 @@ function M._install_diff_gutter_visual_line_yank_maps(buf)
   gutter_visual_yank_maps = gutter_visual_yank_maps or {}
   if gutter_visual_yank_maps[buf] then return end
   gutter_visual_yank_maps[buf] = true
-  vim.keymap.set("x", "<Space>l", function()
+  vim.keymap.set("x", control_keys.copy_selection, function()
     if M._yank_diff_gutter_visual_line(buf, "+") then return end
     M._clear_diff_gutter_visual_line(buf)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Space>l", true, false, true), "m", false)

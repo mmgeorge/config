@@ -1,3 +1,4 @@
+local control_keys = require("forge.shared.command_specs").controls
 local rpc = require("forge.rpc")
 local M = {}
 local ai_commit = require("forge.integrations.ai_commit")
@@ -147,7 +148,7 @@ function M.producer_handlers(options)
         progress(result.output)
         notifications.error("Git " .. action.kind .. " failed: " .. result.output)
         if vim.api.nvim_buf_is_valid(console) then
-          vim.keymap.set("n", "q", function()
+          vim.keymap.set("n", control_keys.close, function()
             if previous and vim.api.nvim_win_is_valid(host_window) and vim.api.nvim_buf_is_valid(previous) then
               vim.api.nvim_win_set_buf(host_window, previous)
             end
@@ -410,7 +411,7 @@ function M.attach(options)
     end
     if owner.presentation.pr.state == "closed" then
       require("forge.infra.choice_popup").open({ title = "Closed pull request", relative = "editor", min_width = 38,
-        options = { { key = "o", value = "open", label = "Open closed PR #" .. tostring(pr.number) }, { key = "c", value = "create", label = "Create a new draft PR" } },
+        options = { { key = control_keys.open_closed, value = "open", label = "Open closed PR #" .. tostring(pr.number) }, { key = control_keys.create_draft, value = "create", label = "Create a new draft PR" } },
         on_choice = function(choice) if choice == "open" then open() elseif choice == "create" then create(true) end end })
     else open() end
   end
