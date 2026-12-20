@@ -35,7 +35,28 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
                 ));
             }
         }
-        for (side, bytes, name) in &decisions.declarations {
+        let mut fallback = Vec::new();
+        let declarations: &[(forge_syntax::source::SourceSide, Range<usize>, Range<usize>)] =
+            if decisions.declarations.is_empty()
+                && (raw.source().old().bytes().is_empty()
+                    || raw.source().new_side().bytes().is_empty())
+            {
+                let roots = raw.roots();
+                for (side, i) in [(Old, 0), (New, 1)] {
+                    let Some(root) = roots[i].upgrade() else { continue };
+                    let Ok(Some(view)) =
+                        forge_syntax::syntax::normalized::SyntaxView::new(&root, None, budget)
+                    else {
+                        budget.check().map_err(stop)?;
+                        continue;
+                    };
+                    collect_declarations(view.root(), side, budget, &mut fallback)?;
+                }
+                &fallback
+            } else {
+                &decisions.declarations
+            };
+        for (side, bytes, name) in declarations {
             budget.check().map_err(stop)?;
             let source = raw.source().side(*side).ok_or(ComparisonError::InvalidRange)?.text();
             // A retained enclosing declaration cannot be claimed by another file.
@@ -127,5 +148,43 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
     }
     phase.finish(Outcome::Completed, count, 0);
     Ok(())
+}
+
+fn collect_declarations(
+    node: forge_syntax::syntax::normalized::SyntaxNode<'_>,
+    side: forge_syntax::source::SourceSide,
+    budget: &WorkBudget,
+    out: &mut Vec<(forge_syntax::source::SourceSide, Range<usize>, Range<usize>)>,
+) -> Result<(), ComparisonError> {
+    let mut error = None;
+    node.visit_semantic_children(&mut |child: forge_syntax::syntax::normalized::SyntaxNode<'_>| {
+        if error.is_some() {
+            return;
+        }
+        if let Err(err) = budget.check().map_err(stop) {
+            error = Some(err);
+            return;
+        }
+        if matches!(
+            child.kind(),
+            forge_syntax::syntax::normalized::Kind::Function
+                | forge_syntax::syntax::normalized::Kind::Type
+        ) {
+            let bytes = child.bytes();
+            if let Some(name) = child.subject()
+                && bytes.start <= name.start
+                && bytes.end >= name.end
+            {
+                out.push((side, bytes, name));
+            }
+        }
+        if let Err(err) = collect_declarations(child, side, budget, out) {
+            error = Some(err);
+        }
+    });
+    match error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 

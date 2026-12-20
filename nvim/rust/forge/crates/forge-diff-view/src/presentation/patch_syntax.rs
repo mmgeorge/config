@@ -62,14 +62,16 @@ impl PatchHunkSource {
                     None
                 } else {
                     Some(
-                        engine
-                            .analyze(ParseRequest {
-                                source,
-                                language: self.language,
-                                priority: WorkPriority::Visible,
-                                deadline: Some(deadline),
-                            })
-                            .await?,
+                        HighlightedSource::scoped(
+                            engine
+                                .parse(ParseRequest {
+                                    source,
+                                    language: self.language,
+                                    priority: WorkPriority::Visible,
+                                    deadline: Some(deadline),
+                                })
+                                .await?,
+                        ),
                     )
                 };
                 Ok::<_, forge_syntax::syntax::SyntaxError>(PatchFragment {

@@ -291,14 +291,16 @@ pub async fn declaration_context(
         return Ok(None);
     };
     let source = SourceVersion::new(source.into_bytes(), Representation::Raw)?;
-    let syntax = engine
-        .analyze(ParseRequest {
-            source,
-            language,
-            priority: WorkPriority::Visible,
-            deadline: Some(deadline),
-        })
-        .await?;
+    let syntax = forge_syntax::syntax::HighlightedSource::scoped(
+        engine
+            .parse(ParseRequest {
+                source,
+                language,
+                priority: WorkPriority::Visible,
+                deadline: Some(deadline),
+            })
+            .await?,
+    );
     let outline = syntax.outline();
     let scope = outline
         .scope

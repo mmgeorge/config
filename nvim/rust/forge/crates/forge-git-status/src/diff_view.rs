@@ -70,11 +70,9 @@ struct DiffOwner {
 }
 
 /// Bounded page budget for Status file expansion and continuation.
-const STATUS_PAGE_LIMITS: forge_diff::ChunkLimits = forge_diff::ChunkLimits {
-    rows: 128,
-    text_bytes: 128 * 1024,
-    decorations: 8192,
-};
+fn status_page_limits() -> forge_diff::ChunkLimits {
+    forge_diff_view::view::page_limits()
+}
 
 pub(crate) enum SourceViewChange {
     Options(DiffViewOptions),
@@ -584,7 +582,7 @@ impl SourcePreparation {
     }
 
     fn prepare(self, document: DocumentId, change: SourceViewChange) -> Result<PreparedSource> {
-        let limits = STATUS_PAGE_LIMITS;
+        let limits = status_page_limits();
         use forge_diff_view::view::projection::PageCursor;
         let mut start = 0;
         let (mut projection, restored_rows) = match (self.projection, change) {

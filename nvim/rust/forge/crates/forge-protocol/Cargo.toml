@@ -10,7 +10,7 @@ thiserror = { workspace = true }
 forge-rpc-policy = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde_json = { workspace = true, features = ["unbounded_depth", "raw_value"] }
 serde_stacker = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "time", "sync", "macros", "rt"] }
 

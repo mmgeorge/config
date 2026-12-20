@@ -227,14 +227,15 @@ impl MessageSender {
         let trace = FrameTrace::Response {
             request_id: response.id,
         };
-        let encoded = match encode(&response, MAX_FRAME_BYTES) {
-            Ok(encoded) => encoded,
-            Err(_) => return self.send_response(response).await,
-        };
-        if let Some(observer) = &self.response_observer {
-            observer(&response)?;
+        let mut encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
+        encoded.push('\n');
+        if encoded.len() <= MAX_FRAME_BYTES {
+            if let Some(observer) = &self.response_observer {
+                observer(&response)?;
+            }
+            return self.send_encoded_wait(encoded.into_bytes(), true, trace).await;
         }
-        self.send_encoded_wait(encoded, true, trace).await
+        self.send_response_encoded(response, encoded).await
     }
 
     /// Try to admit one control response while retaining its request ID for transport tracing.
@@ -278,11 +279,13 @@ impl MessageSender {
             event: event.event.clone(),
         };
         let message = Message::Event(event);
-        if let Ok(encoded) = encode(&message, MAX_FRAME_BYTES) {
-            return self.send_encoded_wait(encoded, false, trace).await;
+        let mut encoded = serde_json::to_string(&message).map_err(io::Error::other)?;
+        encoded.push('\n');
+        if encoded.len() <= MAX_FRAME_BYTES {
+            return self.send_encoded_wait(encoded.into_bytes(), false, trace).await;
         }
         let _permit = self.begin_transfer().await?;
-        let transfer = crate::transfer::JsonTransfer::new(&message)?;
+        let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
         let transfer_id = self
             .event_sequence
             .fetch_add(1, Ordering::Relaxed)
@@ -293,7 +296,7 @@ impl MessageSender {
                 Message::Event(SessionEvent {
                     session_id: session_id.clone(),
                     event: "event.part".into(),
-                    payload: serde_json::to_value(EventPart {
+                    payload: serde_json::value::to_raw_value(&EventPart {
                         transfer_id: &transfer_id,
                         part,
                     })
@@ -307,7 +310,7 @@ impl MessageSender {
             Message::Event(SessionEvent {
                 session_id,
                 event: "event.complete".into(),
-                payload: serde_json::to_value(EventPart {
+                payload: serde_json::value::to_raw_value(&EventPart {
                     transfer_id: &transfer_id,
                     part: completion,
                 })
@@ -331,41 +334,58 @@ impl MessageSender {
 
     /// Transfers a complete response without exceeding individual frame limits.
     pub async fn send_response(&self, response: Response) -> io::Result<()> {
+        let mut encoded = match serde_json::to_string(&response) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                if let Some(observer) = &self.response_observer {
+                    observer(&response)?;
+                }
+                let request_id = response.id;
+                let trace = FrameTrace::Response { request_id };
+                self.send_wait_traced(
+                    Message::Response(
+                        Response::failure_with_details(
+                            request_id,
+                            "result_encoding_failed",
+                            format!(
+                                "Forge operation completed, but its result cannot be transferred: {error}"
+                            ),
+                            TransferFailure {
+                                operation_completed: true,
+                            },
+                        )
+                        .map_err(io::Error::other)?,
+                    ),
+                    trace,
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        encoded.push('\n');
+        self.send_response_encoded(response, encoded).await
+    }
+
+    async fn send_response_encoded(&self, response: Response, encoded: String) -> io::Result<()> {
         if let Some(observer) = &self.response_observer {
             observer(&response)?;
         }
         let request_id = response.id;
         let trace = FrameTrace::Response { request_id };
-        let response = Message::Response(response);
-        if let Ok(encoded) = encode(&response, MAX_FRAME_BYTES) {
-            self.send_encoded_wait(encoded, false, trace).await?;
+        if encoded.len() <= MAX_FRAME_BYTES {
+            self.send_encoded_wait(encoded.into_bytes(), false, trace)
+                .await?;
             return Ok(());
         }
-        let prepared = self.begin_transfer().await.and_then(|permit| {
-            crate::transfer::JsonTransfer::new(&response).map(|transfer| (permit, transfer))
-        });
-        let (_permit, transfer) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.send_wait_traced(Message::Response(Response::failure_with_details(
-                    request_id,
-                    "result_encoding_failed",
-                    format!(
-                        "Forge operation completed, but its result cannot be transferred: {error}"
-                    ),
-                    TransferFailure { operation_completed:true },
-                ).map_err(io::Error::other)?), trace.clone())
-                .await?;
-                return Ok(());
-            }
-        };
+        let _permit = self.begin_transfer().await?;
+        let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
         let complete = TransferComplete::from(&transfer);
         for part in transfer {
             self.send_wait_traced(
                 Message::RequestEvent(RequestEvent {
                     request_id,
                     event: "result.part".into(),
-                    payload: serde_json::to_value(part).map_err(io::Error::other)?,
+                    payload: serde_json::value::to_raw_value(&part).map_err(io::Error::other)?,
                 }),
                 trace.clone(),
             )
@@ -376,7 +396,7 @@ impl MessageSender {
             Message::RequestEvent(RequestEvent {
                 request_id,
                 event: "result.complete".into(),
-                payload: serde_json::to_value(complete).map_err(io::Error::other)?,
+                payload: serde_json::value::to_raw_value(&complete).map_err(io::Error::other)?,
             }),
             trace,
         )
@@ -845,7 +865,10 @@ mod tests {
             .unwrap();
         let frame = receiver.recv().await.unwrap().unwrap();
         let actual: Response = serde_json::from_slice(frame.bytes()).unwrap();
-        assert_eq!(actual.result(), expected.result());
+        assert_eq!(
+            actual.result().map(serde_json::value::RawValue::get),
+            expected.result().map(serde_json::value::RawValue::get)
+        );
 
         let message = Counted(Cell::new(0));
         let mut timing = SendTiming::default();

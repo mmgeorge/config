@@ -13,12 +13,19 @@ local kinds = {
 -- A line containing code and a trailing comment is still a code line.
 local function comment_rows(entry)
   local rows = {}
+  local capture_table = entry.metadata.capture_table
   for _, mark in ipairs(entry.metadata.visible_decoration or {}) do
-    if mark.capture:match("^@comment[%.]?") then
-      local first, last = mark.range.start, mark.range["end"]
-      local text = entry.text[first.row + 1]
-      if text and not text:sub(1, first.column):find("%S")
-        and (last.row > first.row or not text:sub(last.column + 1):find("%S")) then rows[first.row] = true end
+    local first_row, first_col, last_row, last_col, capture
+    if type(mark[1]) == "number" then
+      first_row, first_col, last_row, last_col, capture = mark[1], mark[2], mark[3], mark[4], capture_table[mark[5] + 1]
+    else
+      first_row, first_col = mark.range.start.row, mark.range.start.column
+      last_row, last_col, capture = mark.range["end"].row, mark.range["end"].column, mark.capture
+    end
+    if capture and capture:match("^@comment[%.]?") then
+      local text = entry.text[first_row + 1]
+      if text and not text:sub(1, first_col):find("%S")
+        and (last_row > first_row or not text:sub(last_col + 1):find("%S")) then rows[first_row] = true end
     end
   end
   return rows
@@ -134,8 +141,15 @@ function M.collect(source, choice, hidden)
     local comments = choice.comments and comment_rows(entry)
     local changed = {}
     if not (scope and scope.kind) then
+      local capture_table = meta.capture_table
       for _, mark in ipairs(meta.visible_decoration or {}) do
-        if mark.capture == "ForgeInlineAddBg" then changed[mark.range.start.row] = "adds" end
+        local row, capture
+        if type(mark[1]) == "number" then
+          row, capture = mark[1], capture_table[mark[5] + 1]
+        else
+          row, capture = mark.range.start.row, mark.capture
+        end
+        if capture == "ForgeInlineAddBg" then changed[row] = "adds" end
       end
       for _, gutter in ipairs(meta.gutter or {}) do
         for _, chunk in ipairs(gutter.chunk) do

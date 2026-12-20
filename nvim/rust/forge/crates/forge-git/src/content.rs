@@ -289,7 +289,17 @@ pub(crate) fn acquire(
     request: ContentRequest,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
-    acquire_with_identity(local, repository, request, None, check)
+    acquire_inner(local, repository, request, None, None, check)
+}
+
+fn acquire_with_session(
+    local: &mut gix::Repository,
+    repository: &RepositoryState,
+    request: ContentRequest,
+    session: Option<&mut conversion::ConversionSession>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<ContentResult> {
+    acquire_inner(local, repository, request, None, session, check)
 }
 
 /// Acquire a source and optionally retain its identity even when it is not renderable text.
@@ -298,6 +308,17 @@ pub(crate) fn acquire_with_identity(
     repository: &RepositoryState,
     request: ContentRequest,
     identity: Option<&mut Option<SourceIdentity>>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<ContentResult> {
+    acquire_inner(local, repository, request, identity, None, check)
+}
+
+fn acquire_inner(
+    local: &mut gix::Repository,
+    repository: &RepositoryState,
+    request: ContentRequest,
+    identity: Option<&mut Option<SourceIdentity>>,
+    session: Option<&mut conversion::ConversionSession>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
     match request.source {
@@ -322,7 +343,7 @@ pub(crate) fn acquire_with_identity(
                 path,
                 conversion,
                 expected: request.expected,
-                session: None,
+                session,
             },
             identity,
             check,

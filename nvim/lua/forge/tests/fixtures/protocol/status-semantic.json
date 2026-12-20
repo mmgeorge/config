@@ -312,7 +312,6 @@
                   "priority": 110
                 }
               ],
-              "editable_region": [],
               "fold": [
                 {
                   "id": "status:1:group:0:generation:1:revision:0",
@@ -384,219 +383,139 @@
                   "priority": 90
                 }
               ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 3
-                    }
-                  },
-                  "capture": "@keyword.modifier.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 4
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 6
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 15
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 15
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 16
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 17
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 18
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 24
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 24
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 24
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 25
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 26
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 26
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 28
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 29
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 24
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                }
+              "capture_table": [
+                "@keyword.modifier.rust",
+                "@keyword.function.rust",
+                "@variable.rust",
+                "@function.rust",
+                "@declaration.rust",
+                "@punctuation.bracket.rust",
+                "@function.call.rust",
+                "@punctuation.delimiter.rust",
+                "ForgeInlineAddBg"
               ],
-              "editable_region": [],
+              "visible_decoration": [
+                [
+                  0,
+                  0,
+                  0,
+                  3,
+                  0,
+                  100
+                ],
+                [
+                  0,
+                  4,
+                  0,
+                  6,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  3,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  15,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  15,
+                  0,
+                  16,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  17,
+                  0,
+                  18,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  19,
+                  0,
+                  24,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  19,
+                  0,
+                  24,
+                  6,
+                  100
+                ],
+                [
+                  0,
+                  24,
+                  0,
+                  25,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  25,
+                  0,
+                  26,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  26,
+                  0,
+                  27,
+                  7,
+                  100
+                ],
+                [
+                  0,
+                  28,
+                  0,
+                  29,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  19,
+                  0,
+                  24,
+                  8,
+                  200
+                ]
+              ],
               "gutter": [
                 {
                   "placement": "inline",
@@ -699,205 +618,130 @@
                   "priority": 90
                 }
               ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 2
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 9
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 10
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 10
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 11
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 12
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 13
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 27
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 28
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 29
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 29
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 30
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 31
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 32
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                }
+              "capture_table": [
+                "@keyword.function.rust",
+                "@variable.rust",
+                "@function.rust",
+                "@declaration.rust",
+                "@punctuation.bracket.rust",
+                "@function.call.rust",
+                "@punctuation.delimiter.rust",
+                "ForgeInlineAddBg"
               ],
-              "editable_region": [],
+              "visible_decoration": [
+                [
+                  0,
+                  0,
+                  0,
+                  2,
+                  0,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  3,
+                  100
+                ],
+                [
+                  0,
+                  9,
+                  0,
+                  10,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  10,
+                  0,
+                  11,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  12,
+                  0,
+                  13,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  27,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  27,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  27,
+                  0,
+                  28,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  28,
+                  0,
+                  29,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  29,
+                  0,
+                  30,
+                  6,
+                  100
+                ],
+                [
+                  0,
+                  31,
+                  0,
+                  32,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  27,
+                  7,
+                  200
+                ]
+              ],
               "gutter": [
                 {
                   "placement": "inline",
@@ -954,10 +798,7 @@
             "id": "status:1:group:0:generation:1:revision:0:end",
             "text": [],
             "metadata": {
-              "content_node": "status:1:group:0:generation:1:revision:0",
-              "target": [],
-              "decoration": [],
-              "editable_region": []
+              "content_node": "status:1:group:0:generation:1:revision:0"
             }
           }
         ]
@@ -1089,7 +930,6 @@
                   "priority": 110
                 }
               ],
-              "editable_region": [],
               "fold": [
                 {
                   "id": "status:1:group:0:generation:1:revision:0",
@@ -1157,205 +997,130 @@
                   "priority": 90
                 }
               ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 3
-                    }
-                  },
-                  "capture": "@keyword.modifier.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 4
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 6
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 15
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 15
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 16
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 17
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 18
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 25
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 26
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 26
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 27
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 29
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 30
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                }
+              "capture_table": [
+                "@keyword.modifier.rust",
+                "@keyword.function.rust",
+                "@variable.rust",
+                "@function.rust",
+                "@declaration.rust",
+                "@punctuation.bracket.rust",
+                "@function.call.rust",
+                "@punctuation.delimiter.rust"
               ],
-              "editable_region": [],
+              "visible_decoration": [
+                [
+                  0,
+                  0,
+                  0,
+                  3,
+                  0,
+                  100
+                ],
+                [
+                  0,
+                  4,
+                  0,
+                  6,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  3,
+                  100
+                ],
+                [
+                  0,
+                  7,
+                  0,
+                  14,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  15,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  15,
+                  0,
+                  16,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  17,
+                  0,
+                  18,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  19,
+                  0,
+                  25,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  19,
+                  0,
+                  25,
+                  6,
+                  100
+                ],
+                [
+                  0,
+                  25,
+                  0,
+                  26,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  26,
+                  0,
+                  27,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  27,
+                  0,
+                  28,
+                  7,
+                  100
+                ],
+                [
+                  0,
+                  29,
+                  0,
+                  30,
+                  5,
+                  100
+                ]
+              ],
               "gutter": [
                 {
                   "placement": "inline",
@@ -1440,191 +1205,121 @@
                   "priority": 90
                 }
               ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 2
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 9
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 10
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 10
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 11
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 12
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 13
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 28
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 29
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 29
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 30
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 30
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 31
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 32
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 33
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                }
+              "capture_table": [
+                "@keyword.function.rust",
+                "@variable.rust",
+                "@function.rust",
+                "@declaration.rust",
+                "@punctuation.bracket.rust",
+                "@function.call.rust",
+                "@punctuation.delimiter.rust"
               ],
-              "editable_region": [],
+              "visible_decoration": [
+                [
+                  0,
+                  0,
+                  0,
+                  2,
+                  0,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  2,
+                  100
+                ],
+                [
+                  0,
+                  3,
+                  0,
+                  9,
+                  3,
+                  100
+                ],
+                [
+                  0,
+                  9,
+                  0,
+                  10,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  10,
+                  0,
+                  11,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  12,
+                  0,
+                  13,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  28,
+                  1,
+                  100
+                ],
+                [
+                  0,
+                  14,
+                  0,
+                  28,
+                  5,
+                  100
+                ],
+                [
+                  0,
+                  28,
+                  0,
+                  29,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  29,
+                  0,
+                  30,
+                  4,
+                  100
+                ],
+                [
+                  0,
+                  30,
+                  0,
+                  31,
+                  6,
+                  100
+                ],
+                [
+                  0,
+                  32,
+                  0,
+                  33,
+                  4,
+                  100
+                ]
+              ],
               "gutter": [
                 {
                   "placement": "inline",
@@ -1667,10 +1362,7 @@
             "id": "status:1:group:0:generation:1:revision:0:end",
             "text": [],
             "metadata": {
-              "content_node": "status:1:group:0:generation:1:revision:0",
-              "target": [],
-              "decoration": [],
-              "editable_region": []
+              "content_node": "status:1:group:0:generation:1:revision:0"
             }
           }
         ]
@@ -1776,107 +1468,72 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ]
+                  ],
                   "fold": [
                     {
                       "heading_start": {
@@ -1945,10 +1602,7 @@
                 "block": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                 "row_count": 1,
                 "metadata": {
-                  "content_node": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef"
                 }
               },
               {
@@ -2006,93 +1660,63 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 2
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      2,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      9,
+                      0,
+                      10,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      10,
+                      0,
+                      11,
+                      4,
+                      100
+                    ]
+                  ],
                   "fold": [
                     {
                       "heading_start": {
@@ -2161,10 +1785,7 @@
                 "block": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                 "row_count": 1,
                 "metadata": {
-                  "content_node": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf"
                 }
               }
             ],
@@ -2293,107 +1914,72 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ]
+                  ],
                   "fold": [
                     {
                       "heading_start": {
@@ -2462,10 +2048,7 @@
                 "block": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                 "row_count": 1,
                 "metadata": {
-                  "content_node": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef"
                 }
               },
               {
@@ -2520,93 +2103,63 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 2
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      2,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      9,
+                      0,
+                      10,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      10,
+                      0,
+                      11,
+                      4,
+                      100
+                    ]
+                  ],
                   "fold": [
                     {
                       "heading_start": {
@@ -2675,10 +2228,7 @@
                 "block": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                 "row_count": 1,
                 "metadata": {
-                  "content_node": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf"
                 }
               }
             ],
@@ -2791,219 +2341,139 @@
                 "priority": 90
               }
             ],
-            "visible_decoration": [
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 0
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 3
-                  }
-                },
-                "capture": "@keyword.modifier.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 4
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 6
-                  }
-                },
-                "capture": "@keyword.function.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@variable.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@function.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@declaration.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 14
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 15
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 15
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 16
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 17
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 18
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 25
-                  }
-                },
-                "capture": "@variable.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 25
-                  }
-                },
-                "capture": "@function.call.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 25
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 26
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 26
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 27
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 27
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 28
-                  }
-                },
-                "capture": "@punctuation.delimiter.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 29
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 30
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 25
-                  }
-                },
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200
-              }
+            "capture_table": [
+              "@keyword.modifier.rust",
+              "@keyword.function.rust",
+              "@variable.rust",
+              "@function.rust",
+              "@declaration.rust",
+              "@punctuation.bracket.rust",
+              "@function.call.rust",
+              "@punctuation.delimiter.rust",
+              "ForgeInlineDeleteBg"
             ],
-            "editable_region": [],
+            "visible_decoration": [
+              [
+                0,
+                0,
+                0,
+                3,
+                0,
+                100
+              ],
+              [
+                0,
+                4,
+                0,
+                6,
+                1,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                2,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                3,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                4,
+                100
+              ],
+              [
+                0,
+                14,
+                0,
+                15,
+                5,
+                100
+              ],
+              [
+                0,
+                15,
+                0,
+                16,
+                5,
+                100
+              ],
+              [
+                0,
+                17,
+                0,
+                18,
+                5,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                25,
+                2,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                25,
+                6,
+                100
+              ],
+              [
+                0,
+                25,
+                0,
+                26,
+                5,
+                100
+              ],
+              [
+                0,
+                26,
+                0,
+                27,
+                5,
+                100
+              ],
+              [
+                0,
+                27,
+                0,
+                28,
+                7,
+                100
+              ],
+              [
+                0,
+                29,
+                0,
+                30,
+                5,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                25,
+                8,
+                200
+              ]
+            ],
             "fold": [
               {
                 "heading_start": {
@@ -3113,219 +2583,139 @@
                 "priority": 90
               }
             ],
-            "visible_decoration": [
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 0
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 3
-                  }
-                },
-                "capture": "@keyword.modifier.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 4
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 6
-                  }
-                },
-                "capture": "@keyword.function.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@variable.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@function.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 7
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 14
-                  }
-                },
-                "capture": "@declaration.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 14
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 15
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 15
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 16
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 17
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 18
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 24
-                  }
-                },
-                "capture": "@variable.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 24
-                  }
-                },
-                "capture": "@function.call.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 24
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 25
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 25
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 26
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 26
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 27
-                  }
-                },
-                "capture": "@punctuation.delimiter.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 28
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 29
-                  }
-                },
-                "capture": "@punctuation.bracket.rust",
-                "priority": 100
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 19
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 24
-                  }
-                },
-                "capture": "ForgeInlineAddBg",
-                "priority": 200
-              }
+            "capture_table": [
+              "@keyword.modifier.rust",
+              "@keyword.function.rust",
+              "@variable.rust",
+              "@function.rust",
+              "@declaration.rust",
+              "@punctuation.bracket.rust",
+              "@function.call.rust",
+              "@punctuation.delimiter.rust",
+              "ForgeInlineAddBg"
             ],
-            "editable_region": [],
+            "visible_decoration": [
+              [
+                0,
+                0,
+                0,
+                3,
+                0,
+                100
+              ],
+              [
+                0,
+                4,
+                0,
+                6,
+                1,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                2,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                3,
+                100
+              ],
+              [
+                0,
+                7,
+                0,
+                14,
+                4,
+                100
+              ],
+              [
+                0,
+                14,
+                0,
+                15,
+                5,
+                100
+              ],
+              [
+                0,
+                15,
+                0,
+                16,
+                5,
+                100
+              ],
+              [
+                0,
+                17,
+                0,
+                18,
+                5,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                24,
+                2,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                24,
+                6,
+                100
+              ],
+              [
+                0,
+                24,
+                0,
+                25,
+                5,
+                100
+              ],
+              [
+                0,
+                25,
+                0,
+                26,
+                5,
+                100
+              ],
+              [
+                0,
+                26,
+                0,
+                27,
+                7,
+                100
+              ],
+              [
+                0,
+                28,
+                0,
+                29,
+                5,
+                100
+              ],
+              [
+                0,
+                19,
+                0,
+                24,
+                8,
+                200
+              ]
+            ],
             "gutter": [
               {
                 "placement": "inline",
@@ -3621,7 +3011,6 @@
                       "priority": 110
                     }
                   ],
-                  "editable_region": [],
                   "fold": [
                     {
                       "id": "status:1:group:0:generation:1:revision:4",
@@ -3687,219 +3076,139 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 25
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 26
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 26
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 27
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust",
+                    "ForgeInlineDeleteBg"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      17,
+                      0,
+                      18,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      25,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      25,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      25,
+                      0,
+                      26,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      26,
+                      0,
+                      27,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      27,
+                      0,
+                      28,
+                      7,
+                      100
+                    ],
+                    [
+                      0,
+                      29,
+                      0,
+                      30,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      25,
+                      8,
+                      200
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",
@@ -3982,219 +3291,139 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 24
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 25
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 26
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 26
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust",
+                    "ForgeInlineAddBg"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      17,
+                      0,
+                      18,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      24,
+                      0,
+                      25,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      25,
+                      0,
+                      26,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      26,
+                      0,
+                      27,
+                      7,
+                      100
+                    ],
+                    [
+                      0,
+                      28,
+                      0,
+                      29,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      8,
+                      200
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",
@@ -4237,10 +3466,7 @@
                 "block": "status:1:group:0:generation:1:revision:4:end",
                 "row_count": 0,
                 "metadata": {
-                  "content_node": "status:1:group:0:generation:1:revision:4",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:group:0:generation:1:revision:4"
                 }
               }
             ],
@@ -4384,7 +3610,6 @@
                       "priority": 110
                     }
                   ],
-                  "editable_region": [],
                   "fold": [
                     {
                       "id": "status:1:group:0:generation:1:revision:3",
@@ -4450,205 +3675,130 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 25
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 26
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 26
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 27
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      17,
+                      0,
+                      18,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      25,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      25,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      25,
+                      0,
+                      26,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      26,
+                      0,
+                      27,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      27,
+                      0,
+                      28,
+                      7,
+                      100
+                    ],
+                    [
+                      0,
+                      29,
+                      0,
+                      30,
+                      5,
+                      100
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",
@@ -4691,10 +3841,7 @@
                 "block": "status:1:group:0:generation:1:revision:3:end",
                 "row_count": 0,
                 "metadata": {
-                  "content_node": "status:1:group:0:generation:1:revision:3",
-                  "target": [],
-                  "decoration": [],
-                  "editable_region": []
+                  "content_node": "status:1:group:0:generation:1:revision:3"
                 }
               }
             ],
@@ -4815,219 +3962,139 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 3
-                        }
-                      },
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 4
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 6
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 7
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 14
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 15
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 15
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 16
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 24
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 25
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 25
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 26
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 26
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 19
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
-                    }
+                  "capture_table": [
+                    "@keyword.modifier.rust",
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust",
+                    "ForgeInlineAddBg"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      3,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      4,
+                      0,
+                      6,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      7,
+                      0,
+                      14,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      15,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      15,
+                      0,
+                      16,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      17,
+                      0,
+                      18,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      24,
+                      0,
+                      25,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      25,
+                      0,
+                      26,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      26,
+                      0,
+                      27,
+                      7,
+                      100
+                    ],
+                    [
+                      0,
+                      28,
+                      0,
+                      29,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      19,
+                      0,
+                      24,
+                      8,
+                      200
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",
@@ -5128,205 +4195,130 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 2
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 27
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 31
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 32
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
-                    }
+                  "capture_table": [
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust",
+                    "ForgeInlineAddBg"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      2,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      9,
+                      0,
+                      10,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      10,
+                      0,
+                      11,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      12,
+                      0,
+                      13,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      27,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      27,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      27,
+                      0,
+                      28,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      28,
+                      0,
+                      29,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      29,
+                      0,
+                      30,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      31,
+                      0,
+                      32,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      27,
+                      7,
+                      200
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",
@@ -5489,191 +4481,121 @@
                       "priority": 90
                     }
                   ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 2
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 30
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 31
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 32
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 33
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    }
+                  "capture_table": [
+                    "@keyword.function.rust",
+                    "@variable.rust",
+                    "@function.rust",
+                    "@declaration.rust",
+                    "@punctuation.bracket.rust",
+                    "@function.call.rust",
+                    "@punctuation.delimiter.rust"
                   ],
-                  "editable_region": [],
+                  "visible_decoration": [
+                    [
+                      0,
+                      0,
+                      0,
+                      2,
+                      0,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      2,
+                      100
+                    ],
+                    [
+                      0,
+                      3,
+                      0,
+                      9,
+                      3,
+                      100
+                    ],
+                    [
+                      0,
+                      9,
+                      0,
+                      10,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      10,
+                      0,
+                      11,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      12,
+                      0,
+                      13,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      28,
+                      1,
+                      100
+                    ],
+                    [
+                      0,
+                      14,
+                      0,
+                      28,
+                      5,
+                      100
+                    ],
+                    [
+                      0,
+                      28,
+                      0,
+                      29,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      29,
+                      0,
+                      30,
+                      4,
+                      100
+                    ],
+                    [
+                      0,
+                      30,
+                      0,
+                      31,
+                      6,
+                      100
+                    ],
+                    [
+                      0,
+                      32,
+                      0,
+                      33,
+                      4,
+                      100
+                    ]
+                  ],
                   "gutter": [
                     {
                       "placement": "inline",

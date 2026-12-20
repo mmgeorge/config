@@ -31,7 +31,35 @@ pub fn provider_visible(kind: &str) -> bool {
 
 /// Rejects unknown event variants and missing fields before serialization.
 pub fn validate(channel: &str, name: &str, payload: impl serde::Serialize) -> Result<(), String> {
-    let payload = serde_json::to_value(payload).map_err(|error| error.to_string())?;
+    let raw = serde_json::value::to_raw_value(&payload).map_err(|error| error.to_string())?;
+    validate_raw(channel, name, &raw)
+}
+
+pub(crate) fn validate_raw(
+    channel: &str,
+    name: &str,
+    raw: &serde_json::value::RawValue,
+) -> Result<(), String> {
+    let events = match channel {
+        "session" => SESSION,
+        "provider" => PROVIDER,
+        "request" => REQUEST,
+        "document" => DOCUMENT,
+        _ => return Err(format!("unknown event channel: {channel}")),
+    };
+    let event = events
+        .iter()
+        .find(|event| event.name == name)
+        .ok_or_else(|| format!("unknown {channel} event: {name}"))?;
+    let trimmed = raw.get().trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(format!("{channel} event {name} requires an object payload"));
+    }
+    if event.required.is_empty() && !(channel == "session" && name == "provider_event") {
+        return Ok(());
+    }
+    let payload: Value =
+        serde_json::from_str(trimmed).map_err(|error| format!("invalid {channel} event {name} payload: {error}"))?;
     validate_payload(channel, name, &payload)
 }
 

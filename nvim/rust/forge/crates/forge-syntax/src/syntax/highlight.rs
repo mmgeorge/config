@@ -3,10 +3,11 @@ use std::ops::{ControlFlow, Range as ByteRange};
 use std::sync::Arc;
 
 use tree_sitter::{
-    Node, Point, QueryCursor, QueryCursorOptions, QueryPredicateArg, Range, StreamingIterator, Tree,
+    Node, Parser, Point, QueryCursor, QueryCursorOptions, Range, StreamingIterator, Tree,
 };
 
-use super::tree::{ParsedSource, parse_tree};
+use super::query::CaptureDirective;
+use super::tree::{ParsedSource, parse_tree_with_parser};
 use crate::source::SourceVersion;
 use crate::workers::WorkBudget;
 
@@ -90,17 +91,21 @@ enum HighlightBacking {
 
 pub(super) struct ScopedHighlights {
     windows: Box<[OnceCell<Highlights>]>,
+    context_only: bool,
 }
 
 impl ScopedHighlights {
-    fn new(line_count: usize) -> Self {
+    fn new(line_count: usize, context_only: bool) -> Self {
         let count = line_count.div_ceil(SCOPED_WINDOW_ROWS).max(1);
         let windows = (0..count).map(|_| OnceCell::new()).collect();
-        Self { windows }
+        Self {
+            windows,
+            context_only,
+        }
     }
 
     fn window(&self, root: &ParsedSource, index: usize) -> &Highlights {
-        self.windows[index].get_or_init(|| prepare_window(root, index))
+        self.windows[index].get_or_init(|| prepare_window(root, index, self.context_only))
     }
 
     pub(super) fn account(&self) -> (usize, usize, usize) {
@@ -168,6 +173,10 @@ struct ParseSession<'a> {
     root: &'a Tree,
     byte_range: Option<ByteRange<usize>>,
     window: usize,
+    parser: Option<Parser>,
+    parser_language: Option<SyntaxLanguage>,
+    cursors: Vec<QueryCursor>,
+    context_only: bool,
 }
 
 impl HighlightedSource {
@@ -186,12 +195,18 @@ impl HighlightedSource {
         }
         let scoped = Arc::clone(
             root.scoped_highlights
-                .get_or_init(|| Arc::new(ScopedHighlights::new(root.line.len()))),
+                .get_or_init(|| Arc::new(ScopedHighlights::new(root.line.len(), false))),
         );
         Self {
             root,
             backing: HighlightBacking::Scoped(scoped),
         }
+    }
+
+    fn scoped_context(&self) -> &ScopedHighlights {
+        self.root
+            .scoped_context
+            .get_or_init(|| Arc::new(ScopedHighlights::new(self.root.line.len(), true)))
     }
 
     fn complete_highlights(&self) -> &Highlights {
@@ -209,18 +224,64 @@ impl HighlightedSource {
         }
     }
 
-    pub(super) fn tree_for(&self, capture: &SyntaxCapture) -> Option<&Tree> {
+    pub(super) fn context_tree_for(&self, capture: &SyntaxCapture) -> Option<&Tree> {
         if capture.tree == 0 {
             return Some(&self.root.tree);
         }
         match &self.backing {
             HighlightBacking::Complete(highlights) => highlights.tree.get(capture.tree - 1),
-            HighlightBacking::Scoped(scoped) => scoped
+            HighlightBacking::Scoped(_) => self
+                .scoped_context()
                 .windows
                 .get(capture.window)?
                 .get()?
                 .tree
                 .get(capture.tree - 1),
+        }
+    }
+
+    /// Visits `SyntaxFamily::Context` captures intersecting an end-exclusive source row range
+    /// without initializing full syntax highlight windows.
+    pub fn context_captures_intersecting_rows(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = &SyntaxCapture> {
+        match &self.backing {
+            HighlightBacking::Complete(highlights) => CaptureRows {
+                source: CaptureRowsSource::Complete(highlights),
+                pending: if start < end && !highlights.index.is_empty() {
+                    vec![(0, highlights.index.len())]
+                } else {
+                    Vec::new()
+                },
+                start,
+                end,
+            },
+            HighlightBacking::Scoped(_) => {
+                let scoped = self.scoped_context();
+                let (first_window, end_window) = if start < end && !scoped.windows.is_empty() {
+                    let first = (start / SCOPED_WINDOW_ROWS).min(scoped.windows.len());
+                    let last = ((end - 1) / SCOPED_WINDOW_ROWS + 1).min(scoped.windows.len());
+                    (first, last.max(first))
+                } else {
+                    (0, 0)
+                };
+                CaptureRows {
+                    source: CaptureRowsSource::Scoped {
+                        root: &self.root,
+                        scoped,
+                        first_window,
+                        next_window: first_window,
+                        end_window,
+                        current_window: first_window,
+                        current: None,
+                    },
+                    pending: Vec::new(),
+                    start,
+                    end,
+                }
+            }
         }
     }
 
@@ -308,6 +369,10 @@ pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highli
         root: &root.tree,
         byte_range: None,
         window: 0,
+        parser: None,
+        parser_language: None,
+        cursors: Vec::new(),
+        context_only: false,
     };
     session.parse_language(root.language(), &[])?;
     session.parsed.index = capture_index(&session.parsed.capture);
@@ -320,7 +385,7 @@ pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highli
     Ok(session.parsed)
 }
 
-fn prepare_window(root: &ParsedSource, window: usize) -> Highlights {
+fn prepare_window(root: &ParsedSource, window: usize, context_only: bool) -> Highlights {
     let start_row = window * SCOPED_WINDOW_ROWS;
     let start_byte = root.line.get(start_row).copied().unwrap_or(0);
     let end_row = (window + 1) * SCOPED_WINDOW_ROWS;
@@ -341,6 +406,10 @@ fn prepare_window(root: &ParsedSource, window: usize) -> Highlights {
         root: &root.tree,
         byte_range: Some(start_byte..end_byte),
         window,
+        parser: None,
+        parser_language: None,
+        cursors: Vec::new(),
+        context_only,
     };
     if session.parse_language(root.language(), &[]).is_err() {
         return Highlights::empty(root.source().clone());
@@ -472,12 +541,24 @@ impl ParseSession<'_> {
         let embedded = if self.active_injection.len() == 1 {
             None
         } else {
-            Some(parse_tree(&self.parsed.source, language, included, budget)?)
+            let parser = self.parser.get_or_insert_with(Parser::new);
+            Some(parse_tree_with_parser(
+                parser,
+                &mut self.parser_language,
+                &self.parsed.source,
+                language,
+                included,
+                budget,
+            )?)
         };
         let tree = embedded.as_ref().unwrap_or(self.root);
         let tree_index = if embedded.is_some() { self.parsed.tree.len() + 1 } else { 0 };
+        let mut retained_embedded = false;
         let mut injection: Vec<(usize, String, Vec<SyntaxRange>)> = Vec::new();
         for (family, kind) in PARSE_QUERY {
+            if self.context_only && family == SyntaxFamily::Highlight {
+                continue;
+            }
             let Some(query) = LanguageQueries::of(language)
                 .resolve(kind, Some((budget, "syntax.highlight_query")))?
             else {
@@ -490,10 +571,12 @@ impl ParseSession<'_> {
                 SyntaxFamily::Context => "syntax.context",
             });
             let start = self.parsed.capture.len();
-            let mut cursor = QueryCursor::new();
+            let mut cursor = self.cursors.pop().unwrap_or_else(QueryCursor::new);
             cursor.set_match_limit(u32::MAX);
             if let Some(range) = &self.byte_range {
                 cursor.set_byte_range(range.clone());
+            } else {
+                cursor.set_byte_range(0..usize::MAX);
             }
             let mut query_progress = |_: &tree_sitter::QueryCursorState| {
                 if budget.check().is_ok() {
@@ -504,149 +587,137 @@ impl ParseSession<'_> {
             };
             let source = self.parsed.source.clone();
             let options = QueryCursorOptions::new().progress_callback(&mut query_progress);
+            let line = self.line;
+            let window = self.window;
+            let parsed_captures = &mut self.parsed.capture;
+            let source_bytes = source.bytes();
+            let source_text = source.text();
             let mut collect = |matched: &tree_sitter::QueryMatch<'_, '_>,
                                captures: &[tree_sitter::QueryCapture<'_>]|
              -> Result<(), SyntaxError> {
                 budget.check().map_err(stop_error)?;
-                if !query.accepts(matched, self.parsed.source.bytes()) {
+                if !query.accepts(matched, source_bytes) {
                     return Ok(());
                 }
-                let properties = query.query.property_settings(matched.pattern_index);
-                let mut injected_language = properties
-                    .iter()
-                    .find(|property| property.key.as_ref() == "injection.language")
-                    .and_then(|property| property.value.as_deref())
-                    .map(str::to_owned);
+                let meta = &query.pattern_meta[matched.pattern_index];
+                let mut injected_language: Option<String> = None;
                 let mut ranges = Vec::new();
                 for capture in captures {
-                    let name = &names[capture.index as usize];
-                    let directives = query.query.general_predicates(matched.pattern_index);
-                    let range = self.capture_range(capture.node, capture.index, directives)?;
+                    let capture_index = capture.index as usize;
+                    let name = &names[capture_index];
+                    let range = capture_range_for(
+                        line,
+                        source_bytes.len(),
+                        capture.node,
+                        capture.index,
+                        &meta.directives,
+                    )?;
                     let mut url = None;
-                    for directive in query.query.general_predicates(matched.pattern_index) {
-                        if !matches!(directive.args.first(), Some(QueryPredicateArg::Capture(index)) if *index == capture.index)
-                        {
-                            continue;
-                        }
-                        match directive.operator.as_ref() {
-                            "forge-url!" => {
-                                if let Some(QueryPredicateArg::Capture(target)) =
-                                    directive.args.get(1)
-                                {
+                    if !meta.directives.is_empty() {
+                        for directive in &meta.directives {
+                            match *directive {
+                                CaptureDirective::ForgeUrl {
+                                    capture: source_cap,
+                                    target,
+                                } if source_cap == capture.index => {
                                     url = matched
                                         .captures()
                                         .iter()
-                                        .find(|capture| capture.index == *target)
+                                        .find(|capture| capture.index == target)
                                         .map(|capture| {
-                                            self.capture_range(
+                                            capture_range_for(
+                                                line,
+                                                source_bytes.len(),
                                                 capture.node,
                                                 capture.index,
-                                                directives,
+                                                &meta.directives,
                                             )
                                         })
                                         .transpose()?;
                                 }
-                            }
-                            "set-lang-from-info-string!" => {
-                                injected_language = self
-                                    .parsed
-                                    .source
-                                    .text()
-                                    .get(capture.node.byte_range())
-                                    .and_then(|text| text.split_whitespace().next())
-                                    .map(|text| text.trim_matches(['{', '}', '.']).to_owned())
-                            }
-                            "set-lang-from-mimetype!" => {
-                                injected_language = mime_language(
-                                    self.parsed
-                                        .source
-                                        .text()
+                                CaptureDirective::SetLangFromInfoString { capture: source_cap }
+                                    if source_cap == capture.index =>
+                                {
+                                    injected_language = source_text
                                         .get(capture.node.byte_range())
-                                        .unwrap_or_default(),
-                                )
-                                .map(str::to_owned)
+                                        .and_then(|text| text.split_whitespace().next())
+                                        .map(|text| text.trim_matches(['{', '}', '.']).to_owned());
+                                }
+                                CaptureDirective::SetLangFromMimetype { capture: source_cap }
+                                    if source_cap == capture.index =>
+                                {
+                                    injected_language = mime_language(
+                                        source_text
+                                            .get(capture.node.byte_range())
+                                            .unwrap_or_default(),
+                                    )
+                                    .map(str::to_owned);
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                     if family == SyntaxFamily::Injection {
-                        if name.as_ref() == "injection.language" {
-                            injected_language = self
-                                .parsed
-                                .source
-                                .text()
+                        if query.injection_language_capture == Some(capture.index) {
+                            injected_language = source_text
                                 .get(capture.node.byte_range())
                                 .map(str::to_owned);
                         }
-                        if name.as_ref() == "injection.content" && range.start_byte < range.end_byte
+                        if query.injection_content_capture == Some(capture.index)
+                            && range.start_byte < range.end_byte
                         {
-                            let include_children = properties.iter().any(|property| {
-                                property.key.as_ref() == "injection.include-children"
-                            });
-                            ranges.extend(injection_ranges(capture.node, range, include_children));
+                            ranges.extend(injection_ranges(
+                                capture.node,
+                                range,
+                                meta.include_children,
+                            ));
                         }
                     }
-                    if name.starts_with('_') && url.is_none() {
+                    if query.capture_is_hidden[capture_index] && url.is_none() {
                         continue;
                     }
-                    let applicable = |property: &&tree_sitter::QueryProperty| {
-                        property
-                            .capture_id
-                            .is_none_or(|index| index == capture.index as usize)
-                    };
-                    let priority = properties
-                        .iter()
-                        .filter(applicable)
-                        .find(|property| property.key.as_ref() == "priority")
-                        .and_then(|property| property.value.as_deref())
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(100);
-                    let conceal = properties
-                        .iter()
-                        .filter(applicable)
-                        .find(|property| property.key.as_ref() == "conceal")
-                        .and_then(|property| property.value.as_deref())
-                        .map(Arc::from);
-                    let conceal_line = properties.iter().filter(applicable).any(|property| {
-                        property.key.as_ref() == "conceal_lines"
-                            || property.key.as_ref() == "conceal_line"
-                    });
-                    self.parsed.capture.push(SyntaxCapture {
+                    let (priority, conceal, conceal_line) = meta.capture_style(capture.index);
+                    if family == SyntaxFamily::Context && tree_index != 0 {
+                        retained_embedded = true;
+                    }
+                    parsed_captures.push(SyntaxCapture {
                         family,
                         language,
                         name: Arc::clone(name),
                         range,
                         pattern: matched.pattern_index,
-                        tree: tree_index,
-                        order: self.parsed.capture.len(),
-                        window: self.window,
+                        tree: if family == SyntaxFamily::Context {
+                            tree_index
+                        } else {
+                            0
+                        },
+                        order: parsed_captures.len(),
+                        window,
                         priority,
                         conceal,
                         conceal_line,
                         url,
                     });
                 }
-                if family == SyntaxFamily::Injection
-                    && let Some(language) = injected_language
-                    && !ranges.is_empty()
-                {
-                    let combined = properties
-                        .iter()
-                        .any(|property| property.key.as_ref() == "injection.combined");
-                    if combined
-                        && let Some((_, _, existing)) =
-                            injection.iter_mut().find(|(pattern, name, _)| {
-                                *pattern == matched.pattern_index && *name == language
-                            })
-                    {
-                        existing.extend(ranges);
-                    } else {
-                        injection.push((matched.pattern_index, language, ranges));
+                if family == SyntaxFamily::Injection && !ranges.is_empty() {
+                    let language_name = injected_language
+                        .or_else(|| meta.injected_language.as_deref().map(str::to_owned));
+                    if let Some(language) = language_name {
+                        if meta.combined
+                            && let Some((_, _, existing)) =
+                                injection.iter_mut().find(|(pattern, name, _)| {
+                                    *pattern == matched.pattern_index && *name == language
+                                })
+                        {
+                            existing.extend(ranges);
+                        } else {
+                            injection.push((matched.pattern_index, language, ranges));
+                        }
                     }
                 }
                 Ok(())
             };
-            if family == SyntaxFamily::Highlight {
+            let run_result = if family == SyntaxFamily::Highlight {
                 // Matches can finish out of source order. Neovim paints the capture stream.
                 let mut captures = cursor.captures_with_options(
                     &query.query,
@@ -654,9 +725,16 @@ impl ParseSession<'_> {
                     source.bytes(),
                     options,
                 );
+                let mut result = Ok(());
                 while let Some((matched, index)) = captures.next() {
-                    collect(matched, std::slice::from_ref(&matched.captures()[*index]))?;
+                    if let Err(error) =
+                        collect(matched, std::slice::from_ref(&matched.captures()[*index]))
+                    {
+                        result = Err(error);
+                        break;
+                    }
                 }
+                result
             } else {
                 let mut matches = cursor.matches_with_options(
                     &query.query,
@@ -664,17 +742,29 @@ impl ParseSession<'_> {
                     source.bytes(),
                     options,
                 );
+                let mut result = Ok(());
                 while let Some(matched) = matches.next() {
-                    collect(matched, matched.captures())?;
+                    if let Err(error) = collect(matched, matched.captures()) {
+                        result = Err(error);
+                        break;
+                    }
                 }
-            }
+                result
+            };
+            self.cursors.push(cursor);
+            run_result?;
             timer.finish(
                 crate::profile::Outcome::Completed,
                 self.parsed.capture.len() - start,
                 0,
             );
         }
-        if let Some(tree) = embedded {
+        let parent_included = if !injection.is_empty() {
+            Some(embedded.as_ref().unwrap_or(self.root).included_ranges())
+        } else {
+            None
+        };
+        if retained_embedded && let Some(tree) = embedded {
             self.parsed.tree.push(tree);
         }
         for (_, name, mut range) in injection {
@@ -687,13 +777,12 @@ impl ParseSession<'_> {
                 available: injected.is_some(),
             });
             if let Some(injected) = injected {
+                if self.context_only && injected == SyntaxLanguage::MarkdownInline {
+                    continue;
+                }
                 let included: Vec<_> = range.iter().copied().map(native_range).collect();
                 if language == injected
-                    && included == if tree_index == 0 {
-                        self.root.included_ranges()
-                    } else {
-                        self.parsed.tree[tree_index - 1].included_ranges()
-                    }
+                    && parent_included.as_deref() == Some(included.as_slice())
                 {
                     continue;
                 }
@@ -703,62 +792,68 @@ impl ParseSession<'_> {
         self.active_injection.pop();
         Ok(())
     }
+}
 
-    fn capture_range(
-        &self,
-        node: Node<'_>,
-        capture: u32,
-        directive: &[tree_sitter::QueryPredicate],
-    ) -> Result<SyntaxRange, SyntaxError> {
-        let mut range = node_range(node);
-        for directive in directive {
-            if directive.operator.as_ref() != "offset!"
-                || !matches!(directive.args.first(), Some(QueryPredicateArg::Capture(index)) if *index == capture)
-            {
-                continue;
-            }
-            let offset: [i32; 4] = std::array::from_fn(|index| match &directive.args[index + 1] {
-                QueryPredicateArg::String(value) => value.parse().unwrap(),
-                _ => unreachable!(),
-            });
-            range = self.offset_range(range, &offset)?;
-        }
-        Ok(range)
-    }
-
-    fn offset_range(&self, range: SyntaxRange, offset: &[i32]) -> Result<SyntaxRange, SyntaxError> {
-        let point = |point: SyntaxPoint,
-                     row: i32,
-                     column: i32|
-         -> Result<(SyntaxPoint, usize), SyntaxError> {
-            let row = point
-                .row
-                .checked_add_signed(row as isize)
-                .ok_or_else(|| SyntaxError::Query("negative offset row".into()))?;
-            let column = point
-                .column
-                .checked_add_signed(column as isize)
-                .ok_or_else(|| SyntaxError::Query("negative offset column".into()))?;
-            let byte = self
-                .line
-                .get(row)
-                .and_then(|start| start.checked_add(column))
-                .filter(|byte| *byte <= self.parsed.source.bytes().len())
-                .ok_or_else(|| SyntaxError::Query("offset outside source".into()))?;
-            Ok((SyntaxPoint { row, column }, byte))
+fn capture_range_for(
+    line: &[usize],
+    source_len: usize,
+    node: Node<'_>,
+    capture: u32,
+    directives: &[CaptureDirective],
+) -> Result<SyntaxRange, SyntaxError> {
+    let mut range = node_range(node);
+    for directive in directives {
+        let CaptureDirective::Offset {
+            capture: target,
+            offset,
+        } = directive
+        else {
+            continue;
         };
-        let (start, start_byte) = point(range.start, offset[0], offset[1])?;
-        let (end, end_byte) = point(range.end, offset[2], offset[3])?;
-        if start_byte > end_byte {
-            return Err(SyntaxError::Query("inverted offset range".into()));
+        if *target != capture {
+            continue;
         }
-        Ok(SyntaxRange {
-            start_byte,
-            end_byte,
-            start,
-            end,
-        })
+        range = offset_range_for(line, source_len, range, offset)?;
     }
+    Ok(range)
+}
+
+fn offset_range_for(
+    line: &[usize],
+    source_len: usize,
+    range: SyntaxRange,
+    offset: &[i32; 4],
+) -> Result<SyntaxRange, SyntaxError> {
+    let point = |point: SyntaxPoint,
+                 row: i32,
+                 column: i32|
+     -> Result<(SyntaxPoint, usize), SyntaxError> {
+        let row = point
+            .row
+            .checked_add_signed(row as isize)
+            .ok_or_else(|| SyntaxError::Query("negative offset row".into()))?;
+        let column = point
+            .column
+            .checked_add_signed(column as isize)
+            .ok_or_else(|| SyntaxError::Query("negative offset column".into()))?;
+        let byte = line
+            .get(row)
+            .and_then(|start| start.checked_add(column))
+            .filter(|byte| *byte <= source_len)
+            .ok_or_else(|| SyntaxError::Query("offset outside source".into()))?;
+        Ok((SyntaxPoint { row, column }, byte))
+    };
+    let (start, start_byte) = point(range.start, offset[0], offset[1])?;
+    let (end, end_byte) = point(range.end, offset[2], offset[3])?;
+    if start_byte > end_byte {
+        return Err(SyntaxError::Query("inverted offset range".into()));
+    }
+    Ok(SyntaxRange {
+        start_byte,
+        end_byte,
+        start,
+        end,
+    })
 }
 
 fn node_range(node: Node<'_>) -> SyntaxRange {

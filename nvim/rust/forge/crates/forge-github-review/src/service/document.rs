@@ -257,20 +257,22 @@ impl ReviewService {
             region.iter().find(|field| field.region.0 == "body"),
         ) {
             Some(
-                engine
-                    .analyze(forge_syntax::syntax::ParseRequest {
-                        source: forge_syntax::source::SourceVersion::new(
-                            body.text.as_bytes().to_vec(),
-                            forge_syntax::source::Representation::Raw,
-                        )?,
-                        language: forge_syntax::syntax::SyntaxLanguage::Markdown,
-                        priority: WorkPriority::Visible,
-                        deadline: Some(
-                            std::time::Instant::now() + std::time::Duration::from_secs(10),
-                        ),
-                    })
-                    .await
-                    .map_err(ReviewDocumentError::SyntaxAnalysis)?,
+                forge_syntax::syntax::HighlightedSource::scoped(
+                    engine
+                        .parse(forge_syntax::syntax::ParseRequest {
+                            source: forge_syntax::source::SourceVersion::new(
+                                body.text.as_bytes().to_vec(),
+                                forge_syntax::source::Representation::Raw,
+                            )?,
+                            language: forge_syntax::syntax::SyntaxLanguage::Markdown,
+                            priority: WorkPriority::Visible,
+                            deadline: Some(
+                                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                            ),
+                        })
+                        .await
+                        .map_err(ReviewDocumentError::SyntaxAnalysis)?,
+                ),
             )
         } else {
             None

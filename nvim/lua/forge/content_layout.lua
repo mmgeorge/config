@@ -42,6 +42,7 @@ local M = {}
 ---@field source_anchor? table
 ---@field source_overlay? table[]
 ---@field decoration? table[]
+---@field capture_table? string[]
 ---@field visible_decoration? table[]
 ---@field source_highlight? table[]
 
@@ -196,6 +197,7 @@ end
 ---@param materialized? boolean Leading presentation columns already exist as display whitespace.
 ---@return integer[]
 function M.install(buffer, namespace, start_row, entry, physical_row, materialized)
+  if not entry.row_layout then M.prepare(entry) end
   local marks = {}
   for row, row_layout in pairs(entry.row_layout) do
     local target_row = physical_row and physical_row(start_row + row) or nil

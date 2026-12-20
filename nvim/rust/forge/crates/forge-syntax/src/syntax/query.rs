@@ -11,6 +11,64 @@ pub(super) struct CompiledQuery {
     pub query: Query,
     names: OnceLock<Vec<Arc<str>>>,
     predicate: Vec<Vec<Predicate>>,
+    pub(super) pattern_meta: Vec<PatternMeta>,
+    pub(super) capture_is_hidden: Vec<bool>,
+    pub(super) injection_language_capture: Option<u32>,
+    pub(super) injection_content_capture: Option<u32>,
+}
+
+pub(super) struct PatternMeta {
+    pub(super) injected_language: Option<Arc<str>>,
+    pub(super) include_children: bool,
+    pub(super) combined: bool,
+    pub(super) default_priority: u16,
+    pub(super) default_conceal: Option<Arc<str>>,
+    pub(super) default_conceal_line: bool,
+    pub(super) capture_props: Vec<CaptureProp>,
+    pub(super) directives: Vec<CaptureDirective>,
+}
+
+pub(super) struct CaptureProp {
+    pub(super) capture_id: u32,
+    pub(super) priority: Option<u16>,
+    pub(super) conceal: Option<Arc<str>>,
+    pub(super) conceal_line: bool,
+}
+
+pub(super) enum CaptureDirective {
+    Offset { capture: u32, offset: [i32; 4] },
+    ForgeUrl { capture: u32, target: u32 },
+    SetLangFromInfoString { capture: u32 },
+    SetLangFromMimetype { capture: u32 },
+}
+
+impl PatternMeta {
+    pub(super) fn capture_style(&self, capture_id: u32) -> (u16, Option<Arc<str>>, bool) {
+        if self.capture_props.is_empty() {
+            return (
+                self.default_priority,
+                self.default_conceal.clone(),
+                self.default_conceal_line,
+            );
+        }
+        let mut priority = self.default_priority;
+        let mut conceal = self.default_conceal.clone();
+        let mut conceal_line = self.default_conceal_line;
+        for prop in &self.capture_props {
+            if prop.capture_id == capture_id {
+                if let Some(value) = prop.priority {
+                    priority = value;
+                }
+                if let Some(value) = &prop.conceal {
+                    conceal = Some(Arc::clone(value));
+                }
+                if prop.conceal_line {
+                    conceal_line = true;
+                }
+            }
+        }
+        (priority, conceal, conceal_line)
+    }
 }
 
 enum Predicate {
@@ -42,21 +100,27 @@ impl CompiledQuery {
         let source = url_directive.replace_all(source, "(#forge-url! $1 $2)");
         let query =
             Query::new(language, &source).map_err(|error| SyntaxError::Query(error.to_string()))?;
-        let mut predicate = Vec::new();
+        let mut predicate = Vec::with_capacity(query.pattern_count());
+        let mut pattern_meta = Vec::with_capacity(query.pattern_count());
         for index in 0..query.pattern_count() {
             if !query.property_predicates(index).is_empty() {
                 return Err(SyntaxError::Query("unsupported property predicate".into()));
             }
             let mut compiled = Vec::new();
+            let mut directives = Vec::new();
             for requested in query.general_predicates(index) {
                 if requested.operator.as_ref() == "forge-url!"
                     && requested.args.len() == 2
-                    && requested
-                        .args
-                        .iter()
-                        .all(|argument| matches!(argument, QueryPredicateArg::Capture(_)))
+                    && let (
+                        QueryPredicateArg::Capture(capture),
+                        QueryPredicateArg::Capture(target),
+                    ) = (&requested.args[0], &requested.args[1])
                 {
                     compiled.push(Predicate::Directive);
+                    directives.push(CaptureDirective::ForgeUrl {
+                        capture: *capture,
+                        target: *target,
+                    });
                     continue;
                 }
                 let capture = match requested.args.first() {
@@ -101,9 +165,21 @@ impl CompiledQuery {
                         if text.len() == 4
                             && text.iter().all(|value| value.parse::<i32>().is_ok()) =>
                     {
+                        let offset = [
+                            text[0].parse().unwrap(),
+                            text[1].parse().unwrap(),
+                            text[2].parse().unwrap(),
+                            text[3].parse().unwrap(),
+                        ];
+                        directives.push(CaptureDirective::Offset { capture, offset });
                         Predicate::Directive
                     }
-                    "set-lang-from-info-string!" | "set-lang-from-mimetype!" if text.is_empty() => {
+                    "set-lang-from-info-string!" if text.is_empty() => {
+                        directives.push(CaptureDirective::SetLangFromInfoString { capture });
+                        Predicate::Directive
+                    }
+                    "set-lang-from-mimetype!" if text.is_empty() => {
+                        directives.push(CaptureDirective::SetLangFromMimetype { capture });
                         Predicate::Directive
                     }
                     _ => {
@@ -114,9 +190,104 @@ impl CompiledQuery {
                     }
                 });
             }
+            let properties = query.property_settings(index);
+            let mut injected_language = None;
+            let mut include_children = false;
+            let mut combined = false;
+            let mut default_priority = 100u16;
+            let mut default_conceal = None;
+            let mut default_conceal_line = false;
+            let mut capture_props: Vec<CaptureProp> = Vec::new();
+            for property in properties {
+                match property.key.as_ref() {
+                    "injection.language" => {
+                        if injected_language.is_none() {
+                            injected_language = property.value.as_deref().map(Arc::from);
+                        }
+                    }
+                    "injection.include-children" => include_children = true,
+                    "injection.combined" => combined = true,
+                    "priority" => {
+                        if let Some(value) =
+                            property.value.as_deref().and_then(|value| value.parse::<u16>().ok())
+                        {
+                            if let Some(capture_id) = property.capture_id {
+                                capture_props.push(CaptureProp {
+                                    capture_id: capture_id as u32,
+                                    priority: Some(value),
+                                    conceal: None,
+                                    conceal_line: false,
+                                });
+                            } else {
+                                default_priority = value;
+                            }
+                        }
+                    }
+                    "conceal" => {
+                        if let Some(value) = property.value.as_deref() {
+                            if let Some(capture_id) = property.capture_id {
+                                capture_props.push(CaptureProp {
+                                    capture_id: capture_id as u32,
+                                    priority: None,
+                                    conceal: Some(Arc::from(value)),
+                                    conceal_line: false,
+                                });
+                            } else if default_conceal.is_none() {
+                                default_conceal = Some(Arc::from(value));
+                            }
+                        }
+                    }
+                    "conceal_lines" | "conceal_line" => {
+                        if let Some(capture_id) = property.capture_id {
+                            capture_props.push(CaptureProp {
+                                capture_id: capture_id as u32,
+                                priority: None,
+                                conceal: None,
+                                conceal_line: true,
+                            });
+                        } else {
+                            default_conceal_line = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pattern_meta.push(PatternMeta {
+                injected_language,
+                include_children,
+                combined,
+                default_priority,
+                default_conceal,
+                default_conceal_line,
+                capture_props,
+                directives,
+            });
             predicate.push(compiled);
         }
-        Ok(Self { query, predicate, names: OnceLock::new() })
+        let capture_is_hidden = query
+            .capture_names()
+            .iter()
+            .map(|name| name.starts_with('_'))
+            .collect();
+        let injection_language_capture = query
+            .capture_names()
+            .iter()
+            .position(|name| *name == "injection.language")
+            .map(|index| index as u32);
+        let injection_content_capture = query
+            .capture_names()
+            .iter()
+            .position(|name| *name == "injection.content")
+            .map(|index| index as u32);
+        Ok(Self {
+            query,
+            predicate,
+            names: OnceLock::new(),
+            pattern_meta,
+            capture_is_hidden,
+            injection_language_capture,
+            injection_content_capture,
+        })
     }
 
     pub fn accepts(&self, matched: &QueryMatch<'_, '_>, source: &[u8]) -> bool {

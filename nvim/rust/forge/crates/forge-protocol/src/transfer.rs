@@ -28,6 +28,10 @@ impl JsonTransfer {
     pub fn new(value: &impl Serialize) -> io::Result<Self> {
         let mut encoded = serde_json::to_string(value).map_err(io::Error::other)?;
         encoded.push('\n');
+        Ok(Self::from_encoded(encoded))
+    }
+
+    pub fn from_encoded(encoded: String) -> Self {
         let mut part_count = 0;
         let mut start = 0;
         while start < encoded.len() {
@@ -38,12 +42,12 @@ impl JsonTransfer {
             part_count += 1;
             start = end;
         }
-        Ok(Self {
+        Self {
             encoded,
             offset: 0,
             part_count,
             sequence: 0,
-        })
+        }
     }
 
     pub fn total_bytes(&self) -> usize {

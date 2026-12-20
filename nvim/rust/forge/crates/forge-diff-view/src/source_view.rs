@@ -221,16 +221,23 @@ impl SourceViewCursor {
         compact: bool,
         selection: Option<Arc<crate::source_filter::EditSelection>>,
     ) -> Self {
-        let accept = |side, row| {
-            selection.as_ref().is_none_or(|edits| edits.admits(side, row))
-                && self.declaration.is_none_or(|owner| {
-                    self.comparison.as_ref().is_some_and(|comparison|
-                        comparison.row_change(side == SourceSide::Old, row) == Some(owner))
-                })
-        };
+        let admit = selection.as_ref().map(|edits| {
+            let edits = Arc::clone(edits);
+            let declaration = self.declaration;
+            let comparison = self.comparison.clone();
+            Arc::new(move |side: SourceSide, row: usize| {
+                edits.admits(side, row)
+                    && declaration.is_none_or(|owner| {
+                        comparison.as_ref().is_some_and(|comparison| {
+                            comparison.row_change(side == SourceSide::Old, row) == Some(owner)
+                        })
+                    })
+            }) as Arc<dyn Fn(SourceSide, usize) -> bool + Send + Sync>
+        });
         self.cursor = self.cursor.plan_context(
-            [syntax[0].as_ref(), syntax[1].as_ref()], compact,
-            selection.as_ref().map(|_| &accept as &dyn Fn(SourceSide, usize) -> bool),
+            [syntax[0].as_ref(), syntax[1].as_ref()],
+            compact,
+            admit,
         );
         self.selection = selection;
         self.full_syntax = syntax;
@@ -260,7 +267,7 @@ impl SourceViewCursor {
             }
             if let Some(source) = syntax
                 && source
-                    .captures_intersecting_rows(lines.start, lines.end)
+                    .context_captures_intersecting_rows(lines.start, lines.end)
                     .any(|capture| {
                         capture.family == SyntaxFamily::Context
                             && capture.name.as_ref() == "scope"

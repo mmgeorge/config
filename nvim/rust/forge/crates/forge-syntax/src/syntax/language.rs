@@ -182,6 +182,7 @@ pub(super) struct LanguageQueries {
     language: SyntaxLanguage,
     spec: OnceLock<Option<LanguageSpec>>,
     query: [OnceLock<Result<Option<CompiledQuery>, SyntaxError>>; LanguageCapability::ALL.len()],
+    units_table: OnceLock<Option<super::normalized::UnitsTable>>,
 }
 
 impl LanguageQueries {
@@ -196,6 +197,7 @@ impl LanguageQueries {
                     language,
                     spec: OnceLock::new(),
                     query: std::array::from_fn(|_| OnceLock::new()),
+                    units_table: OnceLock::new(),
                 })
                 .collect()
         });
@@ -213,6 +215,19 @@ impl LanguageQueries {
 
     pub(super) fn get(&self, capability: LanguageCapability) -> Option<&CompiledQuery> {
         self.resolve(capability, None).ok().flatten()
+    }
+
+    /// Return the precompiled `kind_id` / `field_id` normalization table for this language.
+    pub(super) fn units_table(&self) -> Option<&super::normalized::UnitsTable> {
+        self.units_table
+            .get_or_init(|| {
+                let text = source(self.language.name(), LanguageCapability::Units.kind());
+                if text.is_empty() {
+                    return None;
+                }
+                super::normalized::UnitsTable::compile(&self.language.grammar(), &text)
+            })
+            .as_ref()
     }
 
     /// Share the compiled grammar query across presentation and structural consumers.

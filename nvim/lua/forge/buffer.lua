@@ -82,17 +82,27 @@ function M.format_clock(clock, now_ms)
   return (clock.prefix or "") .. label .. (clock.suffix or "")
 end
 
+local validated_metadata = setmetatable({}, { __mode = "k" })
+
 local function validate_metadata(entry, read_row, region_seen, validate_boundary)
-  if entry.metadata.gaps then
+  local meta = entry.metadata
+  if meta.target == nil then meta.target = {} end
+  if meta.decoration == nil then meta.decoration = {} end
+  if meta.editable_region == nil then meta.editable_region = {} end
+  local entry_text = entry.text
+  if entry_text ~= nil and #meta.editable_region == 0 and validated_metadata[meta] == entry_text and #entry_text == entry.row_count then
+    return
+  end
+  if meta.gaps then
     local seen = {}
-    for _, gap in ipairs(array(entry.metadata.gaps)) do
+    for _, gap in ipairs(array(meta.gaps)) do
       assert(counter(gap.row) < entry.row_count and counter(gap.remaining) > 0, "invalid diff gap extent")
       assert(type(gap.up) == "boolean" and type(gap.down) == "boolean" and (gap.up or gap.down), "invalid diff gap direction")
       assert(not seen[identity(gap.id)] and not seen[gap.row], "duplicate diff gap")
       seen[gap.id], seen[gap.row] = true, true
     end
   end
-  local status = entry.metadata.status
+  local status = meta.status
   if status and status ~= vim.NIL then
     assert(type(status) == "table" and counter(status.row) < entry.row_count, "status requires a physical row")
     assert(type(status.animated) == "boolean", "invalid status animation")
@@ -101,8 +111,8 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
     assert(status.handoff == nil or type(status.handoff) == "boolean", "invalid status hand-off")
     assert(status.stopping == nil or type(status.stopping) == "boolean", "invalid status stop")
   end
-  if entry.metadata.content_node and entry.metadata.content_node ~= vim.NIL then identity(entry.metadata.content_node) end
-  local node = entry.metadata.node
+  if meta.content_node and meta.content_node ~= vim.NIL then identity(meta.content_node) end
+  local node = meta.node
   if node and node ~= vim.NIL then
     identity(node.id)
     if node.parent and node.parent ~= vim.NIL then identity(node.parent) end
@@ -115,23 +125,38 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
     assert(node.display == "heading" or node.display == "preview" or node.display == "full", "invalid node display")
     assert(node.expansion == nil or node.expansion == vim.NIL or type(node.expansion) == "boolean", "invalid node expansion")
   end
+  local row_cache = {}
+  local function cached_row(rel_row)
+    local cached = row_cache[rel_row]
+    if cached ~= nil then return cached end
+    local text = entry_text and entry_text[rel_row + 1] or read_row(entry.start_row + rel_row)
+    row_cache[rel_row] = text
+    return text
+  end
+  local function validate_point(row, col)
+    counter(row)
+    counter(col)
+    if row == entry.row_count then
+      assert(col == 0, "invalid metadata end column")
+    elseif validate_boundary then
+      assert(validate_boundary(entry.start_row + row, col), "metadata splits UTF-8")
+    else
+      assert(row < entry.row_count, "metadata outside block")
+      local text = cached_row(row)
+      local byte = text:byte(col + 1)
+      assert(col <= #text and (not byte or byte < 128 or byte >= 192),
+        ("metadata splits UTF-8 at row %d column %d (row bytes %d)"):format(entry.start_row + row, col, #text))
+    end
+  end
+  local function validate_coords(r0, c0, r1, c1)
+    assert(r0 < r1 or (r0 == r1 and c0 <= c1), "reversed metadata range")
+    validate_point(r0, c0)
+    validate_point(r1, c1)
+  end
   local function validate_range(range)
     assert(before_or_equal(range.start, range["end"]), "reversed metadata range")
-    for _, position in ipairs({ range.start, range["end"] }) do
-      counter(position.row)
-      counter(position.column)
-      if position.row == entry.row_count then
-        assert(position.column == 0, "invalid metadata end column")
-      elseif validate_boundary then
-        assert(validate_boundary(entry.start_row + position.row, position.column), "metadata splits UTF-8")
-      else
-        assert(position.row < entry.row_count, "metadata outside block")
-        local row = read_row(entry.start_row + position.row)
-        local byte = row:byte(position.column + 1)
-        assert(position.column <= #row and (not byte or byte < 128 or byte >= 192),
-          ("metadata splits UTF-8 at row %d column %d (row bytes %d)"):format(entry.start_row + position.row, position.column, #row))
-      end
-    end
+    validate_point(range.start.row, range.start.column)
+    validate_point(range["end"].row, range["end"].column)
   end
   local previous = { row = 0, column = 0 }
   for _, segment in ipairs(array(entry.metadata.markdown_segment or {})) do
@@ -174,8 +199,24 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
     end
     assert(located, "source navigation has no represented lines")
   end
-  for _, list in ipairs({ entry.metadata.decoration, entry.metadata.visible_decoration or {}, entry.metadata.source_highlight or {} }) do
+  for _, list in ipairs({ meta.decoration, meta.source_highlight or {} }) do
     for _, decoration in ipairs(array(list)) do
+      identity(decoration.capture)
+      assert(counter(decoration.priority) <= 65535, "invalid decoration priority")
+      validate_range(decoration.range)
+    end
+  end
+  local capture_table = meta.capture_table
+  if capture_table ~= nil then
+    for _, cap in ipairs(array(capture_table)) do identity(cap) end
+  end
+  for _, decoration in ipairs(array(meta.visible_decoration or {})) do
+    if type(decoration[1]) == "number" then
+      assert(#decoration == 6, "invalid compact decoration")
+      assert(capture_table and capture_table[decoration[5] + 1] ~= nil, "invalid compact decoration capture")
+      assert(counter(decoration[6]) <= 65535, "invalid decoration priority")
+      validate_coords(decoration[1], decoration[2], decoration[3], decoration[4])
+    else
       identity(decoration.capture)
       assert(counter(decoration.priority) <= 65535, "invalid decoration priority")
       validate_range(decoration.range)
@@ -243,6 +284,9 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
       assert(before_or_equal(region.range["end"], earlier.start) or before_or_equal(earlier["end"], region.range.start), "overlapping editable regions")
     end
     previous[#previous + 1] = region.range
+  end
+  if entry_text ~= nil and #meta.editable_region == 0 and #entry_text == entry.row_count then
+    validated_metadata[meta] = entry_text
   end
 end
 
@@ -530,8 +574,10 @@ function M.preflight(session, patch, options)
         local entry = assert(entries[id])
         local _, start_row = session.sequence:position(id)
         position[id] = start_row
-        validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row }, read_row, region,
-          validate_boundary)
+        local block_text = entry.text or (options and options.block_text and options.block_text[id] and options.block_text[id].text)
+        local boundary_check = not session.fragment and not block_text and validate_boundary or nil
+        validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row, text = block_text }, read_row, region,
+          boundary_check)
         if session.fragment then
           decorations.prepare_fragment(entry)
         else

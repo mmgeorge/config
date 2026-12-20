@@ -721,25 +721,26 @@ async fn analyze_with_patch(
     timing.diff_us += diff_started.elapsed().as_micros() as u64;
     let syntax_started = Instant::now();
     if let Some(language) = SyntaxLanguage::for_path(&path) {
-        for (source, target) in [
-            (source.old(), &mut old_syntax),
-            (source.new_side(), &mut new_syntax),
-        ] {
-            match syntax
-                .analyze(ParseRequest {
-                    source: source.clone(),
-                    language,
-                    priority: WorkPriority::Foreground,
-                    deadline: None,
-                })
-                .await
-            {
-                Ok(handle) => *target = Some(handle),
-                Err(error) => {
-                    summary.syntax_diagnostic =
-                        Some(format!("native syntax unavailable: {error:?}"))
-                }
-            }
+        let (old, new, diagnostic) = forge_diff_view::projection::optional_syntax_pair(
+            syntax,
+            ParseRequest {
+                source: source.old().clone(),
+                language,
+                priority: WorkPriority::Foreground,
+                deadline: None,
+            },
+            ParseRequest {
+                source: source.new_side().clone(),
+                language,
+                priority: WorkPriority::Foreground,
+                deadline: None,
+            },
+        )
+        .await;
+        old_syntax = old;
+        new_syntax = new;
+        if let Some(diagnostic) = diagnostic {
+            summary.syntax_diagnostic = Some(diagnostic);
         }
     }
     timing.syntax_us += syntax_started.elapsed().as_micros() as u64;

@@ -312,98 +312,368 @@ pub struct LiveClock {
     pub capture: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockMetadata {
     /// Physical source rows selected for a noncontiguous fold preview before publication.
-    #[serde(skip)]
     pub preview_rows: Vec<usize>,
     /// Hide this semantic source row when the document's imports are hidden.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub import_row: bool,
     /// Source row within a type alias or interface declaration.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub type_row: bool,
     /// Markdown mappings in physical display order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markdown_segment: Vec<MarkdownSegment>,
     /// Styled thought ranges before the editor positions status hints.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thought: Vec<TextRange>,
     /// Change selection independent of this block's comment and navigation targets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_scope: Option<crate::change::ChangeScope>,
     /// Submitted message whose local timeline preview this prompt replaces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_input_id: Option<String>,
     /// Folded text of an expanded opening prompt, for windows scrolled past its first row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_preview: Option<String>,
     /// Top-level exchange whose transcript contains this block.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_exchange: Option<String>,
     /// Unix milliseconds on the opening block only, for the editor's local time label.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_opened_at_ms: Option<i64>,
     /// Identity of a changed diff row, independent of display and index placement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_question_anchor: Option<String>,
     /// Identity of the complete file diff, stored on the first body block.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_question_file: Option<String>,
     /// Navigation evidence independent of executable targets and current display rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<SourceAnchor>,
     /// Source locations that require a line match before opening a worktree file.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_lines: Vec<SourceLine>,
     /// Jump between an extracted call and its helper, independent of edit targets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_target: Option<BlockAnchor>,
     /// Combined row selected by the split or refold command on either side.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_target: Option<BlockId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPresentation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Node state is published atomically with this heading's materialized text.
     pub node: Option<crate::node::NodeState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Immediate node owning this content block, including non-heading output chunks.
     pub content_node: Option<FoldId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub section: Vec<DeferredSection>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Enclosing projected containers ordered from innermost to outermost.
     pub collapse: Vec<Collapse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<ContentLayout>,
     /// Override the visible marker highlight while retaining its semantic capture.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_highlight: Option<String>,
     /// This block contains generated Markdown presentation rather than attached source rows.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub markdown: bool,
     pub target: Vec<TargetRange>,
     pub decoration: Vec<Decoration>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_decoration: Vec<Decoration>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_highlight: Vec<Decoration>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conceal: Vec<Conceal>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_overlay: Vec<SourceOverlay>,
     pub editable_region: Vec<EditableRegion>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fold: Vec<FoldRange>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gutter: Vec<Gutter>,
     /// Expandable source intervals indexed by their block-relative control row.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<DiffGap>,
     /// Live elapsed-time or countdown clocks rendered locally in the editor.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clocks: Vec<LiveClock>,
+}
+
+type CompactDecoration = (usize, usize, usize, usize, usize, u16);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireVisibleDecoration {
+    Compact(CompactDecoration),
+    Full(Decoration),
+}
+
+#[derive(Serialize)]
+struct BlockMetadataWire<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    import_row: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    type_row: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    markdown_segment: &'a Vec<MarkdownSegment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    thought: &'a Vec<TextRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_scope: &'a Option<crate::change::ChangeScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_input_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_preview: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_exchange: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exchange_opened_at_ms: &'a Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_question_anchor: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_question_file: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_anchor: &'a Option<SourceAnchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_lines: &'a Vec<SourceLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extraction_target: &'a Option<BlockAnchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement_target: &'a Option<BlockId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: &'a Option<StatusPresentation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: &'a Option<crate::node::NodeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_node: &'a Option<FoldId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    section: &'a Vec<DeferredSection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    collapse: &'a Vec<Collapse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: &'a Option<ContentLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marker_highlight: &'a Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    markdown: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    target: &'a Vec<TargetRange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    decoration: &'a Vec<Decoration>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capture_table: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    visible_decoration: Vec<CompactDecoration>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_highlight: &'a Vec<Decoration>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conceal: &'a Vec<Conceal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_overlay: &'a Vec<SourceOverlay>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    editable_region: &'a Vec<EditableRegion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fold: &'a Vec<FoldRange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gutter: &'a Vec<Gutter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gaps: &'a Vec<DiffGap>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    clocks: &'a Vec<LiveClock>,
+}
+
+#[derive(Deserialize)]
+struct BlockMetadataWireOwned {
+    #[serde(default)]
+    import_row: bool,
+    #[serde(default)]
+    type_row: bool,
+    #[serde(default)]
+    markdown_segment: Vec<MarkdownSegment>,
+    #[serde(default)]
+    thought: Vec<TextRange>,
+    #[serde(default)]
+    change_scope: Option<crate::change::ChangeScope>,
+    #[serde(default)]
+    prompt_input_id: Option<String>,
+    #[serde(default)]
+    prompt_preview: Option<String>,
+    #[serde(default)]
+    transcript_exchange: Option<String>,
+    #[serde(default)]
+    exchange_opened_at_ms: Option<i64>,
+    #[serde(default)]
+    diff_question_anchor: Option<String>,
+    #[serde(default)]
+    diff_question_file: Option<String>,
+    #[serde(default)]
+    source_anchor: Option<SourceAnchor>,
+    #[serde(default)]
+    source_lines: Vec<SourceLine>,
+    #[serde(default)]
+    extraction_target: Option<BlockAnchor>,
+    #[serde(default)]
+    replacement_target: Option<BlockId>,
+    #[serde(default)]
+    status: Option<StatusPresentation>,
+    #[serde(default)]
+    node: Option<crate::node::NodeState>,
+    #[serde(default)]
+    content_node: Option<FoldId>,
+    #[serde(default)]
+    section: Vec<DeferredSection>,
+    #[serde(default)]
+    collapse: Vec<Collapse>,
+    #[serde(default)]
+    layout: Option<ContentLayout>,
+    #[serde(default)]
+    marker_highlight: Option<String>,
+    #[serde(default)]
+    markdown: bool,
+    #[serde(default)]
+    target: Vec<TargetRange>,
+    #[serde(default)]
+    decoration: Vec<Decoration>,
+    #[serde(default)]
+    capture_table: Vec<String>,
+    #[serde(default)]
+    visible_decoration: Vec<WireVisibleDecoration>,
+    #[serde(default)]
+    source_highlight: Vec<Decoration>,
+    #[serde(default)]
+    conceal: Vec<Conceal>,
+    #[serde(default)]
+    source_overlay: Vec<SourceOverlay>,
+    #[serde(default)]
+    editable_region: Vec<EditableRegion>,
+    #[serde(default)]
+    fold: Vec<FoldRange>,
+    #[serde(default)]
+    gutter: Vec<Gutter>,
+    #[serde(default)]
+    gaps: Vec<DiffGap>,
+    #[serde(default)]
+    clocks: Vec<LiveClock>,
+}
+
+impl Serialize for BlockMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut capture_table: Vec<&str> = Vec::new();
+        let mut visible_decoration: Vec<CompactDecoration> =
+            Vec::with_capacity(self.visible_decoration.len());
+        for span in &self.visible_decoration {
+            let capture_id = match capture_table.iter().position(|&c| c == span.capture.as_str()) {
+                Some(index) => index,
+                None => {
+                    let index = capture_table.len();
+                    capture_table.push(span.capture.as_str());
+                    index
+                }
+            };
+            visible_decoration.push((
+                span.range.start.row,
+                span.range.start.column,
+                span.range.end.row,
+                span.range.end.column,
+                capture_id,
+                span.priority,
+            ));
+        }
+        let wire = BlockMetadataWire {
+            import_row: self.import_row,
+            type_row: self.type_row,
+            markdown_segment: &self.markdown_segment,
+            thought: &self.thought,
+            change_scope: &self.change_scope,
+            prompt_input_id: &self.prompt_input_id,
+            prompt_preview: &self.prompt_preview,
+            transcript_exchange: &self.transcript_exchange,
+            exchange_opened_at_ms: &self.exchange_opened_at_ms,
+            diff_question_anchor: &self.diff_question_anchor,
+            diff_question_file: &self.diff_question_file,
+            source_anchor: &self.source_anchor,
+            source_lines: &self.source_lines,
+            extraction_target: &self.extraction_target,
+            replacement_target: &self.replacement_target,
+            status: &self.status,
+            node: &self.node,
+            content_node: &self.content_node,
+            section: &self.section,
+            collapse: &self.collapse,
+            layout: &self.layout,
+            marker_highlight: &self.marker_highlight,
+            markdown: self.markdown,
+            target: &self.target,
+            decoration: &self.decoration,
+            capture_table,
+            visible_decoration,
+            source_highlight: &self.source_highlight,
+            conceal: &self.conceal,
+            source_overlay: &self.source_overlay,
+            editable_region: &self.editable_region,
+            fold: &self.fold,
+            gutter: &self.gutter,
+            gaps: &self.gaps,
+            clocks: &self.clocks,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = BlockMetadataWireOwned::deserialize(deserializer)?;
+        let mut visible_decoration = Vec::with_capacity(wire.visible_decoration.len());
+        for item in wire.visible_decoration {
+            match item {
+                WireVisibleDecoration::Full(decoration) => visible_decoration.push(decoration),
+                WireVisibleDecoration::Compact((
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    capture_id,
+                    priority,
+                )) => {
+                    let capture = wire
+                        .capture_table
+                        .get(capture_id)
+                        .ok_or_else(|| {
+                            serde::de::Error::custom(format!(
+                                "visible_decoration capture_id {capture_id} out of bounds"
+                            ))
+                        })?
+                        .clone();
+                    visible_decoration.push(Decoration {
+                        range: TextRange {
+                            start: TextPosition {
+                                row: start_row,
+                                column: start_col,
+                            },
+                            end: TextPosition {
+                                row: end_row,
+                                column: end_col,
+                            },
+                        },
+                        capture,
+                        priority,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            preview_rows: Vec::new(),
+            import_row: wire.import_row,
+            type_row: wire.type_row,
+            markdown_segment: wire.markdown_segment,
+            thought: wire.thought,
+            change_scope: wire.change_scope,
+            prompt_input_id: wire.prompt_input_id,
+            prompt_preview: wire.prompt_preview,
+            transcript_exchange: wire.transcript_exchange,
+            exchange_opened_at_ms: wire.exchange_opened_at_ms,
+            diff_question_anchor: wire.diff_question_anchor,
+            diff_question_file: wire.diff_question_file,
+            source_anchor: wire.source_anchor,
+            source_lines: wire.source_lines,
+            extraction_target: wire.extraction_target,
+            replacement_target: wire.replacement_target,
+            status: wire.status,
+            node: wire.node,
+            content_node: wire.content_node,
+            section: wire.section,
+            collapse: wire.collapse,
+            layout: wire.layout,
+            marker_highlight: wire.marker_highlight,
+            markdown: wire.markdown,
+            target: wire.target,
+            decoration: wire.decoration,
+            visible_decoration,
+            source_highlight: wire.source_highlight,
+            conceal: wire.conceal,
+            source_overlay: wire.source_overlay,
+            editable_region: wire.editable_region,
+            fold: wire.fold,
+            gutter: wire.gutter,
+            gaps: wire.gaps,
+            clocks: wire.clocks,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

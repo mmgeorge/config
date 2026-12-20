@@ -4,6 +4,30 @@ local sessions = setmetatable({}, { __mode = "v" })
 local namespace = vim.api.nvim_create_namespace("forge.visible.decorations")
 local code_info = {}
 local visual_window, visual_first, visual_last
+local win_mode, win_mode_lower, win_breakindent, win_breakindent_max
+local win_conceallevel, win_concealcursor, win_cursor_row, win_is_current
+local buffer_mod, content_layout_mod, nodes_mod
+
+local function span_fields(span, capture_table)
+  if type(span[1]) == "number" then
+    return span[1], span[2], span[3], span[4], capture_table[span[5] + 1], span[6]
+  end
+  local range = span.range
+  return range.start.row, range.start.column, range["end"].row, range["end"].column, span.capture, span.priority
+end
+
+local function span_start_row(span)
+  if type(span[1]) == "number" then return span[1] end
+  return span.range.start.row
+end
+
+local function span_end_row(span)
+  if type(span[1]) == "number" then
+    return span[3] - (span[4] == 0 and 1 or 0)
+  end
+  local finish = span.range["end"]
+  return finish.row - (finish.column == 0 and 1 or 0)
+end
 
 ---Identify background captures that fill the display row beyond its text.
 ---@param capture string
@@ -61,16 +85,15 @@ end
 ---@field fill_width? integer Unused cells within the content area.
 
 ---A native row extends to the window edge. An embedded row ends at its frame.
-local function project_background(decoration, row, prefix, fragment)
-  local capture = decoration.capture
-  local options = { hl_group = capture, priority = decoration.priority, end_row = row }
+local function project_background(capture, priority, row, prefix, fragment)
+  local options = { hl_group = capture, priority = priority, end_row = row }
   local fill
   if fragment then
     options.end_col = prefix + fragment.length
     if fragment.fill_width and fragment.fill_width > 0 then
       fill = { column = options.end_col, options = {
         virt_text = { { (" "):rep(fragment.fill_width), capture } },
-        virt_text_win_col = fragment.fill_column, priority = decoration.priority,
+        virt_text_win_col = fragment.fill_column, priority = priority,
       } }
     end
   else
@@ -81,25 +104,26 @@ local function project_background(decoration, row, prefix, fragment)
 end
 
 ---Project an intersecting source span onto one physical row, retaining full-row backgrounds.
----@param decoration {range: {start: {row: integer, column: integer}, ["end"]: {row: integer, column: integer}}, capture: string, priority: integer}
+---@param decoration table
 ---@param relative integer Source row within the block.
 ---@param row integer Physical buffer row.
 ---@param length? integer Current source byte length, when edited text needs clipping.
 ---@param prefix? integer Materialized presentation columns before the source text.
 ---@param fragment? ForgeRowFragment Physical bounds for a row embedded in another surface.
+---@param capture_table? string[]
 ---@return ForgeProjectedDecoration? # Nil when the source row does not intersect the span or clipping removes it.
 ---@return ForgeProjectedDecoration? padding
-function M.project_row(decoration, relative, row, length, prefix, fragment)
-  local first, last = decoration.range.start, decoration.range["end"]
-  if relative < first.row or relative > last.row or (relative == last.row and last.column == 0) then return nil end
-  local column = relative == first.row and first.column or 0
+function M.project_row(decoration, relative, row, length, prefix, fragment, capture_table)
+  local start_row, start_col, end_row, end_col, capture, priority = span_fields(decoration, capture_table)
+  if relative < start_row or relative > end_row or (relative == end_row and end_col == 0) then return nil end
+  local column = relative == start_row and start_col or 0
   prefix = prefix or 0
-  local continues = last.row > relative
-  local finish = continues and (length or 0) or last.column
+  local continues = end_row > relative
+  local finish = continues and (length or 0) or end_col
   if length then finish = math.min(finish, length) end
   if not continues and finish <= column then return nil end
-  if M.full_width(decoration.capture) then
-    return project_background(decoration, row, prefix, fragment)
+  if M.full_width(capture) then
+    return project_background(capture, priority, row, prefix, fragment)
   end
   if fragment then
     column = math.max(0, column - fragment.offset)
@@ -107,11 +131,11 @@ function M.project_row(decoration, relative, row, length, prefix, fragment)
     if finish <= column then return nil end
     continues = false
   end
-  local icon, before = M.code_icon(decoration.capture, decoration.priority)
+  local icon, before = M.code_icon(capture, priority)
   if icon then
     return { column = (before and column or finish) + prefix, options = icon }
   end
-  local padding = not continues and last.column == length and M.heading_padding(decoration.capture, decoration.priority)
+  local padding = not continues and end_col == length and M.heading_padding(capture, priority)
   if padding and fragment and fragment.fill_column then
     -- An EOL overlay can spill onto the next line beside an inline frame.
     -- Anchor the trailing heading cell like the frame's right border.
@@ -123,7 +147,7 @@ function M.project_row(decoration, relative, row, length, prefix, fragment)
     options = {
       end_row = continues and row + 1 or row,
       end_col = continues and 0 or finish + prefix,
-      hl_group = decoration.capture, priority = decoration.priority,
+      hl_group = capture, priority = priority,
     },
   }, padding and { column = finish + prefix, options = padding } or nil
 end
@@ -146,18 +170,17 @@ local function build(values, first, last)
   local middle = math.floor((first + last) / 2)
   local span = values[middle]
   local left, right = build(values, first, middle - 1), build(values, middle + 1, last)
-  local finish = span.range["end"]
-  local end_row = finish.row - (finish.column == 0 and 1 or 0)
+  local end_row = span_end_row(span)
   return { span = span, left = left, right = right,
     finish = math.max(end_row, left and left.finish or -1, right and right.finish or -1) }
 end
 
-local function emit(tree, buffer, row, relative, prefix, indent, continuation, visual_start)
+local function emit(tree, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
   if not tree or tree.finish < relative then return end
-  emit(tree.left, buffer, row, relative, prefix, indent, continuation, visual_start)
+  emit(tree.left, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
   local span = tree.span
-  if span.range.start.row > relative then return end
-  local projected = M.project_row(span, relative, row, nil, prefix)
+  if span_start_row(span) > relative then return end
+  local projected = M.project_row(span, relative, row, nil, prefix, nil, capture_table)
   if projected then
     projected.options.ephemeral = true
     if projected.background and indent > 0 then
@@ -185,7 +208,7 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation, v
     end
     vim.api.nvim_buf_set_extmark(buffer, namespace, row, projected.column, projected.options)
   end
-  emit(tree.right, buffer, row, relative, prefix, indent, continuation, visual_start)
+  emit(tree.right, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
 end
 
 vim.api.nvim_set_decoration_provider(namespace, {
@@ -194,19 +217,37 @@ vim.api.nvim_set_decoration_provider(namespace, {
     if session and session.prepare_source then session.prepare_source() end
     if not session or session.status ~= "Applied" or session.applying then return false end
     visual_window = nil
-    local mode = vim.api.nvim_get_mode().mode
-    if window == vim.api.nvim_get_current_win() and (mode == "V" or mode == "v" or mode == "\22") then
+    win_mode = vim.api.nvim_get_mode().mode
+    win_mode_lower = win_mode:sub(1, 1):lower()
+    if win_mode_lower == "\22" then win_mode_lower = "v" end
+    win_is_current = window == vim.api.nvim_get_current_win()
+    win_cursor_row = vim.api.nvim_win_get_cursor(window)[1]
+    if win_is_current and (win_mode == "V" or win_mode == "v" or win_mode == "\22") then
       local anchor = vim.fn.line("v") - 1
-      local cursor = vim.api.nvim_win_get_cursor(window)[1] - 1
+      local cursor = win_cursor_row - 1
       visual_window, visual_first, visual_last = window, math.min(anchor, cursor), math.max(anchor, cursor)
     end
+    local wo = vim.wo[window]
+    win_breakindent = wo.breakindent
+    if win_breakindent then
+      local available = vim.api.nvim_win_get_width(window) - vim.fn.getwininfo(window)[1].textoff
+      local minimum = tonumber(wo.breakindentopt:match("min:(%d+)")) or 20
+      win_breakindent_max = math.max(0, available - minimum)
+    else
+      win_breakindent_max = 0
+    end
+    win_conceallevel = wo.conceallevel
+    win_concealcursor = wo.concealcursor
+    buffer_mod = buffer_mod or require("forge.buffer")
+    content_layout_mod = content_layout_mod or require("forge.content_layout")
+    nodes_mod = nodes_mod or require("forge.nodes")
     return true
   end,
   on_line = function(_, window, buffer, row)
     local session = sessions[buffer]
     if not session or session.status ~= "Applied" or session.applying then return end
     if session.draw_header and session.draw_header(row, namespace) then return end
-    local location = require("forge.buffer").display_location(session, row, 0)
+    local location = buffer_mod.display_location(session, row, 0)
     local node = location and session.sequence.node[location.block]
     if not location and session.gutter_selection and session.preview_gutter then
       local preview = session.preview_gutter(row)
@@ -223,7 +264,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
     if row_layout and row_layout.extraction_label then
       gutter.draw_extraction_label(session, window, row, namespace, row_layout)
     end
-    local visual_highlight = in_selection and vim.api.nvim_get_mode().mode == "V" and "Visual" or nil
+    local visual_highlight = in_selection and win_mode == "V" and "Visual" or nil
     if relative == 0 and session.source_entry then
       local header = session.source_entry[node.id]
       if header and header.compact then
@@ -261,35 +302,29 @@ vim.api.nvim_set_decoration_provider(namespace, {
       visual_start = gutter.padding(session, row_layout)
     end
     local indent = 0
-    if vim.wo[window].breakindent then
+    if win_breakindent and win_breakindent_max > 0 then
       local text = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1] or ""
-      local available = vim.api.nvim_win_get_width(window) - vim.fn.getwininfo(window)[1].textoff
-      local minimum = tonumber(vim.wo[window].breakindentopt:match("min:(%d+)")) or 20
-      -- Repeated padding covers the first screen line too. Neovim's list
-      -- indent can include literal code such as a leading + or -.
       local leading = text:match("^%s*") or ""
-      indent = math.min(vim.fn.strdisplaywidth(leading), math.max(0, available - minimum))
+      if #leading > 0 then
+        indent = math.min(vim.fn.strdisplaywidth(leading), win_breakindent_max)
+      end
     end
     if relative == 0 then
-      require("forge.content_layout").draw_fold(window, buffer, namespace, row,
-        node.entry.metadata.layout, require("forge.nodes").display(node.entry))
+      content_layout_mod.draw_fold(window, buffer, namespace, row,
+        node.entry.metadata.layout, nodes_mod.display(node.entry))
     end
     if indent > 0 then
       emit(node.entry.row_background, buffer, row, relative, prefix, indent, continuation, visual_start)
     end
-    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation, visual_start)
+    emit(node.entry.visible_decoration, buffer, row, relative, prefix, indent, continuation, visual_start, node.entry.metadata.capture_table)
     local source_overlay = node.entry.source_overlay_row[relative]
     if source_overlay or node.entry.source_highlight then
-      local mode = vim.api.nvim_get_mode().mode:sub(1, 1):lower()
-      if mode == "\22" then mode = "v" end
-      local cursor = vim.api.nvim_win_get_cursor(window)[1]
-      local selected = cursor == row + 1
-      if mode == "v" and window == vim.api.nvim_get_current_win() then
-        local anchor = vim.fn.line("v")
-        selected = row + 1 >= math.min(cursor, anchor) and row + 1 <= math.max(cursor, anchor)
+      local selected = win_cursor_row == row + 1
+      if win_mode_lower == "v" and win_is_current and visual_window == window then
+        selected = row >= visual_first and row <= visual_last
       end
-      local reveal = vim.wo[window].conceallevel == 0
-        or (selected and not vim.wo[window].concealcursor:find(mode, 1, true))
+      local reveal = win_conceallevel == 0
+        or (selected and not win_concealcursor:find(win_mode_lower, 1, true))
       if not reveal then emit(node.entry.source_highlight, buffer, row, relative, prefix, indent, nil, visual_start) end
       for _, overlay in ipairs(source_overlay or {}) do
         local right_aligned = overlay.capture == "ForgeRightAlignedOwner"
@@ -332,9 +367,9 @@ local function sort_and_build(raw)
   if count == 0 then return nil end
   if count == 1 then return build(raw, 1, 1) end
   local ordered = true
-  local previous = raw[1].range.start.row
+  local previous = span_start_row(raw[1])
   for index = 2, count do
-    local row = raw[index].range.start.row
+    local row = span_start_row(raw[index])
     if row < previous then ordered = false break end
     previous = row
   end
@@ -343,7 +378,8 @@ local function sort_and_build(raw)
   local order = {}
   for index, span in ipairs(values) do order[span] = index end
   table.sort(values, function(left, right)
-    if left.range.start.row ~= right.range.start.row then return left.range.start.row < right.range.start.row end
+    local lr, rr = span_start_row(left), span_start_row(right)
+    if lr ~= rr then return lr < rr end
     return order[left] < order[right]
   end)
   return build(values, 1, count)
@@ -357,10 +393,12 @@ function M.prepare_fragment(entry)
     entry.hunk_gap = entry.hunk_gap or {}
     entry.hunk_gap[gap.row] = true
   end
+  local capture_table = entry.metadata.capture_table
   for _, span in ipairs(entry.metadata.visible_decoration or {}) do
-    if span.capture == "ForgeHunkBoundary" then
+    local row, _, _, _, capture = span_fields(span, capture_table)
+    if capture == "ForgeHunkBoundary" then
       entry.hunk_gap = entry.hunk_gap or {}
-      entry.hunk_gap[span.range.start.row] = true
+      entry.hunk_gap[row] = true
     end
   end
   entry.hunk_header = nil
@@ -394,10 +432,12 @@ function M.prepare(entry, read_row)
     entry.hunk_gap = entry.hunk_gap or {}
     entry.hunk_gap[gap.row] = true
   end
+  local capture_table = entry.metadata.capture_table
   for _, span in ipairs(entry.metadata.visible_decoration or {}) do
-    if span.capture == "ForgeHunkBoundary" then
+    local row, _, _, _, capture = span_fields(span, capture_table)
+    if capture == "ForgeHunkBoundary" then
       entry.hunk_gap = entry.hunk_gap or {}
-      entry.hunk_gap[span.range.start.row] = true
+      entry.hunk_gap[row] = true
     end
   end
   entry.hunk_header = nil

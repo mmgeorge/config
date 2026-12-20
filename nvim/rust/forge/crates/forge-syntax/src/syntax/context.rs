@@ -18,12 +18,12 @@ impl HighlightedSource {
     /// Find the rows following a standalone annotation through its owner's header.
     /// A leading sibling can precede every named scope in the file.
     pub fn forward_context(&self, row: usize) -> Option<Range<usize>> {
-        let anchor = self.captures_intersecting_rows(row, row + 1).find(|capture| {
+        let anchor = self.context_captures_intersecting_rows(row, row + 1).find(|capture| {
             capture.family == SyntaxFamily::Context
                 && capture.name.as_ref() == "context.leading"
                 && final_row(capture.range) >= row
         })?;
-        let root = self.tree_for(anchor)?.root_node();
+        let root = self.context_tree_for(anchor)?.root_node();
         let mut node = root.named_descendant_for_byte_range(
             anchor.range.start_byte, anchor.range.end_byte,
         )?;
@@ -37,7 +37,7 @@ impl HighlightedSource {
         loop {
             let next = node.next_sibling().or_else(|| {
                 let parent = node.parent()?;
-                self.captures_intersecting_rows(start.row, start.row + 1)
+                self.context_captures_intersecting_rows(start.row, start.row + 1)
                     .any(|capture| {
                         capture.family == SyntaxFamily::Context
                             && capture.tree == anchor.tree
@@ -55,7 +55,7 @@ impl HighlightedSource {
             {
                 return None;
             }
-            let captures = || self.captures_intersecting_rows(position.row, position.row + 1)
+            let captures = || self.context_captures_intersecting_rows(position.row, position.row + 1)
                 .filter(|capture| capture.family == SyntaxFamily::Context && capture.tree == anchor.tree);
             if captures().any(|capture| {
                 capture.name.as_ref() == "context.leading"
@@ -87,7 +87,7 @@ impl HighlightedSource {
         let line = self.source_row(row)?;
         let content = self.line.get(row)? + line.len() - line.trim_start().len();
         let mut scope: Vec<_> = self
-            .captures_intersecting_rows(row, row + 1)
+            .context_captures_intersecting_rows(row, row + 1)
             .filter(|capture| {
                 capture.family == SyntaxFamily::Context && capture.name.as_ref() == "scope"
             })
@@ -114,7 +114,7 @@ impl HighlightedSource {
             let scope_end = final_row(scope.range) + 1;
             let header_end = scope.range.start.row.saturating_add(16).min(scope_end);
             let find_name = |start_row: usize, end_row: usize| {
-                self.captures_intersecting_rows(start_row, end_row)
+                self.context_captures_intersecting_rows(start_row, end_row)
                     .filter(|capture| {
                         capture.family == SyntaxFamily::Context
                             && capture.name.as_ref() == "scope.name"
@@ -138,7 +138,7 @@ impl HighlightedSource {
         if names.is_empty() {
             return None;
         }
-        let root = self.tree_for(selected)?.root_node();
+        let root = self.context_tree_for(selected)?.root_node();
         let mut node = row_node(root, &self.line, self.source().text(), row)?;
         let target_parent = node.parent();
         let mut before = BTreeSet::new();

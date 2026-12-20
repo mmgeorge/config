@@ -10,36 +10,9 @@
     ""
   ],
   "metadata": {
-    "target": [],
-    "decoration": [],
-    "editable_region": [],
-    "gaps": [
-      {
-        "id": "pair:up",
-        "row": 2,
-        "remaining": 19,
-        "up": true,
-        "down": false
-      },
-      {
-        "id": "pair:both",
-        "row": 4,
-        "remaining": 19,
-        "up": true,
-        "down": true
-      },
-      {
-        "id": "pair:down",
-        "row": 6,
-        "remaining": 19,
-        "up": false,
-        "down": true
-      }
-    ],
     "gutter": [
       {
         "placement": "inline",
-        "priority": 100,
         "position": {
           "row": 2,
           "column": 0
@@ -53,11 +26,11 @@
             "text": "19",
             "capture": "ForgeDiffGapCount"
           }
-        ]
+        ],
+        "priority": 100
       },
       {
         "placement": "inline",
-        "priority": 100,
         "position": {
           "row": 4,
           "column": 0
@@ -75,11 +48,11 @@
             "text": " ↓",
             "capture": "ForgeDiffGapArrow"
           }
-        ]
+        ],
+        "priority": 100
       },
       {
         "placement": "inline",
-        "priority": 100,
         "position": {
           "row": 6,
           "column": 0
@@ -93,7 +66,31 @@
             "text": "19",
             "capture": "ForgeDiffGapCount"
           }
-        ]
+        ],
+        "priority": 100
+      }
+    ],
+    "gaps": [
+      {
+        "row": 2,
+        "id": "pair:up",
+        "remaining": 19,
+        "up": true,
+        "down": false
+      },
+      {
+        "row": 4,
+        "id": "pair:both",
+        "remaining": 19,
+        "up": true,
+        "down": true
+      },
+      {
+        "row": 6,
+        "id": "pair:down",
+        "remaining": 19,
+        "up": false,
+        "down": true
       }
     ]
   }

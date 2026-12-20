@@ -277,7 +277,19 @@ opt-level = 2
 [profile.dev.package.forge-git-status]
 opt-level = 2
 
+[profile.dev.package.forge-github-review]
+opt-level = 2
+
+[profile.dev.package.forge-protocol]
+opt-level = 2
+
+[profile.dev.package.forge-source-view]
+opt-level = 2
+
 [profile.dev.package.forge-syntax]
+opt-level = 2
+
+[profile.dev.package.forge-walkthrough]
 opt-level = 2
 
 [profile.release]

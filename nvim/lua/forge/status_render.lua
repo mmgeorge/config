@@ -482,6 +482,7 @@ local function source_blocks(session, prepared)
       or (has_chunks and vim.deepcopy(entry.metadata) or vim.tbl_extend("force", {}, entry.metadata))
     metadata.fold = metadata.fold or {}
     local column
+    metadata.decoration = metadata.decoration or {}
     local spans = metadata.decoration
     if entry.kind == "file" then
       metadata.visible_decoration = metadata.visible_decoration or {}

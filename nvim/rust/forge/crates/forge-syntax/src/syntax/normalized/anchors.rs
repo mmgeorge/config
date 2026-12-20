@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Kind, Role, Unit};
+use super::{Kind, Role, SyntaxNode, SyntaxView};
 use crate::syntax::service::stop_error;
 use crate::syntax::{ParsedSource, StatementPair, SyntaxError};
 use crate::workers::WorkBudget;
@@ -20,28 +20,29 @@ pub(in crate::syntax) fn pairs(
     if before.root_node().has_error() || after.root_node().has_error() {
         return Ok(Vec::new());
     }
-    let old = before.units(budget)?;
-    let new = after.units(budget)?;
-    let mut pending = vec![(0..old.len(), 0..new.len())];
+    let Some(old_view) = SyntaxView::new(before, None, budget)? else {
+        return Ok(Vec::new());
+    };
+    let Some(new_view) = SyntaxView::new(after, None, budget)? else {
+        return Ok(Vec::new());
+    };
+    let mut pending = vec![(old_view.root(), new_view.root())];
     let mut pairs = Vec::new();
-    while let Some((left, right)) = pending.pop() {
-        let a = siblings(before.source().text(), &old, left, budget)?;
-        let b = siblings(after.source().text(), &new, right, budget)?;
-        for (key, index) in a {
+    while let Some((left_parent, right_parent)) = pending.pop() {
+        let a = siblings(before.source().text(), left_parent, budget)?;
+        let b = siblings(after.source().text(), right_parent, budget)?;
+        for (key, left_opt) in a {
             budget.check().map_err(stop_error)?;
-            let (Some(i), Some(&Some(j))) = (index, b.get(&key)) else {
+            let (Some(left), Some(&Some(right))) = (left_opt, b.get(&key)) else {
                 continue;
             };
-            let (left, right) = (&old[i], &new[j]);
             if key.2.is_some()
-                && let (Some(old), Some(new)) = (lines(before, left), lines(after, right))
+                && let (Some(old), Some(new)) = (lines(before, left.bytes()), lines(after, right.bytes()))
                 && !crosses_indent_change(before, &old, after, &new)
             {
                 pairs.push(StatementPair { old, new });
             }
-            if i + 1 < left.subtree_end && j + 1 < right.subtree_end {
-                pending.push((i + 1..left.subtree_end, j + 1..right.subtree_end));
-            }
+            pending.push((left, right));
         }
     }
     Ok(pairs)
@@ -64,31 +65,44 @@ fn crosses_indent_change(
         if a.len() < b.len() && !a.trim_start().is_empty() && a.trim_start() == b.trim_start())
 }
 
-fn siblings<'a>(
+fn siblings<'a, 'tree>(
     text: &'a str,
-    units: &[Unit],
-    range: Range<usize>,
+    parent: SyntaxNode<'tree>,
     budget: &WorkBudget,
-) -> Result<HashMap<Key<'a>, Option<usize>>, SyntaxError> {
+) -> Result<HashMap<Key<'a>, Option<SyntaxNode<'tree>>>, SyntaxError> {
     let mut index = HashMap::new();
-    let mut i = range.start;
-    while i < range.end {
-        budget.check().map_err(stop_error)?;
-        let unit = &units[i];
-        // Skip sequences and their descendants. Position alone cannot identify a record.
-        if matches!(unit.kind, Kind::Object | Kind::Field | Kind::Binding | Kind::Function | Kind::Type) {
-            let name = unit.subject.as_ref().map(|bytes| &text[bytes.clone()]);
-            index.entry((unit.kind, unit.role, name)).and_modify(|slot| *slot = None).or_insert(Some(i));
+    let mut error = None;
+    parent.visit_semantic_children(|child| {
+        if error.is_some() {
+            return;
         }
-        i = unit.subtree_end;
+        if let Err(stop) = budget.check() {
+            error = Some(stop_error(stop));
+            return;
+        }
+        let (kind, role, subject, _) = child.summary();
+        // Skip sequences and their descendants. Position alone cannot identify a record.
+        if matches!(
+            kind,
+            Kind::Object | Kind::Field | Kind::Binding | Kind::Function | Kind::Type
+        ) {
+            let name = subject.as_ref().map(|bytes| &text[bytes.clone()]);
+            index
+                .entry((kind, role, name))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(child));
+        }
+    });
+    if let Some(err) = error {
+        return Err(err);
     }
     Ok(index)
 }
 
-fn lines(source: &ParsedSource, unit: &Unit) -> Option<Range<usize>> {
-    let first = source.line.partition_point(|&offset| offset <= unit.bytes.start) - 1;
-    let end = source.line.partition_point(|&offset| offset < unit.bytes.end);
-    let prefix = source.source_row(first)?.get(..unit.bytes.start - source.line[first])?;
-    let suffix = source.source_row(end - 1)?.get(unit.bytes.end - source.line[end - 1]..)?;
+fn lines(source: &ParsedSource, bytes: Range<usize>) -> Option<Range<usize>> {
+    let first = source.line.partition_point(|&offset| offset <= bytes.start) - 1;
+    let end = source.line.partition_point(|&offset| offset < bytes.end);
+    let prefix = source.source_row(first)?.get(..bytes.start - source.line[first])?;
+    let suffix = source.source_row(end - 1)?.get(bytes.end - source.line[end - 1]..)?;
     (prefix.trim().is_empty() && matches!(suffix.trim(), "" | "," | ";")).then_some(first..end)
 }

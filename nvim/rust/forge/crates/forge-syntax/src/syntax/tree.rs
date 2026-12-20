@@ -32,6 +32,7 @@ pub struct ParsedSource {
     pub(super) outline: OnceCell<Arc<super::SourceOutline>>,
     pub(super) highlights: OnceCell<Arc<super::highlight::Highlights>>,
     pub(super) scoped_highlights: OnceCell<Arc<super::highlight::ScopedHighlights>>,
+    pub(super) scoped_context: OnceCell<Arc<super::highlight::ScopedHighlights>>,
 }
 
 impl ParsedSource {
@@ -175,6 +176,7 @@ fn from_tree(source: SourceVersion, language: SyntaxLanguage, tree: Tree) -> Par
         outline: OnceCell::new(),
         highlights: OnceCell::new(),
         scoped_highlights: OnceCell::new(),
+        scoped_context: OnceCell::new(),
     }
 }
 
@@ -186,6 +188,60 @@ pub(super) fn parse_tree(
     budget: &WorkBudget,
 ) -> Result<Tree, SyntaxError> {
     parse_native(source, language, included, None, budget)
+}
+
+/// Parse an embedded language while reusing a caller-owned Tree-sitter parser.
+pub(super) fn parse_tree_with_parser(
+    parser: &mut Parser,
+    parser_language: &mut Option<SyntaxLanguage>,
+    source: &SourceVersion,
+    language: SyntaxLanguage,
+    included: &[Range],
+    budget: &WorkBudget,
+) -> Result<Tree, SyntaxError> {
+    let timer = budget.profile.measure("syntax.embedded");
+    if *parser_language != Some(language) {
+        parser
+            .set_language(&language.grammar())
+            .map_err(|error| SyntaxError::Language(error.to_string()))?;
+        *parser_language = Some(language);
+    }
+    parser
+        .set_included_ranges(included)
+        .map_err(|error| SyntaxError::Language(error.to_string()))?;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if budget.check().is_ok() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    };
+    let bytes = source.bytes();
+    let tree = parser
+        .parse_with_options(
+            &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+            None,
+            Some(ParseOptions::new().progress_callback(&mut progress)),
+        )
+        .ok_or_else(|| {
+            budget
+                .check()
+                .err()
+                .map(stop_error)
+                .unwrap_or(SyntaxError::WorkerFailed)
+        })?;
+    if budget.profile.enabled() {
+        let bytes = included
+            .iter()
+            .map(|range| range.end_byte - range.start_byte)
+            .sum();
+        timer.finish(
+            Outcome::Completed,
+            tree.root_node().descendant_count(),
+            bytes,
+        );
+    }
+    Ok(tree)
 }
 
 /// Compute a single contiguous edit and apply it only to a private tree.

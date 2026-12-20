@@ -2057,7 +2057,7 @@ impl StatusService {
                     if let Some(cached) = cached {
                         (Some(cached), None)
                     } else {
-                        forge_diff_view::projection::optional_scoped_syntax(
+                        forge_diff_view::projection::optional_syntax(
                             &service.syntax,
                             ParseRequest {
                                 source,

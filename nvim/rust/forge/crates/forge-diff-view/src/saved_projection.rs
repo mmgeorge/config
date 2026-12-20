@@ -499,26 +499,25 @@ impl SavedDiffProjection {
         let mut after = None;
         let mut diagnostic = None;
         if let Some(language) = self.path(key).and_then(SyntaxLanguage::for_path) {
-            for (source, target) in [
-                (source.old().clone(), &mut before),
-                (source.new_side().clone(), &mut after),
-            ] {
-                match syntax
-                    .analyze(ParseRequest {
-                        source,
-                        language,
-                        priority,
-                        deadline: None,
-                    })
-                    .await
-                {
-                    Ok(syntax) => *target = Some(syntax),
-                    Err(failure) => {
-                        diagnostic =
-                            Some(format!("native source syntax is unavailable: {failure:?}"))
-                    }
-                }
-            }
+            let (old, new, syntax_diagnostic) = crate::projection::optional_syntax_pair(
+                &syntax,
+                ParseRequest {
+                    source: source.old().clone(),
+                    language,
+                    priority,
+                    deadline: None,
+                },
+                ParseRequest {
+                    source: source.new_side().clone(),
+                    language,
+                    priority,
+                    deadline: None,
+                },
+            )
+            .await;
+            before = old;
+            after = new;
+            diagnostic = syntax_diagnostic;
         }
         let analysis = source.prepare(&diff, [before.as_ref(), after.as_ref()]).analyze_one(priority)
             .await?;

@@ -20,7 +20,8 @@ end
 function M.decode_message(line, timing)
   local ok, message = pcall(function()
     local started = timing and vim.uv.hrtime() or 0
-    local value, failure = json.decode(line)
+    local has_null = line:find(":null", 1, true) ~= nil
+    local value, failure = json.decode(line, not has_null)
     if failure then error(failure) end
     if timing then timing.json_us = math.floor((vim.uv.hrtime() - started) / 1000) end
     assert(type(value) == "table", "expected a message object")
@@ -51,9 +52,13 @@ function M.decode_message(line, timing)
     else
       contract.validate(channel, value.event, value.payload)
     end
-    started = timing and vim.uv.hrtime() or 0
-    json.normalize(value)
-    if timing then timing.normalize_us = math.floor((vim.uv.hrtime() - started) / 1000) end
+    if has_null then
+      started = timing and vim.uv.hrtime() or 0
+      json.normalize(value)
+      if timing then timing.normalize_us = math.floor((vim.uv.hrtime() - started) / 1000) end
+    elseif timing then
+      timing.normalize_us = 0
+    end
     return value
   end)
   if not ok then return nil, "Invalid Forge host message: " .. tostring(message) end

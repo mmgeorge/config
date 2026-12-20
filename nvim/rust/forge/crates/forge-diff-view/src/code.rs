@@ -52,13 +52,14 @@ impl MarkdownCodeSource {
         deadline: Instant,
     ) -> std::result::Result<HighlightedSource, CodeDecorationError> {
         engine
-            .analyze(ParseRequest {
+            .parse(ParseRequest {
                 source: SourceVersion::new(self.text.as_bytes().to_vec(), Representation::Raw)?,
                 language: self.language,
                 priority: WorkPriority::Visible,
                 deadline: Some(deadline),
             })
             .await
+            .map(HighlightedSource::scoped)
             .map_err(|failure| CodeDecorationError::SyntaxAnalysis { failure })
     }
 }

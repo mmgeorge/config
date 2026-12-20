@@ -93,6 +93,7 @@ pub struct DisplayCursor {
     context: usize,
     structural: Arc<Vec<StructuralContext>>,
     selected_context: Option<Arc<BTreeSet<(usize, usize)>>>,
+    planner: Option<ContextPlanner>,
     before_index: usize,
     after_index: usize,
     previous_group: Option<usize>,
@@ -108,12 +109,75 @@ struct StructuralContext {
     after: Vec<Candidate>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContextPlan {
     label: Option<String>,
     leading_scope: [Option<SyntaxRange>; 2],
     trailing_scope: [Option<SyntaxRange>; 2],
     selected: BTreeSet<(usize, usize)>,
+}
+
+type AdmitPredicate = Arc<dyn Fn(SourceSide, usize) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+struct ContextPlanner {
+    pending: Arc<Vec<DisplayHunk>>,
+    pending_index: usize,
+    peeked: Option<(DisplayHunk, ContextPlan)>,
+    syntax: [Option<HighlightedSource>; 2],
+    compact: bool,
+    admit: Option<AdmitPredicate>,
+    seen_openers: BTreeSet<(usize, usize)>,
+    old_offsets: Option<Arc<Vec<usize>>>,
+    new_offsets: Option<Arc<Vec<usize>>>,
+}
+
+impl ContextPlanner {
+    fn plan_one(&self, diff: &RawDiff, group: &DisplayHunk, radius: usize) -> ContextPlan {
+        let accepts = |side, row| self.admit.as_ref().is_none_or(|accept| accept(side, row));
+        if self.compact {
+            let mut plan = ContextPlan::default();
+            for hunk in &diff.hunks()[group.raw_range.clone()] {
+                for (side, lines) in [
+                    (SourceSide::Old, &hunk.old_lines),
+                    (SourceSide::New, &hunk.new_lines),
+                ] {
+                    // Only the edges of a contiguous changed run can reach unchanged context.
+                    for row in lines.clone().take(radius).chain(lines.clone().rev().take(radius)) {
+                        if accepts(side, row) {
+                            for neighbor in row.saturating_sub(radius)..=row.saturating_add(radius) {
+                                if let Some(pair) = unchanged_coordinates(diff, side, neighbor)
+                                    && group.old_lines.contains(&pair.0)
+                                    && group.new_lines.contains(&pair.1)
+                                {
+                                    plan.selected.insert(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            plan
+        } else {
+            ContextPlan::collect(diff, group, &|side, row| {
+                let source = self.syntax[usize::from(side == SourceSide::New)].as_ref();
+                let Some(source) = source.filter(|_| accepts(side, row)) else {
+                    return (None, 0..0);
+                };
+                (
+                    source.hunk_context(row),
+                    source.forward_context(row).unwrap_or_default(),
+                )
+            })
+        }
+    }
+
+    fn next_raw_group(&self) -> Option<&DisplayHunk> {
+        self.peeked
+            .as_ref()
+            .map(|(group, _)| group)
+            .or_else(|| self.pending.get(self.pending_index))
+    }
 }
 
 impl ContextPlan {
@@ -123,6 +187,27 @@ impl ContextPlan {
         context_at: &impl Fn(SourceSide, usize) -> (Option<HunkContext>, Range<usize>),
     ) -> Self {
         let mut plan = Self::default();
+        if diff.source().old().bytes().is_empty() || diff.source().new_side().bytes().is_empty() {
+            return plan;
+        }
+        let mut label_scope: Option<(SourceSide, SyntaxRange)> = None;
+        let mut record_row = |index: usize, side: SourceSide, row: usize| -> Option<usize> {
+            let (enclosing, forward) = context_at(side, row);
+            plan.selected
+                .extend(forward.filter_map(|line| unchanged_coordinates(diff, side, line)));
+            let context = enclosing?;
+            plan.leading_scope[index].get_or_insert(context.scope);
+            plan.trailing_scope[index] = Some(context.scope);
+            if label_scope.is_none() || side == SourceSide::New {
+                label_scope = Some((side, context.scope));
+            }
+            for row in context.before.into_iter().chain(context.after) {
+                if let Some(coordinates) = unchanged_coordinates(diff, side, row) {
+                    plan.selected.insert(coordinates);
+                }
+            }
+            Some(context.scope.end.row)
+        };
         for (index, side) in [(0, SourceSide::Old), (1, SourceSide::New)] {
             for hunk in &diff.hunks()[group.raw_range.clone()] {
                 let lines = if side == SourceSide::Old {
@@ -130,34 +215,42 @@ impl ContextPlan {
                 } else {
                     &hunk.new_lines
                 };
-                for row in lines.clone() {
-                    let (enclosing, forward) = context_at(side, row);
-                    plan.selected.extend(forward.filter_map(|line| unchanged_coordinates(diff, side, line)));
-                    let Some(context) = enclosing else {
-                        continue;
-                    };
-                    plan.leading_scope[index].get_or_insert(context.scope);
-                    plan.trailing_scope[index] = Some(context.scope);
-                    if plan.label.is_none() || side == SourceSide::New {
-                        let source = match side {
-                            SourceSide::Old => diff.source().old().text(),
-                            SourceSide::New => diff.source().new_side().text(),
-                        };
-                        let start = source[..context.scope.start_byte]
-                            .rfind('\n')
-                            .map_or(0, |position| position + 1);
-                        let end = source[start..]
-                            .find('\n')
-                            .map_or(source.len(), |position| start + position);
-                        plan.label = Some(source[start..end].trim().to_owned());
+                if lines.len() <= 32 {
+                    for row in lines.clone() {
+                        record_row(index, side, row);
                     }
-                    for row in context.before.into_iter().chain(context.after) {
-                        if let Some(coordinates) = unchanged_coordinates(diff, side, row) {
-                            plan.selected.insert(coordinates);
+                } else {
+                    let head_end = lines.start + 4;
+                    let tail_start = lines.end - 4;
+                    let mut row = lines.start;
+                    while row < lines.end {
+                        let scope_end = record_row(index, side, row);
+                        if row + 1 < head_end || row >= tail_start {
+                            row += 1;
+                        } else if let Some(end_row) = scope_end
+                            && end_row > row
+                            && end_row < tail_start
+                        {
+                            row = end_row + 1;
+                        } else {
+                            row = tail_start;
                         }
                     }
                 }
             }
+        }
+        if let Some((side, scope)) = label_scope {
+            let source = match side {
+                SourceSide::Old => diff.source().old().text(),
+                SourceSide::New => diff.source().new_side().text(),
+            };
+            let start = source[..scope.start_byte]
+                .rfind('\n')
+                .map_or(0, |position| position + 1);
+            let end = source[start..]
+                .find('\n')
+                .map_or(source.len(), |position| start + position);
+            plan.label = Some(source[start..end].trim().to_owned());
         }
         plan
     }
@@ -239,51 +332,186 @@ impl DisplayCursor {
 
     /// Plan layout context from admitted edits only. Both sides retain original coordinates.
     pub fn plan_context(
-        self,
+        mut self,
         syntax: [Option<&HighlightedSource>; 2],
         compact: bool,
-        admit: Option<&dyn Fn(SourceSide, usize) -> bool>,
+        admit: Option<AdmitPredicate>,
     ) -> Self {
-        let radius = self.context;
-        let mut selected = admit.map(|_| BTreeSet::new());
-        let accepts = |side, row| admit.is_none_or(|accept| accept(side, row));
-        let mut cursor = self.with_context_plan(|diff, group| {
-            let plan = if compact {
-                let mut plan = ContextPlan::default();
-                for hunk in &diff.hunks()[group.raw_range.clone()] {
-                    for (side, lines) in [(SourceSide::Old, &hunk.old_lines), (SourceSide::New, &hunk.new_lines)] {
-                        // Only the edges of a contiguous changed run can reach unchanged context.
-                        for row in lines.clone().take(radius).chain(lines.clone().rev().take(radius)) {
-                            if accepts(side, row) {
-                                for neighbor in row.saturating_sub(radius)..=row.saturating_add(radius) {
-                                    if let Some(pair) = unchanged_coordinates(diff, side, neighbor)
-                                        && group.old_lines.contains(&pair.0) && group.new_lines.contains(&pair.1)
-                                    {
-                                        plan.selected.insert(pair);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                plan
-            } else {
-                ContextPlan::collect(diff, group, &|side, row| {
-                    let source = syntax[usize::from(side == SourceSide::New)];
-                    let Some(source) = source.filter(|_| accepts(side, row)) else {
-                        return (None, 0..0);
-                    };
-                    (source.hunk_context(row), source.forward_context(row).unwrap_or_default())
-                })
-            };
-            if let Some(selected) = &mut selected {
-                selected.extend(&plan.selected);
-            }
-            plan
+        let syntax_owned = syntax.map(|s| s.cloned());
+        self.delimiter_syntax = syntax_owned.clone();
+        let pending = std::mem::take(&mut self.group);
+        self.structural = Arc::new(Vec::new());
+        self.selected_context = admit.is_some().then(|| Arc::new(BTreeSet::new()));
+        self.planner = Some(ContextPlanner {
+            pending,
+            pending_index: 0,
+            peeked: None,
+            syntax: syntax_owned,
+            compact,
+            admit,
+            seen_openers: BTreeSet::new(),
+            old_offsets: None,
+            new_offsets: None,
         });
-        cursor.delimiter_syntax = syntax.map(|s| s.cloned());
-        cursor.selected_context = selected.map(Arc::new);
-        cursor
+        self
+    }
+
+    fn prepare_next_group(&mut self) -> bool {
+        let Some(mut planner) = self.planner.take() else {
+            return false;
+        };
+        let (mut group, mut plan) = if let Some(peeked) = planner.peeked.take() {
+            peeked
+        } else if let Some(next) = planner.pending.get(planner.pending_index).cloned() {
+            planner.pending_index += 1;
+            let plan = planner.plan_one(&self.diff, &next, self.context);
+            (next, plan)
+        } else {
+            self.planner = Some(planner);
+            return false;
+        };
+        while let Some(next) = planner.pending.get(planner.pending_index).cloned() {
+            if group.raw_range.end == next.raw_range.start
+                && next.old_lines.start.saturating_sub(group.old_lines.end)
+                    <= self.context.saturating_mul(2)
+                && next.new_lines.start.saturating_sub(group.new_lines.end)
+                    <= self.context.saturating_mul(2)
+            {
+                let next_plan = planner.plan_one(&self.diff, &next, self.context);
+                if plan.related(&next_plan) {
+                    planner.pending_index += 1;
+                    group.old_lines.end = group.old_lines.end.max(next.old_lines.end);
+                    group.new_lines.end = group.new_lines.end.max(next.new_lines.end);
+                    group.raw_range.end = next.raw_range.end;
+                    group.counts.0 += next.counts.0;
+                    group.counts.1 += next.counts.1;
+                    group.raw_ids.extend(next.raw_ids);
+                    plan.extend(next_plan);
+                } else {
+                    planner.pending_index += 1;
+                    planner.peeked = Some((next, next_plan));
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(selected) = &mut self.selected_context {
+            Arc::make_mut(selected).extend(&plan.selected);
+        }
+        let hunks = self.diff.hunks();
+        let first = &hunks[group.raw_range.start];
+        let last = &hunks[group.raw_range.end - 1];
+        let visible_old = first.old_lines.start..last.old_lines.end;
+        let visible_new = first.new_lines.start..last.new_lines.end;
+        let in_any_group_visible = |old: usize, new: usize| -> bool {
+            if visible_old.contains(&old) && visible_new.contains(&new) {
+                return true;
+            }
+            let idx = self.group.partition_point(|g| {
+                hunks[g.raw_range.end - 1].old_lines.end <= old
+            });
+            if let Some(g) = self.group.get(idx) {
+                let gf = &hunks[g.raw_range.start];
+                let gl = &hunks[g.raw_range.end - 1];
+                if (gf.old_lines.start..gl.old_lines.end).contains(&old)
+                    && (gf.new_lines.start..gl.new_lines.end).contains(&new)
+                {
+                    return true;
+                }
+            }
+            if let Some((pg, _)) = &planner.peeked {
+                let pf = &hunks[pg.raw_range.start];
+                let pl = &hunks[pg.raw_range.end - 1];
+                if (pf.old_lines.start..pl.old_lines.end).contains(&old)
+                    && (pf.new_lines.start..pl.new_lines.end).contains(&new)
+                {
+                    return true;
+                }
+            }
+            let rest = &planner.pending[planner.pending_index..];
+            let pidx = rest.partition_point(|g| {
+                hunks[g.raw_range.end - 1].old_lines.end <= old
+            });
+            if let Some(g) = rest.get(pidx) {
+                let gf = &hunks[g.raw_range.start];
+                let gl = &hunks[g.raw_range.end - 1];
+                if (gf.old_lines.start..gl.old_lines.end).contains(&old)
+                    && (gf.new_lines.start..gl.new_lines.end).contains(&new)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let next_raw_start = planner
+            .next_raw_group()
+            .map(|g| {
+                let nf = &hunks[g.raw_range.start];
+                (nf.old_lines.start, nf.new_lines.start)
+            });
+        let mut context = StructuralContext {
+            label: plan.label,
+            ..Default::default()
+        };
+        if !plan.selected.is_empty() {
+            for (old, new) in plan.selected {
+                if in_any_group_visible(old, new) {
+                    continue;
+                }
+                let before = old < visible_old.start && new < visible_new.start;
+                let after = old >= visible_old.end && new >= visible_new.end;
+                if before {
+                    if !planner.seen_openers.insert((old, new)) {
+                        continue;
+                    }
+                } else if after {
+                    if planner.admit.is_none()
+                        && let Some((next_old, next_new)) = next_raw_start
+                        && next_old < old
+                        && next_new < new
+                    {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                let old_offsets = planner.old_offsets.get_or_insert_with(|| {
+                    Arc::new(source_offsets(self.diff.source().old().bytes()))
+                });
+                let new_offsets = planner.new_offsets.get_or_insert_with(|| {
+                    Arc::new(source_offsets(self.diff.source().new_side().bytes()))
+                });
+                let Some(&old_byte) = old_offsets.get(old) else {
+                    continue;
+                };
+                let Some(&new_byte) = new_offsets.get(new) else {
+                    continue;
+                };
+                let (bytes, advance_old) = line_range(self.diff.source().old().bytes(), old_byte);
+                let (_, advance_new) = line_range(self.diff.source().new_side().bytes(), new_byte);
+                let candidate = Candidate {
+                    coordinates: RowCoordinates::Context {
+                        old_line: old,
+                        new_line: new,
+                    },
+                    raw_id: None,
+                    bytes,
+                    advance_old,
+                    advance_new,
+                    structural_before: Some(before),
+                };
+                if before {
+                    context.before.push(candidate);
+                } else {
+                    context.after.push(candidate);
+                }
+            }
+        }
+        Arc::make_mut(&mut self.group).push(group);
+        Arc::make_mut(&mut self.structural).push(context);
+        self.planner = Some(planner);
+        true
     }
 
     /// Check whether an unchanged row belongs to the planned context of a surviving edit.
@@ -538,6 +766,7 @@ impl DisplayCursor {
             context,
             structural: Default::default(),
             selected_context: None,
+            planner: None,
             before_index: 0,
             after_index: 0,
             previous_group: None,
@@ -1083,6 +1312,9 @@ impl DisplayCursor {
 
     fn next_candidate(&mut self) -> Option<Candidate> {
         loop {
+            if self.group_index >= self.group.len() && !self.prepare_next_group() {
+                return None;
+            }
             let group = self.group.get(self.group_index)?;
             if !self.initialized {
                 let first = &self.diff.hunks()[group.raw_range.start];

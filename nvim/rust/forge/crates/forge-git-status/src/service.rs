@@ -20,7 +20,7 @@ use forge_buffer::{
 };
 use forge_diff::engine::DiffEngine;
 use forge_diff_view::{
-    projection::optional_scoped_syntax_pair, source_filter::SourceFilters,
+    projection::optional_syntax_pair, source_filter::SourceFilters,
 };
 use forge_git::{
     snapshot::LineStats,
@@ -2119,7 +2119,7 @@ impl StatusService {
         let Some(language) = crate::source::diff_language(&record.path, source) else {
             return (None, None, None);
         };
-        optional_scoped_syntax_pair(
+        optional_syntax_pair(
             &self.syntax,
             ParseRequest {
                 source: source.old().clone(),

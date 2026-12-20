@@ -111,22 +111,8 @@ pub(crate) fn gap_background() -> Decoration {
     }
 }
 
-/// Offer syntax as an optional enhancement and retain the diagnostic on failure.
-pub async fn optional_syntax(
-    engine: &Arc<SourceAnalysis>,
-    request: ParseRequest,
-) -> (Option<HighlightedSource>, Option<String>) {
-    match engine.analyze(request).await {
-        Ok(syntax) => (Some(syntax), None),
-        Err(error) => (
-            None,
-            Some(format!("Syntax highlighting unavailable: {error:?}")),
-        ),
-    }
-}
-
 /// Parse one source version and defer highlighting to the displayed 128-row windows.
-pub async fn optional_scoped_syntax(
+pub async fn optional_syntax(
     engine: &Arc<SourceAnalysis>,
     request: ParseRequest,
 ) -> (Option<HighlightedSource>, Option<String>) {
@@ -141,7 +127,7 @@ pub async fn optional_scoped_syntax(
 
 /// Parse both sides for a diff, reusing the baseline tree via incremental reparse when possible,
 /// and defer highlighting to the displayed 128-row windows.
-pub async fn optional_scoped_syntax_pair(
+pub async fn optional_syntax_pair(
     engine: &Arc<SourceAnalysis>,
     old: ParseRequest,
     new: ParseRequest,
@@ -150,12 +136,24 @@ pub async fn optional_scoped_syntax_pair(
     Option<HighlightedSource>,
     Option<String>,
 ) {
-    let old_empty = old.source.bytes().is_empty();
-    let new_empty = new.source.bytes().is_empty();
-    if old_empty || new_empty || old.language != new.language {
+    let old_bytes = old.source.bytes();
+    let new_bytes = new.source.bytes();
+    let old_empty = old_bytes.is_empty();
+    let new_empty = new_bytes.is_empty();
+    let large_rewrite = !old_empty
+        && !new_empty
+        && old_bytes.len() + new_bytes.len() > 64 * 1024
+        && {
+            let before = old.source.text();
+            let after = new.source.text();
+            let prefix = forge_syntax::source::common_prefix_bytes(before, after);
+            let suffix = forge_syntax::source::common_suffix_bytes(&before[prefix..], &after[prefix..]);
+            prefix + suffix < before.len().min(after.len()) / 2
+        };
+    if old_empty || new_empty || old.language != new.language || large_rewrite {
         let ((old_syntax, old_diag), (new_syntax, new_diag)) = tokio::join!(
-            optional_scoped_syntax(engine, old),
-            optional_scoped_syntax(engine, new),
+            optional_syntax(engine, old),
+            optional_syntax(engine, new),
         );
         let diagnostic = old_diag.into_iter().chain(new_diag).collect::<Vec<_>>();
         return (
@@ -178,7 +176,7 @@ pub async fn optional_scoped_syntax_pair(
             (Some(HighlightedSource::scoped(old_root)), new_syntax, new_diag)
         }
         Err(old_error) => {
-            let (new_syntax, new_diag) = optional_scoped_syntax(engine, new).await;
+            let (new_syntax, new_diag) = optional_syntax(engine, new).await;
             let mut diagnostic = vec![format!("Syntax highlighting unavailable: {old_error:?}")];
             if let Some(diag) = new_diag {
                 diagnostic.push(diag);

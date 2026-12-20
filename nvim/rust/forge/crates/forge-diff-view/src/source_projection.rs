@@ -365,6 +365,15 @@ impl SourceDiffProjection {
         }
     }
 
+    fn ensure_full(&mut self) -> &mut SourcePage {
+        let diff = self.diff.clone();
+        let old_syntax = self.old_syntax.as_ref();
+        let new_syntax = self.new_syntax.as_ref();
+        self.full.get_or_insert_with(|| {
+            SourcePage::new(SourceViewCursor::full(diff, old_syntax, new_syntax))
+        })
+    }
+
     /// Combine changes when actions can address both sides at once.
     pub fn with_inline_replacements(mut self) -> Self {
         self.inline_replacements = true;
@@ -774,7 +783,7 @@ impl SourceDiffProjection {
     /// Report document continuation independently of a selected declaration's body continuation.
     pub fn more(&self) -> bool {
         if self.options.presentation == DiffPresentation::Full {
-            return self.full.as_ref().expect("prepared Full cursor").more;
+            return self.full.as_ref().is_none_or(|page| page.more);
         }
         self.published < self.section.len() || self.fallback.as_ref().is_none_or(|page| page.more)
     }
@@ -783,13 +792,15 @@ impl SourceDiffProjection {
     /// An empty filtered batch can retain continuation. No total-content limit is imposed.
     pub fn demand(&mut self, mut limits: ChunkLimits) -> Result<(), ContractError> {
         if self.options.presentation == DiffPresentation::Full {
-            let page = self.full.as_mut().expect("prepared Full cursor");
-            if self.inline_replacements {
+            let inline_replacements = self.inline_replacements;
+            let options = self.options;
+            let page = self.ensure_full();
+            if inline_replacements {
                 page.cursor
-                    .enable_inline_replacements(self.options.tree_sitter_diff);
-                if self.options.tree_sitter_diff
-                    && self.options.hide_rename_references
-                    && self.options.visibility == DiffVisibility::All
+                    .enable_inline_replacements(options.tree_sitter_diff);
+                if options.tree_sitter_diff
+                    && options.hide_rename_references
+                    && options.visibility == DiffVisibility::All
                 {
                     page.cursor.hide_rename_references();
                 }
@@ -969,13 +980,10 @@ impl SourceDiffProjection {
         mut decorate: impl FnMut(SourceDiffElement<'_>, &mut BufferBlock) -> Result<(), ContractError>,
     ) -> Result<Vec<BufferBlock>, ContractError> {
         if self.options.presentation == DiffPresentation::Full {
-            let mut block = self.render_page(
-                prefix,
-                self.full.as_ref().expect("prepared Full cursor"),
-                0,
-                None,
-                &mut decorate,
-            )?;
+            let mut block = match self.full.as_ref() {
+                Some(page) => self.render_page(prefix, page, 0, None, &mut decorate)?,
+                None => Vec::new(),
+            };
             if block.is_empty() && !self.more() {
                 block.push(BufferBlock {
                     id: BlockId(format!("{prefix}:empty")),

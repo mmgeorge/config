@@ -53,7 +53,7 @@ Extend an existing integration suite when possible. Group related cases under `<
 | Behavior | Location and boundary |
 | --- | --- |
 | Session, Stop, check delivery, agent coordination | `forge-harness-service/tests/service/` with `forge-test` |
-| Provider wire classification or ordering | Adapter's own `tests/` and native peer. Use `forge-providers` for provider semantics. |
+| Provider wire classification or ordering | Adapter's own `tests/` and native peer. Follow `.rulesync/rules/forge-provider.md` for provider semantics. |
 | Saved protocol payload, logs or Git template only | Owning crate's `tests/` with `forge-test-support` |
 | Private implementation invariant | Apply every exception criterion below before keeping a test under `src/`. |
 

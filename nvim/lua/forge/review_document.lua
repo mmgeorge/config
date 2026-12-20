@@ -63,13 +63,13 @@ local function request(state, operation, params, callback)
   end
   local started = vim.uv.hrtime()
   log.write("pr.request", { load_id = state.load_id, document = state.document, method = method })
-  local delivered = false
+  local delivered, dispatched = false, false
   local function receive(result, failure)
     if delivered then return end
     delivered = true
     local generation = dispatch_generation or client.host_get_generation()
     local received = vim.uv.hrtime()
-    vim.schedule(function()
+    local function deliver()
       log.write("pr.response", { load_id = state.load_id, document = state.document, method = method,
         elapsed_us = math.floor((received - started) / 1000), schedule_us = math.floor((vim.uv.hrtime() - received) / 1000),
         failed = failure ~= nil, timing = type(result) == "table" and result.timing or nil })
@@ -92,12 +92,14 @@ local function request(state, operation, params, callback)
         and require("github.repo_cache").hostname() ~= state.hostname then
         callback(nil, "GitHub hostname changed during review request")
       else callback(result, failure) end
-    end)
+    end
+    vim.schedule(deliver)
   end
   local ok, failure = pcall(function()
     if runner_for_test then runner_for_test(method, params, receive)
     else operation(params, receive) end
   end)
+  dispatched = true
   if not ok then receive(nil, tostring(failure)) end
 end
 

@@ -31,7 +31,7 @@ Load `protocols` when the diff touches RPC, IPC, provider adapters, or serializa
 - **Invented requirements:** Behavior, options, config knobs, or compatibility layers that the task or plan never requested.
 - **Over-defensive complexity:** Speculative crash recovery, per-event durability barriers, defensive deep clones, replay checks, fallback state machines, or branches guarding unproven or impossible edge cases.
 - **Arbitrary limits:** New memory, line, or count caps that reject or truncate valid input without explicit approval.
-- **Contract leaks and monkey-patches:** Caller-specific flags, events, or states pushed into shared types instead of adapting inside the new implementation, runtime execution state (evaluators, caches, handles, single-caller fields) piggybacked onto pure data or spec types, boolean flag sprawl, or symptom masking instead of fixing the owning abstraction.
+- **Contract leaks, monkey-patches, and narrow fixes:** Caller-specific flags, events, or states pushed into shared types instead of adapting inside the new implementation, runtime execution state (evaluators, caches, handles, single-caller fields) piggybacked onto pure data or spec types, boolean flag sprawl, symptom masking instead of fixing the owning abstraction, or patching only one reported provider, view, platform, or call site when sibling implementations share the same defect.
 - **Silent error swallowing:** Errors or missing values caught and replaced with fabricated defaults (`""`, `0`, empty collections, `Ok(())`) instead of propagating or reporting the failure.
 - **Redundant logic:** Duplicated branches, dead fallback paths, or unnecessary abstractions that add indirection without a real requirement.
 

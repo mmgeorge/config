@@ -35,10 +35,11 @@ Apply these rules across every flow:
 
 ## Minor changes and bug fixes
 
-Use for localized edits touching a few files in one module. Skip `research`, `worker`, `documentor`, and `review-*`:
+Use for localized edits touching a few files in one module. Skip `research`, `worker`, `documentor`, and the other `review-*` subagents:
 
 1. **Investigate.** Read directly when only a few known files are involved, or fan out `explorer` calls if tracing the bug or callers spans many files.
-2. **Fix and verify locally.** Edit directly, run targeted tests (reproducing failures first when practical), then run enabled lint, format, and final build last.
+2. **Fix and test locally.** Edit directly and run targeted tests (reproducing failures first when practical).
+3. **Logic review and final polish.** Spawn `review-logical` on the diff to catch narrow fixes, monkey-patches, or over-defensive code. Fix substantive findings and rerun affected tests if behavior changed, then run enabled lint, format, and final build last.
 
 ## Research-only tasks
 

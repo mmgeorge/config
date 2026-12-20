@@ -2377,22 +2377,24 @@ async fn analyze_plan_source(
         }
     } else {
         source.syntax.legacy = Some(
-            syntax
-                .analyze(ParseRequest {
-                    source: forge_syntax::source::SourceVersion::new(
-                        source.rendered.markdown.as_bytes().to_vec(),
-                        forge_syntax::source::Representation::Raw,
-                    )?,
-                    language: SyntaxLanguage::Markdown,
-                    priority: forge_syntax::workers::WorkPriority::Visible,
-                    deadline: Some(Instant::now() + Duration::from_secs(10)),
-                })
-                .await
-                .map_err(|error| {
-                    crate::error::HarnessError::Rejected(format!(
-                        "PlanReview syntax analysis failed: {error:?}"
-                    ))
-                })?,
+            forge_syntax::syntax::HighlightedSource::scoped(
+                syntax
+                    .parse(ParseRequest {
+                        source: forge_syntax::source::SourceVersion::new(
+                            source.rendered.markdown.as_bytes().to_vec(),
+                            forge_syntax::source::Representation::Raw,
+                        )?,
+                        language: SyntaxLanguage::Markdown,
+                        priority: forge_syntax::workers::WorkPriority::Visible,
+                        deadline: Some(Instant::now() + Duration::from_secs(10)),
+                    })
+                    .await
+                    .map_err(|error| {
+                        crate::error::HarnessError::Rejected(format!(
+                            "PlanReview syntax analysis failed: {error:?}"
+                        ))
+                    })?,
+            ),
         );
     }
     Ok(())

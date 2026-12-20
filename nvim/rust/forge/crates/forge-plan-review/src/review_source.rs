@@ -271,22 +271,24 @@ pub async fn analyze_review_side(
     let Some(language) = forge_syntax::syntax::DeclarationOverview::language(path) else {
         return Ok(None);
     };
-    let handle = syntax
-        .analyze(ParseRequest {
-            source: forge_syntax::source::SourceVersion::new(
-                presentation.plain.as_bytes().to_vec(),
-                forge_syntax::source::Representation::DisplayOnly,
-            )?,
-            language,
-            priority: forge_syntax::workers::WorkPriority::Visible,
-            deadline: Some(Instant::now() + Duration::from_secs(10)),
-        })
-        .await?;
+    let handle = HighlightedSource::scoped(
+        syntax
+            .parse(ParseRequest {
+                source: forge_syntax::source::SourceVersion::new(
+                    presentation.plain.as_bytes().to_vec(),
+                    forge_syntax::source::Representation::DisplayOnly,
+                )?,
+                language,
+                priority: forge_syntax::workers::WorkPriority::Visible,
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+            })
+            .await?,
+    );
     check()?;
     let algorithm = if let Some(algorithm) = presentation.algorithm_source() {
-        Some(
+        Some(HighlightedSource::scoped(
             syntax
-                .analyze(ParseRequest {
+                .parse(ParseRequest {
                     source: forge_syntax::source::SourceVersion::new(
                         algorithm.into_bytes(),
                         forge_syntax::source::Representation::DisplayOnly,
@@ -296,7 +298,7 @@ pub async fn analyze_review_side(
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
                 })
                 .await?,
-        )
+        ))
     } else {
         None
     };

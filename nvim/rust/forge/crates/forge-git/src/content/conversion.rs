@@ -1,6 +1,8 @@
 use std::{
+    cell::RefCell,
+    collections::BTreeSet,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -48,17 +50,127 @@ struct DigestWriter {
     hasher: gix::hash::Hasher,
 }
 
-pub(super) struct ConversionSession {
+const MAX_STAMP_FILE_BYTES: u64 = 64 * 1024;
+
+type FileSnapshot = (PathBuf, Option<Vec<u8>>);
+
+thread_local! {
+    static CACHED_SESSION: RefCell<Option<ConversionSessionInner>> = const { RefCell::new(None) };
+}
+
+fn read_small_file(path: &Path) -> Option<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.len() > MAX_STAMP_FILE_BYTES {
+                return None;
+            }
+            std::fs::read(path).ok().map(Some)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn snapshot_paths(paths: impl IntoIterator<Item = PathBuf>) -> Option<Vec<FileSnapshot>> {
+    let unique: BTreeSet<PathBuf> = paths.into_iter().collect();
+    let mut snapshots = Vec::with_capacity(unique.len());
+    for path in unique {
+        let bytes = read_small_file(&path)?;
+        snapshots.push((path, bytes));
+    }
+    Some(snapshots)
+}
+
+fn snapshots_unchanged(snapshots: &[FileSnapshot]) -> bool {
+    snapshots
+        .iter()
+        .all(|(path, expected)| read_small_file(path).as_ref() == Some(expected))
+}
+
+fn collect_config_paths(local: &gix::Repository, repository: &RepositoryIdentity) -> Vec<PathBuf> {
+    let mut paths = vec![
+        repository.common_directory.join("config"),
+        repository.git_directory.join("config.worktree"),
+    ];
+    let snapshot = local.config_snapshot();
+    for section in snapshot.plumbing().sections() {
+        if let Some(path) = section.meta().path.as_deref() {
+            paths.push(path.to_path_buf());
+        }
+    }
+    if let Some(Ok(attrs)) = snapshot.path("core.attributesFile").map(|p| p.interpolate(Default::default())) {
+        paths.push(attrs);
+    }
+    paths
+}
+
+fn ancestor_attr_paths(repository: &RepositoryIdentity, path: &RepositoryPath) -> Vec<PathBuf> {
+    let Some(root) = repository.worktree_root.as_deref() else {
+        return Vec::new();
+    };
+    let mut paths = vec![root.join(".gitattributes")];
+    if let Ok(relative) = resolve_argument(path) {
+        let mut current = root.to_path_buf();
+        let rel_path = Path::new(&relative);
+        if let Some(parent) = rel_path.parent() {
+            for component in parent.components() {
+                current.push(component);
+                paths.push(current.join(".gitattributes"));
+            }
+        }
+    }
+    paths
+}
+
+pub(super) struct ConversionSessionInner {
+    git_directory: PathBuf,
+    worktree_root: Option<PathBuf>,
     configuration: gix::ObjectId,
     index_stamp: IndexStamp,
     index: gix::worktree::IndexPersistedOrInMemory,
     pipeline: gix::filter::plumbing::Pipeline,
     cache: gix::worktree::Stack,
     info: Option<Vec<u8>>,
+    config_snaps: Option<Vec<FileSnapshot>>,
+    attr_snaps: Option<Vec<FileSnapshot>>,
     used: Vec<(RepositoryPath, gix::ObjectId)>,
 }
 
+pub(super) struct ConversionSession(Option<ConversionSessionInner>);
+
+impl std::ops::Deref for ConversionSession {
+    type Target = ConversionSessionInner;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("active conversion session")
+    }
+}
+
+impl std::ops::DerefMut for ConversionSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("active conversion session")
+    }
+}
+
 impl ConversionSession {
+    fn record_attr_paths(&mut self, repository: &RepositoryIdentity, path: &RepositoryPath) {
+        let Some(snaps) = &mut self.attr_snaps else {
+            return;
+        };
+        for attr_path in ancestor_attr_paths(repository, path) {
+            if snaps.iter().any(|(existing, _)| *existing == attr_path) {
+                continue;
+            }
+            match read_small_file(&attr_path) {
+                Some(bytes) => snaps.push((attr_path, bytes)),
+                None => {
+                    self.attr_snaps = None;
+                    return;
+                }
+            }
+        }
+    }
+
     /// Resolve the filter without building a conversion outcome or reading file contents.
     pub(super) fn is_lfs(
         &mut self,
@@ -67,15 +179,18 @@ impl ConversionSession {
         path: &RepositoryPath,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
+        self.record_attr_paths(repository, path);
+        let inner = self.0.as_mut().expect("active conversion session");
         let attributes = resolve_attribute_states(
             local,
             repository,
             path,
-            &mut self.cache,
-            self.info.as_deref(),
+            &mut inner.cache,
+            inner.info.as_deref(),
             check,
         )?;
-        self.used
+        inner
+            .used
             .push((path.clone(), attribute_digest(&attributes)?));
         Ok(
             matches!(&attributes[FILTER_ATTRIBUTE], State::Value(name) if name.as_ref().as_bstr() == b"lfs".as_bstr()),
@@ -87,23 +202,60 @@ impl ConversionSession {
         repository: &RepositoryIdentity,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
+        check()?;
+        let cached = CACHED_SESSION
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .ok()
+            .flatten();
+        if let Some(mut inner) = cached {
+            let reusable = inner.git_directory == repository.git_directory
+                && inner.worktree_root == repository.worktree_root
+                && inner.config_snaps.as_deref().is_some_and(snapshots_unchanged)
+                && inner.attr_snaps.as_deref().is_some_and(snapshots_unchanged)
+                && read_index_stamp(&repository.index, check).ok().as_ref() == Some(&inner.index_stamp)
+                && read_info(repository, check).ok().as_ref() == Some(&inner.info)
+                && configuration_digest(local).ok() == Some(inner.configuration);
+            if reusable {
+                inner.used.clear();
+                local.objects.ignore_replacements = true;
+                return Ok(Self(Some(inner)));
+            }
+        }
+        Self::new_fresh(local, repository, check)
+    }
+
+    fn new_fresh(
+        local: &mut gix::Repository,
+        repository: &RepositoryIdentity,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
         reload(local, repository, check)?;
         let configuration = configuration_digest(local)?;
         let index_stamp = read_index_stamp(&repository.index, check)?;
+        let config_snaps = snapshot_paths(collect_config_paths(local, repository));
+        let attr_snaps = repository
+            .worktree_root
+            .as_deref()
+            .map(|root| snapshot_paths([root.join(".gitattributes")]))
+            .unwrap_or(Some(Vec::new()));
         let (wrapper, index) = local
             .filter_pipeline(None)
             .context("prepare canonical conversion")?;
         let (mut pipeline, cache) = wrapper.into_parts();
         pipeline.options_mut().drivers.clear();
-        Ok(Self {
+        Ok(Self(Some(ConversionSessionInner {
+            git_directory: repository.git_directory.clone(),
+            worktree_root: repository.worktree_root.clone(),
             configuration,
             index_stamp,
             index,
             pipeline,
             cache,
             info: read_info(repository, check)?,
+            config_snaps,
+            attr_snaps,
             used: Vec::new(),
-        })
+        })))
     }
 
     pub(super) fn verify(
@@ -112,21 +264,30 @@ impl ConversionSession {
         repository: &RepositoryIdentity,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let mut verified = Self::new(local, repository, check)?;
+        check()?;
+        if self.config_snaps.as_deref().is_some_and(snapshots_unchanged)
+            && self.attr_snaps.as_deref().is_some_and(snapshots_unchanged)
+            && self.index_stamp == read_index_stamp(&repository.index, check)?
+            && self.info == read_info(repository, check)?
+        {
+            return check();
+        }
+        let mut verified = Self::new_fresh(local, repository, check)?;
         if self.configuration != verified.configuration {
             return Err(crate::GitError::ConfigurationChangedDuringCanonicalConversion);
         }
         if self.index_stamp != verified.index_stamp {
             return Err(crate::GitError::IndexChangedDuringCanonicalConversion);
         }
+        let verified_inner = verified.0.as_mut().expect("active conversion session");
         for (path, expected) in &self.used {
             check()?;
             let attributes = resolve_attribute_states(
                 local,
                 repository,
                 path,
-                &mut verified.cache,
-                verified.info.as_deref(),
+                &mut verified_inner.cache,
+                verified_inner.info.as_deref(),
                 check,
             )?;
             if *expected != attribute_digest(&attributes)? {
@@ -134,6 +295,25 @@ impl ConversionSession {
             }
         }
         check()
+    }
+}
+
+impl Drop for ConversionSession {
+    fn drop(&mut self) {
+        let Some(mut inner) = self.0.take() else {
+            return;
+        };
+        if inner.config_snaps.is_none() || inner.attr_snaps.is_none() {
+            return;
+        }
+        inner.used.clear();
+        let _ = CACHED_SESSION.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(inner);
+            }
+        });
     }
 }
 
@@ -159,18 +339,20 @@ impl ConversionSession {
         bytes: Vec<u8>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ConversionResult> {
+        self.record_attr_paths(repository, path);
+        let inner = self.0.as_mut().expect("active conversion session");
         let relative = PathBuf::from(resolve_argument(path)?);
         let selection = resolve_attributes(
             local,
             repository,
             path,
-            &mut self.cache,
-            self.info.as_deref(),
+            &mut inner.cache,
+            inner.info.as_deref(),
             check,
         )?;
         let attribute = &selection.attribute;
         let attributes = attribute_digest(attribute)?;
-        self.used.push((path.clone(), attributes));
+        inner.used.push((path.clone(), attributes));
         if let State::Value(name) = &attribute[FILTER_ATTRIBUTE]
             && has_external_filter(local, name.as_ref().as_bstr())?
         {
@@ -202,7 +384,8 @@ impl ConversionSession {
         }
         check()?;
         let converted = {
-            let outcome = self.pipeline.convert_to_git(
+            let index = &inner.index;
+            let outcome = inner.pipeline.convert_to_git(
                 bytes.as_slice(),
                 &relative,
                 &mut |_, selected| {
@@ -212,7 +395,7 @@ impl ConversionSession {
                 &mut |buffer| {
                     let result: Result<Option<()>> = (|| {
                         check()?;
-                        let Some(index_entry) = self.index.entry_by_path(path.raw().as_bstr())
+                        let Some(index_entry) = index.entry_by_path(path.raw().as_bstr())
                         else {
                             return Ok(None);
                         };
@@ -254,9 +437,9 @@ impl ConversionSession {
         };
         let bytes = converted.unwrap_or(bytes);
         let identity = ConversionIdentity {
-            configuration: self.configuration,
+            configuration: inner.configuration,
             attributes,
-            index: self.index_stamp.clone(),
+            index: inner.index_stamp.clone(),
         };
         Ok(ConversionResult::Ready {
             bytes,

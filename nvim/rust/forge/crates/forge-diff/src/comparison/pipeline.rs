@@ -15,8 +15,10 @@ pub(crate) fn exact(source: DocumentPair<&SourceVersion>, matcher: DiffMatcher, 
     };
     budget.check().map_err(stop)?;
     let source = source.map(Clone::clone);
+    let empty_side = source.old().bytes().is_empty() || source.new_side().bytes().is_empty();
     let partition = match matcher {
         DiffMatcher::Lines => None,
+        DiffMatcher::Syntax { .. } if empty_side => None,
         DiffMatcher::Syntax { old, new } =>
             DeclarationPartition::for_sources(&old, &new, budget).map_err(|error| match error {
                 SyntaxError::Cancelled => EngineError::Cancelled,
@@ -39,6 +41,39 @@ pub(crate) fn exact(source: DocumentPair<&SourceVersion>, matcher: DiffMatcher, 
 
 pub(crate) fn analyze(context: &ComparisonContext<'_>, raw: AnalysisHandle) -> Result<Diff, ComparisonError> {
     context.check()?;
+    let old_len = raw.source().old().bytes().len();
+    let new_len = raw.source().new_side().bytes().len();
+    if old_len == 0 || new_len == 0 {
+        use forge_syntax::source::SourceSide::{New, Old};
+        let decisions = Decisions {
+            languages: context.syntax.map(|root| root.map(|source| source.language())),
+            hunks: raw.hunks().iter().map(|_| HunkDecision::default()).collect(),
+            ..Default::default()
+        };
+        let mut state = ComparisonState {
+            affected: super::affected::AffectedRegions::default(),
+            raw,
+            decisions,
+            locations: Vec::new(),
+            matches: Vec::new(),
+            unresolved: Vec::new(),
+            displaced: Vec::new(),
+            spans: Vec::new(),
+            relationships: Vec::new(),
+        };
+        if old_len > 0 {
+            let point = context.pair.side(New).map(|_| context.location(New, 0..0));
+            state.spans.push(super::Span::Removed(context.location(Old, 0..old_len), point));
+        } else if new_len > 0 {
+            state.spans.push(super::Span::Added(context.location(New, 0..new_len)));
+        } else if matches!(context.pair, DocumentPair::Both(_, _)) {
+            state.spans.push(super::Span::Retained(
+                context.location(Old, 0..0),
+                context.location(New, 0..0),
+            ));
+        }
+        return finish(context, state);
+    }
     let affected = super::affected::identify(context, &raw)?;
     let decisions = Decisions {
         languages: context.syntax.map(|root| root.map(|source| source.language())),

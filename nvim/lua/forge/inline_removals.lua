@@ -33,19 +33,29 @@ function M.project(text, metadata)
     parts[#parts + 1] = line:sub(previous + 1)
     text[row + 1] = table.concat(parts)
   end
-  local function shift(position, inclusive)
-    local original = position.column
-    for _, span in ipairs(rows[position.row] or {}) do
+  local function shift_col(row, column, inclusive)
+    local original = column
+    for _, span in ipairs(rows[row] or {}) do
       if span.column > original or not inclusive and span.column == original then break end
-      position.column = position.column + #span.text
+      column = column + #span.text
     end
+    return column
+  end
+  local function shift(position, inclusive)
+    position.column = shift_col(position.row, position.column, inclusive)
   end
   for _, name in ipairs({ "target", "decoration", "visible_decoration", "source_highlight", "conceal", "source_overlay" }) do
-    for _, mark in ipairs(metadata[name]) do
-      local range = mark.range
-      local empty = range.start.row == range["end"].row and range.start.column == range["end"].column
-      shift(range.start, name ~= "target")
-      shift(range["end"], empty and name ~= "target")
+    for _, mark in ipairs(metadata[name] or {}) do
+      if type(mark[1]) == "number" then
+        local empty = mark[1] == mark[3] and mark[2] == mark[4]
+        mark[2] = shift_col(mark[1], mark[2], true)
+        mark[4] = shift_col(mark[3], mark[4], empty)
+      else
+        local range = mark.range
+        local empty = range.start.row == range["end"].row and range.start.column == range["end"].column
+        shift(range.start, name ~= "target")
+        shift(range["end"], empty and name ~= "target")
+      end
     end
   end
   local kept = {}
@@ -56,6 +66,7 @@ function M.project(text, metadata)
     end
   end
   metadata.gutter, metadata.inline_removals = kept, rows
+  metadata.decoration = metadata.decoration or {}
   for row, spans in pairs(rows) do
     for _, span in ipairs(spans) do
       metadata.decoration[#metadata.decoration + 1] = { capture = "ForgeInlineRemovedText", priority = 200,

@@ -3506,6 +3506,7 @@ async fn semantic_windows_merge_and_shared_boundaries_render_once_in_typescript_
                 cursor.with_syntax_context(Some(&old), Some(&new))
             };
             let mut cursor = make_cursor();
+            let rows = drain(&mut cursor, 1);
             assert_eq!(
                 cursor.group(0).unwrap().raw_ids,
                 raw[..3].iter().map(|hunk| hunk.id).collect::<Vec<_>>()
@@ -3514,7 +3515,6 @@ async fn semantic_windows_merge_and_shared_boundaries_render_once_in_typescript_
             assert!(cursor.group(2).is_none());
             assert_eq!(cursor.context_label(0), Some(header));
             assert_eq!(cursor.context_label(1), Some(header));
-            let rows = drain(&mut cursor, 1);
             assert_eq!(rows, drain(&mut make_cursor(), 256));
             assert_eq!(rows.iter().filter(|row| row.text.as_str() == header).count(), 1);
             assert_eq!(rows.iter().filter(|row| row.text.as_str() == "}").count(), 1);

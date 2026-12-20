@@ -15,20 +15,21 @@ function M.marks(result, source_row, row, prefix, fragment)
   local metadata = result.block.metadata
   local project = require("forge.decorations").project_row
   local background, priority
-  local function add_decorations(spans)
+  local function add_decorations(spans, capture_table)
     for _, decoration in ipairs(spans or {}) do
-      local mark, padding = project(decoration, source_row, row, #text, prefix, fragment)
+      local mark, padding = project(decoration, source_row, row, #text, prefix, fragment, capture_table)
       if mark then
         marks[#marks + 1] = mark
-        if mark.background and (not priority or decoration.priority > priority) then
-          background, priority = mark.background, decoration.priority
+        local prio = type(decoration[1]) == "number" and decoration[6] or decoration.priority
+        if mark.background and (not priority or prio > priority) then
+          background, priority = mark.background, prio
         end
       end
       if padding then marks[#marks + 1] = padding end
     end
   end
   add_decorations(metadata.decoration)
-  add_decorations(metadata.visible_decoration)
+  add_decorations(metadata.visible_decoration, metadata.capture_table)
   local continuation = fragment and fragment.offset > 0
   for _, fold in ipairs(metadata.fold or {}) do
     if not continuation and not result.suggestion and fold.heading_marker and fold.start.row == source_row then

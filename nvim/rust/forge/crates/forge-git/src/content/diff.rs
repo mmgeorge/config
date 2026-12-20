@@ -210,6 +210,7 @@ impl RepositoryState {
                     let old = read_side(
                         &mut local,
                         &worker,
+                        &mut session,
                         old,
                         old_lfs.then_some(storage.as_path()),
                         &mut check,
@@ -217,6 +218,7 @@ impl RepositoryState {
                     let new = read_side(
                         &mut local,
                         &worker,
+                        &mut session,
                         new,
                         new_lfs.then_some(storage.as_path()),
                         &mut check,
@@ -321,6 +323,7 @@ pub(crate) fn comparison_worktree_object(
 fn read_side(
     local: &mut gix::Repository,
     repository: &RepositoryState,
+    session: &mut ConversionSession,
     source: Option<ContentSource>,
     storage: Option<&Path>,
     check: &mut dyn FnMut() -> Result<()>,
@@ -341,13 +344,14 @@ fn read_side(
         source => source,
     };
     local.objects.ignore_replacements = true;
-    let content = match super::acquire(
+    let content = match super::acquire_with_session(
         local,
         repository,
         ContentRequest {
             source,
             expected: None,
         },
+        Some(session),
         check,
     )? {
         ContentResult::Ready(content) => content.source,

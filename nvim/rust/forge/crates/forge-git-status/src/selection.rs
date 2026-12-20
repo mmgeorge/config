@@ -237,20 +237,22 @@ impl SelectedSource {
             ] {
                 if syntax.is_none() {
                     *syntax = Some(
-                        service
-                            .syntax
-                            .analyze(forge_syntax::syntax::ParseRequest {
-                                source: source.clone(),
-                                language,
-                                priority: WorkPriority::Foreground,
-                                deadline: None,
-                            })
-                            .await
-                            .map_err(|error| {
-                                crate::error::rejected!(
-                                    "selected source classification failed: {error:?}"
-                                )
-                            })?,
+                        HighlightedSource::scoped(
+                            service
+                                .syntax
+                                .parse(forge_syntax::syntax::ParseRequest {
+                                    source: source.clone(),
+                                    language,
+                                    priority: WorkPriority::Foreground,
+                                    deadline: None,
+                                })
+                                .await
+                                .map_err(|error| {
+                                    crate::error::rejected!(
+                                        "selected source classification failed: {error:?}"
+                                    )
+                                })?,
+                        ),
                     );
                 }
             }

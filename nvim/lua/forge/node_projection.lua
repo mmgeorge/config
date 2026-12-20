@@ -9,20 +9,39 @@ M.toggle_imports = filters.toggle_imports
 local function clipped(values, mapping, editable)
   local result = {}
   for _, value in ipairs(values or {}) do
-    local range = value.range
-    if range then
+    if type(value[1]) == "number" then
+      local r0, c0, r1, c1 = value[1], value[2], value[3], value[4]
       for _, span in ipairs(mapping) do
-        local first = math.max(range.start.row, span.first)
-        local last = math.min(range["end"].row, span.last)
-        local last_column = range["end"].row <= span.last and range["end"].column or 0
-        -- A blank value still owns its insertion point on a visible row.
-        local insertion = editable and range.start.row == range["end"].row and range.start.column == last_column
-        if first < last or first == last and (last_column > 0 or insertion) and first < span.last then
-          local copy = vim.tbl_extend("force", {}, value)
-          copy.range = { start = { row = span.offset + first - span.first,
-            column = first == range.start.row and range.start.column or 0 },
-            ["end"] = { row = span.offset + last - span.first, column = last_column } }
-          result[#result + 1] = copy
+        local first = math.max(r0, span.first)
+        local last = math.min(r1, span.last)
+        local last_column = r1 <= span.last and c1 or 0
+        if first < last or first == last and last_column > 0 and first < span.last then
+          result[#result + 1] = {
+            span.offset + first - span.first,
+            first == r0 and c0 or 0,
+            span.offset + last - span.first,
+            last_column,
+            value[5],
+            value[6],
+          }
+        end
+      end
+    else
+      local range = value.range
+      if range then
+        for _, span in ipairs(mapping) do
+          local first = math.max(range.start.row, span.first)
+          local last = math.min(range["end"].row, span.last)
+          local last_column = range["end"].row <= span.last and range["end"].column or 0
+          -- A blank value still owns its insertion point on a visible row.
+          local insertion = editable and range.start.row == range["end"].row and range.start.column == last_column
+          if first < last or first == last and (last_column > 0 or insertion) and first < span.last then
+            local copy = vim.tbl_extend("force", {}, value)
+            copy.range = { start = { row = span.offset + first - span.first,
+              column = first == range.start.row and range.start.column or 0 },
+              ["end"] = { row = span.offset + last - span.first, column = last_column } }
+            result[#result + 1] = copy
+          end
         end
       end
     end

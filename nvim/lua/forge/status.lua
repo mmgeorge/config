@@ -157,7 +157,7 @@ local function request(state, params, callback, operation, prepare)
     else
       state.request_active = params.operation or method
     end
-    local delivered = false
+    local delivered, dispatched = false, false
     local function receive(result, failure)
       if delivered then return end
       delivered = true
@@ -167,7 +167,7 @@ local function request(state, params, callback, operation, prepare)
       if result and not failure and not runner_for_test and not state.host_generation then
         state.host_generation = require("forge.client").host_get_generation()
       end
-      vim.schedule(function()
+      local function deliver()
         local callback_started = vim.uv.hrtime()
         require("forge.startup_log").write("status.callback", { document = state.document, operation = params.operation,
           queue_wait_us = math.floor((vim.uv.hrtime() - received_at) / 1000) })
@@ -198,7 +198,8 @@ local function request(state, params, callback, operation, prepare)
           require("forge.startup_log").write("status.callback.finished", { document = state.document, operation = params.operation,
             elapsed_us = math.floor((vim.uv.hrtime() - callback_started) / 1000) })
         end
-      end)
+      end
+      if dispatched and not vim.in_fast_event() then deliver() else vim.schedule(deliver) end
     end
     if not host_current(state) then receive(nil) return end
     local ok, failure = pcall(function()
@@ -210,6 +211,7 @@ local function request(state, params, callback, operation, prepare)
         })
       end) end
     end)
+    dispatched = true
     if not ok then receive(nil, tostring(failure)) end
   end
   local can_parallel = params.operation == "demand"

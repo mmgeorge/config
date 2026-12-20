@@ -3,7 +3,7 @@ use forge_diff::source::DocumentPair;
 use super::*;
 use forge_buffer::block::{BlockMetadata, SourceAnchor};
 use forge_diff::{
-    ChunkLimits, DisplayState,
+    DisplayState,
     engine::DiffEngine,
 };
 use forge_diff_view::{
@@ -442,31 +442,27 @@ impl WalkthroughService {
             let mut old_syntax = None;
             let mut new_syntax = None;
             if let Some(language) = SyntaxLanguage::for_path(&change.path.display_label()) {
-                let (old, new) = tokio::join!(
-                    syntax.analyze(ParseRequest {
+                let (old, new, diagnostic) = forge_diff_view::projection::optional_syntax_pair(
+                    &syntax,
+                    ParseRequest {
                         source: pair.old().clone(),
                         language,
                         priority: WorkPriority::Visible,
-                        deadline: None
-                    }),
-                    syntax.analyze(ParseRequest {
+                        deadline: None,
+                    },
+                    ParseRequest {
                         source: pair.new_side().clone(),
                         language,
                         priority: WorkPriority::Visible,
-                        deadline: None
-                    })
-                );
-                match (old, new) {
-                    (Ok(old), Ok(new)) => {
-                        old_syntax = Some(old);
-                        new_syntax = Some(new);
-                    }
-                    (old, new) => push(
-                        &mut excerpt.block,
-                        "review:syntax",
-                        &format!("Syntax unavailable: {:?} {:?}", old.err(), new.err()),
-                        &width,
-                    )?,
+                        deadline: None,
+                    },
+                )
+                .await;
+                if let (Some(old), Some(new)) = (old, new) {
+                    old_syntax = Some(old);
+                    new_syntax = Some(new);
+                } else if let Some(diagnostic) = diagnostic {
+                    push(&mut excerpt.block, "review:syntax", &diagnostic, &width)?;
                 }
             }
             let analysis = pair.prepare(&diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Visible)
@@ -509,7 +505,7 @@ impl WalkthroughService {
                         .expect("walkthrough document")
                         .admission
                         .check()?;
-                    let chunk = cursor.next_rows(ChunkLimits::default());
+                    let chunk = cursor.next_rows(forge_diff_view::view::page_limits());
                     for display in &chunk.rows {
                         let mut block = presenter.rows(
                             BlockId(format!("walkthrough:review:row:{row_index}")),
