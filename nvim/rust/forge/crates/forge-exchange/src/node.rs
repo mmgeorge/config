@@ -26,6 +26,13 @@ pub enum ExchangeNode {
         /// Retain the full source path independently of its displayed filename.
         read: forge_provider_api::InstructionRead,
     },
+    /// Keep a child interaction in the owning turn's commentary.
+    AgentInteraction {
+        id: String,
+        turn_id: String,
+        interaction: forge_provider_api::agent::AgentInteraction,
+        observed_at_ms: i64,
+    },
     /// Retains provider context replacement separately from model text and tool calls.
     Compaction {
         id: String,
@@ -98,6 +105,23 @@ impl PartialEq for ExchangeNode {
                     read: other_read,
                 },
             ) => id == other_id && turn_id == other_turn_id && read == other_read,
+            (
+                Self::AgentInteraction {
+                    id,
+                    turn_id,
+                    interaction,
+                    observed_at_ms,
+                },
+                Self::AgentInteraction {
+                    id: other_id,
+                    turn_id: other_turn_id,
+                    interaction: other_interaction,
+                    observed_at_ms: other_observed_at_ms,
+                },
+            ) => id == other_id
+                && turn_id == other_turn_id
+                && interaction == other_interaction
+                && observed_at_ms == other_observed_at_ms,
             (
                 Self::Compaction { id, compaction },
                 Self::Compaction {
@@ -298,6 +322,7 @@ impl ExchangeNode {
             Self::TimelineEvent { event } => event.id(),
             Self::SkillRead { id, .. } => id,
             Self::InstructionRead { id, .. } => id,
+            Self::AgentInteraction { id, .. } => id,
             Self::Compaction { id, .. } => id,
             Self::ImplementationReport { id, .. } => id,
             Self::VerificationResult { id, .. } => id,

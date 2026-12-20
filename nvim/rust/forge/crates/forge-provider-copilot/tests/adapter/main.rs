@@ -1,6 +1,7 @@
 //! Exercise Copilot through the public provider and native SDK frames.
 #![recursion_limit = "256"]
 mod catalog;
+mod observability;
 mod replies;
 mod support;
 mod test_peer;

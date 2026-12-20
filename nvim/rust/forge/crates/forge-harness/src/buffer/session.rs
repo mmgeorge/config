@@ -2159,8 +2159,8 @@ impl SessionPresentation {
         Ok(committed)
     }
 
-    /// Project committed read rows for their addressed exchange.
-    pub(crate) fn append_read_rows(
+    /// Project appended activity rows for their addressed exchange.
+    pub(crate) fn append_activity_rows(
         &mut self,
         source: &Exchange,
         source_start: usize,
@@ -2168,7 +2168,7 @@ impl SessionPresentation {
     ) -> Result<Option<TimelinePatch>> {
         let patch = self
             .timeline
-            .append_read_rows(source, source_start, root_status)?;
+            .append_activity_rows(source, source_start, root_status)?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }

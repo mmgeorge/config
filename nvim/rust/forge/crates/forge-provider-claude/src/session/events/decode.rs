@@ -12,6 +12,7 @@ use forge_provider_api::{
     ReasoningKind, ReasoningStart, SanitizedMessage, ToolCompletion, ToolDescriptor, ToolItemEvent,
     ToolOutcome, TurnAddress, tool, turn,
 };
+use forge_provider_api::tool::{TextUpdate, ToolInputUpdate};
 use forge_provider_runtime::error::{now_ms, provider_failure};
 
 /// Append streamed text to its block's item, creating the item at its first nonempty delta.
@@ -172,8 +173,11 @@ pub(in crate::session) fn classify_pending(
 pub(super) fn start_tool(
     decoder: &mut TurnDecoder,
     address: &TurnAddress,
+    message: &str,
+    index: u64,
     tool: ToolUseBlock,
 ) -> Result<Vec<AdapterActivity>, ProviderError> {
+    let inputs = decoder.partial_inputs.remove(&(message.to_owned(), index));
     if decoder.tools.contains_key(&tool.id) {
         return Ok(Vec::new());
     }
@@ -211,10 +215,48 @@ pub(super) fn start_tool(
             started: false,
             finished: false,
             denied: None,
+            progress_output: String::new(),
             delegation,
         },
     );
-    Ok(vec![item(address, &item_id, ItemEvent::Started(start))])
+    let mut events = vec![item(address, &item_id, ItemEvent::Started(start))];
+    for input in inputs.into_iter().flatten() {
+        events.push(item(
+            address,
+            &item_id,
+            ItemEvent::Tool {
+                event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(input))),
+            },
+        ));
+    }
+    Ok(events)
+}
+
+/// Hold streamed input until the complete block supplies the authoritative tool call.
+pub(super) fn remember_input(decoder: &mut TurnDecoder, message: String, index: u64, input: String) {
+    if !input.is_empty() {
+        decoder.partial_inputs.entry((message, index)).or_default().push(input);
+    }
+}
+
+/// Forward progress or a later summary on a tool belonging to the active turn.
+pub(super) fn tool_progress(
+    decoder: &mut TurnDecoder,
+    address: &TurnAddress,
+    id: &str,
+    text: &str,
+) -> Option<AdapterActivity> {
+    let tool = decoder.tools.get_mut(id)?;
+    if text.is_empty() {
+        return None;
+    }
+    let line = format!("{text}\n");
+    if !tool.finished {
+        tool.progress_output.push_str(&line);
+    }
+    Some(item(address, &tool.item_id, ItemEvent::Tool {
+        event: ToolItemEvent::Output(TextUpdate::Append(line)),
+    }))
 }
 
 /// Complete a tool item from its `tool_result`, returning whether it changed the workspace.
@@ -235,11 +277,13 @@ pub(super) fn finish_tool(
     let mut events = Vec::new();
     let failed = result.is_error == Some(true);
     let output = result.into_text();
-    let output = if tool.kind == ToolKind::Command {
+    let result_output = if tool.kind == ToolKind::Command {
         without_cwd_reset(output)
     } else {
         output
     };
+    let mut output = std::mem::take(&mut tool.progress_output);
+    output.push_str(&result_output);
     let outcome = if let Some(reason) = tool.denied.clone() {
         ToolOutcome::Denied {
             reason: SanitizedMessage::new(reason).unwrap_or_else(|_| {
@@ -381,14 +425,20 @@ pub(in crate::session) fn apply_compaction_status(
     compaction: &mut Compaction,
     status: &StatusFrame,
 ) -> bool {
+    if let Some(metadata) = &status.compact_metadata {
+        apply_compact_metadata(compaction, metadata);
+        if let (Some(before), Some(after)) = (metadata.pre_tokens, metadata.post_tokens) {
+            compaction.result.context_tokens_before = Some(before);
+            compaction.result.context_tokens_after = Some(after);
+        }
+    }
     match (status.status.as_deref(), status.compact_result.as_deref()) {
-        (Some("compacting"), _) => true,
-        (_, Some("success")) => {
+        (_, Some("success")) if compaction.state == CompactionState::Running => {
             compaction.state = CompactionState::Completed;
             compaction.completed_at_ms = Some(now_ms());
             true
         }
-        (_, Some(_)) => {
+        (_, Some(_)) if compaction.state == CompactionState::Running => {
             compaction.state = CompactionState::Failed;
             compaction.completed_at_ms = Some(now_ms());
             compaction.result.error = Some(
@@ -404,7 +454,7 @@ pub(in crate::session) fn apply_compaction_status(
                 .and_then(compaction_explanation);
             true
         }
-        _ => false,
+        _ => status.status.as_deref() == Some("compacting") || status.compact_metadata.is_some(),
     }
 }
 

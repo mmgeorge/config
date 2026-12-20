@@ -46,8 +46,8 @@ pub mod usage;
 pub mod version;
 
 pub use agent::{
-    AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentLifecycleEvent,
-    AgentOutcome,
+    AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentInteraction,
+    AgentLifecycleEvent, AgentOutcome,
 };
 pub use capability::{CapabilityManifest, CapabilityRestriction};
 pub use catalog::{McpQuery, QueryContext, WorkspaceContext};

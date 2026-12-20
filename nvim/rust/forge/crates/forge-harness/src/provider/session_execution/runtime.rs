@@ -2596,6 +2596,7 @@ impl Driver {
             }
             TurnEvent::Error { .. }
             | TurnEvent::ModelResolved(_)
+            | TurnEvent::Status(_)
             | TurnEvent::Usage(_)
             | TurnEvent::InstructionRead(_)
             | TurnEvent::TodosChanged => {
@@ -3805,6 +3806,7 @@ impl Driver {
                     }
                     TurnEvent::Error { .. }
                     | TurnEvent::ModelResolved(_)
+                    | TurnEvent::Status(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::InstructionRead(_)
                     | TurnEvent::TodosChanged => Ok(()),
@@ -3827,6 +3829,7 @@ impl Driver {
                 }
                 TurnEvent::Error { .. }
                 | TurnEvent::ModelResolved(_)
+                | TurnEvent::Status(_)
                 | TurnEvent::Usage(_)
                 | TurnEvent::InstructionRead(_)
                 | TurnEvent::TodosChanged => Ok(()),
@@ -3866,6 +3869,7 @@ impl Driver {
                 }
                 TurnEvent::InstructionRead(_)
                 | TurnEvent::Error { .. }
+                | TurnEvent::Status(_)
                 | TurnEvent::Usage(_)
                 | TurnEvent::TodosChanged => {}
             }

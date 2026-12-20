@@ -28,6 +28,9 @@ pub enum ExchangeChange {
         turn: TurnAddress,
         source_start: usize,
     },
+    AgentInteraction {
+        source_start: usize,
+    },
     Message(MessageChange),
     Tool(ToolEdit),
 }
@@ -83,6 +86,36 @@ impl<'a> ExchangeEdit<'a> {
     ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
         super::turn_edit::apply_read(self.record, address, evidence, now_ms, save)
+    }
+
+    /// Append a child interaction to its running turn for display and settlement.
+    pub fn apply_agent_interaction(
+        &mut self,
+        address: &TurnAddress,
+        interaction: &forge_provider_api::agent::AgentInteraction,
+        now_ms: i64,
+    ) -> Result<ExchangeChange> {
+        self.validate(address)?;
+        ensure!(
+            interaction.thread_id == address.thread_id && interaction.turn_id == address.turn_id,
+            "agent interaction belongs to another turn"
+        );
+        let Some(turn) = self.record.turn_by_address(address) else {
+            return Ok(ExchangeChange::Unchanged);
+        };
+        if turn.state() != crate::turn::TurnState::Running {
+            return Ok(ExchangeChange::Unchanged);
+        }
+        let source_start = self.record.source_node_count();
+        let turn_id = turn.id().to_owned();
+        self.record
+            .append_content_node(super::ExchangeNode::AgentInteraction {
+                id: uuid::Uuid::new_v4().to_string(),
+                turn_id,
+                interaction: interaction.clone(),
+                observed_at_ms: now_ms,
+            });
+        Ok(ExchangeChange::AgentInteraction { source_start })
     }
 
     /// Commit a resolved model or diagnostic change before runtime publication.

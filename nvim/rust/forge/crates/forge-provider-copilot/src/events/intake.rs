@@ -6,14 +6,14 @@ use std::sync::Arc;
 use forge_provider_api::completion::ProviderCompletion;
 use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::{
-    AdapterActivityWriter, ProviderError, ProviderFailureKind, ProviderOperation,
+    AdapterActivity, AdapterActivityWriter, ProviderError, ProviderFailureKind, ProviderOperation,
 };
 use copilot_sdk::SessionEvent;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::client_generation::ClientGeneration;
-use crate::events::decoder::{CopilotEventDecoder, ReplayDigest};
+use crate::events::decoder::{CopilotEventDecoder, ReplayDigest, child_event};
 use crate::events::stream::{ObservationTimes, SessionEventStream};
 
 /// Retain decoder identity and output after the prompt's host result has returned.
@@ -94,7 +94,7 @@ impl SessionIntake {
             let mut retired: Vec<Arc<Mutex<TurnContext>>> = Vec::new();
             let mut closing = None;
             let mut binding_writer: Option<AdapterActivityWriter> = None;
-            let mut session_errors = HashMap::new();
+            let mut session_diagnostics = HashMap::new();
             let result: Result<(), ProviderError> = async {
                 loop {
                     if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Observation(failure)); }
@@ -109,7 +109,12 @@ impl SessionIntake {
                                     let mut retained = VecDeque::new();
                                     while let Some(event) = pending.pop_front() {
                                         if event.event_type == "session.error" && !crate::events::decoder::child_event(&event) {
-                                            publish_session_error(&writer, &mut session_errors, &event).await?;
+                                            publish_session_error(&writer, &mut session_diagnostics, &event).await?;
+                                        } else if !child_event(&event) && mcp_event(&event) {
+                                            publish_mcp_notice(&writer, &mut session_diagnostics, &event).await?;
+                                        } else if !child_event(&event)
+                                            && let Some(activity) = super::notice::session(&event, writer.scope().thread_id()) {
+                                            publish_session_diagnostic(&writer, &mut session_diagnostics, &event, activity).await?;
                                         } else { retained.push_back(event); }
                                     }
                                     *pending = retained;
@@ -153,14 +158,21 @@ impl SessionIntake {
                                 })
                             })?;
                             let child = crate::events::decoder::child_event(&event);
-                            if event.agent_id.is_none() && matches!(event.event_type.as_str(),
-                                "session.mcp_servers_loaded" | "session.mcp_server_status_changed" | "session.mcp_server_removed" | "session.mcp_server_needs_reconnect") {
+                            if !child && mcp_event(&event) {
                                 statuses.lock().expect("MCP status lock poisoned").observe(&event);
-                                continue;
+                                if let Some(writer) = &binding_writer {
+                                    publish_mcp_notice(writer, &mut session_diagnostics, &event).await?;
+                                    continue;
+                                }
                             }
                             if event.event_type == "session.error" && !child
                                 && let Some(writer) = &binding_writer {
-                                publish_session_error(writer, &mut session_errors, &event).await?;
+                                publish_session_error(writer, &mut session_diagnostics, &event).await?;
+                                continue;
+                            }
+                            if !child && let Some(writer) = &binding_writer
+                                && let Some(activity) = super::notice::session(&event, writer.scope().thread_id()) {
+                                publish_session_diagnostic(writer, &mut session_diagnostics, &event, activity).await?;
                                 continue;
                             }
                             let mut original = None;
@@ -428,11 +440,47 @@ async fn publish_session_error(
     observed: &mut HashMap<String, ReplayDigest>,
     event: &SessionEvent,
 ) -> Result<(), ProviderError> {
+    let activity = crate::error::session_error(
+        writer.scope().thread_id().clone(),
+        crate::transport::wire::fields(&event.data),
+    );
+    publish_session_diagnostic(writer, observed, event, activity).await
+}
+
+fn mcp_event(event: &SessionEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "session.mcp_servers_loaded"
+            | "session.mcp_server_status_changed"
+            | "session.mcp_server_removed"
+            | "session.mcp_server_needs_reconnect"
+            | "mcp.oauth_required"
+            | "mcp.headers_refresh_required"
+    )
+}
+
+async fn publish_mcp_notice(
+    writer: &AdapterActivityWriter,
+    observed: &mut HashMap<String, ReplayDigest>,
+    event: &SessionEvent,
+) -> Result<(), ProviderError> {
+    if let Some(activity) = super::notice::mcp(event, writer.scope().thread_id()) {
+        publish_session_diagnostic(writer, observed, event, activity).await?;
+    }
+    Ok(())
+}
+
+async fn publish_session_diagnostic(
+    writer: &AdapterActivityWriter,
+    observed: &mut HashMap<String, ReplayDigest>,
+    event: &SessionEvent,
+    activity: AdapterActivity,
+) -> Result<(), ProviderError> {
     let digest = ReplayDigest::payload(event);
     if let Some(previous) = observed.get(&event.id) {
         if previous != &digest {
             return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
-                "Copilot reused a session error ID with different contents",
+                "Copilot reused a session diagnostic ID with different contents",
                 SessionErrorViolation::ConflictingReplay,
             )));
         }
@@ -440,16 +488,11 @@ async fn publish_session_error(
     }
     if event.id.trim().is_empty() {
         return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
-            "Copilot session error omitted its event ID",
+            "Copilot session diagnostic omitted its event ID",
             SessionErrorViolation::MissingIdentity,
         )));
     }
-    writer
-        .send_wait(crate::error::session_error(
-            writer.scope().thread_id().clone(),
-            crate::transport::wire::fields(&event.data),
-        ))
-        .await?;
+    writer.send_wait(activity).await?;
     observed.insert(event.id.clone(), digest);
     Ok(())
 }

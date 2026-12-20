@@ -225,6 +225,10 @@ impl HarnessBroker {
                         return Ok(AppliedProviderEvent::Effects(effects));
                     }
                     ProviderEvent::Agent {
+                        event: forge_provider_api::agent::AgentEvent::Interaction(_),
+                        ..
+                    } => return Ok(AppliedProviderEvent::None),
+                    ProviderEvent::Agent {
                         agent_id,
                         event: agent_event,
                     } => {
@@ -583,6 +587,7 @@ fn agent_event_thread_id(event: &forge_provider_api::agent::AgentEvent) -> Optio
     use forge_provider_api::agent::{AgentEvent, AgentLifecycleEvent};
     match event {
         AgentEvent::ConversationResolved { thread_id } => Some(thread_id),
+        AgentEvent::Interaction(_) => None,
         AgentEvent::Lifecycle { event } => match event {
             AgentLifecycleEvent::Started { agent, .. }
             | AgentLifecycleEvent::Updated { agent, .. }
@@ -638,5 +643,9 @@ fn child_mismatch_diagnostic(
 pub(super) fn is_child(event: &HarnessEvent) -> bool {
     !event.scope().owner().is_root()
         || matches!(event,
-        HarnessEvent::Native { event, .. } if matches!(event.as_ref(), ProviderEvent::Agent { .. }))
+        HarnessEvent::Native { event, .. } if matches!(event.as_ref(), ProviderEvent::Agent {
+            event: forge_provider_api::agent::AgentEvent::ConversationResolved { .. }
+                | forge_provider_api::agent::AgentEvent::Lifecycle { .. },
+            ..
+        }))
 }

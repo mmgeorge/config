@@ -161,6 +161,7 @@ struct OrderedThoughtRow {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ThoughtRowKind {
     Steer,
+    AgentInteraction,
     Tool,
     Commentary,
     Boundary,
@@ -238,6 +239,9 @@ impl SavedExchange {
     }
 
     fn has_thought(&self) -> bool {
+        if self.notices.iter().any(agent_interaction_notice) {
+            return true;
+        }
         match &self.summary {
             DisplaySummary::Closed(summary) => summary.thinking_has_detail,
             DisplaySummary::Detached(summary) => summary.thinking_has_detail,
@@ -640,6 +644,25 @@ fn render_expanded_sections(
         }
         let renderer = TranscriptRenderer::new(width)?;
         let mut entries = Vec::new();
+        for notice in exchange
+            .notices
+            .iter()
+            .filter(|notice| agent_interaction_notice(notice))
+        {
+            entries.push(OrderedThoughtRow {
+                position: DisplayOrder(notice.display_at_ms, DisplayKind::Notice, notice.id),
+                after_tool: false,
+                kind: ThoughtRowKind::AgentInteraction,
+                rows: vec![render_notice(
+                    width,
+                    &renderer,
+                    viewing_session_id,
+                    Some(&key),
+                    notice,
+                )?],
+                group_notices: Vec::new(),
+            });
+        }
         for row in &rows {
             let projected = activity_render::render(
                 connection,
@@ -781,9 +804,15 @@ fn render_activity(
     if let Some(first) = ordered.iter().position(|row| {
         matches!(
             row.kind,
-            ThoughtRowKind::Commentary | ThoughtRowKind::Tool | ThoughtRowKind::Boundary
+            ThoughtRowKind::Commentary
+                | ThoughtRowKind::Tool
+                | ThoughtRowKind::AgentInteraction
+                | ThoughtRowKind::Boundary
         )
-    }) && ordered[first].kind == ThoughtRowKind::Tool
+    }) && matches!(
+        ordered[first].kind,
+        ThoughtRowKind::Tool | ThoughtRowKind::AgentInteraction
+    )
     {
         let heading = ProjectedEntry::retained_prose(
             BlockId(format!("{exchange_id}:initial")),
@@ -810,6 +839,7 @@ fn render_activity(
         },
         ThoughtRowKind::Tool
         | ThoughtRowKind::Steer
+        | ThoughtRowKind::AgentInteraction
         | ThoughtRowKind::Group(ContentGroupKind::Instructions | ContentGroupKind::Skills) => {
             ActivityPart::Activity
         }
@@ -1326,7 +1356,7 @@ fn render_exchange_with_sections(
     let (before_response, after_response) = exchange
         .notices
         .iter()
-        .filter(|notice| !approval_timeout_notice(notice))
+        .filter(|notice| !approval_timeout_notice(notice) && !agent_interaction_notice(notice))
         .partition::<Vec<_>, _>(|notice| {
             !terminal_notice(&notice.kind)
                 && response.as_ref().is_none_or(|(body, at_ms)| {
@@ -1636,6 +1666,13 @@ fn approval_timeout_notice(notice: &Notice) -> bool {
     matches!(
         notice.kind,
         NoticeKind::Status(StatusNotice::ApprovalTimeout)
+    )
+}
+
+fn agent_interaction_notice(notice: &Notice) -> bool {
+    matches!(
+        notice.kind,
+        NoticeKind::Status(StatusNotice::AgentInteraction)
     )
 }
 

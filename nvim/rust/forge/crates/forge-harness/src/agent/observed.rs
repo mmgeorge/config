@@ -723,6 +723,7 @@ impl ObservedAgentHead {
     fn refine(&mut self, event: &AgentEvent) -> HarnessResult<()> {
         let thread = match event {
             AgentEvent::ConversationResolved { thread_id } => Some(thread_id),
+            AgentEvent::Interaction(_) => None,
             AgentEvent::Lifecycle { event } => {
                 let (agent, state) = lifecycle(event);
                 if !matches!(self.state, ObservedAgentState::Finished(_)) {

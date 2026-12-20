@@ -856,8 +856,9 @@ async fn until_notice(
         let envelope = stream.recv().await.unwrap().unwrap();
         if matches!(
             envelope.event,
-            forge_provider_api::ProviderEvent::Provider {
-                event: forge_provider_api::ProviderConnectionEvent::Warning(_),
+            forge_provider_api::ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Status(Some(_)),
+                ..
             }
         ) {
             return events;

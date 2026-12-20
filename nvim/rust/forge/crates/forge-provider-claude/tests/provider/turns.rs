@@ -1,5 +1,93 @@
 use super::*;
 
+#[tokio::test]
+async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut prompt = None;
+        Box::new(move |frame| {
+            if let Some(uuid) = user_uuid(frame) {
+                let started = lifecycle(&uuid, "started");
+                prompt = Some(uuid);
+                return Some(vec![started, Reply::interactive_permission()]);
+            }
+            let uuid = prompt.take().filter(|_| frame.response.request_id == "pond-question")?;
+            Some(vec![lifecycle(&uuid, "completed"), result_success()])
+        })
+    });
+    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
+    let request = prompt_request(&opened.binding.id, "Count the ponds", receipt("ponds"), forge_provider_api::permissions::PermissionResponse::Allow);
+    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let (events, _) = until_completed(&mut opened.events).await;
+    assert!(events.iter().any(|event| matches!(event,
+        ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) }
+            if warning.severity == ProviderNoticeSeverity::Error && warning.message.as_str().contains("interactive tool prompts")
+    )));
+    let frames = launcher.frames("control_response");
+    let response = frames.iter().find(|frame| frame.response.request_id == "pond-question").unwrap();
+    assert_eq!(response.response.response.behavior, "deny");
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_advisories_surface_their_category_and_detail() {
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderFailureKind, ProviderNoticeSeverity, ProviderWarningKind};
+    let events = observe_pond_turn(Reply::pond_advisories()).await;
+    let warnings = events.iter().filter_map(|event| match event {
+        ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => Some(warning),
+        _ => None,
+    }).collect::<Vec<_>>();
+    for text in ["Heron", "Stream survey blocked", "Conversation reset", "Field notes too large"] {
+        assert!(warnings.iter().any(|warning| warning.severity == ProviderNoticeSeverity::Warning
+            && warning.message.as_str().contains(text)), "missing notice containing {text}");
+    }
+    assert!(warnings.iter().any(|warning| matches!(warning.kind,
+        ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Authorization })));
+}
+
+#[tokio::test]
+async fn streamed_tool_details_reach_the_admitted_item() {
+    use forge_provider_api::{ItemEvent, ProviderEvent, TextUpdate, ToolInputUpdate, ToolItemEvent};
+    let events = observe_pond_turn(Reply::pond_tool_progress()).await;
+    let input_item = events.iter().find_map(|event| match event {
+        ProviderEvent::Item { item_id, event: ItemEvent::Tool {
+            event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(input))),
+        }, .. } if input.contains("pond") => Some(item_id),
+        _ => None,
+    }).expect("streamed input reached the tool item");
+    for detail in ["3 seconds", "Surveyed the pond"] {
+        assert!(events.iter().any(|event| matches!(event,
+            ProviderEvent::Item { item_id, event: ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append(text)),
+            }, .. } if item_id == input_item && text.contains(detail)
+        )));
+    }
+}
+
+async fn observe_pond_turn(script: Vec<Reply>) -> Vec<forge_provider_api::ProviderEvent> {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(move || {
+        let script = script.clone();
+        Box::new(move |frame| {
+            let uuid = user_uuid(frame)?;
+            let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
+            replies.extend(script.clone());
+            replies.extend(text_message("pond-answer", &["Survey complete"]));
+            replies.extend([lifecycle(&uuid, "completed"), result_success()]);
+            Some(replies)
+        })
+    });
+    let provider = ClaudeProvider::with_launcher(launcher, directory.path().join("runtime"));
+    let mut opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
+    let request = prompt_request(&opened.binding.id, "Survey the pond", receipt("survey"), forge_provider_api::permissions::PermissionResponse::Allow);
+    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let (events, _) = until_completed(&mut opened.events).await;
+    provider.shutdown(operation_context()).await.unwrap();
+    events
+}
+
 /// Drive the real foreground hook and inspect the reply before any tool can execute.
 async fn palette_hook(
     preference: forge_provider_api::AgentOverride,
@@ -104,9 +192,16 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
     let mut main = Vec::new();
     let mut child = Vec::new();
     let mut conflict = false;
+    let mut child_progress = false;
     loop {
         let event = opened.events.recv().await.unwrap().unwrap().event;
         match &event {
+            ProviderEvent::Agent {
+                event: forge_provider_api::AgentEvent::Lifecycle {
+                    event: forge_provider_api::AgentLifecycleEvent::Updated { agent, .. },
+                },
+                ..
+            } if agent.task.as_deref() == Some("Mixing the palette") => child_progress = true,
             ProviderEvent::Provider { event: forge_provider_api::ProviderConnectionEvent::Warning(warning) }
                 if warning.message.as_str().contains("different agent ID") => conflict = true,
             ProviderEvent::Turn { thread_id, event: TurnEvent::Completed(_), .. } if thread_id == &root => break,
@@ -117,6 +212,18 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
     }
     provider.shutdown(operation_context()).await.unwrap();
     assert_eq!(conflict, forwarded.is_some());
+    assert_eq!(child_progress, forwarded.is_some());
+    if let Some(text) = forwarded {
+        use forge_provider_api::{ItemEvent, ItemStart};
+        let first = child.iter().find_map(|event| match event {
+            ProviderEvent::Item { event: ItemEvent::Started(ItemStart::AgentMessage(start)), .. } => {
+                Some(start.text.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(first.and_then(|text| text.chars().next()), text.chars().next());
+        assert_eq!(first.map(str::len), text.chars().next().map(char::len_utf8));
+    }
     (streamed_text(&main), streamed_text(&child))
 }
 

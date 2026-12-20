@@ -343,6 +343,7 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
     native_events
         .send_wait(forge_provider_api::AdapterActivity::Warning(
             forge_provider_api::ProviderWarning {
+                severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                 scope: forge_provider_api::WarningScope::Provider,
                 kind: forge_provider_api::ProviderWarningKind::NativeNotice {
                     category: forge_provider_api::ProviderFailureKind::Unknown,

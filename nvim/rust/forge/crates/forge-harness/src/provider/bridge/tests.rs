@@ -478,6 +478,7 @@ impl NativeProvider for BridgeFixtureProvider {
                 sink.activity_writer()
                     .send_wait(forge_provider_api::AdapterActivity::Warning(
                         forge_provider_api::ProviderWarning {
+                            severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                             scope: forge_provider_api::WarningScope::Provider,
                             kind: forge_provider_api::ProviderWarningKind::NativeNotice {
                                 category: ProviderFailureKind::Unknown,

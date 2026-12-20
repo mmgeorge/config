@@ -60,6 +60,10 @@ impl StatusMap {
                 )
             }
             "session.mcp_server_removed" => (McpStatus::Unavailable, None),
+            "mcp.oauth_required" | "mcp.headers_refresh_required" => (
+                McpStatus::NeedsAuthentication,
+                SanitizedMessage::mcp_detail("Credentials required"),
+            ),
             "session.mcp_server_needs_reconnect" => (
                 McpStatus::Unavailable,
                 SanitizedMessage::mcp_detail("Reconnect required"),

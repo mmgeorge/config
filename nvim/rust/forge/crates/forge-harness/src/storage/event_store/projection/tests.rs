@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::error::{Context, Result};
 use forge_buffer::{
+    block::BufferBlock,
     identity::{BlockId, DocumentId, FoldId, TargetId, ViewId},
     node::NodeKind,
     width::WidthProfile,
@@ -456,6 +457,88 @@ fn saved_commentary_owns_its_trailing_steer() -> Result<()> {
     let steer = node("Steer later").context("missing saved steer")?;
     assert_eq!(steer.parent.as_ref(), Some(&commentary.id));
     Ok(())
+}
+
+#[test]
+fn saved_agent_interaction_stays_in_commentary_after_the_response_timestamp() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let tx = store.connection.unchecked_transaction()?;
+    tx.execute_batch("UPDATE exchange_text SET kind = 0, display_at_ms = 10 WHERE id = 3;")?;
+    let id = insert_saved_interaction(&tx)?;
+    tx.commit()?;
+
+    let entry = expanded(&store, "session")?.context("missing saved exchange")?;
+    let commentary = block_containing(&entry, "earlier answer")?;
+    let interaction = block_containing(&entry, "Sent note to Cartographer")?;
+    let answer = block_containing(&entry, "world")?;
+    let commentary_node = commentary.metadata.node.as_ref().context("missing commentary node")?;
+    let interaction_node = interaction.metadata.node.as_ref().context("missing interaction node")?;
+    assert_eq!(interaction_node.parent.as_ref(), Some(&commentary_node.id));
+    assert_eq!(answer.id.0, "1:response");
+    assert_eq!(answer.text.rows().collect::<Vec<_>>(), ["world"]);
+    assert_eq!(interaction.id.0, format!("notice:{id}"));
+
+    assert_saved_interaction_recording(commentary, interaction, answer);
+    assert_eq!(
+        body_page(&store.connection, &store.objects, "session", &interaction.id, 0, 64)?
+            .context("missing interaction body")?
+            .bytes,
+        b"Check the west ridge.",
+    );
+    Ok(())
+}
+
+fn insert_saved_interaction(tx: &rusqlite::Connection) -> Result<i64> {
+    use forge_harness_storage::notice::{self, NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice};
+
+    let detail = "Check the west ridge.";
+    let body = NoticeBody {
+        stream_id: "fixture-interaction".into(),
+        end_byte: detail.len() as u64,
+    };
+    Ok(notice::insert_row(
+        tx,
+        NoticeRowWrite {
+            owner: NoticeOwner::Exchange { session_id: "session", exchange_id: 1, turn_id: Some(10) },
+            item_id: Some("fixture-interaction"),
+            detail_json: None,
+            display_at_ms: 12,
+            heading: "Sent note to Cartographer",
+            body: Some((&body, detail)),
+            kind: NoticeKind::Status(StatusNotice::AgentInteraction),
+        },
+    )?)
+}
+
+fn block_containing<'entry>(
+    entry: &'entry super::ProjectedEntry,
+    text: &str,
+) -> Result<&'entry BufferBlock> {
+    entry
+        .entry
+        .block
+        .iter()
+        .find(|block| block.text.rows().any(|row| row.contains(text)))
+        .with_context(|| format!("missing saved block containing {text}"))
+}
+
+fn assert_saved_interaction_recording(
+    commentary: &BufferBlock,
+    interaction: &BufferBlock,
+    answer: &BufferBlock,
+) {
+    let heading = |block: &BufferBlock| {
+        let text = block.text.rows().collect::<Vec<_>>().join(" ");
+        text.trim().trim_start_matches("◇ ").to_owned()
+    };
+    forge_test_support::protocol::assert_matches_recording(
+        "agent-interaction-commentary.json",
+        &serde_json::json!([
+            { "id": "commentary", "text": heading(commentary) },
+            { "id": "interaction", "text": heading(interaction), "parent": "commentary" },
+            { "id": "answer", "text": heading(answer) }
+        ]),
+    );
 }
 
 /// A saved action must retain its original address even after the live plan advances.

@@ -565,6 +565,7 @@ local function status_context(state)
     restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
     message_notice = diagnostic.get(state, "execution_notice", "warning"),
     status_notice = require("forge.views.harness.health").notice(state),
+    turn_status = state.turn_status,
     questions = state.questions,
     can_interrupt_steering = function() return M.can_interrupt_steering(state) end,
     recoverable_drafts = #recoverable > 0
@@ -955,6 +956,7 @@ local function on_event(event, payload)
   if event == "activity_changed" then
     local was_busy = activity.busy(state)
     if activity.receive(state, payload.activity, payload.runtime_epoch) then
+      if not activity.busy(state) then state.turn_status = nil end
       schedule_render()
       -- A question raised while the session read busy, such as the execution settings an
       -- automatic plan acceptance asks for while its command applies, could not open then.
@@ -974,7 +976,7 @@ local function on_event(event, payload)
     state.execution_notice = payload.message .. ". Reopen Harness to reconnect."
     state.state_sync_pending, state.state_sync_retry = nil, nil
     M.settle_state_sync(state, nil, payload.message)
-    state.approval, state.active_wait, state.dismissed_approval_id = {}, nil, nil
+    state.approval, state.active_wait, state.dismissed_approval_id, state.turn_status = {}, nil, nil, nil
     state.ready = false
     if state.presentation and state.presentation.terminals then state.presentation.terminals.close() end
     M.refresh_winbar()
@@ -1039,11 +1041,18 @@ local function on_event(event, payload)
       notifications.error((payload.data or {}).error or "Fix the project check configuration", "Harness checks")
     elseif payload.kind == "turn_started" then
       recap.clear(state)
+      if state.turn_status then
+        state.turn_status = nil
+        schedule_render()
+      end
       local scope = payload.data and payload.data.scope
       if scope and type(scope.exchange_id) == "string" and state.session and (state.session.name or "") == ""
         and not state.rename_request then
         M.rename_session("", scope.exchange_id)
       end
+    elseif payload.kind == "turn_status" then
+      state.turn_status = type(payload.text) == "string" and payload.text:gsub("%s+", " ") or nil
+      schedule_render()
     elseif payload.kind == "prompt_submission" then
       schedule_render()
     elseif payload.kind == "approval_requested" then
@@ -1090,6 +1099,7 @@ local function on_event(event, payload)
       if type(payload.text) == "string" then
         local severity = (payload.data or {}).severity
         if severity == "error" then notifications.error(payload.text, "ForgeHarness")
+        elseif severity == "info" then notifications.info(payload.text, "ForgeHarness")
         else notifications.warn(payload.text, "ForgeHarness") end
       end
     else

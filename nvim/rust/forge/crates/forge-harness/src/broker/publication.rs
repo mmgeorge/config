@@ -42,6 +42,7 @@ impl super::HarnessBroker {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
+    Info,
     Warning,
     Error,
 }
@@ -124,6 +125,9 @@ pub enum SessionUpdate {
     TurnStarted {
         address: crate::provider::TurnAddress,
     },
+    TurnStatus {
+        message: Option<forge_provider_api::SanitizedMessage>,
+    },
     Timeline {
         update: TimelineUpdate,
     },
@@ -177,16 +181,26 @@ impl SessionUpdate {
     /// Project already attributed native and host observations into editor notifications.
     pub fn from_observation(observation: &HarnessEvent) -> Option<Self> {
         use crate::provider::HostEvent;
-        use forge_provider_api::{ProviderConnectionEvent, ThreadEvent, TurnEvent};
+        use forge_provider_api::{
+            ProviderConnectionEvent, ProviderNoticeSeverity, ProviderWarningKind, ThreadEvent,
+            TurnEvent,
+        };
         match observation {
             HarnessEvent::Native { scope, event, .. } => match event.as_ref() {
                 ProviderEvent::Provider { event } => match event {
                     ProviderConnectionEvent::CapabilitiesChanged(_) => None,
                     ProviderConnectionEvent::Warning(warning) => Some(Self::Diagnostic {
                         diagnostic: DiagnosticView {
-                            kind: forge_provider_api::ProviderFailureKind::Unknown,
+                            kind: match warning.kind {
+                                ProviderWarningKind::NativeNotice { category } => category,
+                                _ => forge_provider_api::ProviderFailureKind::Unknown,
+                            },
                             message: warning.message.clone(),
-                            severity: DiagnosticSeverity::Warning,
+                            severity: match warning.severity {
+                                ProviderNoticeSeverity::Info => DiagnosticSeverity::Info,
+                                ProviderNoticeSeverity::Warning => DiagnosticSeverity::Warning,
+                                ProviderNoticeSeverity::Error => DiagnosticSeverity::Error,
+                            },
                             scope: scope.clone(),
                             native_scope: warning.scope.clone(),
                         },
@@ -259,6 +273,7 @@ impl SessionUpdate {
                         ),
                     }),
                     TurnEvent::Completed(_)
+                    | TurnEvent::Status(_)
                     | TurnEvent::ModelResolved(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::InstructionRead(_)
@@ -458,6 +473,12 @@ impl Serialize for SessionUpdate {
             SessionUpdate::TurnStarted { address } => {
                 notify(serializer, "turn_started", None, address)
             }
+            SessionUpdate::TurnStatus { message } => notify(
+                serializer,
+                "turn_status",
+                message.as_ref().map(forge_provider_api::SanitizedMessage::as_str),
+                (),
+            ),
             SessionUpdate::Timeline { update } => match update {
                 TimelineUpdate::Node { prompt } => notify(
                     serializer,
@@ -582,6 +603,7 @@ pub(crate) fn encode_session_event(
         | SessionUpdate::Runtime { .. }
         | SessionUpdate::ContextUsage { .. }
         | SessionUpdate::TurnStarted { .. }
+        | SessionUpdate::TurnStatus { .. }
         | SessionUpdate::Timeline { .. }
         | SessionUpdate::PlanProgress { .. }
         | SessionUpdate::CleanupProgress { .. }
@@ -758,7 +780,11 @@ pub(super) fn project_change(
         ExchangeChange::Read { turn, source_start } => {
             crate::error::ensure!(source.has_turn(&turn), "read lost its original turn");
             let (phase, thoughts) = status()?;
-            presentation()?.append_read_rows(source, source_start, Some((&phase, thoughts)))
+            presentation()?.append_activity_rows(source, source_start, Some((&phase, thoughts)))
+        }
+        ExchangeChange::AgentInteraction { source_start } => {
+            let (phase, thoughts) = status()?;
+            presentation()?.append_activity_rows(source, source_start, Some((&phase, thoughts)))
         }
         ExchangeChange::Message(message) => {
             if let Some(input) = message.input {

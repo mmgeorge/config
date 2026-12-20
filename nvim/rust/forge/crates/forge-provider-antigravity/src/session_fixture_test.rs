@@ -1,6 +1,6 @@
 use super::{AcpHandler, AcpKind, session::AcpSessionState};
 use crate::events::{Block, Body, Location, Reported, Tool};
-use agent_client_protocol::v1::schema::RequestPermissionResponse;
+use crate::events::ClientReply;
 use async_trait::async_trait;
 use forge_provider_api::events;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
@@ -152,8 +152,11 @@ fn permission_frame(
     crate::events::ClientRequest::decode("session/request_permission", &params)
 }
 
-fn selected(reply: RequestPermissionResponse) -> Option<String> {
+fn selected(reply: ClientReply) -> Option<String> {
     use agent_client_protocol::v1::schema::RequestPermissionOutcome;
+    let ClientReply::Permission(reply) = reply else {
+        panic!("expected a permission response");
+    };
     match reply.outcome {
         RequestPermissionOutcome::Selected(choice) => Some(choice.option_id.to_string()),
         RequestPermissionOutcome::Cancelled => None,
@@ -1187,7 +1190,7 @@ async fn send_child_update(state: &AcpSessionState, session: &str, update: impl 
 async fn child_fixture_permission(
     state: &AcpSessionState,
     session: &str,
-) -> RequestPermissionResponse {
+) -> ClientReply {
     state
         .request(permission_frame(session, read_tool(), OPTIONS))
         .await

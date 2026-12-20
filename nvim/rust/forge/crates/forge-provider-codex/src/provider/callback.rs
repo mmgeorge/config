@@ -4,14 +4,18 @@ use super::session::CodexBinding;
 use super::turn::NoticeParameters;
 use crate::error::failure;
 use crate::events::normalization::protocol_error;
-use crate::transport::protocol::NativeMessage;
+use crate::transport::protocol::{CallbackId, NativeMessage};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
 use forge_provider_api::session::PromptRequest;
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::{
+    AdapterActivity, AdapterActivityWriter, InvocationScope, ProviderError, ProviderFailure,
+    ProviderNoticeSeverity, ProviderWarning, ProviderWarningKind, SanitizedMessage, WarningScope,
+};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Name the host tool item a native callback gates.
@@ -54,6 +58,7 @@ pub(super) async fn handle_native_request(
         return session.rpc.lock().await.reject_request(&id).await;
     }
     let normalization = child.map_or(&session.normalization, |child| &child.normalization);
+    let child_writer = child.map(|child| child.agent.writer());
     let child = child.map(|child| child.agent.address());
     let scope = child.map_or(&request.scope, |address| &address.scope);
     if normalization
@@ -63,6 +68,9 @@ pub(super) async fn handle_native_request(
         .is_err()
     {
         return session.rpc.lock().await.reject_request(&id).await;
+    }
+    if let Some(reason) = interactive_rejection(&message) {
+        return reject_interaction(session, child_writer, scope, &id, reason).await;
     }
     let response = match method {
         "item/tool/call" => {
@@ -275,6 +283,66 @@ pub(super) async fn handle_native_request(
         return session.rpc.lock().await.reject_request(&id).await;
     }
     session.rpc.lock().await.respond(&id, response).await
+}
+
+async fn reject_interaction(
+    session: &CodexBinding,
+    child_writer: Option<&AdapterActivityWriter>,
+    scope: &InvocationScope,
+    id: &CallbackId,
+    reason: &'static str,
+) -> Result<(), ProviderError> {
+    session.rpc.lock().await.reject_request(id).await?;
+    let turn_id = scope.turn_id().map_err(|source| {
+        protocol_error("Codex callback has no valid invocation turn").with_source(source)
+    })?;
+    let writer = child_writer.cloned().unwrap_or_else(|| session.sink.activity_writer());
+    writer.send_wait(AdapterActivity::Warning(ProviderWarning {
+        severity: ProviderNoticeSeverity::Error,
+        scope: WarningScope::Turn { thread_id: scope.thread_id.clone(), turn_id },
+        kind: ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Rejected },
+        message: SanitizedMessage::new(reason).expect("static warning is nonempty"),
+    })).await?;
+    Ok(())
+}
+
+fn interactive_rejection(message: &NativeMessage) -> Option<&'static str> {
+    match message.method.as_str() {
+        "item/tool/requestUserInput" => {
+            Some("Codex requested user input. Forge does not support this kind of prompt.")
+        }
+        "mcpServer/elicitation/request"
+            if !Elicitation::deserialize(&message.params).is_ok_and(|request| request.approval_only()) =>
+        {
+            Some("Codex requested MCP user input. Forge supports approval-only requests.")
+        }
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Elicitation {
+    Form { requested_schema: ElicitationSchema },
+    #[serde(other)]
+    Other,
+}
+
+impl Elicitation {
+    /// Recognize the empty form Codex uses to authorize an MCP tool call.
+    fn approval_only(&self) -> bool {
+        matches!(self, Self::Form { requested_schema }
+            if requested_schema.kind == "object" && requested_schema.properties.is_empty()
+                && requested_schema.required.as_ref().is_none_or(Vec::is_empty))
+    }
+}
+
+#[derive(Deserialize)]
+struct ElicitationSchema {
+    #[serde(rename = "type")]
+    kind: String,
+    properties: BTreeMap<String, serde::de::IgnoredAny>,
+    required: Option<Vec<String>>,
 }
 
 /// Explain a declined approval to the model, which Codex tells only that the user rejected it.

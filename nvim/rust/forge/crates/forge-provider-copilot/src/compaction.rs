@@ -83,10 +83,7 @@ impl CompactionMonitor {
         let subscription = crate::events::stream::SessionEventStream::new(
             session,
             |event| {
-                matches!(
-                    event.event_type.as_str(),
-                    "session.compaction_start" | "session.compaction_complete"
-                )
+                crate::events::decode::compaction_event(event)
             },
             harness_session_id.clone(),
         );
@@ -123,10 +120,7 @@ impl CompactionMonitor {
                             return;
                         }
                     };
-                    if !matches!(
-                        event.event_type.as_str(),
-                        "session.compaction_start" | "session.compaction_complete"
-                    ) {
+                    if !crate::events::decode::compaction_event(&event) {
                         continue;
                     }
                     if event.agent_id.is_some() {
@@ -134,11 +128,17 @@ impl CompactionMonitor {
                     }
                     let event_thread = thread_id.as_str();
                     let mut state = subscription_state.state.lock().await;
-                    let update = crate::events::decode::decode_compaction(
-                        &event,
-                        sink.scope().thread_id().clone().as_str(),
-                        state.get(event_thread),
-                    );
+                    let previous = state.get(event_thread);
+                    let update = if event.event_type == "session.compaction_summarized" {
+                        let Some(summary) = crate::events::decode::compaction_summary(&event, previous) else {
+                            continue;
+                        };
+                        Ok(summary)
+                    } else {
+                        crate::events::decode::decode_compaction(
+                            &event, sink.scope().thread_id().as_str(), previous,
+                        )
+                    };
                     let mut update = match update {
                         Ok(update) => update,
                         Err(_error) => {
@@ -146,6 +146,7 @@ impl CompactionMonitor {
                             let warning = AdapterActivity::Warning(forge_provider_api::ProviderWarning {
                                 scope: forge_provider_api::WarningScope::Thread { thread_id: sink.scope().thread_id().clone() },
                                 kind: forge_provider_api::ProviderWarningKind::IncompleteCompactionMetadata,
+                                severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                                 message: SanitizedMessage::new("Provider compaction event could not be normalized").expect("static warning is nonempty"),
                             });
                             if sink.activity_writer().send_wait(warning).await.is_err() {

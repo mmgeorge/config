@@ -4,6 +4,7 @@ local display_text = require("forge.render.display_text")
 
 ---@class HarnessStatusContext
 ---@field status_notice? table
+---@field turn_status? string
 ---@field message_notice? table
 ---@field restore_recovery? table
 ---@field rename_status? string
@@ -136,6 +137,9 @@ function M.compose(snapshot, context, commands, width)
           content.phase_row = row
           if status.animated then content.animated = row else content.waiting = row end
           local surface = status.hint
+          if surface == "working" and status.animated and not status.handoff and context.turn_status then
+            content.lines[row + 1] = content.lines[row + 1] .. " · " .. context.turn_status
+          end
           if surface == "question" and #pending_questions > 0 then surface = "pending_question" end
           local suffix = type(surface) == "string" and hints(surface .. "_status") or ""
           if not questions_drawn and #pending_questions > 0 and surface ~= "pending_question" and surface ~= "permission" then

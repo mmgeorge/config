@@ -108,6 +108,8 @@ pub struct TurnAddress {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnEvent {
+    /// Replace or clear the live status without changing the turn outcome.
+    Status(#[serde(with = "status_message")] Option<crate::SanitizedMessage>),
     /// Publish the retained result after provider-owned foreground cleanup succeeds.
     Completed(crate::CompletedTurn),
     /// Observe native failure explicitly correlated to this turn without completing it.
@@ -126,4 +128,28 @@ pub enum TurnEvent {
     ModelResolved(crate::model::ResolvedModel),
     /// Retain a confirmed instruction read under its original turn.
     InstructionRead(crate::InstructionRead),
+}
+
+// Internally tagged turn events need an object even when the status is cleared.
+mod status_message {
+    use crate::SanitizedMessage;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize, Serialize)]
+    struct Status<T> {
+        message: T,
+    }
+
+    pub fn serialize<S: Serializer>(
+        message: &Option<SanitizedMessage>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Status { message }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SanitizedMessage>, D::Error> {
+        Ok(Status::deserialize(deserializer)?.message)
+    }
 }

@@ -294,7 +294,7 @@ pub(super) enum Reply {
     },
     StreamEvent {
         event: Event,
-        parent_tool_use_id: (),
+        parent_tool_use_id: Option<&'static str>,
         uuid: Uuid,
         #[serde(skip_serializing_if = "Option::is_none")]
         api_message_id: Option<String>,
@@ -307,6 +307,12 @@ pub(super) enum Reply {
         uuid: Uuid,
     },
     Result(TurnResult),
+    ToolProgress { tool_use_id: &'static str, elapsed_time_seconds: u64 },
+    ToolUseSummary { preceding_tool_use_ids: Vec<&'static str>, summary: &'static str },
+    ConversationReset,
+    CompactStart { uuid: Uuid },
+    CompactProgress { uuid: Uuid, compact_metadata: Compaction },
+    CompactEnd { uuid: Uuid },
     System {
         uuid: Uuid,
         #[serde(flatten)]
@@ -322,6 +328,35 @@ pub(super) enum Reply {
 }
 
 impl Reply {
+    pub(super) fn pond_advisories() -> Vec<Self> {
+        [
+            System::ModelFallback { original_model: "Heron", fallback_model: "Crane" },
+            System::PermissionDenied { tool_name: "Survey", decision_reason: "Stream survey blocked" },
+            System::InstructionSizeWarning { message: "Field notes too large" },
+        ].into_iter().map(|update| Self::System { uuid: Uuid::new_v4(), update })
+            .chain([Self::ConversationReset]).collect()
+    }
+
+    pub(super) fn pond_tool_progress() -> Vec<Self> {
+        let message = Message::start("pond-survey", None);
+        let tool = Block::ToolUse {
+            id: "pond-tool",
+            name: "Bash",
+            input: ShellCommand { command: "survey pond" },
+        };
+        vec![
+            stream_event(Event::MessageStart { message: message.clone() }, Some("pond-survey")),
+            stream_event(Event::ContentBlockStart { index: 0, content_block: tool.clone() }, Some("pond-survey")),
+            stream_event(Event::ContentBlockDelta {
+                index: 0,
+                delta: Delta::InputJsonDelta { partial_json: r#"{"command":"survey pond"}"# },
+            }, Some("pond-survey")),
+            message.assistant(tool),
+            Self::ToolProgress { tool_use_id: "pond-tool", elapsed_time_seconds: 3 },
+            Self::ToolUseSummary { preceding_tool_use_ids: vec!["pond-tool"], summary: "Surveyed the pond" },
+        ]
+    }
+
     pub(super) fn assistant_id(&self) -> Option<String> {
         if let Self::Assistant { uuid, .. } = self {
             Some(uuid.to_string())
@@ -368,6 +403,21 @@ impl Reply {
         let [start, _] = Self::agent_start(None);
         let mut replies = vec![start];
         if let Some(text) = forwarded {
+            for update in [
+                System::TaskStarted { task_id: "palette-task", tool_use_id: "toolu_1" },
+                System::TaskProgress { task_id: "palette-task", summary: "Mixing the palette" },
+            ] {
+                replies.push(Self::System { uuid: Uuid::new_v4(), update });
+            }
+            let split = text.char_indices().nth(1).map_or(text.len(), |(index, _)| index);
+            let mut partial = text_message("paint", &[&text[..split], &text[split..]]);
+            partial.retain(|reply| matches!(reply, Self::StreamEvent { .. }));
+            for reply in &mut partial {
+                if let Self::StreamEvent { parent_tool_use_id, .. } = reply {
+                    *parent_tool_use_id = Some("toolu_1");
+                }
+            }
+            replies.extend(partial);
             let mut message = Message::start("paint", None);
             message.content.push(Block::Text { text: text.into() });
             replies.push(Self::Assistant {
@@ -445,6 +495,19 @@ impl Reply {
                     command: "rm -rf build",
                 },
                 tool_use_id: "toolu_1",
+                requires_user_interaction: false,
+            },
+        }
+    }
+
+    pub(super) fn interactive_permission() -> Self {
+        Self::ControlRequest {
+            request_id: "pond-question",
+            request: Hook::CanUseTool {
+                tool_name: "AskUserQuestion",
+                tool_use_id: "pond_question",
+                input: ShellCommand { command: "" },
+                requires_user_interaction: true,
             },
         }
     }
@@ -453,6 +516,11 @@ impl Reply {
 #[derive(Clone, Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(super) enum System {
+    ModelFallback { original_model: &'static str, fallback_model: &'static str },
+    PermissionDenied { tool_name: &'static str, decision_reason: &'static str },
+    InstructionSizeWarning { message: &'static str },
+    TaskStarted { task_id: &'static str, tool_use_id: &'static str },
+    TaskProgress { task_id: &'static str, summary: &'static str },
     Init {
         session_id: &'static str,
         skills: [&'static str; 1],
@@ -511,6 +579,7 @@ pub(super) enum Hook {
         tool_name: &'static str,
         input: ShellCommand,
         tool_use_id: &'static str,
+        requires_user_interaction: bool,
     },
 }
 
@@ -897,6 +966,7 @@ pub(super) struct Stop {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Delta {
+    InputJsonDelta { partial_json: &'static str },
     #[serde(rename = "text_delta")]
     Text { text: String },
     #[serde(rename = "thinking_delta")]
@@ -906,7 +976,7 @@ pub(super) enum Delta {
 pub(super) fn stream_event(event: Event, message_id: Option<&str>) -> Reply {
     Reply::StreamEvent {
         event,
-        parent_tool_use_id: (),
+        parent_tool_use_id: None,
         uuid: Uuid::new_v4(),
         api_message_id: message_id.map(str::to_owned),
     }

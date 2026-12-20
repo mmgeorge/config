@@ -3,4 +3,5 @@
 pub(crate) mod decode;
 pub(crate) mod descendants;
 pub(crate) mod normalization;
+mod notice;
 pub(crate) mod retry;

@@ -77,6 +77,6 @@ pub(super) fn apply(
                 Ok(Some(prepared_steering))
             },
         ),
-        TurnEvent::TodosChanged => Ok(ExchangeChange::Unchanged),
+        TurnEvent::TodosChanged | TurnEvent::Status(_) => Ok(ExchangeChange::Unchanged),
     }
 }

@@ -322,6 +322,7 @@ async fn boundary(
                 | TurnEvent::Completed(_)
                 | TurnEvent::Error { .. }
                 | TurnEvent::ModelResolved(_)
+                | TurnEvent::Status(_)
                 | TurnEvent::Usage(_)
                 | TurnEvent::InstructionRead(_)
                 | TurnEvent::TodosChanged => {}

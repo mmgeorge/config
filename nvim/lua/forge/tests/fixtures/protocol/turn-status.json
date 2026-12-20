@@ -1,0 +1,12 @@
+[
+  {
+    "kind": "turn_status",
+    "text": "Waiting for capacity",
+    "data": null
+  },
+  {
+    "kind": "turn_status",
+    "text": null,
+    "data": null
+  }
+]

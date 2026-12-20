@@ -120,6 +120,7 @@ struct ToolItem {
     started: bool,
     finished: bool,
     denied: Option<String>,
+    progress_output: String,
     delegation: Option<events::children::Assignment>,
 }
 
@@ -138,8 +139,8 @@ struct TurnDecoder {
     native_message_open: bool,
     native_message_completed: bool,
     native_timing_incomplete: bool,
-    /// Block kinds by API message and stream index, from `content_block_start`.
-    block_kind: HashMap<(String, u64), String>,
+    /// Partial inputs waiting for an authoritative assistant tool block to admit the call.
+    partial_inputs: HashMap<(String, u64), Vec<String>>,
     /// Complete `assistant` frames received per API message, which locate each frame's block.
     assistant_blocks: HashMap<String, u64>,
     messages: Vec<MessageItem>,
@@ -985,27 +986,16 @@ impl ClaudeSessionState {
         };
         let update = {
             let mut native = self.native_compaction.lock().await;
-            if status.status.as_deref() == Some("compacting") {
-                if native
-                    .as_ref()
-                    .is_some_and(|record| record.state == CompactionState::Running)
-                {
-                    return Ok(());
-                }
-                let record = self.start_native_compaction(&thread_id, status.uuid.as_deref());
-                *native = Some(record.clone());
-                record
-            } else {
-                let Some(record) = native.as_mut() else {
-                    return Ok(());
-                };
-                if record.state != CompactionState::Running
-                    || !apply_compaction_status(record, &status)
-                {
-                    return Ok(());
-                }
-                record.clone()
+            if status.status.as_deref() == Some("compacting")
+                && native.as_ref().is_none_or(|record| record.state != CompactionState::Running)
+            {
+                *native = Some(self.start_native_compaction(&thread_id, status.uuid.as_deref()));
             }
+            let Some(record) = native.as_mut() else { return Ok(()) };
+            if !apply_compaction_status(record, &status) {
+                return Ok(());
+            }
+            record.clone()
         };
         self.publish_native_compaction(update).await
     }
@@ -1162,8 +1152,18 @@ impl ClaudeSessionState {
 
     /// Surface a native notice once per binding.
     async fn notice(&self, text: &str) -> Result<(), ProviderError> {
+        self.native_notice(text, ProviderNoticeSeverity::Warning, ProviderFailureKind::Unknown)
+            .await
+    }
+
+    async fn native_notice(
+        &self,
+        text: &str,
+        severity: ProviderNoticeSeverity,
+        category: ProviderFailureKind,
+    ) -> Result<(), ProviderError> {
         let text = text.trim();
-        if text.is_empty() || !self.reported_notices.lock().await.insert(text.to_owned()) {
+        if text.is_empty() {
             return Ok(());
         }
         let Some(thread_id) = self.warning_thread().await else {
@@ -1172,11 +1172,15 @@ impl ClaudeSessionState {
         let Ok(message) = SanitizedMessage::new(text) else {
             return Ok(());
         };
+        if severity != ProviderNoticeSeverity::Error
+            && !self.reported_notices.lock().await.insert(text.to_owned())
+        {
+            return Ok(());
+        }
         self.publish(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
-            kind: ProviderWarningKind::NativeNotice {
-                category: ProviderFailureKind::Unknown,
-            },
+            kind: ProviderWarningKind::NativeNotice { category },
+            severity,
             message,
         }))
         .await
@@ -1197,6 +1201,7 @@ impl ClaudeSessionState {
         self.publish(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
             kind: ProviderWarningKind::UnsupportedNativeEvent,
+            severity: ProviderNoticeSeverity::Warning,
             message,
         }))
         .await
@@ -1210,6 +1215,17 @@ impl ClaudeSessionState {
         cancelled: CancellationToken,
     ) -> Result<ControlReply, String> {
         match request.request {
+            InboundControl::CanUseTool(permission)
+                if permission.requires_user_interaction == Some(true) =>
+            {
+                let message = "Forge does not support Claude interactive tool prompts";
+                self.interactive_rejection(message).await?;
+                Ok(ControlReply::Permission(PermissionDecision::Deny {
+                    message: message.into(),
+                    interrupt: false,
+                    tool_use_id: permission.tool_use_id,
+                }))
+            }
             InboundControl::CanUseTool(permission) => {
                 let tool_use_id = permission.tool_use_id.clone();
                 let decision = match self.authorize(*permission, cancelled).await {
@@ -1301,9 +1317,17 @@ impl ClaudeSessionState {
                 Ok(ControlReply::Hook(HookReply { r#continue: true, output: None }))
             }
             InboundControl::Other { subtype } => {
-                Err(format!("Unsupported control request subtype: {subtype}"))
+                let message = format!("Unsupported Claude control request: {subtype}");
+                self.interactive_rejection(&message).await?;
+                Err(message)
             }
         }
+    }
+
+    async fn interactive_rejection(&self, message: &str) -> Result<(), String> {
+        self.native_notice(message, ProviderNoticeSeverity::Error, ProviderFailureKind::Rejected)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Resolve one `can_use_tool` request through Harness permission policy.

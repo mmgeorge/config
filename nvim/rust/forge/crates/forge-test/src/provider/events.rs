@@ -140,6 +140,7 @@ pub fn activity(
                 TurnEvent::ModelResolved(model) => TurnMetadataEvent::ModelResolved(model),
                 TurnEvent::Usage(usage) => TurnMetadataEvent::Usage(usage),
                 TurnEvent::InstructionRead(read) => TurnMetadataEvent::InstructionRead(read),
+                TurnEvent::Status(message) => TurnMetadataEvent::Status(message),
                 TurnEvent::TodosChanged => TurnMetadataEvent::TodosChanged,
                 TurnEvent::Started(_) | TurnEvent::Completed(_) => {
                     return Err(ProviderError::Observation(

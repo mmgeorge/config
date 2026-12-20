@@ -15,6 +15,7 @@ fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
 
 fn session_test_diagnostic(message: impl Into<String>) -> forge_provider_api::AdapterActivity {
     forge_provider_api::AdapterActivity::Warning(forge_provider_api::ProviderWarning {
+        severity: forge_provider_api::ProviderNoticeSeverity::Warning,
         scope: forge_provider_api::WarningScope::Provider,
         kind: forge_provider_api::ProviderWarningKind::NativeNotice {
             category: forge_provider_api::ProviderFailureKind::Unknown,

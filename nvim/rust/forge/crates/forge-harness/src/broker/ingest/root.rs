@@ -10,6 +10,17 @@ impl HarnessBroker {
         receipt: Option<&forge_provider_api::SubmissionId>,
         pending_message_ids: &[String],
     ) -> Result<AppliedProviderEvent> {
+        // The provider may retry before the first answer establishes native turn start.
+        if let HarnessEvent::Native { scope, event, .. } = &observation
+            && let ProviderEvent::Turn { event: TurnEvent::Status(message), .. } = event.as_ref()
+            && let Some(invocation) = scope.invocation()
+            && invocation.exchange_id.as_str() == interaction.id
+            && !interaction.has_invocation(invocation)
+        {
+            return Ok(AppliedProviderEvent::Update(SessionUpdate::TurnStatus {
+                message: message.clone(),
+            }));
+        }
         if let Some(address) =
             native_turn_address(&observation).or_else(|| Self::read_row_turn(&observation))
             && !interaction.has_turn(&address)
@@ -45,15 +56,24 @@ impl HarnessBroker {
             runtime.access_label,
         )?;
         self.observe_edit(interaction, &change);
+        let notification = runtime
+            .update_turn_status(interaction, &observation)
+            .or_else(|| SessionUpdate::from_observation(&observation));
         if matches!(change, ExchangeChange::Terminal(_)) {
             self.record_automatic_compaction_source(interaction);
             if interaction.source_node_count() != previous_source_count {
-                return Ok(AppliedProviderEvent::Timeline(
+                let timeline = AppliedProviderEvent::Timeline(
                     self.reconcile_committed_live_interaction(interaction)?,
-                ));
+                );
+                return Ok(match notification {
+                    Some(update) => AppliedProviderEvent::Effects(vec![
+                        AppliedProviderEvent::Update(update),
+                        timeline,
+                    ]),
+                    None => timeline,
+                });
             }
         }
-        let notification = SessionUpdate::from_observation(&observation);
         if matches!(change, ExchangeChange::Unchanged) {
             return Ok(
                 notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update)

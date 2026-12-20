@@ -533,6 +533,11 @@ async fn observe_execution(
                     &mut warnings,
                 );
             }
+            if native_agents {
+                for event in children.interactions(&native_address, &address, &params, &event_address, &message) {
+                    publish_event(&session, event).await?;
+                }
+            }
             if native_agents && !warnings.is_empty()
                 && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())
             {
@@ -631,11 +636,17 @@ async fn observe_execution(
         } else {
             None
         };
-        let Some(thread_id) = params.thread_id else {
-            continue;
-        };
-        if thread_id != native_address.thread_id {
+        if let Some(thread_id) = params.thread_id
+            && thread_id != native_address.thread_id
+        {
             if native_agents {
+                let unsupported = session.normalization.lock().await.normalize_unsupported(&message);
+                if let Some(warning) = unsupported {
+                    if let Some(warning) = warning {
+                        publish_event(&session, warning).await?;
+                    }
+                    continue;
+                }
                 if method == Some("turn/completed") && !cancelled
                     && active_parent_turn.is_some() && queued.is_empty()
                 {

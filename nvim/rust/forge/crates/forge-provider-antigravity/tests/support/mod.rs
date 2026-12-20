@@ -125,6 +125,55 @@ fn chunk(message_id: Option<&str>, text: &str) -> Message {
     )
 }
 
+fn child_metadata() -> Message {
+    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, SubagentUpdate};
+
+    let update = SubagentUpdate::new("orchard")
+        .title("Orchard survey")
+        .description("Count flowering trees");
+    peer::call(
+        None,
+        "session/update",
+        SessionNotification::new("fixture", SessionUpdate::SubagentUpdate(update)),
+    )
+}
+
+fn rewind() -> Message {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rewound {
+        session_update: &'static str,
+        cursor_id: &'static str,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Update {
+        session_id: &'static str,
+        update: Rewound,
+    }
+
+    peer::call(None, "session/update", Update {
+        session_id: "fixture",
+        update: Rewound { session_update: "session_rewound", cursor_id: "orchard-cursor" },
+    })
+}
+
+fn elicitation() -> Message {
+    use agent_client_protocol::v1::schema::{
+        CreateElicitationRequest, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
+    };
+
+    let request = CreateElicitationRequest::new(
+        ElicitationFormMode::new(
+            ElicitationSessionScope::new("fixture"),
+            ElicitationSchema::new().string("cultivar", true),
+        ),
+        "Which cultivar should the orchard grow?",
+    );
+    peer::call(Some("orchard-form"), "elicitation/create", request)
+}
+
 /// Advertise only the features negotiated for the current scenario.
 pub(crate) fn handshake(mode: &str) -> impl Serialize {
     #[derive(Serialize)]
@@ -282,6 +331,13 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
             return outgoing;
         }
         let id = &request.id;
+        if mode == "elicitation" && *id == RequestId::Text("orchard-form".into()) {
+            if let Some(prompt_id) = held_prompt.take() {
+                outgoing.push(chunk(None, "Orchard survey continued."));
+                outgoing.push(terminal(&prompt_id, "end_turn"));
+            }
+            return outgoing;
+        }
         if (method == "initialize" && mode == "initialize_auth_required")
             || (matches!(method, "session/new" | "session/resume" | "session/load")
                 && mode == "auth_required")
@@ -350,6 +406,19 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                 )
             }
             "session/prompt" => match mode.as_str() {
+                "elicitation" => {
+                    held_prompt = Some(id.clone());
+                    outgoing.push(elicitation());
+                    return outgoing;
+                }
+                "children" => {
+                    outgoing.push(child_metadata());
+                    terminal(id, "end_turn")
+                }
+                "rewind" => {
+                    outgoing.push(rewind());
+                    terminal(id, "end_turn")
+                }
                 "cancel_multiple" if !cancelled => {
                     pending_cancellation.push(id.clone());
                     return outgoing;
@@ -471,7 +540,10 @@ pub(crate) async fn provider_fixture(
                         ..Default::default()
                     },
                     approval: forge_provider_api::approval::ApprovalMode::Ask,
-                    resources: Default::default(),
+                        resources: forge_provider_api::session::ResourceOverrides {
+                            native_agents: mode == "children",
+                            ..Default::default()
+                        },
                 },
                 resource_lease: None,
                 tools: Vec::new(),

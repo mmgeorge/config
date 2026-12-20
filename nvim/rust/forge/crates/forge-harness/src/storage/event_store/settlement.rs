@@ -15,7 +15,7 @@ use forge_exchange::{
 use forge_harness_storage::{
     identity::row_id,
     message::entity as message_entity,
-    notice::{self, NoticeOwner, StatusNotice},
+    notice::{self, NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice},
     state_code::StateCode,
     steering,
     tool::{
@@ -34,7 +34,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{
     agent::{ObservedAgent, ObservedAgentState, summary::ChildSummary},
     buffer::tool_outcome,
-    error::{Result, ensure},
+    error::{Context, Result, ensure},
     provider::{PermissionApprovalEvent, PermissionDecision},
     storage::{PromptId, objects::ObjectStore},
 };
@@ -87,6 +87,7 @@ pub(in crate::storage) fn write_settled_exchange_contents(
     let tool_ids =
         write_root_turns_and_items(tx, exchange, exchange_row_id, payload.diff_revisions, now_ms)?;
     write_root_reads(tx, exchange, exchange_row_id, now_ms, &tool_ids)?;
+    write_agent_interactions(tx, exchange, exchange_row_id)?;
     write_root_steers(tx, exchange, payload.deferred_steers)?;
     write_root_approvals(tx, exchange, exchange_row_id)?;
     write_root_host_file_changes(tx, objects, exchange, now_ms)?;
@@ -98,6 +99,48 @@ pub(in crate::storage) fn write_settled_exchange_contents(
         now_ms,
     )?;
     write_observed_children(tx, exchange, exchange_row_id, payload.observed_children)?;
+    Ok(())
+}
+
+fn write_agent_interactions(tx: &Connection, exchange: &Exchange, exchange_id: i64) -> Result<()> {
+    for node in &exchange.node_list {
+        let ExchangeNode::AgentInteraction {
+            id,
+            turn_id,
+            interaction,
+            observed_at_ms,
+        } = node
+        else {
+            continue;
+        };
+        let turn = exchange
+            .turn_by_id(turn_id)
+            .context("interaction lost its turn")?;
+        let turn_id = row_id(turn.provider().scope.turn_id.as_str())?;
+        let body = interaction.detail.as_deref().map(|detail| {
+            let body = NoticeBody {
+                stream_id: id.clone(),
+                end_byte: detail.len() as u64,
+            };
+            (body, detail)
+        });
+        notice::insert_row(
+            tx,
+            NoticeRowWrite {
+                owner: NoticeOwner::Exchange {
+                    session_id: &exchange.session_id,
+                    exchange_id,
+                    turn_id: Some(turn_id),
+                },
+                item_id: Some(id),
+                detail_json: None,
+                display_at_ms: *observed_at_ms,
+                heading: interaction.summary.as_str(),
+                body: body.as_ref().map(|(body, detail)| (body, *detail)),
+                kind: NoticeKind::Status(StatusNotice::AgentInteraction),
+            },
+        )?;
+    }
     Ok(())
 }
 

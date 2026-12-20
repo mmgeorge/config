@@ -641,7 +641,9 @@ impl ActivityPart {
             }
             EntryPart::Event(nodes)
                 if nodes.iter().any(|node| match node {
-                    ExchangeNode::InstructionRead { .. } | ExchangeNode::SkillRead { .. } => true,
+                    ExchangeNode::InstructionRead { .. }
+                    | ExchangeNode::SkillRead { .. }
+                    | ExchangeNode::AgentInteraction { .. } => true,
                     ExchangeNode::ExchangeInput { prompt } => matches!(
                         prompt.intent,
                         InputIntent::User {
@@ -2515,6 +2517,14 @@ impl<'profile> TimelineRenderer<'profile> {
                 ExchangeNode::InstructionRead { id, read, .. } => {
                     self.read_row(id, ReadRow::Instruction(read))?;
                 }
+                ExchangeNode::AgentInteraction {
+                    id, interaction, ..
+                } => self.event_row(
+                    id,
+                    interaction.summary.as_str(),
+                    interaction.detail.as_deref().unwrap_or_default(),
+                    None,
+                )?,
                 ExchangeNode::Compaction { id, compaction } => compaction::render(
                     self,
                     id,

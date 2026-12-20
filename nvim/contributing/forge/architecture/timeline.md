@@ -32,6 +32,8 @@ An exchange groups an opening request, steering messages, reasoning, tools, chil
 
 At exchange settlement, the [settlement writer](../../../rust/forge/crates/forge-harness/src/storage/event_store/settlement.rs) commits native children under the delegating exchange and their observed turns and items under each child's ID in one transaction. When expanding a saved `Agents` fold, [history_observed.rs](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) reads the stored `ChildSummary` rows directly. Previously active children appear incomplete if the provider stopped reporting before a result.
 
+Codex child interactions appear as notices under the owning turn's commentary. An interaction can carry a folded message body. Harness records the notice and its body at exchange settlement, and the final response selector considers assistant replies separately.
+
 The transcript keeps interim replies in the Thought fold and places the confirmed final reply outside it. Interrupted assistant messages remain in history but do not appear as completed answers. A suggestion preview uses the captured source and edit coordinates, so a later worktree change cannot silently change the proposal.
 
 ## Node state and paging
@@ -49,6 +51,8 @@ The presentation tracks expansion by node identity. Reflow can change screen row
 Harness derives the visible phase and concurrent activity from session state. The editor uses the published metadata for animation, hints and response reveal. For active plan execution, `SessionPhase::Working` carries a slim `ExecutionStatus` with the execution ID, comparison revision, and compact counts (`has_comparison` and `attention_file_count`). The full `Option<Arc<SemanticProgress>>` is shared in memory for local transcript projection and omitted from wire serialization (`#[serde(skip)]`), keeping `document_changed` notifications small. Cancellation updates the status and transcript from the same decision. Acknowledging Stop ends the visible work even while provider cleanup continues.
 
 Between turns the owner checks whether a task continuation, queued input or compaction can actually proceed. For an eligible handoff it keeps the status pane open with `Working` and no elapsed clock until the successor starts. A blocked queue alone cannot keep the pane open. Changes to admission or cancellation cause the owner to reconsider the handoff.
+
+A provider can supply a reason for a pause in the active turn. Neovim displays it alongside the working indicator until the provider clears it, message or tool activity resumes, or the turn completes. Pause text is live presentation state and stays out of saved history.
 
 ## Usage and durations
 

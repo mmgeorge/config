@@ -180,6 +180,8 @@ impl AdapterActivity {
 /// Permit turn metadata while reserving start and completion for the retained runner.
 #[derive(Clone, Debug)]
 pub enum TurnMetadataEvent {
+    /// Show a transient pause until progress resumes or the turn ends.
+    Status(Option<SanitizedMessage>),
     Error {
         error: ProviderFailure,
         /// Live explanation scoped to this turn notification.
@@ -215,6 +217,7 @@ impl From<AdapterActivity> for ProviderEvent {
                 thread_id,
                 turn_id,
                 event: match event {
+                    TurnMetadataEvent::Status(message) => TurnEvent::Status(message),
                     TurnMetadataEvent::Error { error, message } => {
                         TurnEvent::Error { error, message }
                     }
@@ -286,9 +289,21 @@ pub enum ProviderWarningKind {
     UnsupportedNativeEvent,
 }
 
+/// Select how the editor presents a notice independently of turn success.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderNoticeSeverity {
+    Info,
+    #[default]
+    Warning,
+    Error,
+}
+
 /// Explain a nonfatal limitation at its original scope.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProviderWarning {
+    #[serde(default)]
+    pub severity: ProviderNoticeSeverity,
     pub scope: WarningScope,
     pub kind: ProviderWarningKind,
     pub message: SanitizedMessage,

@@ -1,10 +1,12 @@
 //! Correlate Claude foreground Agent calls with their forwarded messages and SDK callbacks.
 
-use super::decode::{classify_pending, complete_text, finish_tool, start_tool};
+use super::decode::{
+    append_text, classify_pending, complete_text, finish_tool, remember_input, start_tool,
+};
 use crate::session::{ClaudeSessionState, TurnDecoder, TurnProgress, finish_items};
 use crate::transport::wire::{
     content::{ContentBlock, ToolResultBlock, ToolUseBlock, Usage, UserContent},
-    stdout::{AssistantFrame, TaskFrame, ToolUseResult, UserFrame},
+    stdout::{AssistantFrame, StreamDelta, StreamEvent, StreamEventFrame, TaskFrame, ToolUseResult, UserFrame},
 };
 use forge_provider_api::{
     AdapterActivity, AgentDelegation, AgentDescription, AgentId, AgentMessageRole, ModelId,
@@ -45,7 +47,65 @@ pub(super) async fn task_started(session: &ClaudeSessionState, task: &TaskFrame)
     register(session, parent, None, Some(&task.task_id)).await
 }
 
-/// Preserve completed assistant blocks once, without forwarding private thought content.
+/// Forward child deltas under the same identity as complete assistant blocks.
+pub(super) async fn stream(
+    session: &ClaudeSessionState,
+    frame: StreamEventFrame,
+) -> Result<(), ProviderError> {
+    let Some(parent) = stream_parent(session, frame.parent_tool_use_id, frame.agent_id.as_deref()).await
+    else { return Ok(()) };
+    if !register(session, &parent, frame.agent_id.as_deref(), None).await? {
+        return Ok(());
+    }
+    let mut root = session.decoder.lock().await;
+    let Some(child) = root.children.get_mut(&parent) else { return Ok(()) };
+    let address = child.agent.address();
+    let decoder = &mut child.decoder;
+    let events = match frame.event {
+        StreamEvent::MessageStart { message_id, .. } => {
+            decoder.current_api_message = Some(message_id);
+            Vec::new()
+        }
+        StreamEvent::ContentBlockDelta { index, delta } => {
+            let Some(message) = decoder.current_api_message.clone() else { return Ok(()) };
+            match delta {
+                StreamDelta::Text(text) => append_text(decoder, address, &message, index, false, text)?,
+                StreamDelta::Thinking(text) => append_text(decoder, address, &message, index, true, text)?,
+                StreamDelta::InputJson(text) => {
+                    remember_input(decoder, message, index, text);
+                    Vec::new()
+                }
+                StreamDelta::Other => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let writer = child.agent.writer().clone();
+    drop(root);
+    for event in events {
+        writer.send_wait(event).await?;
+    }
+    Ok(())
+}
+
+async fn stream_parent(
+    session: &ClaudeSessionState,
+    parent: Option<String>,
+    agent_id: Option<&str>,
+) -> Option<String> {
+    if parent.is_some() {
+        return parent;
+    }
+    let agent_id = agent_id?;
+    let root = session.decoder.lock().await;
+    let mut matches = root.children.iter().filter(|(_, child)| {
+        child.native_id.as_deref() == Some(agent_id)
+    });
+    let (Some((parent, _)), None) = (matches.next(), matches.next()) else { return None };
+    Some(parent.clone())
+}
+
+/// Reconcile complete assistant blocks against any earlier streamed deltas.
 pub(super) async fn assistant(session: &ClaudeSessionState, frame: AssistantFrame) -> Result<(), ProviderError> {
     let Some(parent) = frame.parent_tool_use_id else { return Ok(()) };
     if !register(session, &parent, frame.agent_id.as_deref(), None).await? {
@@ -100,9 +160,12 @@ pub(super) async fn assistant(session: &ClaudeSessionState, frame: AssistantFram
             ContentBlock::Text(text) => events.extend(complete_text(decoder, address, &frame.message.id, index, false, text.text)?),
             ContentBlock::ToolUse(tool) => {
                 events.extend(classify_pending(decoder, address, Some(AgentMessageRole::Commentary)));
-                events.extend(start_tool(decoder, address, tool)?);
+                events.extend(start_tool(decoder, address, &frame.message.id, index, tool)?);
             }
-            ContentBlock::Thinking(_) | ContentBlock::RedactedThinking | ContentBlock::ToolResult(_)
+            ContentBlock::Thinking(thinking) => events.extend(complete_text(
+                decoder, address, &frame.message.id, index, true, thinking.thinking,
+            )?),
+            ContentBlock::RedactedThinking | ContentBlock::ToolResult(_)
             | ContentBlock::Image | ContentBlock::Other { .. } => {}
         }
     }
@@ -172,6 +235,55 @@ pub(super) async fn notification(session: &ClaudeSessionState, task: TaskFrame) 
     drop(root);
     if let Some(status) = task.status {
         collect(session, &parent, &status, None, None, None).await?;
+    }
+    Ok(())
+}
+
+/// Update a task's associated child without admitting an unverified child.
+pub(super) async fn progress(session: &ClaudeSessionState, task: TaskFrame) -> Result<(), ProviderError> {
+    let Some(description) = task.summary.or(task.description)
+        .or_else(|| task.patch.and_then(|patch| patch.description))
+    else { return Ok(()) };
+    let mut root = session.decoder.lock().await;
+    let mut children = root.children.iter_mut().filter(|(parent, child)| {
+        child.task_id.as_ref() == Some(&task.task_id)
+            && task.tool_use_id.as_ref().is_none_or(|id| id == *parent)
+    });
+    if let (Some((_, child)), None) = (children.next(), children.next()) {
+        child.agent.update_metadata(None, Some(Some(description))).await?;
+    }
+    Ok(())
+}
+
+/// Collect only running children whose native IDs the CLI explicitly stopped.
+pub(super) async fn killed(session: &ClaudeSessionState, agent_ids: &[String]) -> Result<(), ProviderError> {
+    let parents = session.decoder.lock().await.children.iter()
+        .filter(|(_, child)| child.native_id.as_ref().is_some_and(|id| agent_ids.contains(id)))
+        .map(|(parent, _)| parent.clone())
+        .collect::<Vec<_>>();
+    for parent in parents {
+        collect(session, &parent, "stopped", None, None, None).await?;
+    }
+    Ok(())
+}
+
+/// Route progress to a verified child tool rather than guessing from the current child.
+pub(super) async fn tool_progress(
+    session: &ClaudeSessionState,
+    id: &str,
+    text: &str,
+) -> Result<(), ProviderError> {
+    let mut root = session.decoder.lock().await;
+    if root.ambiguous_calls.contains(id) {
+        return Ok(());
+    }
+    let Some(child) = root.children.values_mut().find(|child| child.decoder.tools.contains_key(id))
+    else { return Ok(()) };
+    let event = super::decode::tool_progress(&mut child.decoder, child.agent.address(), id, text);
+    let writer = child.agent.writer().clone();
+    drop(root);
+    if let Some(event) = event {
+        writer.send_wait(event).await?;
     }
     Ok(())
 }

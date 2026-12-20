@@ -288,6 +288,10 @@ impl BindingCollection {
 /// Identify child traffic outside this binding's independent invocation authority.
 pub fn is_native_child_observation(owner: &ThreadOwner, event: &ProviderEvent) -> bool {
     let thread = match event {
+        ProviderEvent::Agent {
+            event: forge_provider_api::AgentEvent::Interaction(interaction),
+            ..
+        } => &interaction.thread_id,
         ProviderEvent::Agent { .. } => return true,
         ProviderEvent::Thread { thread_id, .. }
         | ProviderEvent::Turn { thread_id, .. }

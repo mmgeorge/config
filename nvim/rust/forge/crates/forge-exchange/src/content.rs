@@ -244,7 +244,8 @@ impl ContentIndex {
     fn index_turn_node(&mut self, position: &SourcePosition, node: &ExchangeNode) {
         if let ExchangeNode::TurnContent { turn_id, .. }
         | ExchangeNode::SkillRead { turn_id, .. }
-        | ExchangeNode::InstructionRead { turn_id, .. } = node
+        | ExchangeNode::InstructionRead { turn_id, .. }
+        | ExchangeNode::AgentInteraction { turn_id, .. } = node
         {
             self.turn_nodes
                 .entry(turn_id.clone())

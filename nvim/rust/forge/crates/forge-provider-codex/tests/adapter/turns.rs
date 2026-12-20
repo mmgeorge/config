@@ -1,6 +1,55 @@
 //! Exercise turn dispatch, cancellation and settlement.
 use super::*;
 
+#[tokio::test]
+async fn unknown_methods_warn_once_across_turns_and_ignored_methods_are_silent() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    for (index, turn) in ["atlas", "survey"].into_iter().enumerate() {
+        start(&provider, &session, &mut socket, request_for(&session, turn), turn).await;
+        for method in [
+            "map/legendUpdated",
+            "map/legendUpdated",
+            "thread/reverted",
+            "item/plan/delta",
+            "hook/started",
+            "rawResponse/completed",
+            "remoteControl/status/changed",
+            "skills/changed",
+            "thread/name/updated",
+            "thread/settings/updated",
+            "turn/moderationMetadata",
+        ] {
+            send(&mut socket, peer::Notification { method, params: () }).await;
+        }
+        send(&mut socket, completed(turn, "completed")).await;
+        let (warnings, result) = warnings_and_completion(&mut events).await;
+        assert_eq!(warnings.len(), usize::from(index == 0), "{warnings:?}");
+        if let Some(warning) = warnings.first() {
+            assert!(matches!(warning.kind, forge_provider_api::ProviderWarningKind::UnsupportedNativeEvent));
+            assert!(warning.message.as_str().contains("map/legendUpdated"));
+        }
+        assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+    }
+}
+
+pub(super) async fn warnings_and_completion(
+    events: &mut ProviderEventStream,
+) -> (Vec<forge_provider_api::ProviderWarning>, forge_provider_api::TurnResult) {
+    let mut warnings = Vec::new();
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+            } => warnings.push(warning),
+            ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(completed),
+                ..
+            } => return (warnings, completed.result().clone()),
+            _ => {}
+        }
+    }
+}
+
 /// A rejected display delta must not cancel the turn or poison the next request.
 #[tokio::test]
 async fn malformed_optional_updates_warn_and_allow_native_completion() {

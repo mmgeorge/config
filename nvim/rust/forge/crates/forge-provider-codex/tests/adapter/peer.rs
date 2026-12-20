@@ -242,6 +242,162 @@ pub struct Notification<P> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UserInputRequest<'a> {
+    thread_id: &'static str,
+    turn_id: &'a str,
+    item_id: &'static str,
+    questions: [Question; 1],
+}
+
+#[derive(Serialize)]
+struct Question {
+    header: &'static str,
+    id: &'static str,
+    question: &'static str,
+    options: Option<()>,
+}
+
+pub fn request_user_input(id: u64, turn_id: &str) -> Envelope<Notification<UserInputRequest<'_>>> {
+    Envelope {
+        id,
+        body: Notification {
+            method: "item/tool/requestUserInput",
+            params: UserInputRequest {
+                thread_id: THREAD,
+                turn_id,
+                item_id: "map-question",
+                questions: [Question {
+                    header: "Map",
+                    id: "survey",
+                    question: "Which inlet should we survey?",
+                    options: None,
+                }],
+            },
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitation {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    server_name: &'static str,
+    message: &'static str,
+    #[serde(flatten)]
+    request: McpElicitationRequest,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum McpElicitationRequest {
+    Form { requested_schema: ElicitationSchema },
+    Url { elicitation_id: &'static str, url: &'static str },
+}
+
+#[derive(Serialize)]
+struct ElicitationSchema {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    properties: std::collections::BTreeMap<&'static str, ElicitationField>,
+}
+
+#[derive(Serialize)]
+struct ElicitationField {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+pub fn mcp_form(id: u64, field: Option<&'static str>) -> Envelope<Notification<McpElicitation>> {
+    mcp_elicitation(id, McpElicitationRequest::Form {
+        requested_schema: ElicitationSchema {
+            kind: "object",
+            properties: field.into_iter().map(|field| (field, ElicitationField { kind: "string" })).collect(),
+        },
+    })
+}
+
+pub fn mcp_url(id: u64) -> Envelope<Notification<McpElicitation>> {
+    mcp_elicitation(id, McpElicitationRequest::Url { elicitation_id: "chart", url: "https://example.test/chart" })
+}
+
+fn mcp_elicitation(
+    id: u64,
+    request: McpElicitationRequest,
+) -> Envelope<Notification<McpElicitation>> {
+    Envelope {
+        id,
+        body: Notification {
+            method: "mcpServer/elicitation/request",
+            params: McpElicitation {
+                thread_id: THREAD,
+                turn_id: "atlas",
+                server_name: "chartroom",
+                message: "Authorize the tide forecast.",
+                request,
+            },
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianReviewNotice {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    target_item_id: &'static str,
+    review: GuardianReview,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuardianReview {
+    status: &'static str,
+    risk_level: &'static str,
+    rationale: &'static str,
+}
+
+pub fn guardian_review(method: &'static str, status: &'static str) -> Notification<GuardianReviewNotice> {
+    Notification {
+        method,
+        params: GuardianReviewNotice {
+            thread_id: THREAD,
+            turn_id: "native-turn",
+            target_item_id: "waited-command",
+            review: GuardianReview {
+                status,
+                risk_level: "high",
+                rationale: "The survey would replace protected charts.",
+            },
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInput {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    item_id: &'static str,
+    process_id: &'static str,
+    stdin: &'static str,
+}
+
+pub fn terminal_input(stdin: &'static str) -> Notification<TerminalInput> {
+    Notification {
+        method: "item/commandExecution/terminalInteraction",
+        params: TerminalInput {
+            thread_id: THREAD,
+            turn_id: "native-turn",
+            item_id: "waited-command",
+            process_id: "46",
+            stdin,
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnEvent<'a> {
     pub thread_id: &'static str,
     turn: Turn<'a>,

@@ -314,6 +314,7 @@ impl OwnershipRegistry {
                     TurnEvent::Started(_) if turn.completed => return Err(conflict()),
                     TurnEvent::Started(_)
                     | TurnEvent::Error { .. }
+                    | TurnEvent::Status(_)
                     | TurnEvent::TodosChanged
                     | TurnEvent::InstructionRead(_)
                     | TurnEvent::Usage(_)
@@ -450,6 +451,13 @@ impl OwnershipRegistry {
         event: &AgentEvent,
     ) -> Result<EventScope, EventDeliveryError> {
         match event {
+            AgentEvent::Interaction(interaction) => {
+                let turn = self.turns.get(&interaction.turn_id).ok_or_else(|| conflict())?;
+                if turn.thread_id != interaction.thread_id {
+                    return Err(conflict());
+                }
+                Ok(turn.scope.clone().into())
+            }
             AgentEvent::Lifecycle { event } => {
                 let agent = match event {
                     AgentLifecycleEvent::Started { agent, .. }

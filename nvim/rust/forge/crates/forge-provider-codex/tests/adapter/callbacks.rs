@@ -2,6 +2,105 @@
 use super::*;
 use forge_provider_api::{ItemCompletion, ItemEvent, tool::ToolOutcome};
 
+#[tokio::test]
+async fn unsupported_user_input_returns_an_error_and_allows_turn_completion() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "atlas").await;
+    send(&mut socket, peer::request_user_input(71, "atlas")).await;
+    let reply = receive(&mut socket).await;
+    assert_eq!(reply.id, Some(71));
+    assert!(reply.error.is_some());
+    send(&mut socket, completed("atlas", "completed")).await;
+    let (warnings, result) = turns::warnings_and_completion(&mut events).await;
+    assert!(matches!(warnings.as_slice(), [warning]
+        if warning.severity == forge_provider_api::ProviderNoticeSeverity::Error));
+    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+}
+
+#[tokio::test]
+async fn mcp_elicitation_rejects_interactive_forms_and_keeps_approval_only_requests() {
+    #[derive(serde::Deserialize)]
+    struct ApprovalReply {
+        result: ElicitationDecision,
+    }
+    #[derive(serde::Deserialize)]
+    struct ElicitationDecision {
+        action: String,
+    }
+
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "atlas").await;
+    for (id, prompt) in [(81, peer::mcp_form(81, Some("chart"))), (82, peer::mcp_url(82))] {
+        send(&mut socket, prompt).await;
+        let reply = receive(&mut socket).await;
+        assert_eq!(reply.id, Some(id));
+        assert!(reply.error.is_some());
+    }
+    send(&mut socket, peer::mcp_form(83, None)).await;
+    let reply = socket.next().await.unwrap().unwrap();
+    let reply: ApprovalReply = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(reply.result.action, "decline");
+    send(&mut socket, completed("atlas", "completed")).await;
+    let (warnings, result) = turns::warnings_and_completion(&mut events).await;
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().all(|warning| warning.severity == forge_provider_api::ProviderNoticeSeverity::Error));
+    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+}
+
+#[tokio::test]
+async fn guardian_review_clears_status_and_explains_the_declined_tool() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "native-turn").await;
+    begin_command(&mut socket, &mut events, "chart-survey").await;
+    send(&mut socket, peer::guardian_review("item/autoApprovalReview/started", "inProgress")).await;
+    send(&mut socket, peer::guardian_review("item/autoApprovalReview/completed", "denied")).await;
+    send(&mut socket, command_item("item/completed", "chart-survey", "declined")).await;
+    no_background_terminals(&mut socket).await;
+    send(&mut socket, completed("native-turn", "completed")).await;
+    let mut pauses = Vec::new();
+    let mut denial = None;
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Status(status), .. } => pauses.push(status),
+            ProviderEvent::Item {
+                event: ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+                ..
+            } => denial = Some(completion.outcome),
+            ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(_), .. } => break,
+            _ => {}
+        }
+    }
+    assert!(matches!(pauses.as_slice(), [Some(status), None] if status.as_str().contains("Guardian")));
+    assert!(matches!(denial, Some(ToolOutcome::Denied { reason })
+        if reason.as_str().contains("risk level: high") && reason.as_str().contains("protected charts")));
+}
+
+#[tokio::test]
+async fn terminal_input_streams_text_and_empty_input_backgrounds_the_command() {
+    use forge_provider_api::{TextUpdate, ToolInputUpdate, ToolItemEvent};
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "native-turn").await;
+    begin_command(&mut socket, &mut events, "chart-survey").await;
+    send(&mut socket, peer::terminal_input("chart-index\n")).await;
+    no_background_terminals(&mut socket).await;
+    send(&mut socket, peer::terminal_input("")).await;
+    no_background_terminals(&mut socket).await;
+    let mut input_seen = false;
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Input(
+                ToolInputUpdate::Text(TextUpdate::Append(text))
+            ) }, .. } => {
+                assert_eq!(text, "chart-index\n");
+                input_seen = true;
+            }
+            ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Backgrounded }, .. } => break,
+            _ => {}
+        }
+    }
+    assert!(input_seen);
+}
+
 /// Fail the fixture if a child callback reaches the root tool endpoint.
 struct UnreachableChildCallbacks;
 
@@ -221,8 +320,13 @@ async fn observe_role_settings(announced: bool) {
     terminal.params.thread_id = "sonar";
     send(&mut socket, terminal).await;
     let mut finished = false;
+    let mut interactions = Vec::new();
     loop {
         match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Agent {
+                event: forge_provider_api::AgentEvent::Interaction(interaction),
+                ..
+            } => interactions.push(interaction),
             ProviderEvent::Agent {
                 event: forge_provider_api::AgentEvent::Lifecycle {
                     event: forge_provider_api::AgentLifecycleEvent::Finished { agent, .. },
@@ -242,6 +346,9 @@ async fn observe_role_settings(announced: bool) {
         }
     }
     assert!(finished);
+    assert_eq!(interactions.len(), 2);
+    assert!(interactions.iter().all(|event| event.thread_id == session.binding.thread_id));
+    assert_eq!(interactions[0].target_label.as_deref(), Some("Main"));
     let role = if announced {
         surveyor(&provider, &session).await
     } else {

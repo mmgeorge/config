@@ -13,6 +13,103 @@ use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
 
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
+#[tokio::test]
+async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
+    use forge_provider_api::turn::TurnOutcome;
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity, TurnEvent};
+
+    let (fixture, _provider, mut opened) = start_observation_prompt("elicitation").await;
+    let mut rejected = false;
+    loop {
+        match opened.events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => {
+                assert_eq!(warning.severity, ProviderNoticeSeverity::Error);
+                rejected = warning.message.as_str().contains("elicitation");
+            }
+            ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } => {
+                assert!(matches!(completed.result().outcome(), TurnOutcome::Completed { .. }));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(rejected);
+    let response = fixture.peer.requests().into_iter().find_map(|request| {
+        request.error.map(|error| (request.id, error.code))
+    });
+    assert_eq!(
+        response,
+        Some((
+            support::peer::RequestId::Text("orchard-form".into()),
+            agent_client_protocol::Error::method_not_found().code
+        ))
+    );
+}
+
+#[tokio::test]
+async fn wire_subagent_metadata_reaches_the_observed_child() {
+    use forge_provider_api::{AgentEvent, AgentLifecycleEvent, ProviderEvent, TurnEvent};
+
+    let (_fixture, _provider, mut opened) = start_observation_prompt("children").await;
+    loop {
+        match opened.events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Agent {
+                event: AgentEvent::Lifecycle { event: AgentLifecycleEvent::Updated { agent, .. } },
+                ..
+            } => {
+                assert_eq!(agent.nickname.as_deref(), Some("Orchard survey"));
+                assert_eq!(agent.task.as_deref(), Some("Count flowering trees"));
+                assert_eq!(
+                    agent.delegation.as_ref().unwrap().parent_thread_id,
+                    opened.binding.thread_id
+                );
+                break;
+            }
+            ProviderEvent::Turn { event: TurnEvent::Completed(_), .. } => {
+                panic!("turn completed without reporting child metadata");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_rewind_leaves_the_turn_without_a_diagnostic() {
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, TurnEvent};
+    use forge_provider_api::turn::TurnOutcome;
+
+    let (_fixture, _provider, mut opened) = start_observation_prompt("rewind").await;
+    loop {
+        match opened.events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => {
+                panic!("rewind unexpectedly emitted {warning:?}");
+            }
+            ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } => {
+                assert!(matches!(completed.result().outcome(), TurnOutcome::Completed { .. }));
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn start_observation_prompt(
+    mode: &str,
+) -> (WireFixture, AcpProvider, forge_provider_api::OpenedSession) {
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, opened) = provider_fixture(mode, "").await;
+    provider
+        .turn_start(
+            operation_context(),
+            &opened.binding.id,
+            fixture_prompt(&opened, "Survey the orchard"),
+        )
+        .await
+        .unwrap();
+    (fixture, provider, opened)
+}
+
 /// A host that admits a prompt without callbacks or foreground effects.
 struct InstructionTurnHost;
 

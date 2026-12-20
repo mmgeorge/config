@@ -1,0 +1,251 @@
+use copilot_sdk::session_events as native;
+use forge_provider_api::{
+    ItemCompletion, ItemEvent, ProviderConnectionEvent, ProviderEvent, ProviderFailureKind,
+    ProviderNoticeSeverity, ProviderWarningKind, ToolOutcome, TurnEvent, provider::Provider,
+};
+
+use crate::{completed_turn_events, support, test_peer};
+use test_peer::{Empty, Outbound, Request, notification};
+
+#[tokio::test(start_paused = true)]
+async fn native_notices_keep_severity_and_rewind_stays_silent() {
+    let events = run_turn(notices).await;
+    let notices: Vec<_> = events.iter().filter_map(|event| match event {
+        ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => {
+            let ProviderWarningKind::NativeNotice { category } = &warning.kind else {
+                panic!("unexpected warning: {warning:?}");
+            };
+            Some((warning.severity, *category, warning.message.as_str()))
+        }
+        _ => None,
+    }).collect();
+    use ProviderFailureKind::{ContextLimit, Rejected, Runtime, Unknown};
+    use ProviderNoticeSeverity::{Error, Info, Warning};
+    assert_eq!(notices, [
+        (Warning, Runtime, "Copilot model request (meadow) failed with HTTP 503"),
+        (Warning, ContextLimit, "Copilot truncated the conversation context (3 messages and 72 tokens removed)"),
+        (Info, Unknown, "Workspace index is ready"),
+        (Error, Rejected, "Forge does not support the Copilot interaction `elicitation.requested`"),
+    ]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn intent_retry_and_hosted_tool_progress_reach_the_active_turn() {
+    let events = run_turn(progress).await;
+    let status: Vec<_> = events.iter().filter_map(|event| match event {
+        ProviderEvent::Turn { event: TurnEvent::Status(status), .. } => {
+            Some(status.as_ref().map(|status| status.as_str()))
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(status, [
+        Some("Comparing trail maps"),
+        Some("Retrying API request..."),
+        Some("Web search: searching..."),
+        None,
+    ]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_denial_names_the_refused_resource_on_the_tool() {
+    let events = run_turn(denied_tool).await;
+    let reason = events.iter().find_map(|event| {
+        if let ProviderEvent::Item {
+            event: ItemEvent::Completed(ItemCompletion::FileChange(completion)), ..
+        } = event
+            && let ToolOutcome::Denied { reason } = &completion.outcome
+        {
+            return Some(reason.as_str());
+        }
+        None
+    });
+    assert_eq!(
+        reason,
+        Some("Copilot sandbox denied filesystem access for archive/map.txt (filesystem_write)"),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_connection_failure_reaches_an_idle_binding() {
+    let (provider, mut opened, _root, peer) = support::open(
+        tempfile::tempdir().unwrap(), None, support::session_reply,
+    ).await;
+    let native_session = peer.requests().into_iter()
+        .find(|request| request.method == "session.create").unwrap();
+    peer.notify(&mcp_failure(native_session.session_id())).await;
+    let warning = loop {
+        let event = opened.events.recv().await.unwrap().expect("binding event").event;
+        if let ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } = event {
+            break warning;
+        }
+    };
+    assert_eq!(warning.severity, ProviderNoticeSeverity::Warning);
+    assert_eq!(warning.message.as_str(), "MCP server trail-map failed to connect\nService unavailable");
+    provider.thread_close(support::context("mcp-observed-close"), &opened.binding.id).await.unwrap();
+    provider.shutdown(support::context("mcp-observed-shutdown")).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn compaction_summary_waits_for_completion_and_survives_it() {
+    let (provider, mut opened, _root, peer) = support::open(
+        tempfile::tempdir().unwrap(), None, support::session_reply,
+    ).await;
+    let native_session = peer.requests().into_iter()
+        .find(|request| request.method == "session.create").unwrap();
+    for frame in compaction(native_session.session_id()) {
+        peer.notify(&frame).await;
+    }
+    let updates = compaction_updates(&mut opened.events).await;
+    use forge_provider_api::CompactionState::{Completed, Running};
+    assert_eq!(updates, [
+        (Running, None),
+        (Running, Some("The trail ends at the pond.".into())),
+        (Completed, Some("The trail ends at the pond.".into())),
+    ]);
+    provider.thread_close(support::context("compact-close"), &opened.binding.id).await.unwrap();
+    provider.shutdown(support::context("compact-shutdown")).await.unwrap();
+}
+
+async fn run_turn(script: fn(&str) -> Vec<Outbound>) -> Vec<ProviderEvent> {
+    let (provider, mut opened, _root, _peer) = support::open(
+        tempfile::tempdir().unwrap(), None, move |request| {
+            if request.method == "session.send" {
+                return turn_frames(request, script);
+            }
+            support::session_reply(request)
+        },
+    ).await;
+    let binding = opened.binding.id;
+    let events = completed_turn_events(&provider, &binding, &mut opened.events, "observed").await;
+    provider.thread_close(support::context("observed-close"), &binding).await.unwrap();
+    provider.shutdown(support::context("observed-shutdown")).await.unwrap();
+    events
+}
+
+fn turn_frames(request: &Request, script: fn(&str) -> Vec<Outbound>) -> Vec<Outbound> {
+    let mut frames = support::session_reply(request);
+    let terminal = frames.split_off(3);
+    frames.extend(script(request.session_id()));
+    frames.extend(terminal);
+    frames
+}
+
+async fn compaction_updates(
+    events: &mut forge_provider_api::ProviderEventStream,
+) -> Vec<(forge_provider_api::CompactionState, Option<String>)> {
+    let mut updates = Vec::new();
+    loop {
+        let envelope = events.recv().await.unwrap().expect("compaction event");
+        if let ProviderEvent::Thread {
+            event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. }, ..
+        } = envelope.event {
+            updates.push((compaction.state, compaction.result.summary_content.clone()));
+            if compaction.state == forge_provider_api::CompactionState::Completed {
+                return updates;
+            }
+        }
+    }
+}
+
+fn notices(session: &str) -> Vec<Outbound> {
+    let mut info = native::SessionInfoData::default();
+    info.info_type = "configuration".into();
+    info.message = "Workspace index is ready".into();
+    let mut disabled_tools = native::SessionInfoData::default();
+    disabled_tools.info_type = "configuration".into();
+    disabled_tools.message = "Disabled tools: measure_rainfall, mark_trail".into();
+    let mut failure = native::ModelCallFailureData::default();
+    failure.model = Some("meadow".into());
+    failure.status_code = Some(503);
+    failure.error_message = Some("restricted provider detail".into());
+    let mut truncation = native::SessionTruncationData::default();
+    truncation.messages_removed_during_truncation = 3;
+    truncation.tokens_removed_during_truncation = 72;
+    vec![
+        notification(session, "model-failure", Some("native-start"), "model.call_failure", failure),
+        notification(session, "context-truncation", Some("model-failure"), "session.truncation", truncation),
+        notification(session, "context-info", Some("context-truncation"), "session.info", info),
+        notification(session, "disabled-tools", Some("context-info"), "session.info", disabled_tools),
+        notification(session, "elicitation", Some("disabled-tools"), "elicitation.requested", Empty {}),
+        notification(session, "rewind", Some("elicitation"), "session.snapshot_rewind", native::SessionSnapshotRewindData::default()),
+    ]
+}
+
+fn progress(session: &str) -> Vec<Outbound> {
+    let intent = native::AssistantIntentData { intent: "Comparing trail maps".into() };
+    let mut retry = native::AssistantTurnRetryData::default();
+    retry.turn_id = "0".into();
+    let mut search = native::AssistantServerToolProgressData::default();
+    search.kind = "web_search".into();
+    search.status = "searching".into();
+    let completed = native::AssistantServerToolProgressData { status: "completed".into(), ..search.clone() };
+    vec![
+        notification(session, "intent", Some("native-start"), "assistant.intent", intent),
+        notification(session, "retry", Some("intent"), "assistant.turn_retry", retry),
+        notification(session, "search", Some("retry"), "assistant.server_tool_progress", search),
+        notification(session, "search-done", Some("search"), "assistant.server_tool_progress", completed),
+    ]
+}
+
+fn denied_tool(session: &str) -> Vec<Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Decision<'a> {
+        kind: &'a str,
+        tool_call_id: &'a str,
+        control: &'a str,
+        denial_class: &'a str,
+        denied_resource: &'a str,
+    }
+    let decision = Decision {
+        kind: "access_denied",
+        tool_call_id: "save-map",
+        control: "filesystem",
+        denial_class: "filesystem_write",
+        denied_resource: "archive/map.txt",
+    };
+    let mut start = native::ToolExecutionStartData::default();
+    start.tool_call_id = "save-map".into();
+    start.tool_name = "apply_patch".into();
+    let mut complete = native::ToolExecutionCompleteData::default();
+    complete.tool_call_id = "save-map".into();
+    complete.success = false;
+    vec![
+        notification(session, "tool-start", Some("native-start"), "tool.execution_start", start),
+        notification(session, "denied", Some("tool-start"), "sandbox.decision", decision),
+        notification(session, "tool-end", Some("denied"), "tool.execution_complete", complete),
+    ]
+}
+
+fn compaction(session: &str) -> Vec<Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Summary<'a> {
+        compaction_attempt_id: &'a str,
+        success: bool,
+        summary_content: &'a str,
+    }
+    let mut start = native::SessionCompactionStartData::default();
+    start.compaction_attempt_id = Some("trail-attempt".into());
+    let summary = Summary {
+        compaction_attempt_id: "trail-attempt",
+        success: true,
+        summary_content: "The trail ends at the pond.",
+    };
+    let mut complete = native::SessionCompactionCompleteData::default();
+    complete.compaction_attempt_id = Some("trail-attempt".into());
+    complete.success = true;
+    vec![
+        notification(session, "compact-start", None, "session.compaction_start", start),
+        notification(session, "summarized", Some("compact-start"), "session.compaction_summarized", summary),
+        notification(session, "compact-complete", Some("summarized"), "session.compaction_complete", complete),
+    ]
+}
+
+fn mcp_failure(session: &str) -> Outbound {
+    let mut failure = native::SessionMcpServerStatusChangedData::default();
+    failure.status = native::McpServerStatus::Failed;
+    failure.server_name = "trail-map".into();
+    failure.error = Some("Service unavailable".into());
+    notification(session, "mcp-failed", None, "session.mcp_server_status_changed", failure)
+}

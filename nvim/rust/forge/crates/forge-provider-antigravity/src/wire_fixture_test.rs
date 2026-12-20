@@ -1,10 +1,9 @@
 //! Verify private submission ordering, native terminal evidence and callback withdrawal.
 
 use super::{AcpConnection, AcpHandler, AcpLaunch, input::AcpSubmission};
-use crate::events::ClientRequest;
+use crate::events::{ClientReply, ClientRequest};
 use crate::support::peer::{Empty, RequestId, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
-use agent_client_protocol::v1::schema::RequestPermissionResponse;
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
@@ -40,7 +39,7 @@ impl AcpHandler for IgnoreCallbacks {
     async fn request(
         &self,
         _: ClientRequest,
-    ) -> Result<RequestPermissionResponse, super::AcpConnectionError> {
+    ) -> Result<ClientReply, super::AcpConnectionError> {
         Err(super::AcpConnectionError::Configuration(
             "fixture did not expect a callback",
         ))
@@ -506,28 +505,29 @@ impl AcpHandler for PendingPermissionCallbacks {
     async fn request(
         &self,
         request: ClientRequest,
-    ) -> Result<RequestPermissionResponse, super::AcpConnectionError> {
+    ) -> Result<ClientReply, super::AcpConnectionError> {
         let ClientRequest::Permission(callback) = request else {
             panic!("expected a permission callback")
         };
-        match callback.session_id.as_str() {
+        let response = match callback.session_id.as_str() {
             "withdrawn" => {
                 let _drop_notice = CallbackDropNotice(&self.withdrawn_dropped);
                 self.withdrawn_started.notify_one();
                 self.withdrawn_release.notified().await;
-                Ok(crate::tools::permission::permission_reply(Some(
+                crate::tools::permission::permission_reply(Some(
                     "withdrawn-choice",
-                )))
+                ))
             }
             "unrelated" => {
                 self.unrelated_started.notify_one();
                 self.unrelated_release.notified().await;
-                Ok(crate::tools::permission::permission_reply(Some(
+                crate::tools::permission::permission_reply(Some(
                     "fixture-choice",
-                )))
+                ))
             }
             _ => panic!("unexpected permission callback"),
-        }
+        };
+        Ok(ClientReply::Permission(response))
     }
 }
 

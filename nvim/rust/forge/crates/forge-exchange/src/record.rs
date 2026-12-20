@@ -1981,7 +1981,7 @@ impl Exchange {
                     TurnEvent::ModelResolved(_) | TurnEvent::Error { .. } => {
                         edit.apply_metadata(&turn, event, now_ms, |_, _| Ok(()))
                     }
-                    TurnEvent::TodosChanged => Ok(ExchangeChange::Unchanged),
+                    TurnEvent::TodosChanged | TurnEvent::Status(_) => Ok(ExchangeChange::Unchanged),
                     TurnEvent::Usage(report) => edit.apply_usage(&turn, report, now_ms),
                 }
             }
@@ -2012,6 +2012,14 @@ impl Exchange {
                     )
                 }
             }
+            ProviderEvent::Agent {
+                event: forge_provider_api::agent::AgentEvent::Interaction(interaction),
+                ..
+            } => edit.apply_agent_interaction(
+                &address(&interaction.thread_id, &interaction.turn_id),
+                interaction,
+                now_ms,
+            ),
             ProviderEvent::Provider { .. }
             | ProviderEvent::Thread { .. }
             | ProviderEvent::Agent { .. } => Ok(ExchangeChange::Unchanged),

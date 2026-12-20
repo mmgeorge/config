@@ -2266,6 +2266,16 @@ Pending steering and queued messages appear above **Working** and its spinner.
 Check progress and local notices share the status split. Paused queues remain visible.
 Normal window cycling skips status. The split keeps the phase indicator in view when
 the input sections are tall.
+
+The working indicator can show a command under review, an API retry, or a
+service tier wait when the provider reports one. The reason clears when the
+provider clears it, resumes sending messages or tool activity, or finishes the
+turn. Neovim shows provider warnings and operational notices as notifications.
+Forge skips routine Codex metadata and Copilot's disabled-tools announcements.
+MCP connection and authentication failures still appear.
+Forge also shows an error notification for recognized provider requests for
+interactive input that it cannot present.
+
 Delivered messages remain in conversation history.
 Each entry previews only its first line on one display row, with an ellipsis when
 that line exceeds the available width. Editing opens the complete message in the
@@ -2355,6 +2365,8 @@ tool output stays behind each tool's own expansion control while its exchange
 is resident. In a standalone output window, press `E` to export its snapshot to
 a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
+Tool details also show any input, progress, or denial reason the provider reported
+for that call.
 **Thinking** stays closed unless you open it. When there is no earlier
 activity to fold, the full heading stays visible even if it wraps.
 The latest assistant message
@@ -2372,6 +2384,8 @@ Tool activity after check-result deliveries joins the preceding commentary.
 Earlier commentary folds when its activity settles. After a reply finishes or
 you reopen a saved session, expand **Thought** and then the commentary to see
 its tool groups. A steer between groups stays in place under the same commentary.
+Codex child interactions appear in the turn's commentary. Expand the interaction
+to read its message when one is available.
 Shell-backed tool headings show the underlying command rather than the shell tool
 wrapper, both while running and after completion. Expanding the call retains its
 full arguments. Native tools such as `rg` keep their structured call headings.

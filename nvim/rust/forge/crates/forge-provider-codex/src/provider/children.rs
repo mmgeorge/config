@@ -7,8 +7,8 @@ use crate::events::decode::{NativeAddress, NativeAgentLifecycle};
 use crate::events::normalization::CodexNormalization;
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::{
-    AgentDescription, AgentId, InvocationScope, ProviderError,
-    ProviderOperation, TurnResult,
+    AdapterActivity, AgentDescription, AgentEvent, AgentId, AgentInteraction, InvocationScope,
+    ProviderError, ProviderOperation, SanitizedMessage, TurnAddress, TurnResult,
 };
 use forge_provider_runtime::agent::ObservedAgent;
 use forge_provider_runtime::error::now_ms;
@@ -33,6 +33,7 @@ pub(super) struct Children {
     running: HashMap<String, Child>,
     early: HashMap<String, Vec<NativeMessage>>,
     completed: HashSet<(String, String)>,
+    interactions: HashSet<(String, String, String)>,
 }
 
 impl Children {
@@ -61,6 +62,66 @@ impl Children {
     /// Report buffered activity that never received a matching launch.
     pub(super) fn unlinked(&self) -> bool {
         !self.early.is_empty()
+    }
+
+    /// Publish interactions of the addressed sender on the root turn's commentary.
+    pub(super) fn interactions(
+        &mut self,
+        root: &NativeTurnAddress,
+        parent: &TurnAddress,
+        params: &NoticeParameters<'_>,
+        address: &NativeAddress<'_>,
+        message: &NativeMessage,
+    ) -> Vec<AdapterActivity> {
+        let (Some(sender), Some(turn), Some(item)) =
+            (params.thread_id, params.turn_id(), address.item_identity())
+        else {
+            return Vec::new();
+        };
+        if sender == root.thread_id {
+            if turn != root.turn_id.as_str() {
+                return Vec::new();
+            }
+        } else if self.caller(sender, turn).is_none() {
+            return Vec::new();
+        }
+        let sender_label = self.agent_label(root, sender);
+        let mut events = Vec::new();
+        for interaction in crate::events::decode::agent_interactions(message, sender, address) {
+            let target = interaction.target;
+            if target.trim().is_empty() || target == sender
+                || !self.interactions.insert((sender.to_owned(), item.clone(), target.clone()))
+            {
+                continue;
+            }
+            let target_label = interaction.label.or_else(|| self.agent_label(root, &target));
+            let summary = format!("Interacted with {}", target_label.as_deref().unwrap_or("a subagent"));
+            let agent_id = self.running.get(&target).map(|child| child.id.clone())
+                .or_else(|| AgentId::new(target).ok());
+            let Some(agent_id) = agent_id else {
+                continue;
+            };
+            events.push(AdapterActivity::Agent {
+                agent_id,
+                event: AgentEvent::Interaction(AgentInteraction {
+                    thread_id: parent.thread_id.clone(),
+                    turn_id: parent.turn_id.clone(),
+                    sender_label: sender_label.clone(),
+                    target_label,
+                    summary: SanitizedMessage::new(summary).expect("heading has a static prefix"),
+                    detail: interaction.detail,
+                }),
+            });
+        }
+        events
+    }
+
+    fn agent_label(&self, root: &NativeTurnAddress, thread: &str) -> Option<String> {
+        if thread == root.thread_id {
+            return Some("Main".to_owned());
+        }
+        self.links.get(thread).and_then(|link| link.path.clone())
+            .or_else(|| self.roles.get(thread).and_then(|role| role.agent_role.clone()))
     }
 
     /// Establish an edge only from the addressed parent turn. Replay early notifications

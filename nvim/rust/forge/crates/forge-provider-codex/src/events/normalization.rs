@@ -1,5 +1,6 @@
 use crate::events::decode::CodexDecodeError;
 use crate::events::decode::*;
+use crate::events::notice::{self, Notice, ReviewFinished, ReviewStatus};
 use crate::events::retry::Failure;
 use forge_provider_api::compaction::CompactionResult;
 use forge_provider_runtime::error::now_ms;
@@ -191,6 +192,7 @@ pub(crate) fn decode_failure(error: CodexDecodeError) -> ProviderError {
 /// Preserve the admitted turn and report only the rejected observation, without native values.
 pub(crate) fn observation_warning(address: &TurnAddress, detail: &'static str) -> AdapterActivity {
     AdapterActivity::Warning(ProviderWarning {
+        severity: ProviderNoticeSeverity::Warning,
         scope: WarningScope::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
@@ -230,6 +232,8 @@ pub struct CodexNormalization {
     /// item as declined whether the host denied or cancelled its approval, and its decline
     /// reply has no reason field, so the declined item reports the answer retained here.
     approval_refusals: HashMap<(TurnId, String), ApprovalRefusal>,
+    reported_event_types: std::collections::HashSet<String>,
+    compactions: HashMap<(String, String), (String, CompactionState)>,
     /// Agent messages a delivered steer ended. Codex drops such a draft from its conversation
     /// and may still send a fragment it had queued, which is ignored.
     abandoned_drafts: std::collections::HashSet<(TurnId, String, ItemPart)>,
@@ -549,7 +553,11 @@ impl CodexNormalization {
             .as_ref()
             .map_or(ProviderFailureKind::Unknown, Failure::kind);
         if failure.will_retry {
-            return Ok(Vec::new());
+            let status = self.address(params).and_then(|address| {
+                (!self.terminal.contains_key(&address.turn_id))
+                    .then(|| turn_status(address, Some("Retrying API request...")))
+            });
+            return Ok(status.into_iter().collect());
         }
         let message = native
             .as_ref()
@@ -671,12 +679,10 @@ impl CodexNormalization {
                 .addressed_activities(message, params, workspace)
                 .map(Some);
         }
-        if self.address(params).is_none() && method != "turn/started" {
-            if method.to_ascii_lowercase().contains("tokenusage") {
-                return self
-                    .addressed_activities(message, params, workspace)
-                    .map(Some);
-            }
+        if self.address(params).is_none()
+            && !matches!(method, "turn/started" | "thread/compacted" | "thread/tokenUsage/updated")
+            && is_execution_event(method)
+        {
             return Ok(None);
         }
         if method == "turn/started"
@@ -844,6 +850,23 @@ impl CodexNormalization {
         Ok(())
     }
 
+    /// Deduplicate unknown methods across the binding's root and child readers.
+    pub(crate) fn normalize_unsupported(
+        &mut self,
+        message: &NativeMessage,
+    ) -> Option<Option<AdapterActivity>> {
+        if message.id.is_some()
+            || message.method.is_empty()
+            || is_execution_event(&message.method)
+            || notice::ignored(&message.method)
+            || notice::decode(message).is_some()
+        {
+            return None;
+        }
+        let (_, params) = addressed_notice(message);
+        Some(self.unsupported_notification(message, &params))
+    }
+
     /// Preserve typed item identity, content, outcome, and exact native error scope.
     fn activities(
         &mut self,
@@ -861,6 +884,15 @@ impl CodexNormalization {
         workspace: &str,
     ) -> Result<Vec<AdapterActivity>> {
         let method = message.method.as_str();
+        if notice::ignored(method) {
+            return Ok(Vec::new());
+        }
+        if let Some(notice) = notice::decode(message) {
+            return Ok(self.observe_notice(params, notice));
+        }
+        if !is_execution_event(method) {
+            return Ok(self.unsupported_notification(message, params).into_iter().collect());
+        }
         let empty_item = NativeItemData::default();
         let item_data = params.item.as_ref().unwrap_or(&empty_item);
         let item_type = item_data.kind.text().unwrap_or_default();
@@ -882,41 +914,10 @@ impl CodexNormalization {
                 event: ThreadEvent::ContextUsage(usage),
             });
         }
-        if matches!(method, "item/started" | "item/completed") && item_type == "contextCompaction" {
-            let thread = native_thread
-                .as_ref()
-                .and_then(|native_id| self.threads.get(native_id))
-                .ok_or_else(|| {
-                    protocol_error("compaction event references an unadmitted thread")
-                })?;
-            let manual = self
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope.invocation().is_none());
-            let turn_id = if manual {
-                None
-            } else {
-                self.address(params).map(|address| address.turn_id)
-            };
-            events.push(AdapterActivity::Thread {
-                thread_id: thread.clone(),
-                event: ThreadEvent::CompactionUpdated {
-                    turn_id,
-                    compaction: Box::new(Compaction {
-                        id: self.compaction_id(thread, params)?,
-                        thread_id: thread.as_str().to_owned(),
-                        state: if method == "item/started" {
-                            CompactionState::Running
-                        } else {
-                            CompactionState::Completed
-                        },
-                        manual,
-                        started_at_ms: None,
-                        completed_at_ms: None,
-                        result: CompactionResult::default(),
-                    }),
-                },
-            });
+        if method == "thread/compacted"
+            || (matches!(method, "item/started" | "item/completed") && item_type == "contextCompaction")
+        {
+            events.extend(self.compaction_update(method, params)?);
             return Ok(events);
         }
         if method == "turn/started"
@@ -1233,6 +1234,7 @@ impl CodexNormalization {
                 }
                 NativeField::Text(_) => {
                     events.push(AdapterActivity::Warning(ProviderWarning {
+                        severity: ProviderNoticeSeverity::Warning,
                         scope: WarningScope::Turn {
                             thread_id: address.thread_id.clone(),
                             turn_id: address.turn_id.clone(),
@@ -1395,7 +1397,15 @@ impl CodexNormalization {
             }
             // In pinned process_manager::write_stdin, empty stdin emits TerminalInteraction
             // only while its response retains process_id; nonempty stdin also emits on exit.
-            if stdin.is_empty() && item.lifetime != NativeItemLifetime::Background {
+            if !stdin.is_empty() {
+                events.push(item_event(
+                    &address,
+                    &item.id,
+                    ItemEvent::Tool {
+                        event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(stdin.to_owned()))),
+                    },
+                ));
+            } else if item.lifetime != NativeItemLifetime::Background {
                 item.lifetime = NativeItemLifetime::Background;
                 events.push(item_event(
                     &address,
@@ -1610,6 +1620,149 @@ impl CodexNormalization {
         Ok(events)
     }
 
+    fn observe_notice(&mut self, params: &NativeAddress<'_>, notice: Notice) -> Vec<AdapterActivity> {
+        let address = self.address(params);
+        let scope = self.notice_scope(params, address.as_ref());
+        let live_address = address.filter(|address| !self.terminal.contains_key(&address.turn_id));
+        let mut events = Vec::new();
+        match notice {
+            Notice::Display(severity, category, message) => {
+                events.push(native_notice(scope, severity, category, message));
+            }
+            Notice::Rerouted { from_model, to_model } => {
+                if let Some(address) = live_address
+                    && let Ok(model_id) = ModelId::new(to_model.as_str())
+                {
+                    events.extend(self.resolve_model(&address, ResolvedModel {
+                        model_id,
+                        observed_at_ms: now_ms(),
+                    }));
+                }
+                events.push(native_notice(scope, ProviderNoticeSeverity::Warning,
+                    ProviderFailureKind::Policy, format!("Codex rerouted from {from_model} to {to_model}.")));
+            }
+            Notice::Status(status) => {
+                events.extend(live_address.map(|address| turn_status(address, status)));
+            }
+            Notice::ReviewFinished(review) => {
+                if let Some(address) = live_address {
+                    self.finish_review(address, scope, review, &mut events);
+                }
+            }
+            Notice::Ignored => {}
+        }
+        events
+    }
+
+    fn finish_review(
+        &mut self,
+        address: TurnAddress,
+        scope: WarningScope,
+        finished: ReviewFinished,
+        events: &mut Vec<AdapterActivity>,
+    ) {
+        match finished.review.status {
+            ReviewStatus::Denied => {
+                if let Some(item) = finished.target_item_id.filter(|item| !item.trim().is_empty()) {
+                    let mut message = "Codex Guardian denied approval".to_owned();
+                    if let Some(risk) = finished.review.risk_level {
+                        message.push_str(&format!(" (risk level: {risk})"));
+                    }
+                    if let Some(rationale) = finished.review.rationale {
+                        message.push_str(&format!(": {rationale}"));
+                    }
+                    let reason = SanitizedMessage::new(message).expect("denial has a static prefix");
+                    self.approval_refusal_record(&address.turn_id, &item, ApprovalRefusal::Denied { reason });
+                }
+            }
+            ReviewStatus::TimedOut => events.push(native_notice(scope, ProviderNoticeSeverity::Warning,
+                ProviderFailureKind::Timeout, "Codex Guardian review timed out.".to_owned())),
+            ReviewStatus::Other => {}
+        }
+        events.push(turn_status(address, None));
+    }
+
+    fn notice_scope(&self, params: &NativeAddress<'_>, address: Option<&TurnAddress>) -> WarningScope {
+        if let Some(address) = address {
+            return WarningScope::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+            };
+        }
+        params.primary_thread()
+            .and_then(|thread| self.threads.get(&thread))
+            .map_or(WarningScope::Provider, |thread| WarningScope::Thread {
+                thread_id: thread.clone(),
+            })
+    }
+
+    fn unsupported_notification(
+        &mut self,
+        message: &NativeMessage,
+        params: &NativeAddress<'_>,
+    ) -> Option<AdapterActivity> {
+        if message.id.is_some() || message.method.is_empty()
+            || !self.reported_event_types.insert(message.method.clone())
+        {
+            return None;
+        }
+        Some(AdapterActivity::Warning(ProviderWarning {
+            severity: ProviderNoticeSeverity::Warning,
+            scope: self.notice_scope(params, self.address(params).as_ref()),
+            kind: ProviderWarningKind::UnsupportedNativeEvent,
+            message: SanitizedMessage::new(format!("Codex notification is unsupported: {}", message.method))
+                .expect("warning has a static prefix"),
+        }))
+    }
+
+    fn compaction_update(
+        &mut self,
+        method: &str,
+        params: &NativeAddress<'_>,
+    ) -> Result<Option<AdapterActivity>> {
+        let thread = params.primary_thread()
+            .ok_or_else(|| protocol_error("compaction event omitted its thread identity"))?;
+        let owner = self.threads.get(&thread)
+            .ok_or_else(|| protocol_error("compaction event references an unadmitted thread"))?;
+        let cycle = first_identity(params.turn_fields()).map(|turn| (thread, turn));
+        let previous = cycle.as_ref().and_then(|cycle| self.compactions.get(cycle));
+        let fallback = method == "thread/compacted";
+        if fallback && previous.is_some_and(|(_, state)| *state == CompactionState::Completed) {
+            return Ok(None);
+        }
+        let id = if fallback {
+            let Some(cycle) = cycle.as_ref() else {
+                return Err(protocol_error("compaction event omitted its turn identity").into());
+            };
+            previous.map(|(id, _)| id.clone()).unwrap_or_else(|| {
+                self.compaction_id(owner, params).unwrap_or_else(|_| format!("compaction:{}", cycle.1))
+            })
+        } else {
+            self.compaction_id(owner, params)?
+        };
+        let state = if method == "item/started" { CompactionState::Running } else { CompactionState::Completed };
+        if let Some(cycle) = cycle {
+            self.compactions.insert(cycle, (id.clone(), state));
+        }
+        let manual = self.scope.as_ref().is_some_and(|scope| scope.invocation().is_none());
+        let turn_id = if manual { None } else { self.address(params).map(|address| address.turn_id) };
+        Ok(Some(AdapterActivity::Thread {
+            thread_id: owner.clone(),
+            event: ThreadEvent::CompactionUpdated {
+                turn_id,
+                compaction: Box::new(Compaction {
+                    id,
+                    thread_id: owner.as_str().to_owned(),
+                    state,
+                    manual,
+                    started_at_ms: None,
+                    completed_at_ms: None,
+                    result: CompactionResult::default(),
+                }),
+            },
+        }))
+    }
+
     /// Admit immutable text types and reject conflicting final snapshots or post-completion deltas.
     fn message(
         &mut self,
@@ -1723,6 +1876,42 @@ impl CodexNormalization {
         }
         Ok(())
     }
+}
+
+fn turn_status(address: TurnAddress, status: Option<&str>) -> AdapterActivity {
+    AdapterActivity::Turn {
+        thread_id: address.thread_id,
+        turn_id: address.turn_id,
+        event: TurnMetadataEvent::Status(status.map(|text| SanitizedMessage::new(text).expect("static status is nonempty"))),
+    }
+}
+
+fn native_notice(
+    scope: WarningScope,
+    severity: ProviderNoticeSeverity,
+    category: ProviderFailureKind,
+    message: String,
+) -> AdapterActivity {
+    AdapterActivity::Warning(ProviderWarning {
+        severity,
+        scope,
+        kind: ProviderWarningKind::NativeNotice { category },
+        message: SanitizedMessage::new(message).expect("notice has display text"),
+    })
+}
+
+fn is_execution_event(method: &str) -> bool {
+    method.eq_ignore_ascii_case("error")
+        || method.eq_ignore_ascii_case("item/agentMessage/delta")
+        || matches!(
+            method,
+            "turn/started" | "turn/completed" | "item/started" | "item/completed"
+                | "rawResponseItem/completed" | "thread/tokenUsage/updated" | "thread/compacted"
+                | "item/reasoning/summaryTextDelta" | "item/reasoning/summaryPartAdded"
+                | "item/reasoning/textDelta" | "item/commandExecution/terminalInteraction"
+                | "item/commandExecution/outputDelta" | "item/fileChange/outputDelta"
+                | "item/fileChange/patchUpdated" | "item/mcpToolCall/progress"
+        )
 }
 
 /// Distinguish a native text delta from an authoritative final snapshot.
@@ -2409,7 +2598,9 @@ mod tests {
     fn only_an_error_codex_will_not_retry_is_attributed_to_the_turn() -> TestResult<()> {
         let (mut normalization, address) = admitted_turn()?;
         let retried = normalization.activities(&stream_error(true), "")?;
-        assert!(retried.is_empty(), "{retried:#?}");
+        assert!(matches!(retried.as_slice(), [AdapterActivity::Turn {
+            event: TurnMetadataEvent::Status(Some(status)), ..
+        }] if status.as_str().contains("Retrying")));
         let terminal = normalization.activities(&stream_error(false), "")?;
         assert!(
             matches!(terminal.as_slice(), [AdapterActivity::Turn {

@@ -1459,6 +1459,7 @@ impl ProviderSubmission {
 }
 
 pub(crate) struct ExchangeRuntime {
+    turn_status: Option<forge_provider_api::SanitizedMessage>,
     access_label: Option<&'static str>,
     task_permit: Option<crate::task::TaskPermit>,
     checkpoint: Option<crate::checkpoint::CheckpointTask>,
@@ -1478,6 +1479,39 @@ pub(crate) struct ExchangeRuntime {
 }
 
 impl ExchangeRuntime {
+    fn update_turn_status(
+        &mut self,
+        exchange: &Exchange,
+        observation: &HarnessEvent,
+    ) -> Option<SessionUpdate> {
+        use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, TurnEvent};
+        let HarnessEvent::Native { event, scope, .. } = observation else {
+            return None;
+        };
+        // Background output from an earlier turn must not clear the current pause.
+        let turn = exchange.turn.last()?;
+        if scope.invocation()? != &turn.provider().scope {
+            return None;
+        }
+        let next = match event.as_ref() {
+            ProviderEvent::Turn { event: TurnEvent::Status(message), .. }
+                if turn.state() == crate::turn::TurnState::Running => message.as_ref(),
+            ProviderEvent::Turn { event: TurnEvent::Completed(_), .. } => None,
+            ProviderEvent::Item {
+                event: ItemEvent::Started(ItemStart::UserMessage(_))
+                    | ItemEvent::Completed(ItemCompletion::UserMessage(_)),
+                ..
+            } => return None,
+            ProviderEvent::Item { .. } => None,
+            _ => return None,
+        };
+        if self.turn_status.as_ref() == next {
+            return None;
+        }
+        self.turn_status = next.cloned();
+        Some(SessionUpdate::TurnStatus { message: next.cloned() })
+    }
+
     fn tools_blocked(&self) -> bool {
         self.tool_gate.as_ref().is_some_and(|gate| !gate.ready())
     }
@@ -5151,6 +5185,7 @@ impl HarnessBroker {
         });
         self.active_wait_projection = None;
         self.exchange_runtime = Some(ExchangeRuntime {
+            turn_status: None,
             access_label: None,
             task_permit: self
                 .task_controller
@@ -5286,6 +5321,7 @@ impl HarnessBroker {
             self.reported_edits = None;
         }
         self.exchange_runtime = Some(ExchangeRuntime {
+            turn_status: None,
             access_label: None,
             task_permit: self
                 .task_controller
@@ -6186,7 +6222,7 @@ impl HarnessBroker {
         pending_message_ids: &[String],
     ) -> Result<AppliedProviderEvent> {
         let scope = observation.scope();
-        if scope.owner() != crate::provider::ThreadOwner::root(&self.session.id) {
+        if observed_agents::is_child(&observation) {
             return self.apply_observed_child(&observation);
         }
 
@@ -6208,7 +6244,6 @@ impl HarnessBroker {
                 scope,
                 event,
             } => match event.as_ref() {
-                ProviderEvent::Agent { .. } => self.apply_observed_child(&observation),
                 ProviderEvent::Provider {
                     event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
                 } => self.apply_observed_child(&observation),
@@ -6282,6 +6317,7 @@ impl HarnessBroker {
                 ProviderEvent::Provider { .. }
                 | ProviderEvent::Thread { .. }
                 | ProviderEvent::Turn { .. }
+                | ProviderEvent::Agent { .. }
                 | ProviderEvent::Item { .. } => self.apply_exchange_content(
                     runtime,
                     interaction,
@@ -8685,15 +8721,7 @@ impl HarnessBroker {
             observation.scope().owner().session_id().as_str() == self.session.id,
             "session observation crosses original ownership"
         );
-        if observation.scope().owner() != crate::provider::ThreadOwner::root(&self.session.id)
-            || matches!(
-                &observation,
-                HarnessEvent::Native {
-                    event: boxed_native_event,
-                    ..
-                }
-             if matches!(boxed_native_event.as_ref(), ProviderEvent::Agent { .. }))
-        {
+        if observed_agents::is_child(&observation) {
             return self.observe_child_session_event(&observation);
         }
         if matches!(
@@ -9237,6 +9265,12 @@ fn native_turn_address(observation: &HarnessEvent) -> Option<crate::provider::Tu
         }
         | ProviderEvent::Item {
             thread_id, turn_id, ..
+        }
+        | ProviderEvent::Agent {
+            event: forge_provider_api::AgentEvent::Interaction(
+                forge_provider_api::AgentInteraction { thread_id, turn_id, .. }
+            ),
+            ..
         } => Some(crate::provider::TurnAddress {
             scope: scope.invocation()?.clone(),
             thread_id: thread_id.clone(),

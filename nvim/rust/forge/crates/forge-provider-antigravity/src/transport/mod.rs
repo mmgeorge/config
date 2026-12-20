@@ -274,7 +274,7 @@ pub(super) trait AcpHandler: Send + Sync {
     async fn request(
         &self,
         request: crate::events::ClientRequest,
-    ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse, AcpConnectionError>;
+    ) -> Result<crate::events::ClientReply, AcpConnectionError>;
 }
 
 /// Carry one ACP session over caller-owned I/O. Dropping the streams ends the connection.
@@ -716,6 +716,8 @@ where
             )
             .on_receive_request(
                 async move |request: UntypedMessage, responder, context| {
+                    use crate::events::{ClientReply, ClientRequest};
+
                     let handler = Arc::clone(&handler);
                     context.spawn(async move {
                         let method = request.method();
@@ -727,19 +729,21 @@ where
                             method = %method,
                         );
                         let started = std::time::Instant::now();
-                        let callback = crate::events::ClientRequest::decode(
+                        let callback = ClientRequest::decode(
                             request.method(),
                             request.params(),
                         );
-                        let permission =
-                            !matches!(callback, crate::events::ClientRequest::Unsupported);
+                        let permission = matches!(
+                            callback,
+                            ClientRequest::Permission(_) | ClientRequest::MalformedPermission
+                        );
                         let work = handler.request(callback);
                         let (response, cancelled) = if permission {
                             let cancellation = responder.cancellation();
                             tokio::select! {
                                 biased;
                                 _ = cancellation.cancelled() => (
-                                    Ok(crate::tools::permission::permission_reply(None)),
+                                    Ok(ClientReply::Permission(crate::tools::permission::permission_reply(None))),
                                     true,
                                 ),
                                 result = work => (result, false),
@@ -747,9 +751,14 @@ where
                         } else {
                             (work.await, false)
                         };
-                        let response = response.map_err(|error| {
-                            agent_client_protocol::Error::internal_error().data(format!("{error:#}"))
-                        });
+                        let response = match response {
+                            Ok(ClientReply::Permission(reply)) => Ok(reply),
+                            Ok(ClientReply::UnsupportedElicitation) => {
+                                Err(agent_client_protocol::Error::method_not_found())
+                            }
+                            Err(error) => Err(agent_client_protocol::Error::internal_error()
+                                .data(format!("{error:#}"))),
+                        };
                         tracing::trace!(
                             target: "forge::record",
                             event_name = "provider.response",

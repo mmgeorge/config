@@ -29,6 +29,8 @@ pub enum StatusNotice {
     ApprovalTimeout,
     /// Retain the resolved approval for explicit inspection without a timeline row.
     ApprovalDecision,
+    /// Retain a child interaction in turn commentary.
+    AgentInteraction,
 }
 
 stored_state!(StatusNotice {
@@ -43,6 +45,7 @@ stored_state!(StatusNotice {
     TurnRequestLimit = 8,
     ApprovalTimeout = 17,
     ApprovalDecision = 21,
+    AgentInteraction = 22,
 });
 
 /// Identify the activity that opens an exact saved plan revision.
@@ -537,7 +540,7 @@ impl NoticeKind {
         let revision = row.get::<_, Option<u32>>(10)?;
         let artifact = row.get::<_, Option<ArtifactId>>(11)?;
         let kind = match code {
-            0..=8 | 17 | 21
+            0..=8 | 17 | 21..=22
                 if path.is_none()
                     && plan_id.is_none()
                     && revision.is_none()
@@ -562,7 +565,7 @@ impl NoticeKind {
                     Self::HostFileChange(id)
                 }
             }
-            0..=21 => bail!("invalid notice payload for code {code}"),
+            0..=22 => bail!("invalid notice payload for code {code}"),
             _ => return Err(UnknownStateCode::new("notice kind", code).into()),
         };
         Ok(kind)

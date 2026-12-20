@@ -34,6 +34,14 @@ A Forge session can outlive its provider process. The bridge associates the save
 
 An interrupted open may already have created a native conversation. The bridge retains the attempt until it can establish the outcome. A confirmed missing conversation is different. For example, if Codex has no saved history for a thread, the adapter starts a fresh thread. Forge still shows the saved transcript, but the model loses the earlier context.
 
+## Runtime observations
+
+Adapters filter routine messages before Harness receives a diagnostic. The [Codex ignore list](../../../rust/forge/crates/forge-provider-codex/src/events/notice.rs) matches notification methods before the unknown-event warning. The [Copilot ignore list](../../../rust/forge/crates/forge-provider-copilot/src/events/notice.rs) matches message prefixes only within `session.info`, so it cannot suppress MCP failures or policy warnings.
+
+Adapters translate native notices into diagnostics that carry a severity, a failure category when available, and the scope that reported them. Harness forwards them to Neovim as notifications. For known unsupported interactive callbacks, the adapter returns a native rejection and publishes an error diagnostic while keeping the binding available. The diagnostic carries no authority over turn settlement.
+
+Adapters report temporary waits as turn metadata and attach streamed input, progress, and denial details to the tool items they describe. Harness displays waits in the working status and keeps tool details with their transcript entries. [Timeline and status presentation](timeline.md) describes both lifetimes.
+
 ## Turn context
 
 [Provider configuration](provider-configuration.md) establishes the model, resources and base instructions. Harness supplies current permissions and task state with the relevant turn. Adapters deliver those sections through native instructions or prompt content according to the protocol. The provider owns agent instructions. Forge keeps child identity in execution and history records and omits it from standing instructions. Acknowledgement of one prompt cannot establish what survives a later context compaction.

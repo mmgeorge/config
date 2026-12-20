@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::transport::wire::{Identity, Row, Text, ToolEvent, ToolRequest, Usage, fields};
 use copilot_sdk::SessionEvent;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
@@ -123,6 +124,7 @@ struct NativeTool {
     output_chunks: HashMap<u64, String>,
     final_native: Option<ReplayDigest>,
     has_changes: bool,
+    sandbox_denial: Option<SanitizedMessage>,
 }
 
 /// Remember which unapplied notification types one binding has already warned about.
@@ -370,6 +372,7 @@ impl CopilotEventDecoder {
                     thread_id: sink.scope().thread_id().clone(),
                 },
                 kind: forge_provider_api::ProviderWarningKind::UnsupportedNativeEvent,
+                severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                 message: SanitizedMessage::new(format!(
                     "Copilot reported `{event_type}`, which Forge does not apply"
                 ))
@@ -392,6 +395,7 @@ impl CopilotEventDecoder {
                     thread_id: sink.scope().thread_id().clone(),
                 },
                 kind: forge_provider_api::ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Protocol },
+                severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                 message: SanitizedMessage::new(detail)
                     .expect("static diagnostic is nonempty"),
             },
@@ -639,6 +643,7 @@ impl CopilotEventDecoder {
                             thread_id: sink.scope().thread_id().clone(),
                         },
                         kind: forge_provider_api::ProviderWarningKind::NativeNotice { category },
+                        severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                         message,
                     })).await?;
                 }
@@ -854,6 +859,16 @@ impl CopilotEventDecoder {
                 }
                 self.tool(event, &thread, output, sink).await?;
             }
+            "assistant.intent" | "assistant.turn_retry" | "assistant.service_tier_wait"
+            | "session.permission_recovery" => {
+                if let Some(status) = turn_status(event) {
+                    self.publish_status(&thread, status, sink).await?;
+                }
+            }
+            "assistant.server_tool_progress" => {
+                self.server_tool_progress(&thread, event, sink).await?;
+            }
+            "sandbox.decision" => self.sandbox_decision(&thread, event, sink).await?,
             // Native progress and root idle are consumed by the retained prompt owner.
             "assistant.streaming_delta" | "assistant.idle" => {}
             "session.idle" => {}
@@ -914,7 +929,29 @@ impl CopilotEventDecoder {
             // that correlates a manual request with its notifications. Decoding the same
             // notifications here, in a turn or a retained idle decoder, published each root
             // compaction a second time under its native identity.
-            "session.compaction_start" | "session.compaction_complete" => {}
+            "session.compaction_start" | "session.compaction_summarized"
+            | "session.compaction_complete" => {}
+            "model.call_failure"
+            | "session.info"
+            | "session.truncation"
+            | "session.context_cleared"
+            | "session.managed_settings_enforced"
+            | "session.sensitivity_label_observation"
+            | "session.sandbox_state_changed"
+            | "session.auto_tier_switch_failed"
+            | "session.escalated"
+            | "session.model_deselected"
+            | "user_input.requested"
+            | "elicitation.requested"
+            | "exit_plan_mode.requested"
+            | "sampling.requested"
+            | "auto_mode_switch.requested"
+            | "auto_mode_recovery_consent.requested"
+            | "session_limits_exhausted.requested" => {
+                if let Some(activity) = super::notice::session(event, sink.scope().thread_id()) {
+                    sink.send_wait(activity).await?;
+                }
+            }
             other => match unmapped_disposition(other) {
                 UnmappedDisposition::OwnedElsewhere | UnmappedDisposition::NoNormalizedMeaning => {}
                 UnmappedDisposition::Unsupported => self.unsupported(other, sink).await?,
@@ -951,6 +988,108 @@ impl CopilotEventDecoder {
             }
         }
         Ok(())
+    }
+
+    async fn publish_status(
+        &self,
+        thread: &str,
+        status: Option<SanitizedMessage>,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        if let Some(turn) = self.turn.get(thread).filter(|turn| !turn.settled) {
+            sink.send_wait(turn_activity(
+                turn.address.clone(),
+                TurnMetadataEvent::Status(status),
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn server_tool_progress(
+        &self,
+        thread: &str,
+        event: &SessionEvent,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        use copilot_sdk::session_events::AssistantServerToolProgressData;
+        let progress: AssistantServerToolProgressData = fields(&event.data);
+        let label = match progress.kind.as_str() {
+            "" => return Ok(()),
+            "web_search" => "Web search",
+            kind => kind,
+        };
+        let text = match progress.status.as_str() {
+            "searching" => format!("{label}: searching..."),
+            "in_progress" => format!("{label}: in progress..."),
+            "completed" => format!("{label}: completed"),
+            _ => return Ok(()),
+        };
+        if let Some(id) = fields::<Identity>(&event.data).tool_call_id
+            && let Some(tool) = self.tool.get(&(thread.to_owned(), id.to_owned()))
+            && !tool.finished
+        {
+            sink.send_wait(tool.address.activity(ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append(format!("{text}\n"))),
+            }))
+            .await?;
+            return Ok(());
+        }
+        let status = (progress.status != "completed")
+            .then(|| SanitizedMessage::new(text).expect("progress text is nonempty"));
+        self.publish_status(thread, status, sink).await
+    }
+
+    async fn sandbox_decision(
+        &mut self,
+        thread: &str,
+        event: &SessionEvent,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        use forge_provider_api::ProviderNoticeSeverity::{Info, Warning};
+        let Ok(decision) = SandboxDecision::deserialize(&event.data) else {
+            return Ok(());
+        };
+        let (severity, message) = match decision {
+            SandboxDecision::AccessDenied { tool_call_id, control, denial_class, denied_resource } => {
+                self.record_sandbox_denial(thread, tool_call_id, control, denial_class, denied_resource);
+                return Ok(());
+            }
+            SandboxDecision::BypassDecided { outcome: "approved" } =>
+                (Warning, "Copilot approved a command outside the sandbox"),
+            SandboxDecision::PermissiveRetryDecided { outcome: "approved" } =>
+                (Warning, "Copilot approved a permissive sandbox retry"),
+            SandboxDecision::PermissiveRetryDecided { outcome: "declined" } =>
+                (Info, "Copilot declined a permissive sandbox retry"),
+            SandboxDecision::PolicyResolved { outcome: "degraded" } =>
+                (Warning, "Copilot resolved a degraded sandbox policy"),
+            _ => return Ok(()),
+        };
+        if let Some(activity) = super::notice::activity(
+            sink.scope().thread_id(), severity, ProviderFailureKind::Policy, message,
+        ) {
+            sink.send_wait(activity).await?;
+        }
+        Ok(())
+    }
+
+    fn record_sandbox_denial(
+        &mut self,
+        thread: &str,
+        tool_call_id: Option<&str>,
+        control: &str,
+        denial_class: &str,
+        denied_resource: Option<&str>,
+    ) {
+        if let Some(id) = tool_call_id
+            && let Some(tool) = self.tool.get_mut(&(thread.to_owned(), id.to_owned()))
+            && !tool.finished
+        {
+            let resource = denied_resource.map(|resource| format!(" for {resource}")).unwrap_or_default();
+            tool.sandbox_denial = SanitizedMessage::new(
+                format!("Copilot sandbox denied {control} access{resource} ({denial_class})"),
+            ).ok();
+        }
     }
 
     async fn message(
@@ -1252,6 +1391,7 @@ impl CopilotEventDecoder {
                 output_chunks: HashMap::new(),
                 final_native: None,
                 has_changes: false,
+                sandbox_denial: None,
             },
         );
         Ok(())
@@ -1308,6 +1448,7 @@ impl CopilotEventDecoder {
                         kind: forge_provider_api::ProviderWarningKind::NativeNotice {
                             category: ProviderFailureKind::Protocol,
                         },
+                        severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                         message: SanitizedMessage::new(
                             "Provider tool output sequence was incomplete",
                         )
@@ -1397,6 +1538,7 @@ impl CopilotEventDecoder {
                             kind: forge_provider_api::ProviderWarningKind::NativeNotice {
                                 category: ProviderFailureKind::Protocol,
                             },
+                            severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                             message: SanitizedMessage::new(
                                 "Provider file changes could not be normalized",
                             )
@@ -1409,7 +1551,8 @@ impl CopilotEventDecoder {
         }
         let retain_streamed_output =
             complete && tool.output_sequence.is_some() && detailed.is_none();
-        let denial = crate::events::decode::denial_reason(&detail);
+        let denial = tool.sandbox_denial.as_ref().map(SanitizedMessage::as_str)
+            .or_else(|| crate::events::decode::denial_reason(&detail));
         let failure_message = if complete && !succeeded && denial.is_none() {
             detail
                 .error
@@ -1826,6 +1969,46 @@ fn turn_activity(address: TurnAddress, event: TurnMetadataEvent) -> AdapterActiv
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+enum SandboxDecision<'a> {
+    AccessDenied {
+        tool_call_id: Option<&'a str>,
+        control: &'a str,
+        denial_class: &'a str,
+        denied_resource: Option<&'a str>,
+    },
+    BypassDecided { outcome: &'a str },
+    PermissiveRetryDecided { outcome: &'a str },
+    PolicyResolved { outcome: &'a str },
+    #[serde(other)]
+    Other,
+}
+
+fn turn_status(event: &SessionEvent) -> Option<Option<SanitizedMessage>> {
+    use copilot_sdk::session_events::{
+        AssistantIntentData, PermissionRecoveryStatus, SessionPermissionRecoveryData,
+    };
+    let text = match event.event_type.as_str() {
+        "assistant.intent" => fields::<AssistantIntentData>(&event.data).intent,
+        "assistant.turn_retry" => "Retrying API request...".into(),
+        "assistant.service_tier_wait" => "Waiting for service tier...".into(),
+        "session.permission_recovery" => {
+            let recovery: SessionPermissionRecoveryData = fields(&event.data);
+            match recovery.status {
+                PermissionRecoveryStatus::Recovering => "Recovering tool permissions...".into(),
+                PermissionRecoveryStatus::AwaitingApproval => "Waiting for tool approval...".into(),
+                PermissionRecoveryStatus::Resolved | PermissionRecoveryStatus::Blocked => {
+                    return Some(None);
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    SanitizedMessage::new(text).ok().map(Some)
+}
+
 /// Admit a native operation with a stable item type.
 fn tool_start(kind: NativeToolKind, descriptor: ToolDescriptor) -> ItemEvent {
     ItemEvent::Started(match kind {
@@ -1868,15 +2051,13 @@ enum UnmappedDisposition {
 /// The prompt driver owns idle, abort, todo changes, and turn-boundary evidence; the terminal
 /// observer owns background inventory; the SDK handle and turn evidence own input ancestry; the
 /// retraction request owns history truncation; and the permission callback owns permission
-/// requests. Unknown and interaction-bearing types such as
-/// `model.call_failure`, or `elicitation.requested` remain `Unsupported`.
+/// requests. Unknown types remain `Unsupported`.
 fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
     match event_type {
         "session.todos_changed"
         | "session.background_tasks_changed"
         | "user.message"
         | "system.message"
-        | "assistant.turn_retry"
         | "permission.requested"
         | "permission.completed"
         // The SDK tool handler owns host tool execution; these notifications only announce
@@ -1890,10 +2071,8 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
         "session.start"
         | "system.notification"
         | "session.resume"
-        | "session.info"
         | "session.title_changed"
         | "session.model_change"
-        | "session.model_deselected"
         | "session.mode_changed"
         | "session.mode_notice_delivered"
         | "session.plan_changed"
@@ -1914,7 +2093,6 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
         | "session.session_limits_changed"
         | "session.permissions_changed"
         | "session.managed_plugin_progress"
-        | "session.managed_settings_enforced"
         | "session.managed_settings_resolved"
         | "session.remote_steerable_changed"
         | "session.auto_mode_resolved"
@@ -1949,9 +2127,6 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
         | "skill.context_delivered"
         | "skill.context_delivered_ref"
         | "tool_search.activated"
-        | "assistant.intent"
-        | "assistant.server_tool_progress"
-        | "sandbox.decision"
         | "subagent.selected"
         | "subagent.deselected"
         | "subagent.configured"

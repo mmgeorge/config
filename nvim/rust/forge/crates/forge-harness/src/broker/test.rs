@@ -100,6 +100,36 @@ fn deny_all_sqlite(
 }
 
 #[test]
+fn native_notice_preserves_category_and_severity() {
+    use forge_provider_api::{
+        AdapterActivity, ProviderFailureKind, ProviderNoticeSeverity, ProviderWarning,
+        ProviderWarningKind, SanitizedMessage, WarningScope,
+    };
+    for severity in [
+        ProviderNoticeSeverity::Info,
+        ProviderNoticeSeverity::Warning,
+        ProviderNoticeSeverity::Error,
+    ] {
+        let warning = AdapterActivity::Warning(ProviderWarning {
+            severity,
+            scope: WarningScope::Provider,
+            kind: ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Policy },
+            message: SanitizedMessage::new("Access policy updated").unwrap(),
+        });
+        let event = crate::provider::test_support::native_event(
+            forge_provider_api::EventScope::Binding {
+                thread_id: forge_provider_api::testing::root_thread("catalog"),
+            },
+            warning.into(),
+        );
+        let update = SessionUpdate::from_observation(&event).expect("diagnostic");
+        let payload = serde_json::to_value(update).unwrap();
+        assert_eq!(payload["data"]["kind"], "policy");
+        assert_eq!(payload["data"]["severity"], serde_json::to_value(severity).unwrap());
+    }
+}
+
+#[test]
 fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settlement() -> Result<()>
 {
     use forge_provider_api::{
@@ -128,6 +158,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     broker.present_admitted_interaction(exchange.clone())?;
 
     let mut runtime = ExchangeRuntime {
+        turn_status: None,
         access_label: None,
         task_permit: None,
         checkpoint: None,
@@ -162,6 +193,19 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         })
     };
 
+    let pause = || native(ProviderEvent::Turn {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        event: TurnEvent::Status(Some(
+            forge_provider_api::SanitizedMessage::new("Waiting for capacity").unwrap(),
+        )),
+    });
+    assert!(matches!(
+        broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?,
+        AppliedProviderEvent::Update(SessionUpdate::TurnStatus { message: Some(_) })
+    ));
+    assert!(!exchange.has_turn(&address));
+
     // 1. Root turn start
     broker.apply_exchange_content(
         &mut runtime,
@@ -175,12 +219,19 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         &[],
     )?;
 
+    let AppliedProviderEvent::Update(paused) =
+        broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?
+    else {
+        panic!("missing turn status");
+    };
+
     // 2. Tool start, execution, output, completion
     let tool_id = ItemId::new("resident-tool")?;
     let call = crate::turn::ToolAddress {
         turn: address.clone(),
         item_id: tool_id.clone(),
     };
+    let mut statuses = vec![paused];
     for event in [
         ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
             name: "exec".into(),
@@ -207,12 +258,41 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             changes: Default::default(),
         })),
     ] {
-        broker.apply_exchange_content(&mut runtime, &mut exchange, item(&tool_id, event), None, &[])?;
+        if let AppliedProviderEvent::Effects(effects) =
+            broker.apply_exchange_content(&mut runtime, &mut exchange, item(&tool_id, event), None, &[])?
+        {
+            for effect in effects {
+                if let AppliedProviderEvent::Update(update @ SessionUpdate::TurnStatus { .. }) = effect {
+                    statuses.push(update);
+                }
+            }
+        }
     }
+    forge_test_support::protocol::assert_matches_recording("turn-status.json", &statuses);
     let (_, tool, _) = exchange
         .tool_history_record(&call)
         .context("resident tool")?;
     assert_eq!(tool.output, "replacement suffix");
+
+    let interaction = forge_provider_api::AgentInteraction {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        sender_label: None,
+        target_label: Some("Scout".into()),
+        summary: forge_provider_api::SanitizedMessage::new("Interacted with Scout").unwrap(),
+        detail: Some("Survey the trail".into()),
+    };
+    broker.apply_provider_event(
+        &mut runtime,
+        &mut exchange,
+        native(ProviderEvent::Agent {
+            agent_id: forge_provider_api::AgentId::new("scout").unwrap(),
+            event: forge_provider_api::AgentEvent::Interaction(interaction),
+        }),
+        &mut Vec::new(),
+        None,
+        &[],
+    )?;
 
     // 3. Message start, delta, completion
     let msg_id = ItemId::new("reply")?;
@@ -233,6 +313,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     }
 
     // 4. Turn completion
+    broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?;
     let completed = crate::provider::test_support::completed_turn(
         address.scope.clone(),
         TurnResult::new(
@@ -246,7 +327,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             None,
         )?,
     )?;
-    broker.apply_exchange_content(
+    let settlement = broker.apply_exchange_content(
         &mut runtime,
         &mut exchange,
         native(ProviderEvent::Turn {
@@ -257,6 +338,11 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         None,
         &[],
     )?;
+    assert!(matches!(settlement, AppliedProviderEvent::Effects(effects)
+        if effects.iter().any(|effect| matches!(effect,
+            AppliedProviderEvent::Update(SessionUpdate::TurnStatus { message: None })
+        ))
+    ));
     assert_eq!(*writer.commits().borrow(), commits_before);
 
     // Re-enable SQLite for the single batched settlement commit.
@@ -270,6 +356,14 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     exchange.finish(crate::exchange::ExchangeOutcome::Complete, 82)?;
     broker.store.save_event_exchange_close(&exchange)?;
     assert_eq!(*writer.commits().borrow(), commits_before + 1);
+    let notices = forge_harness_storage::notice::current_for_exchanges(
+        owner_fixture_connection(&broker),
+        &[exchange.id.parse().unwrap()],
+    )?;
+    let notice = notices.iter().find(|notice| notice.heading == "Interacted with Scout")
+        .context("missing settled interaction")?;
+    assert_eq!(notice.turn_id, Some(address.scope.turn_id.as_str().parse().unwrap()));
+    assert!(notice.body.is_some());
 
     let reopened = broker
         .store

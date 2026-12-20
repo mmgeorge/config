@@ -71,6 +71,32 @@ impl ObservedAgent {
         description.reasoning_effort = effort.map(str::to_owned);
     }
 
+    /// Publish display metadata changes for the running child. Omitted fields
+    /// retain their values and explicit clears remove the previous value.
+    pub async fn update_metadata(
+        &mut self,
+        nickname: Option<Option<String>>,
+        task: Option<Option<String>>,
+    ) -> Result<(), ProviderError> {
+        let nickname = nickname.filter(|value| value != &self.description.nickname);
+        let task = task.filter(|value| value != &self.description.task);
+        if nickname.is_none() && task.is_none() {
+            return Ok(());
+        }
+        let description = Arc::make_mut(&mut self.description);
+        if let Some(nickname) = nickname {
+            description.nickname = nickname;
+        }
+        if let Some(task) = task {
+            description.task = task;
+        }
+        self.lifecycle(AgentLifecycleEvent::Updated {
+            agent: self.description.clone(),
+            state: AgentActiveState::Running,
+        })
+        .await
+    }
+
     /// Send activity under this turn's registered identity.
     pub fn writer(&self) -> &AdapterActivityWriter {
         &self.writer

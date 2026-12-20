@@ -83,6 +83,10 @@ fn ingest(
             }
         }
         ProviderEvent::Turn { event, .. } => turn::apply(&mut target, context, &address, event)?,
+        ProviderEvent::Agent {
+            event: forge_provider_api::agent::AgentEvent::Interaction(interaction),
+            ..
+        } => return Ok(target.apply_agent_interaction(&address, interaction, now)?),
         ProviderEvent::Provider { .. }
         | ProviderEvent::Thread { .. }
         | ProviderEvent::Agent { .. } => {

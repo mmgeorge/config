@@ -52,6 +52,7 @@ pub(crate) struct Request {
     pub(crate) id: RequestId,
     pub(crate) params: Parameters,
     pub(crate) result: Option<agent_client_protocol::v1::schema::RequestPermissionResponse>,
+    pub(crate) error: Option<agent_client_protocol::Error>,
 }
 
 /// Inspect native requests independently of the adapter's request constructors.

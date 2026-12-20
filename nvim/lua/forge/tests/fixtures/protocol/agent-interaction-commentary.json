@@ -1,0 +1,15 @@
+[
+  {
+    "id": "commentary",
+    "text": "earlier answer"
+  },
+  {
+    "id": "interaction",
+    "text": "▸ Sent note to Cartographer",
+    "parent": "commentary"
+  },
+  {
+    "id": "answer",
+    "text": "world"
+  }
+]

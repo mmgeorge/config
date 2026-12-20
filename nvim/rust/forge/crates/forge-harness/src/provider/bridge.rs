@@ -4028,6 +4028,10 @@ async fn relay_events(
             Ok(Some(observation)) if observation.binding_id == binding => {
                 let child = is_native_child_observation(&owner, &observation.event);
                 let registration = match &observation.event {
+                    ProviderEvent::Agent {
+                        event: forge_provider_api::AgentEvent::Interaction(interaction),
+                        ..
+                    } => events.registrations().registered_turn(&interaction.turn_id),
                     ProviderEvent::Turn { turn_id, .. }
                     | ProviderEvent::Item { turn_id, .. }
                     | ProviderEvent::Thread {

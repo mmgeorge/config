@@ -92,6 +92,7 @@ pub(super) fn write_resident(
                 node,
                 ExchangeNode::SkillRead { .. }
                     | ExchangeNode::InstructionRead { .. }
+                    | ExchangeNode::AgentInteraction { .. }
                     | ExchangeNode::ExchangeInput { .. }
                     | ExchangeNode::Compaction { .. }
             ) || (response_id != Some(node.id())

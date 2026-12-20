@@ -229,6 +229,7 @@ pub fn event_kind(event: &ProviderEvent) -> &'static str {
         ProviderEvent::Turn { event, .. } => match event {
             crate::TurnEvent::Completed(..) => "turn.completed",
             crate::TurnEvent::Error { .. } => "turn.error",
+            crate::TurnEvent::Status(_) => "turn.status",
             crate::TurnEvent::TodosChanged => "turn.todos_changed",
             crate::TurnEvent::Started(..) => "turn.started",
             crate::TurnEvent::Usage(..) => "turn.usage",
@@ -267,6 +268,7 @@ pub fn event_kind(event: &ProviderEvent) -> &'static str {
             },
         },
         ProviderEvent::Agent { event, .. } => match event {
+            crate::AgentEvent::Interaction(_) => "agent.interaction",
             crate::AgentEvent::ConversationResolved { .. } => "agent.conversation_resolved",
             crate::AgentEvent::Lifecycle { event } => match event {
                 crate::AgentLifecycleEvent::Started { .. } => "agent.lifecycle.started",

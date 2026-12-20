@@ -690,7 +690,9 @@ fn section_version(
             notices.retain(|notice| {
                 matches!(
                     notice.kind,
-                    notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout)
+                    notice::NoticeKind::Status(
+                        notice::StatusNotice::ApprovalTimeout | notice::StatusNotice::AgentInteraction
+                    )
                 )
             });
             return fingerprint(&(activity, notices)).map(Some);

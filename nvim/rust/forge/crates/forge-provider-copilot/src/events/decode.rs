@@ -15,6 +15,7 @@ pub fn decode_compaction(
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct CompactionMetadata {
+        compaction_attempt_id: Option<String>,
         #[serde(deserialize_with = "crate::transport::wire::optional")]
         success: Option<bool>,
         #[serde(deserialize_with = "crate::transport::wire::present")]
@@ -77,10 +78,12 @@ pub fn decode_compaction(
         result.before_context = Some(context);
     }
     let now = now_ms();
-    let update = Compaction {
+    let mut update = Compaction {
         id: previous
-            .filter(|_| complete)
+            .filter(|previous| complete && metadata.compaction_attempt_id.as_deref()
+                .is_none_or(|id| id == previous.id))
             .map(|previous| previous.id.clone())
+            .or(metadata.compaction_attempt_id)
             .unwrap_or_else(|| event.id.clone()),
         thread_id: thread.into(),
         state: if !complete {
@@ -96,12 +99,48 @@ pub fn decode_compaction(
         result,
     };
     if let Some(previous) = previous.filter(|previous| previous.id == update.id) {
+        if succeeded && update.result.summary_content.is_none() {
+            update.result.summary_content = previous.result.summary_content.clone();
+        }
         let mut retained = previous.clone();
         retained.observe(update, now);
         Ok(retained)
     } else {
         Ok(update)
     }
+}
+
+/// Identify the notifications owned by the independent compaction monitor.
+pub(crate) fn compaction_event(event: &SessionEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "session.compaction_start" | "session.compaction_summarized" | "session.compaction_complete"
+    )
+}
+
+/// Keep a reported summary on its running attempt until the CLI settles that attempt.
+pub(crate) fn compaction_summary(
+    event: &SessionEvent,
+    previous: Option<&forge_provider_api::Compaction>,
+) -> Option<forge_provider_api::Compaction> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Summary {
+        compaction_attempt_id: Option<String>,
+        success: bool,
+        summary_content: Option<String>,
+    }
+    let summary: Summary = crate::transport::wire::fields(&event.data);
+    let previous = previous.filter(|previous| {
+        previous.state == forge_provider_api::CompactionState::Running
+            && summary.compaction_attempt_id.as_deref() == Some(previous.id.as_str())
+    })?;
+    if !summary.success {
+        return None;
+    }
+    let mut update = previous.clone();
+    update.result.summary_content = Some(summary.summary_content?);
+    Some(update)
 }
 
 use crate::transport::wire::Row;

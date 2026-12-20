@@ -6,19 +6,21 @@ pub(super) mod decode;
 use self::decode::{
     append_text, apply_compact_metadata, apply_compaction_status, classify_pending,
     compaction_explanation, complete_text, finish_tool, record_message_usage, result_outcome,
-    start_tool,
+    remember_input, start_tool, tool_progress,
 };
 use super::{ClaudeSessionState, CompactionEnd, OutputCount, TurnEnd, TurnProgress};
 use crate::transport::wire::content::{ContentBlock, UserContent};
 use crate::transport::wire::control::{ControlReply, InboundControlRequest};
 use crate::transport::wire::stdout::{
-    AssistantFrame, ResultFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, UserFrame,
+    AssistantFrame, NativeNotice, ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent,
+    SystemFrame, UserFrame,
 };
 use crate::transport::{FrameHandler, TransportFailure};
 use async_trait::async_trait;
 use forge_provider_api::{
     AdapterActivity, AgentMessageRole, CompactionState, FailureDisposition, ProviderError,
-    ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase, ThreadEvent,
+    ProviderFailure, ProviderFailureKind, ProviderNoticeSeverity, ProviderOperation, ProviderPhase,
+    SanitizedMessage, ThreadEvent,
     TurnMetadataEvent, TurnUsageReport, events, identity, lifecycle, turn, usage,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
@@ -38,6 +40,9 @@ impl FrameHandler for ClaudeSessionState {
             StdoutFrame::ControlResponse(_) => "Claude control response",
             StdoutFrame::ControlCancelRequest { .. } => "Claude control cancellation",
             StdoutFrame::CommandLifecycle(_) => "Claude command lifecycle transition",
+            StdoutFrame::Notice { .. } => "Claude advisory",
+            StdoutFrame::ToolProgress(_) | StdoutFrame::ToolSummary(_) => "Claude tool progress",
+            StdoutFrame::Compaction(_) => "Claude compaction progress",
             StdoutFrame::Recognized { .. } => "Claude unhandled schema frame",
             StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
         };
@@ -105,11 +110,22 @@ impl ClaudeSessionState {
             }
             StdoutFrame::Assistant(frame) => children::assistant(self, frame).await,
             StdoutFrame::User(frame) => children::user(self, frame).await,
-            // Child text arrives as complete assistant blocks. Never add partial deltas twice.
-            StdoutFrame::StreamEvent(_) => Ok(()),
+            StdoutFrame::StreamEvent(frame) => children::stream(self, frame).await,
             StdoutFrame::Result(result) => self.result(result).await,
             StdoutFrame::System(system) => self.system(system).await,
             StdoutFrame::CommandLifecycle(lifecycle) => self.command_lifecycle(lifecycle).await,
+            StdoutFrame::Notice { title, frame } => self.advisory(title, frame).await,
+            StdoutFrame::Compaction(status) => self.compaction_status(status).await,
+            StdoutFrame::ToolProgress(progress) => {
+                let text = format!("Running for {} seconds", progress.elapsed_time_seconds);
+                self.tool_progress(&progress.tool_use_id, text).await
+            }
+            StdoutFrame::ToolSummary(summary) => {
+                for id in summary.preceding_tool_use_ids {
+                    self.tool_progress(&id, summary.summary.clone()).await?;
+                }
+                Ok(())
+            }
             StdoutFrame::Recognized { .. } | StdoutFrame::RateLimit(_) => Ok(()),
             StdoutFrame::Unknown { kind, .. } => self.unsupported(&kind).await,
             StdoutFrame::ControlRequest(_)
@@ -144,12 +160,6 @@ impl ClaudeSessionState {
                     decoder.current_api_message = Some(message_id);
                     Vec::new()
                 }
-                StreamEvent::ContentBlockStart { index, block_kind } => {
-                    if let Some(message) = decoder.current_api_message.clone() {
-                        decoder.block_kind.insert((message, index), block_kind);
-                    }
-                    Vec::new()
-                }
                 StreamEvent::ContentBlockDelta { index, delta } => {
                     let Some(message) = decoder.current_api_message.clone() else {
                         return Ok(());
@@ -169,6 +179,10 @@ impl ClaudeSessionState {
                         }
                         StreamDelta::Thinking(text) => {
                             append_text(&mut decoder, &address, &message, index, true, text)?
+                        }
+                        StreamDelta::InputJson(text) => {
+                            remember_input(&mut decoder, message, index, text);
+                            Vec::new()
                         }
                         StreamDelta::Other => Vec::new(),
                     }
@@ -223,7 +237,8 @@ impl ClaudeSessionState {
                         _ => Vec::new(),
                     }
                 }
-                StreamEvent::ContentBlockStop { .. }
+                StreamEvent::ContentBlockStart { .. }
+                | StreamEvent::ContentBlockStop { .. }
                 | StreamEvent::MessageStop
                 | StreamEvent::Other { .. } => Vec::new(),
             }
@@ -293,7 +308,7 @@ impl ClaudeSessionState {
                             &address,
                             Some(AgentMessageRole::Commentary),
                         ));
-                        events.extend(start_tool(&mut decoder, &address, tool)?);
+                        events.extend(start_tool(&mut decoder, &address, &message_id, index, tool)?);
                     }
                     ContentBlock::RedactedThinking
                     | ContentBlock::ToolResult(_)
@@ -402,22 +417,7 @@ impl ClaudeSessionState {
     async fn system(&self, system: SystemFrame) -> Result<(), ProviderError> {
         match system {
             SystemFrame::Init(_) => Ok(()),
-            SystemFrame::Status(status) => {
-                let mut operation = self.operation.lock().await;
-                let Some(operation) = operation.as_mut() else {
-                    drop(operation);
-                    return self.native_compaction_status(status).await;
-                };
-                let update = apply_compaction_status(&mut operation.compaction, &status);
-                if update {
-                    let event = AdapterActivity::Thread {
-                        thread_id: operation.sink.scope().thread_id().clone(),
-                        event: ThreadEvent::compaction_updated(operation.compaction.clone()),
-                    };
-                    operation.sink.activity_writer().send_wait(event).await?;
-                }
-                Ok(())
-            }
+            SystemFrame::Status(status) => self.compaction_status(status).await,
             SystemFrame::CompactBoundary(boundary) => {
                 let mut operation = self.operation.lock().await;
                 let Some(operation) = operation.as_mut() else {
@@ -438,18 +438,22 @@ impl ClaudeSessionState {
                 Ok(())
             }
             SystemFrame::TaskNotification(task) => children::notification(self, task).await,
+            SystemFrame::TaskProgress(task) => children::progress(self, task).await,
+            SystemFrame::AgentsKilled(frame) => children::killed(self, &frame.agent_ids).await,
+            SystemFrame::Notice { title, frame } => self.advisory(title, frame).await,
             SystemFrame::ApiRetry(retry) => {
                 let attempt = match (retry.attempt, retry.max_retries) {
-                    (Some(attempt), Some(maximum)) => format!(" (attempt {attempt} of {maximum})"),
+                    (Some(attempt), Some(maximum)) => format!(" ({attempt}/{maximum})"),
                     _ => String::new(),
                 };
-                let text = format!(
-                    "Claude Code is retrying an API request{attempt}: {}",
-                    retry.error.as_deref().unwrap_or("unknown error")
-                );
-                // Retries repeat with new attempt numbers; report each one.
-                self.reported_notices.lock().await.remove(&text);
-                self.notice(&text).await
+                let Some(address) = self.active_address().await else { return Ok(()) };
+                let message = SanitizedMessage::new(format!("Retrying API request{attempt}..."))
+                    .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
+                self.emit(AdapterActivity::Turn {
+                    thread_id: address.thread_id,
+                    turn_id: address.turn_id,
+                    event: TurnMetadataEvent::Status(Some(message)),
+                }).await
             }
             SystemFrame::Informational(info) => {
                 if matches!(info.level.as_deref(), Some("warning" | "notice")) {
@@ -466,6 +470,57 @@ impl ClaudeSessionState {
             | SystemFrame::SessionStateChanged { .. }
             | SystemFrame::Recognized { .. } => Ok(()),
         }
+    }
+
+    async fn advisory(&self, title: &str, frame: NativeNotice) -> Result<(), ProviderError> {
+        let severity = match title {
+            "Turn effort changed" | "Permission check status" => ProviderNoticeSeverity::Info,
+            _ => ProviderNoticeSeverity::Warning,
+        };
+        let category = match title {
+            "Permission denied" | "Permission check status" | "Retrying permission request" => {
+                ProviderFailureKind::Authorization
+            }
+            "API error" => ProviderFailureKind::Runtime,
+            _ => ProviderFailureKind::Unknown,
+        };
+        let model_change = frame.original_model.zip(frame.fallback_model)
+            .map(|(original, fallback)| format!("{original} → {fallback}"));
+        let permission = frame.tool_name.zip(frame.decision_reason)
+            .map(|(tool, reason)| format!("{tool}: {reason}"));
+        let detail = frame.message.or(frame.text).or(frame.content).or(frame.error)
+            .or(model_change).or(permission);
+        let text = match detail.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => format!("Claude Code: {title}: {detail}"),
+            None => format!("Claude Code: {title}"),
+        };
+        self.native_notice(&text, severity, category).await
+    }
+
+    async fn compaction_status(&self, status: StatusFrame) -> Result<(), ProviderError> {
+        let mut operation = self.operation.lock().await;
+        let Some(operation) = operation.as_mut() else {
+            drop(operation);
+            return self.native_compaction_status(status).await;
+        };
+        if apply_compaction_status(&mut operation.compaction, &status) {
+            let event = AdapterActivity::Thread {
+                thread_id: operation.sink.scope().thread_id().clone(),
+                event: ThreadEvent::compaction_updated(operation.compaction.clone()),
+            };
+            operation.sink.activity_writer().send_wait(event).await?;
+        }
+        Ok(())
+    }
+
+    async fn tool_progress(&self, id: &str, text: String) -> Result<(), ProviderError> {
+        if let Some(address) = self.active_address().await {
+            let event = tool_progress(&mut *self.decoder.lock().await, &address, id, &text);
+            if let Some(event) = event {
+                return self.emit(event).await;
+            }
+        }
+        children::tool_progress(self, id, &text).await
     }
 
     async fn result(&self, result: ResultFrame) -> Result<(), ProviderError> {
@@ -585,6 +640,7 @@ impl ClaudeSessionState {
             let mut decoder = self.decoder.lock().await;
             decoder.last_result = Some(result);
             decoder.current_api_message = None;
+            decoder.partial_inputs.clear();
             (
                 decoder.checkpoint.clone(),
                 decoder.unanswered_input,

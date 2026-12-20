@@ -273,6 +273,64 @@ struct CollaborationParams {
     item: CollaborationItem,
 }
 
+/// Retain the recipient and optional message from a completed interaction.
+pub(crate) struct NativeAgentInteraction {
+    pub target: String,
+    pub label: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Decode delivered interactions even when the recipient's lifecycle state is absent.
+pub(crate) fn agent_interactions(
+    message: &NativeMessage,
+    sender: &str,
+    params: &NativeAddress<'_>,
+) -> Vec<NativeAgentInteraction> {
+    if message.method != "item/completed"
+        || !matches!(
+            params.item.as_ref().and_then(|item| item.kind.text()),
+            Some("collabAgentToolCall" | "subAgentActivity")
+        )
+    {
+        return Vec::new();
+    }
+    let Ok(event) = CollaborationParams::deserialize(&message.params) else {
+        return Vec::new();
+    };
+    match event.item {
+        CollaborationItem::SubAgentActivity {
+            kind: SubAgentActivityKind::Interacted, agent_thread_id, agent_path, ..
+        } => vec![NativeAgentInteraction {
+            target: agent_thread_id,
+            label: display_observation(agent_path),
+            detail: None,
+        }],
+        CollaborationItem::CollabAgentToolCall {
+            tool: CollabAgentTool::SendInput | CollabAgentTool::SendMessage | CollabAgentTool::FollowupTask,
+            status: CollabAgentToolCallStatus::Completed,
+            sender_thread_id,
+            receiver_thread_ids,
+            prompt,
+            ..
+        } if sender_thread_id == sender => {
+            let detail = display_observation(prompt);
+            receiver_thread_ids.into_iter().map(|target| NativeAgentInteraction {
+                target,
+                label: None,
+                detail: detail.clone(),
+            }).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn display_observation(observation: Option<Observation<String>>) -> Option<String> {
+    match observation {
+        Some(Observation::Known(text)) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
 /// Only pinned collaboration item variants establish child ownership.
 pub(crate) fn agent_lifecycle_list(
     message: &NativeMessage,

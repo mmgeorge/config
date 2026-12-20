@@ -1,5 +1,8 @@
 //! Antigravity extensions and the subset of native discovery data used by Forge.
-use agent_client_protocol::v1::schema::McpServer;
+use agent_client_protocol::JsonRpcMessage;
+use agent_client_protocol::v1::schema::{
+    CreateElicitationRequest, McpServer, RequestPermissionResponse, SubagentUpdate,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -306,12 +309,17 @@ impl Tool {
     }
 }
 
-/// Malformed permission requests cancel without granting access. Unsupported methods
-/// invalidate the binding instead of receiving a permission-shaped response.
+/// Classify requests before dispatch. Only permissions receive permission outcomes.
 pub(super) enum ClientRequest {
     Permission(Box<Permission>),
     MalformedPermission,
+    Elicitation,
     Unsupported,
+}
+
+pub(super) enum ClientReply {
+    Permission(RequestPermissionResponse),
+    UnsupportedElicitation,
 }
 
 impl ClientRequest {
@@ -320,6 +328,8 @@ impl ClientRequest {
             "session/request_permission" => Box::<Permission>::deserialize(params)
                 .map(Self::Permission)
                 .unwrap_or(Self::MalformedPermission),
+            method if CreateElicitationRequest::matches_method(method)
+                && CreateElicitationRequest::deserialize(params).is_ok() => Self::Elicitation,
             _ => Self::Unsupported,
         }
     }
@@ -363,6 +373,8 @@ pub(super) enum UpdateKind {
     UsageUpdate,
     SubagentSpawned,
     SubagentStateUpdate,
+    SubagentUpdate,
+    SessionRewound,
     AgentMessageChunk,
     AgentThoughtChunk,
     Plan,
@@ -395,6 +407,7 @@ fn update_kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<UpdateKind,
 pub(super) enum SessionUpdate<'a> {
     Spawned(ChildSession<'a>),
     ChildState(ChildSession<'a>),
+    ChildMetadata(Box<SubagentUpdate>),
     AvailableCommands,
     Configuration(Catalog),
     Message { thought: bool, chunk: Chunk<'a> },
@@ -434,8 +447,10 @@ impl UpdateKind {
             Self::Notice => SessionUpdate::Notice(body(parameter).unwrap_or_default()),
             Self::SubagentSpawned => SessionUpdate::Spawned(body(parameter).unwrap_or_default()),
             Self::SubagentStateUpdate => SessionUpdate::ChildState(body(parameter).unwrap_or_default()),
+            Self::SubagentUpdate => SessionUpdate::ChildMetadata(body(parameter)?),
             // The host tracks steers itself. A live user chunk cannot identify a submission.
             Self::Plan
+            | Self::SessionRewound
             | Self::CurrentModeUpdate
             | Self::SessionInfoUpdate
             | Self::UserMessageChunk => SessionUpdate::Ignored,

@@ -280,6 +280,10 @@
       "route": "handle",
       "required": {}
     },
+    "turn_status": {
+      "route": "handle",
+      "required": {}
+    },
     "prompt_submission": {
       "route": "handle",
       "required": {

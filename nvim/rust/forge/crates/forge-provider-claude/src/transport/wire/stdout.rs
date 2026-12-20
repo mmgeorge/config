@@ -27,6 +27,10 @@ pub(crate) enum StdoutFrame {
         request_id: String,
     },
     CommandLifecycle(CommandLifecycleFrame),
+    Notice { title: &'static str, frame: NativeNotice },
+    ToolProgress(ToolProgress),
+    ToolSummary(ToolSummary),
+    Compaction(StatusFrame),
     /// A frame kind the CLI schema names but this adapter does not interpret.
     Recognized {
         kind: String,
@@ -40,29 +44,20 @@ pub(crate) enum StdoutFrame {
 /// Frame kinds the CLI schema names that carry nothing Harness normalizes.
 const RECOGNIZED_KINDS: &[&str] = &[
     "keep_alive",
-    "tool_progress",
-    "tool_use_summary",
     "auth_status",
     "prompt_suggestion",
     "streamlined_text",
     "streamlined_tool_use_summary",
     "transcript_mirror",
     "active_goal",
-    "autocompact_state",
-    "conversation_reset",
-    "api_error",
     "api_metrics",
     "attachment",
-    "compact_start",
-    "compact_progress",
-    "compact_end",
     "hint_clears",
     "hooks_start",
     "open_message_selector",
     "os_notification",
     "refusal_continuation",
     "response_length",
-    "session_notice",
     "set_expanded_view",
     "set_in_progress_tool_use_ids",
     "stream_mode",
@@ -133,12 +128,79 @@ impl StdoutFrame {
             "command_lifecycle" => {
                 Self::CommandLifecycle(serde_json::from_str(line).map_err(invalid)?)
             }
+            "tool_progress" => Self::ToolProgress(serde_json::from_str(line).map_err(invalid)?),
+            "tool_use_summary" => Self::ToolSummary(serde_json::from_str(line).map_err(invalid)?),
+            "compact_start" | "compact_progress" | "compact_end" | "autocompact_state" => {
+                let mut status: StatusFrame = serde_json::from_str(line).map_err(invalid)?;
+                if matches!(kind.as_str(), "compact_start" | "compact_progress") {
+                    status.status = Some("compacting".into());
+                } else if kind == "compact_end" && status.compact_result.is_none() {
+                    let outcome = if status.compact_error.is_some() { "error" } else { "success" };
+                    status.compact_result = Some(outcome.into());
+                }
+                Self::Compaction(status)
+            }
             known if RECOGNIZED_KINDS.contains(&known) || known.starts_with("ui_") => {
                 Self::Recognized { kind }
             }
-            _ => Self::Unknown { kind },
+            known => match notice_title(known) {
+                Some(title) => Self::Notice {
+                    title,
+                    frame: serde_json::from_str(line).map_err(invalid)?,
+                },
+                None => Self::Unknown { kind },
+            },
         })
     }
+}
+
+/// Display fields shared by native advisory frames.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct NativeNotice {
+    pub message: Option<String>,
+    pub text: Option<String>,
+    pub content: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub error: Option<String>,
+    pub decision_reason: Option<String>,
+    pub tool_name: Option<String>,
+    pub original_model: Option<String>,
+    pub fallback_model: Option<String>,
+}
+
+/// Running tool and elapsed execution time.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ToolProgress {
+    pub tool_use_id: String,
+    pub elapsed_time_seconds: f64,
+}
+
+/// Summary of one or more preceding tool calls.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ToolSummary {
+    pub summary: String,
+    pub preceding_tool_use_ids: Vec<String>,
+}
+
+fn notice_title(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "session_notice" => "Session notice",
+        "api_error" => "API error",
+        "conversation_reset" => "Conversation reset",
+        "instruction_size_warning" => "Instruction size warning",
+        "file_attachments_missing" => "File attachments missing",
+        "model_fallback" => "Model fallback",
+        "model_refusal_fallback" => "Model refusal triggered a fallback",
+        "model_refusal_no_fallback" => "Model refusal without fallback",
+        "model_consent_fallback" => "Model fallback requires consent",
+        "per_turn_effort_changed" => "Turn effort changed",
+        "permission_denied" => "Permission denied",
+        "permission_retry" => "Retrying permission request",
+        "permission_check_status" => "Permission check status",
+        "turn_preempted" => "Turn preempted",
+        _ => return None,
+    })
 }
 
 /// Observe quota fields independently across partial native events.
@@ -343,7 +405,6 @@ pub(crate) enum StreamEvent {
     },
     ContentBlockStart {
         index: u64,
-        block_kind: String,
     },
     ContentBlockDelta {
         index: u64,
@@ -367,7 +428,8 @@ pub(crate) enum StreamEvent {
 pub(crate) enum StreamDelta {
     Text(String),
     Thinking(String),
-    /// Signature, partial tool input, citation, or another delta with no displayed text.
+    InputJson(String),
+    /// Signature, citation, or another delta with no displayed text.
     Other,
 }
 
@@ -381,8 +443,6 @@ impl<'de> Deserialize<'de> for StreamEvent {
             },
             ContentBlockStart {
                 index: u64,
-                #[serde(default, deserialize_with = "super::optional_field")]
-                content_block: Option<super::TypeTag>,
             },
             ContentBlockDelta {
                 index: u64,
@@ -423,6 +483,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 #[serde(default, deserialize_with = "super::optional_field")]
                 thinking: Option<String>,
             },
+            InputJsonDelta { partial_json: String },
         }
         // Omitted usage is allowed. Explicit null is an invalid usage report.
         fn usage<'de, D: serde::Deserializer<'de>>(
@@ -435,13 +496,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 message_id: message.id,
                 usage: message.usage,
             },
-            Event::ContentBlockStart {
-                index,
-                content_block,
-            } => Self::ContentBlockStart {
-                index,
-                block_kind: content_block.map(|block| block.kind).unwrap_or_default(),
-            },
+            Event::ContentBlockStart { index } => Self::ContentBlockStart { index },
             Event::ContentBlockDelta { index, delta } => Self::ContentBlockDelta {
                 index,
                 delta: match delta {
@@ -449,6 +504,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
                     Some(Delta::ThinkingDelta { thinking }) => {
                         StreamDelta::Thinking(thinking.unwrap_or_default())
                     }
+                    Some(Delta::InputJsonDelta { partial_json }) => StreamDelta::InputJson(partial_json),
                     None => StreamDelta::Other,
                 },
             },
@@ -507,6 +563,9 @@ pub(crate) enum SystemFrame {
     ThinkingTokens,
     TaskStarted(TaskFrame),
     TaskNotification(TaskFrame),
+    TaskProgress(TaskFrame),
+    AgentsKilled(AgentsKilled),
+    Notice { title: &'static str, frame: NativeNotice },
     SessionStateChanged {
         state: String,
     },
@@ -526,49 +585,34 @@ pub(crate) enum SystemFrame {
 /// System subtypes the CLI schema names that carry nothing Harness normalizes.
 const RECOGNIZED_SYSTEM_SUBTYPES: &[&str] = &[
     "control_request_progress",
-    "model_refusal_fallback",
-    "model_refusal_no_fallback",
     "local_command_output",
     "hook_started",
     "hook_progress",
     "hook_response",
     "plugin_install",
-    "task_progress",
-    "task_updated",
     "background_tasks_changed",
     "worker_shutting_down",
     "commands_changed",
     "files_persisted",
     "memory_recall",
     "elicitation_complete",
-    "permission_denied",
     "mirror_error",
     "post_turn_summary",
-    "task_summary",
     "session_metadata",
-    "agents_killed",
     "away_summary",
     "cloud_session_delta",
     "code_change_published",
     "dev_intent",
     "feedback_draft_queued",
-    "file_attachments_missing",
     "file_snapshot",
     "inherited_asks_settled",
-    "instruction_size_warning",
     "memory_saved",
-    "model_consent_fallback",
-    "model_fallback",
     "peer_message_hold",
-    "per_turn_effort_changed",
-    "permission_check_status",
-    "permission_retry",
     "scheduled_task_fire",
     "session_title_changed",
     "stop_hook_summary",
     "turn_handoff",
     "turn_handoff_available",
-    "turn_preempted",
     "vcs_state_changed",
 ];
 
@@ -582,6 +626,10 @@ impl SystemFrame {
             "thinking_tokens" => Self::ThinkingTokens,
             "task_started" => Self::TaskStarted(serde_json::from_str(line)?),
             "task_notification" => Self::TaskNotification(serde_json::from_str(line)?),
+            "task_progress" | "task_updated" | "task_summary" => {
+                Self::TaskProgress(serde_json::from_str(line)?)
+            }
+            "agents_killed" => Self::AgentsKilled(serde_json::from_str(line)?),
             "session_state_changed" => {
                 #[derive(Deserialize, Default)]
                 struct Change {
@@ -594,7 +642,13 @@ impl SystemFrame {
             "informational" => Self::Informational(serde_json::from_str(line)?),
             "notification" => Self::Notification(serde_json::from_str(line)?),
             known if RECOGNIZED_SYSTEM_SUBTYPES.contains(&known) => Self::Recognized { subtype },
-            _ => Self::Unknown { subtype },
+            known => match notice_title(known) {
+                Some(title) => Self::Notice {
+                    title,
+                    frame: serde_json::from_str(line)?,
+                },
+                None => Self::Unknown { subtype },
+            },
         })
     }
 }
@@ -641,6 +695,8 @@ pub(crate) struct StatusFrame {
     /// compact."; the CLI omits it in some sessions.
     #[serde(default)]
     pub compact_error: Option<String>,
+    #[serde(default)]
+    pub compact_metadata: Option<CompactMetadata>,
     /// The frame's identity, which names a compaction the CLI started on its own.
     #[serde(default)]
     pub uuid: Option<String>,
@@ -678,6 +734,25 @@ pub(crate) struct TaskFrame {
     pub status: Option<String>,
     #[serde(default)]
     pub task_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub patch: Option<TaskPatch>,
+}
+
+/// Display metadata changed on a native task.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct TaskPatch {
+    pub description: Option<String>,
+}
+
+/// Native agent IDs the CLI reports having stopped.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct AgentsKilled {
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
 }
 
 /// A retry the CLI schedules after an API failure.
@@ -687,8 +762,6 @@ pub(crate) struct ApiRetryFrame {
     pub attempt: Option<u64>,
     #[serde(default)]
     pub max_retries: Option<u64>,
-    #[serde(default)]
-    pub error: Option<String>,
 }
 
 /// An informational notice attached to the conversation.

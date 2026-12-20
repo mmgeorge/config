@@ -1224,6 +1224,34 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchan
 }
 
 #[test]
+fn interaction_appends_to_commentary_only_while_its_turn_is_running()
+-> forge_exchange::error::Result<()> {
+    use forge_provider_api::agent::{AgentEvent, AgentId, AgentInteraction};
+    let (mut exchange, address) = started("first");
+    let event = forge_provider_api::ProviderEvent::Agent {
+        agent_id: AgentId::new("seed-cataloger").unwrap(),
+        event: AgentEvent::Interaction(AgentInteraction {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            sender_label: None,
+            target_label: Some("Seed Cataloger".into()),
+            summary: forge_provider_api::SanitizedMessage::new("Asked Seed Cataloger").unwrap(),
+            detail: Some("Check the rye seed count".into()),
+        }),
+    };
+    let scope = address.scope.clone().into();
+    let position = exchange.source_node_count();
+    assert!(exchange.observe_provider_event(&scope, &event, 2)?);
+    assert!(matches!(
+        exchange.source_node(position),
+        Some(ExchangeNode::AgentInteraction { turn_id, .. }) if turn_id == exchange.turn[0].id()
+    ));
+    finish_turn(&mut exchange, &address, 3);
+    assert!(!exchange.observe_provider_event(&scope, &event, 4)?);
+    Ok(())
+}
+
+#[test]
 fn failed_native_echo_admission_restores_steering_and_source_order()
 -> forge_exchange::error::Result<()> {
     let (mut exchange, address) = started("first");

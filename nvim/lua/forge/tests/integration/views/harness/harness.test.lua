@@ -323,6 +323,24 @@ T["completed response anchors to the visible commentary steer and skips unconfir
   eq(vim.api.nvim_get_current_win(), input)
 end
 
+T["child interaction renders between commentary and the final answer"] = function()
+  local owner, _, _, take, reply = timeline_scene()
+  local blocks = {}
+  for _, entry in ipairs(mock_client.recording("agent-interaction-commentary.json")) do
+    local metadata = { target = {}, decoration = {}, editable_region = {}, content_node = entry.parent }
+    if entry.id == "commentary" then
+      metadata.node = { id = entry.id, kind = "thought", lifecycle = "settled",
+        display = "full", default_display = "full", generation = 1, content_revision = 1,
+        loaded_rows = 1, loaded_bytes = #entry.text, order = 0, more = false }
+    end
+    blocks[#blocks + 1] = { id = entry.id, text = { entry.text }, metadata = metadata }
+  end
+  reply(take("open"), { transcript = { document = owner.document, revision = 0, block = blocks } })
+  wait_until(function() return owner.ready end, "child interaction timeline did not open")
+  local lines = vim.api.nvim_buf_get_lines(owner.transcript.buffer, 0, -1, false)
+  eq(lines, { "earlier answer", "▸ Sent note to Cartographer", "world" })
+end
+
 T["timeline_gap_keys_wait_for_the_published_remaining_count"] = function()
   local owner, window, _, take, reply = timeline_scene()
   local function snapshot(revision)
@@ -2048,6 +2066,45 @@ T["runtime_model_prefers_live_catalog_over_saved_alias"] = function()
     session_id = "other-session", model = "wrong-model",
   } }, "native-controller")
   assert(state.session.resolved_model == "resolved-model", "foreign runtime replaced the active model")
+end
+
+T["provider diagnostics use the reported notification severity"] = function()
+  local state, _, mock = harness_controller.open()
+  local notices = notify.capture({ notifications = true })
+  for _, diagnostic in ipairs({
+    { severity = "info", message = "Archive connection restored", level = vim.log.levels.INFO },
+    { severity = "warning", message = "Archive was truncated", level = vim.log.levels.WARN },
+    { severity = "error", message = "Archive selection needs input", level = vim.log.levels.ERROR },
+  }) do
+    mock.host:publish("provider_event", {
+      kind = "error", text = diagnostic.message, data = { severity = diagnostic.severity },
+    }, state.session.id)
+    local notification = notices[#notices]
+    eq({ notification.message, notification.level, notification.options },
+      { diagnostic.message, diagnostic.level, "ForgeHarness" })
+  end
+  eq(#notices, 3)
+end
+
+T["provider pause appears beside the spinner and clears when work settles"] = function()
+  local state, _, mock = harness_controller.open()
+  activity.set_busy(state, true)
+  local view = state.presentation.status_view
+  local snapshot = mock_client.recording("status-layout.json")
+  snapshot.document, snapshot.revision = view.snapshot.document, view.snapshot.revision + 1
+  view:publish(snapshot)
+  local messages = mock_client.recording("turn-status.json")
+  mock.host:publish("provider_event", messages[1], state.session.id)
+  wait_until(function() return mock.status_has("Waiting for capacity") end, "pause did not appear")
+  mock.host:publish("provider_event", messages[2], state.session.id)
+  wait_until(function() return not mock.status_has("Waiting for capacity") end, "progress retained the pause")
+  local explanation = "Waiting for the archive index"
+  mock.host:publish("provider_event", { kind = "turn_status", text = "Waiting for the\narchive index" }, state.session.id)
+  wait_until(function() return mock.status_has(explanation) end, "multi-line pause did not appear on one row")
+  mock.host:publish("activity_changed", {
+    activity = { phase = "idle", revision = state.activity.revision + 1 }, runtime_epoch = state.runtime_epoch,
+  }, state.session.id)
+  wait_until(function() return not mock.status_has(explanation) end, "settlement retained the pause")
 end
 
 T["task_policy_and_phase_follow_the_active_task"] = function()

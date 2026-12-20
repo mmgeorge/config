@@ -133,10 +133,22 @@ pub struct AgentDescription {
     pub task: Option<String>,
 }
 
+/// Describe a follow-up on the turn that sent it, independently of child lifecycle.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentInteraction {
+    pub thread_id: crate::ThreadId,
+    pub turn_id: crate::TurnId,
+    pub sender_label: Option<String>,
+    pub target_label: Option<String>,
+    pub summary: crate::SanitizedMessage,
+    pub detail: Option<String>,
+}
+
 /// Associate an agent with its own conversation and native lifecycle.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentEvent {
+    Interaction(AgentInteraction),
     /// Associate this agent with its own normalized conversation.
     ConversationResolved { thread_id: crate::ThreadId },
     /// Preserve a typed active or terminal lifecycle observation.

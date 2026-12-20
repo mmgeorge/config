@@ -1210,7 +1210,10 @@ impl AcpSessionState {
                 | UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
                 && self.address(session_id).await.is_some());
         }
-        if matches!(kind, UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate) {
+        if matches!(
+            kind,
+            UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate | UpdateKind::SubagentUpdate
+        ) {
             return Ok(self.children.get().is_some());
         }
         let starts_unowned_work = self.active.read().await.is_none()
@@ -1347,6 +1350,7 @@ impl AcpSessionState {
         match update {
             SessionUpdate::Spawned(child) => self.start_child(child.subagent_session_id).await?,
             SessionUpdate::ChildState(child) => self.finish_child(child).await?,
+            SessionUpdate::ChildMetadata(child) => self.update_child(*child).await?,
             SessionUpdate::AvailableCommands => self.publish_capabilities().await,
             SessionUpdate::Configuration(catalog) => {
                 self.update_options(catalog.config_options).await
@@ -1390,6 +1394,7 @@ impl AcpSessionState {
                     self.emit(AdapterActivity::Warning(ProviderWarning {
                         scope: WarningScope::Thread { thread_id },
                         kind: ProviderWarningKind::IncompleteCompactionMetadata,
+                        severity: ProviderNoticeSeverity::Warning,
                         message: SanitizedMessage::new(
                             "Provider omitted usable compaction metadata",
                         )
@@ -1440,6 +1445,42 @@ impl AcpSessionState {
         Ok(())
     }
 
+    async fn update_child(
+        &self,
+        child: agent_client_protocol::v1::schema::SubagentUpdate,
+    ) -> Result<()> {
+        let Some(children) = self.children.get() else { return Ok(()) };
+        let id = child.session_id.0.as_ref();
+        self.start_child(id).await?;
+        let title = (!child.title.is_undefined()).then(|| child.title.take());
+        let description = (!child.description.is_undefined()).then(|| child.description.take());
+        if let Some(agent) = children.lock().await.active.get_mut(id) {
+            agent.update_metadata(title, description).await?;
+        }
+        Ok(())
+    }
+
+    /// Notify the user without invoking a permission prompt for an elicitation.
+    async fn reject_elicitation(&self) -> Result<()> {
+        let Some(sink) = self.publication_sink().await else { return Ok(()) };
+        sink.activity_writer()
+            .send_wait(AdapterActivity::Warning(ProviderWarning {
+                scope: WarningScope::Thread {
+                    thread_id: sink.scope().thread_id().clone(),
+                },
+                kind: ProviderWarningKind::NativeNotice {
+                    category: ProviderFailureKind::Rejected,
+                },
+                severity: ProviderNoticeSeverity::Error,
+                message: SanitizedMessage::new(
+                    "Antigravity requested user input. Forge does not support ACP elicitation.",
+                )
+                .expect("static elicitation diagnostic is sanitized"),
+            }))
+            .await?;
+        Ok(())
+    }
+
     /// Surface an agent notice as a nonfatal warning at its originating thread.
     async fn notice(&self, notice: wire::Notice<'_>) -> Result<()> {
         let title = notice.title.unwrap_or_default().trim();
@@ -1450,7 +1491,6 @@ impl AcpSessionState {
             (true, false) => description.to_owned(),
             (true, true) => return Ok(()),
         };
-        // Claude re-sends an unchanged MCP startup failure with every turn.
         if !self.reported_notices.lock().await.insert(text.clone()) {
             return Ok(());
         }
@@ -1460,6 +1500,7 @@ impl AcpSessionState {
             kind: ProviderWarningKind::NativeNotice {
                 category: forge_provider_api::ProviderFailureKind::Unknown,
             },
+            severity: ProviderNoticeSeverity::Warning,
             message: SanitizedMessage::new(text).map_err(|source| {
                 ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                     .with_source(source)
@@ -1488,6 +1529,7 @@ impl AcpSessionState {
         self.emit(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
             kind: ProviderWarningKind::UnsupportedNativeEvent,
+            severity: ProviderNoticeSeverity::Warning,
             message: SanitizedMessage::new(format!(
                 "ACP agent reported session update `{update_kind}`, which Forge does not apply"
             ))
@@ -1906,6 +1948,8 @@ impl AcpHandler for AcpSessionState {
                     wire::UpdateKind::ToolCallUpdate => "Antigravity tool call update payload",
                     wire::UpdateKind::SubagentSpawned => "Antigravity subagent spawn payload",
                     wire::UpdateKind::SubagentStateUpdate => "Antigravity subagent state payload",
+                    wire::UpdateKind::SubagentUpdate => "Antigravity subagent metadata payload",
+                    wire::UpdateKind::SessionRewound => "Antigravity session rewind",
                     wire::UpdateKind::AgentMessageChunk => "Antigravity agent message chunk",
                     wire::UpdateKind::AgentThoughtChunk => "Antigravity agent thought chunk",
                     wire::UpdateKind::UsageUpdate => "Antigravity usage report",
@@ -1950,11 +1994,18 @@ impl AcpHandler for AcpSessionState {
     async fn request(
         &self,
         request: wire::ClientRequest,
-    ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse, AcpConnectionError>
-    {
+    ) -> Result<wire::ClientReply, AcpConnectionError> {
         let response = match request {
-            wire::ClientRequest::Permission(request) => self.authorize(*request).await,
-            wire::ClientRequest::MalformedPermission => Ok(permission_reply(None)),
+            wire::ClientRequest::Permission(request) => {
+                self.authorize(*request).await.map(wire::ClientReply::Permission)
+            }
+            wire::ClientRequest::MalformedPermission => {
+                Ok(wire::ClientReply::Permission(permission_reply(None)))
+            }
+            wire::ClientRequest::Elicitation => self
+                .reject_elicitation()
+                .await
+                .map(|()| wire::ClientReply::UnsupportedElicitation),
             wire::ClientRequest::Unsupported => Err(ProviderError::failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Protocol,

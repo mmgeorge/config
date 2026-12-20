@@ -139,6 +139,42 @@ async fn automatic_compaction_is_reported_on_the_running_turn() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+#[tokio::test]
+async fn native_compaction_progress_updates_one_record() {
+    use forge_provider_api::{CompactionState, ProviderEvent, ThreadEvent};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = scripted_peer(vec![|uuids| {
+        let mut frames = first_reply(uuids);
+        frames.extend([
+            Reply::CompactStart { uuid: uuid::Uuid::new_v4() },
+            Reply::CompactProgress {
+                uuid: uuid::Uuid::new_v4(),
+                compact_metadata: peer::Compaction {
+                    trigger: "auto".into(), pre_tokens: 1200, post_tokens: 240,
+                },
+            },
+            Reply::CompactEnd { uuid: uuid::Uuid::new_v4() },
+            lifecycle(&uuids[0], "completed"),
+            result_success(),
+        ]);
+        frames
+    }]);
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    start_prompt(&provider, &opened.binding.id, "turn-1").await;
+    let (events, _) = until_completed(&mut opened.events).await;
+    let updates: Vec<_> = events.into_iter().filter_map(|event| match event {
+        ProviderEvent::Thread { event: ThreadEvent::CompactionUpdated { compaction, .. }, .. } => Some(compaction),
+        _ => None,
+    }).collect();
+    let [start, progress, end] = updates.as_slice() else { panic!("expected three compaction updates") };
+    assert_eq!(start.id, end.id);
+    assert_eq!(progress.id, end.id);
+    assert_eq!(progress.state, CompactionState::Running);
+    assert_eq!(progress.result.post_compaction_tokens, Some(240));
+    assert_eq!(end.state, CompactionState::Completed);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A `/compact` the CLI declines keeps the CLI's own words as the explanation.
 ///
 /// With too little conversation the CLI answers "Not enough messages to compact." through a

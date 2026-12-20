@@ -19,6 +19,65 @@ enum TestError {
     MissingCompletion,
 }
 
+/// Older notices have no severity and must remain warnings.
+#[test]
+fn legacy_provider_notice_defaults_to_warning() -> Result<(), TestError> {
+    let warning: forge_provider_api::ProviderWarning = serde_json::from_str(
+        r#"{"scope":{"kind":"provider"},"kind":{"kind":"unsupported_native_event"},"message":"Unknown update"}"#,
+    )?;
+    assert_eq!(warning.severity, forge_provider_api::ProviderNoticeSeverity::Warning);
+    let saved = serde_json::to_string(&warning)?;
+    let decoded: forge_provider_api::ProviderWarning = serde_json::from_str(&saved)?;
+    assert_eq!(decoded.severity, warning.severity);
+    Ok(())
+}
+
+/// Preserve status text and the explicit clear in the internally tagged turn format.
+#[test]
+fn turn_status_round_trip_preserves_clear() -> Result<(), TestError> {
+    let (_, _, address) = fixture();
+    for message in [Some(forge_provider_api::SanitizedMessage::new("Waiting").unwrap()), None] {
+        let event = ProviderEvent::from(AdapterActivity::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: forge_provider_api::TurnMetadataEvent::Status(message.clone()),
+        });
+        assert_eq!(forge_provider_api::events::event_kind(&event), "turn.status");
+        let saved = serde_json::to_string(&event)?;
+        assert!(matches!(
+            serde_json::from_str::<ProviderEvent>(&saved)?,
+            ProviderEvent::Turn { event: TurnEvent::Status(value), .. } if value == message
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve the sender's turn separately from the addressed agent.
+#[test]
+fn agent_interaction_round_trip_keeps_the_sending_turn() -> Result<(), TestError> {
+    use forge_provider_api::{AgentEvent, AgentId, AgentInteraction, SanitizedMessage};
+    let (_, _, address) = fixture();
+    let interaction = AgentInteraction {
+        thread_id: address.thread_id,
+        turn_id: address.turn_id,
+        sender_label: None,
+        target_label: Some("Surveyor".into()),
+        summary: SanitizedMessage::new("Interacted with Surveyor").unwrap(),
+        detail: Some("Check the creek".into()),
+    };
+    let event = ProviderEvent::Agent {
+        agent_id: AgentId::new("surveyor").unwrap(),
+        event: AgentEvent::Interaction(interaction.clone()),
+    };
+    assert_eq!(forge_provider_api::events::event_kind(&event), "agent.interaction");
+    let saved = serde_json::to_string(&event)?;
+    assert!(matches!(
+        serde_json::from_str::<ProviderEvent>(&saved)?,
+        ProviderEvent::Agent { event: AgentEvent::Interaction(value), .. } if value == interaction
+    ));
+    Ok(())
+}
+
 /// Replaying partial compaction evidence fills nested counters without rewriting earlier observations.
 #[test]
 fn compaction_replay_preserves_confirmed_metrics() {

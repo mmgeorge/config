@@ -430,8 +430,8 @@ impl TimelineStream {
         Ok(Some(patch))
     }
 
-    /// Append committed instruction or skill reads to their original root or managed exchange.
-    pub(crate) fn append_read_rows(
+    /// Append activity rows to their original root or managed exchange.
+    pub(crate) fn append_activity_rows(
         &mut self,
         source: &crate::exchange::Exchange,
         source_start: usize,
@@ -476,11 +476,13 @@ impl TimelineStream {
             return Ok(None);
         }
         let rows = (source_start..source_end)
-            .map(|position| source.source_node(position).expect("addressed read row"));
+            .map(|position| source.source_node(position).expect("addressed activity row"));
         if rows.clone().any(|node| {
             !matches!(
                 node,
-                ExchangeNode::InstructionRead { .. } | ExchangeNode::SkillRead { .. }
+                ExchangeNode::InstructionRead { .. }
+                    | ExchangeNode::SkillRead { .. }
+                    | ExchangeNode::AgentInteraction { .. }
             ) || exchange.has_content_node(node.id())
         }) {
             return Ok(None);

@@ -70,6 +70,7 @@ M.empty_diff_rows = {}
 ---@field unavailable_reason? string Failure that prevents the owner from running.
 
 ---@class ForgeHarnessPresentationState
+---@field turn_status? string Provider status text for the current turn.
 ---@field runtime_epoch? string Host session owner that produced the current view.
 ---@field publication_cursor? integer Last received publication page durably confirmed by the owner.
 ---@field presentation? HarnessPresentation
