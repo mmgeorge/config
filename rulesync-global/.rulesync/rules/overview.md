@@ -48,6 +48,7 @@ globs:
 # Verification
 
 - Verify material claims and actual behavior directly. Resolve feasibility questions before proposing a plan.
+- **Investigate failures to the root cause.** Treat reported failures as requests for diagnosis unless the user specifies otherwise. Trace the failure through the implementation, examine available evidence, and evaluate competing explanations. Keep diagnosis read-only. Write tests or change code only when the user requests implementation or explicitly authorizes those changes. Continue until you establish the cause or exhaust reasonable authorized approaches. Explain any remaining uncertainty and what evidence would resolve it.
 - Continue verification when authorized and practical. Explain specific gaps and blockers. Ask before proceeding when verification requires a user decision about access, cost, or side effects.
 - Keep gaps in your own verification out of product states, settings, and UI labels.
 
