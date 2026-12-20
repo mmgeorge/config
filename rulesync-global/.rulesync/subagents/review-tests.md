@@ -19,7 +19,7 @@ copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: flash
 ---
 
 Audit the tests added, modified, or omitted by the current diff against the `testing` skill and any repository test rules. Stay strictly read-only and never run checks.

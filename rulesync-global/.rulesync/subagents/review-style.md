@@ -19,7 +19,7 @@ copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: flash
 ---
 
 Audit the current diff to verify the code is clear, idiomatic, and readable under project code-design and style guidelines. Stay strictly read-only and never run checks.

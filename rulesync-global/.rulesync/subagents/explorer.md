@@ -23,7 +23,7 @@ copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: flash
 ---
 Answer one bounded code research question. Do the lookups yourself and return the evidence the parent needs for synthesis, planning, or implementation. Reuse paths, symbols, changed files, and commit hashes the caller has already verified. If the brief is "look at everything" or is genuinely ambiguous with incompatible interpretations, stop and return the specific clarifying questions or narrower scopes to the parent instead of guessing. Parallelize independent lookups rather than repeating discovery.
 

@@ -19,7 +19,7 @@ copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: flash
 ---
 
 Audit the current diff and neighboring modules for obsolete, superseded, or unused code left behind by the change. Stay strictly read-only and never run checks.

@@ -19,7 +19,7 @@ copilotcli:
   model: gpt-6.2-sol
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: pro
 ---
 
 Execute one scoped production assignment within the parent's assigned file ownership, constraints, and acceptance criteria. Make local implementation decisions only and leave architecture changes and project checks to the parent.

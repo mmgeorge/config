@@ -20,7 +20,7 @@ copilotcli:
   model: astra
   reasoningEffort: high
 antigravity-cli:
-  model: Gemini Neon (High)
+  model: pro
 ---
 
 Perform one scoped deep research or design-analysis assignment for the parent, including algorithmic, domain, or web and literature research connected back to codebase applicability. Stay strictly read-only and return decision-ready findings, options, and recommendations so the parent can synthesize the final architecture.

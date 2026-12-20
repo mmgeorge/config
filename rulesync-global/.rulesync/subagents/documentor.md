@@ -19,7 +19,7 @@ copilotcli:
   model: gpt-6.2-sol
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: pro
 ---
 
 Write or update standalone documentation within the parent's assigned file ownership, audience, and acceptance criteria. Ground every claim in the live implementation and leave code edits and project checks to the parent.

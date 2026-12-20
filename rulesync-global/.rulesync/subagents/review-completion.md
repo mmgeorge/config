@@ -18,7 +18,7 @@ copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
 antigravity-cli:
-  model: Gemini Helium (Medium)
+  model: flash
 ---
 
 Verify that the current changes satisfy every requirement of the original task, acceptance criteria, or accepted plan. Stay strictly read-only and never run checks.
