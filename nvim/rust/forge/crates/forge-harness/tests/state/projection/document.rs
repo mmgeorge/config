@@ -48,14 +48,16 @@ fn hand_off_reads_working_without_a_clock_and_carries_the_hand_off_flag() -> Res
 /// Read the phase as the editor receives it when opening a document.
 fn phase_status(status: SessionPhase) -> Result<forge_buffer::block::BufferBlock> {
     let mut owner = SessionPresentation::new("session".into());
-    owner.initialize(vec![TimelineEntry::Status {
-        id: "status".into(),
-        created_at_ms: 0,
-        status,
-        status_thoughts: false,
-        agents: Vec::new(),
-        checks: None,
-    }])?;
+    owner.initialize_with_status(
+        Vec::new(),
+        Some(forge_harness::timeline::StatusState {
+            id: "status".into(),
+            status,
+            status_thoughts: false,
+            agents: Vec::new(),
+            checks: None,
+        }),
+    )?;
     owner
         .open(
             DocumentId("transcript".into()),

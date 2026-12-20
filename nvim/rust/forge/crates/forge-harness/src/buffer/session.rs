@@ -1493,8 +1493,16 @@ impl SessionPresentation {
     }
 
     pub fn initialize(&mut self, entry: Vec<TimelineEntry>) -> Result<()> {
+        self.initialize_with_status(entry, None)
+    }
+
+    pub fn initialize_with_status(
+        &mut self,
+        entry: Vec<TimelineEntry>,
+        status: Option<crate::timeline::StatusState>,
+    ) -> Result<()> {
         self.history_revision += 1;
-        self.timeline.initialize(entry)
+        self.timeline.initialize_with_status(entry, status)
     }
 
     pub fn revision(&self) -> u64 {
@@ -1737,21 +1745,27 @@ impl SessionPresentation {
         Ok(patch)
     }
 
+    pub fn reconcile_with_status(
+        &mut self,
+        entry: Vec<TimelineEntry>,
+        status: Option<crate::timeline::StatusState>,
+    ) -> Result<TimelinePatch> {
+        let patch = self.timeline.reconcile_with_status(entry, status)?;
+        self.project_patch(&patch);
+        Ok(patch)
+    }
+
     /// Applies the current visibility preference to snapshots captured before a toggle.
     pub(crate) fn reconcile_with_status_thoughts(
         &mut self,
         store: &SqliteStore,
-        mut entry: Vec<TimelineEntry>,
+        entry: Vec<TimelineEntry>,
+        mut next_status: Option<crate::timeline::StatusState>,
         enabled: bool,
         retired_task_notices: Vec<String>,
     ) -> Result<TimelinePatch> {
-        for entry in &mut entry {
-            if let TimelineEntry::Status {
-                status_thoughts, ..
-            } = entry
-            {
-                *status_thoughts = enabled;
-            }
+        if let Some(state) = next_status.as_mut() {
+            state.status_thoughts = enabled;
         }
         let mut document_changed = self.retire_indexed_task_notices(retired_task_notices)?;
         let mut settled = HashSet::new();
@@ -1777,7 +1791,7 @@ impl SessionPresentation {
         }
         let patch = self
             .timeline
-            .reconcile_presentation(entry, document_changed)?;
+            .reconcile_presentation(entry, next_status, document_changed)?;
         self.project_patch_with_settlements(&patch, &settled);
         Ok(patch)
     }
@@ -2617,13 +2631,10 @@ impl SessionPresentation {
         let Some(exchange) = self.unfinished_exchange() else {
             return Ok(None);
         };
-        let id = format!("{}:status", self.session_id);
-        let Some(entry) = self.timeline.entry(&id) else {
+        let Some(state) = self.timeline.status() else {
             return Ok(None);
         };
-        let Some(view) = super::status::StatusView::from_entry(entry) else {
-            return Ok(None);
-        };
+        let view = super::status::StatusView::from_status(state);
         let rendered = view.render_rows(
             width,
             self.clock.now_ms(),
@@ -2997,6 +3008,11 @@ impl SessionPresentation {
         };
         let mut status = super::status::StatusDocument::new(&document)?;
         status.set_todos(&self.todos)?;
+        if let Some(state) = self.timeline.status() {
+            status.apply(super::status::StatusProjection::render(
+                state, &width, now_ms,
+            )?)?;
+        }
         let mut display = super::identity::DisplayRegistry::default();
         let live = self.timeline.recent_response_exchanges();
         let unsettled = if history.is_some() {
@@ -3012,20 +3028,7 @@ impl SessionPresentation {
                 .any(|block| block.text.row_count() > 0)
         });
         for entry in self.timeline.entry_list() {
-            if matches!(entry, TimelineEntry::Status { .. }) {
-                status.apply(super::status::StatusProjection::render(
-                    entry, &width, now_ms,
-                )?)?;
-                if entry.active_comparison().is_none() {
-                    continue;
-                }
-            }
-            if history.is_some()
-                && !matches!(
-                    entry,
-                    TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. }
-                )
-            {
+            if history.is_some() && !matches!(entry, TimelineEntry::Exchange { .. }) {
                 continue;
             }
             let mut entry = project_with_options(
@@ -3049,6 +3052,22 @@ impl SessionPresentation {
                 .block
                 .iter()
                 .any(|block| block.text.row_count() > 0);
+            projected.push(entry);
+        }
+        if let Some((id, execution)) = self.timeline.active_comparison() {
+            let entry = project_with_options(
+                ProjectionSource::Comparison { id, execution },
+                &width,
+                now_ms,
+                ProjectionOptions {
+                    excerpts: &Default::default(),
+                    leading_separator: visible_entry,
+                    heading_display: self.heading_display,
+                },
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut display,
+            )?;
             projected.push(entry);
         }
         let entries_projected_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -3828,12 +3847,6 @@ impl SessionPresentation {
                 ) || matches!(
                     operation,
                     TimelineOperation::Replace {
-                        entry: crate::timeline::stream::EntryPublication {
-                            detail: crate::timeline::stream::EntryDetail::Status { .. },
-                            ..
-                        },
-                        ..
-                    } | TimelineOperation::Replace {
                         entry: crate::timeline::stream::EntryPublication {
                             changed_exchange: Some(_),
                             ..
@@ -4742,7 +4755,7 @@ fn reflow(
             .iter()
             .filter(|entry| {
                 open.history.as_ref().is_none_or(|history| match entry {
-                    TimelineEntry::Status { .. } | TimelineEntry::Exchange { .. } => true,
+                    TimelineEntry::Exchange { .. } => true,
                     _ => {
                         let id = entry.id();
                         !history.entries.contains(&id)
@@ -4788,15 +4801,13 @@ fn reflow(
     let mut visible_entry = blocks
         .iter()
         .any(|entry| entry.block.iter().any(|block| block.text.row_count() > 0));
+    if open.agent_scope.is_none()
+        && !open.view.batch_section_refresh
+        && let Some(state) = timeline.status()
+    {
+        status = super::status::StatusProjection::render(state, &width, now_ms)?;
+    }
     for entry in source {
-        if let ProjectionSource::Entry(state @ TimelineEntry::Status { .. }) = entry {
-            if !open.view.batch_section_refresh {
-                status = super::status::StatusProjection::render(state, &width, now_ms)?;
-            }
-            if state.active_comparison().is_none() {
-                continue;
-            }
-        }
         let mut entry = project_with_options(
             entry,
             &width,
@@ -4822,6 +4833,24 @@ fn reflow(
             .block
             .iter()
             .any(|block| block.text.row_count() > 0);
+        projected.push(entry);
+    }
+    if open.agent_scope.is_none()
+        && let Some((id, execution)) = timeline.active_comparison()
+    {
+        let entry = project_with_options(
+            ProjectionSource::Comparison { id, execution },
+            &width,
+            now_ms,
+            ProjectionOptions {
+                excerpts: &open.excerpts,
+                leading_separator: visible_entry,
+                heading_display,
+            },
+            &open.view.sections.nodes.choice,
+            &open.view.sections.nodes.tool_limit,
+            &mut open.view.display,
+        )?;
         projected.push(entry);
     }
     let mut entry = HashMap::new();
@@ -5264,30 +5293,6 @@ fn apply_projection<'operation>(
             _ => None,
         };
         if let Some((index, source, insert)) = changed_entry {
-            let insert =
-                if let ProjectionSource::Entry(state @ TimelineEntry::Status { id, .. }) = source {
-                    if open.view.batch_section_refresh {
-                        open.status_refresh_pending = true;
-                    } else {
-                        status.push(super::status::StatusProjection::render(
-                            state, &width, now_ms,
-                        )?);
-                    }
-                    let present = open.view.entry.contains_key(id);
-                    if state.active_comparison().is_none() {
-                        if present {
-                            retired_comparison = Some(id.clone());
-                            changed.push(TranscriptChange::Remove {
-                                index,
-                                id: id.clone(),
-                            });
-                        }
-                        continue;
-                    }
-                    !present
-                } else {
-                    insert
-                };
             let mut entry = project_with_options(
                 source,
                 &width,
@@ -5637,21 +5642,80 @@ fn apply_projection<'operation>(
                 unreachable!("entry changes were projected above")
             }
             TimelineOperation::Remove { index, id } => {
-                if open.view.batch_section_refresh {
-                    open.status_refresh_pending |= *id == format!("{}:status", patch.session_id);
-                } else {
-                    status.push(super::status::StatusProjection::Remove { source: id.clone() });
-                }
-                if id == &format!("{}:status", patch.session_id)
-                    && !open.view.entry.contains_key(id)
-                {
-                    continue;
-                }
                 changed.push(TranscriptChange::Remove {
                     index: *index,
                     id: id.clone(),
                 });
             }
+        }
+    }
+    if patch.status.is_some() && open.agent_scope.is_none() {
+        if open.view.batch_section_refresh {
+            open.status_refresh_pending = true;
+        } else if let Some(state) = timeline.status() {
+            status.push(super::status::StatusProjection::render(
+                state, &width, now_ms,
+            )?);
+        } else {
+            status.push(super::status::StatusProjection::Remove {
+                source: format!("{}:status", patch.session_id),
+            });
+        }
+        let status_id = format!("{}:status", patch.session_id);
+        let present = open.view.entry.contains_key(&status_id);
+        if let Some((id, execution)) = timeline.active_comparison() {
+            let mut entry = project_with_options(
+                ProjectionSource::Comparison { id, execution },
+                &width,
+                now_ms,
+                ProjectionOptions {
+                    excerpts: &open.excerpts,
+                    leading_separator: open
+                        .view
+                        .transcript
+                        .entry_ids()
+                        .any(|existing| existing != id),
+                    heading_display,
+                },
+                &open.view.sections.nodes.choice,
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display,
+            )?;
+            let index = open
+                .view
+                .transcript
+                .entry_position(id)
+                .unwrap_or_else(|| open.view.transcript.entry_ids().count());
+            let info = entry_presentation(&mut entry);
+            projected.push((
+                entry.entry.id.clone(),
+                info,
+                entry.action,
+                entry.tool,
+                entry.syntax,
+            ));
+            changed.push(if present {
+                TranscriptChange::Replace {
+                    index,
+                    entry: entry.entry,
+                }
+            } else {
+                TranscriptChange::Insert {
+                    index,
+                    entry: entry.entry,
+                }
+            });
+        } else if present {
+            let index = open
+                .view
+                .transcript
+                .entry_position(&status_id)
+                .expect("present comparison position");
+            retired_comparison = Some(status_id.clone());
+            changed.push(TranscriptChange::Remove {
+                index,
+                id: status_id,
+            });
         }
     }
     let changed = if indexed_root {
@@ -6846,7 +6910,7 @@ fn begin_visible_tool_group(
 fn flush_open_document(
     open: &mut OpenSession,
     timeline: &TimelineStream,
-    session_id: &str,
+    _session_id: &str,
     now_ms: i64,
 ) -> Result<()> {
     if open.staging.due_in_ms() == Some(0) {
@@ -6857,16 +6921,16 @@ fn flush_open_document(
         let status = open
             .agent_scope
             .is_none()
-            .then(|| timeline.entry(&format!("{session_id}:status")))
+            .then(|| timeline.status())
             .flatten();
-        if let Some(entry) = status {
+        if let Some(state) = status {
             let width = open
                 .view
                 .transcript
                 .views
                 .profile()
                 .unwrap_or(&open.view.last_width);
-            let projection = super::status::StatusProjection::render(entry, width, now_ms)?;
+            let projection = super::status::StatusProjection::render(state, width, now_ms)?;
             open.status.apply(projection)?;
         } else {
             open.status.clear()?;
@@ -8014,27 +8078,29 @@ mod tests {
         };
         let clock = Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(0)));
         let mut owner = SessionPresentation::with_clock("session".into(), clock.clone());
-        owner.initialize(vec![TimelineEntry::Status {
-            id: "session:status".into(),
-            created_at_ms: 0,
-            status: crate::session::state_machine::SessionPhase::Idle,
-            status_thoughts: false,
-            agents: Vec::new(),
-            checks: Some(
-                CheckActivity {
-                    run_id: "run".into(),
-                    duration_ms: 400,
-                    started_at_ms: Some(500),
-                    completed_count: 1,
-                    total_count: 2,
-                    command_list: vec![
-                        command("Type check", CheckState::Passed, 0, Some(400)),
-                        command("ESLint", CheckState::Running, 500, None),
-                    ],
-                }
-                .into(),
-            ),
-        }])?;
+        owner.initialize_with_status(
+            Vec::new(),
+            Some(crate::timeline::StatusState {
+                id: "session:status".into(),
+                status: crate::session::state_machine::SessionPhase::Idle,
+                status_thoughts: false,
+                agents: Vec::new(),
+                checks: Some(
+                    CheckActivity {
+                        run_id: "run".into(),
+                        duration_ms: 400,
+                        started_at_ms: Some(500),
+                        completed_count: 1,
+                        total_count: 2,
+                        command_list: vec![
+                            command("Type check", CheckState::Passed, 0, Some(400)),
+                            command("ESLint", CheckState::Running, 500, None),
+                        ],
+                    }
+                    .into(),
+                ),
+            }),
+        )?;
         let document = DocumentId("check-labels".into());
         let opened = owner.open(
             document.clone(),
@@ -8163,22 +8229,15 @@ mod tests {
         parent.start_turn(parent_turn, 10)?;
 
         let mut presentation = SessionPresentation::new("session-orchard".into());
-        presentation.initialize(vec![
-            TimelineEntry::Exchange {
+        presentation.initialize_with_status(
+            vec![TimelineEntry::Exchange {
                 id: parent.id.clone(),
                 created_at_ms: parent.created_at_ms,
                 exchange: Box::new(parent),
                 agent_summaries: Vec::new(),
-            },
-            TimelineEntry::Status {
-                id: "session-orchard:status".into(),
-                created_at_ms: 0,
-                status: crate::session::state_machine::SessionPhase::Idle,
-                status_thoughts: false,
-                agents: Vec::new(),
-                checks: None,
-            },
-        ])?;
+            }],
+            Some(crate::timeline::StatusState::idle("session-orchard", false)),
+        )?;
         let document = DocumentId("transcript:live".into());
         let view = ViewId("transcript:live:view".into());
         presentation.open(document.clone(), view, WidthProfile::default())?;
@@ -8429,21 +8488,23 @@ mod tests {
     #[test]
     fn sync_omits_status_snapshot_when_status_revision_is_unchanged() -> Result<()> {
         let mut presentation = SessionPresentation::new("omit-status".into());
-        presentation.initialize(vec![TimelineEntry::Status {
-            id: "omit-status:status".into(),
-            created_at_ms: 0,
-            status: SessionPhase::Working {
-                started_at_ms: Some(1_000),
-                duration_ms: 0,
-                activity: crate::session::state_machine::WorkflowActivity::Working,
-                reasoning_summary: None,
-                running_tool: None,
-                execution: None,
-            },
-            status_thoughts: false,
-            agents: Vec::new(),
-            checks: None,
-        }])?;
+        presentation.initialize_with_status(
+            Vec::new(),
+            Some(crate::timeline::StatusState {
+                id: "omit-status:status".into(),
+                status: SessionPhase::Working {
+                    started_at_ms: Some(1_000),
+                    duration_ms: 0,
+                    activity: crate::session::state_machine::WorkflowActivity::Working,
+                    reasoning_summary: None,
+                    running_tool: None,
+                    execution: None,
+                },
+                status_thoughts: false,
+                agents: Vec::new(),
+                checks: None,
+            }),
+        )?;
         let document = DocumentId("omit-status-doc".into());
         let opened = presentation.open(
             document.clone(),

@@ -616,27 +616,6 @@ impl SessionPhase {
                 if *outcome != Some(crate::exchange::ExchangeOutcome::Cancelled)
         )
     }
-
-    /// Selects periodic text refresh only when elapsed time can advance.
-    pub(crate) fn ticking(&self) -> bool {
-        matches!(
-            self,
-            Self::Working {
-                started_at_ms: Some(_),
-                ..
-            } | Self::RetryingPlanGeneration {
-                started_at_ms: Some(_),
-                ..
-            } | Self::Compacting { .. }
-                | Self::RetryingProvider {
-                    retry: crate::provider::retry::ProviderRetry {
-                        retry_at_ms: Some(_),
-                        ..
-                    },
-                    ..
-                }
-        )
-    }
 }
 
 #[cfg(test)]

@@ -221,6 +221,8 @@ pub struct BrokerSnapshot {
     #[serde(skip)]
     pub timeline: Vec<TimelineEntry>,
     #[serde(skip)]
+    pub status_state: Option<crate::timeline::StatusState>,
+    #[serde(skip)]
     pub(crate) retired_task_notices: Vec<String>,
     pub timeline_revision: u64,
     pub status: crate::session::state_machine::SessionPhase,
@@ -3352,11 +3354,13 @@ impl HarnessBroker {
             startup_timing,
         };
         broker.refresh_input_schedule()?;
-        let initial_timeline = if created_session && (root_history || broker.is_provisional()) {
-            broker.observer.publish_resident(&broker)?.timeline
+        let initial_snapshot = if created_session && (root_history || broker.is_provisional()) {
+            broker.observer.publish_resident(&broker)?
         } else {
-            broker.observer.reconcile(&broker, &[])?.timeline
+            broker.observer.reconcile(&broker, &[])?
         };
+        let initial_timeline = initial_snapshot.timeline;
+        let initial_status = initial_snapshot.status_state;
         broker.startup_timing.timeline_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         {
             let mut presentation = broker
@@ -3371,9 +3375,9 @@ impl HarnessBroker {
             }
             presentation.set_heading_display(heading_display)?;
             if presentation.revision() == 0 {
-                presentation.initialize(initial_timeline)?;
+                presentation.initialize_with_status(initial_timeline, initial_status)?;
             } else {
-                presentation.reconcile(initial_timeline)?;
+                presentation.reconcile_with_status(initial_timeline, initial_status)?;
             }
         }
         broker.startup_timing.presentation_initialized_ms =
@@ -7267,6 +7271,7 @@ impl HarnessBroker {
             .reconcile_with_status_thoughts(
                 &self.store,
                 snapshot.timeline,
+                snapshot.status_state,
                 self.observer.status_thoughts.load(Ordering::Relaxed),
                 snapshot.retired_task_notices,
             )?;
@@ -7286,6 +7291,7 @@ impl HarnessBroker {
                 base_revision: revision,
                 revision,
                 operation: Vec::new(),
+                status: None,
             });
         }
         self.reconcile_timeline()

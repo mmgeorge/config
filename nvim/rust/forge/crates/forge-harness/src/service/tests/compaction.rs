@@ -76,16 +76,15 @@ fn assert_periodic_compaction_heading(exchange: crate::exchange::Exchange) -> Re
     let mut presentation =
         crate::buffer::session::SessionPresentation::with_clock("session".into(), clock.clone());
     let heading_id = format!("{}:summary", exchange.id);
-    presentation.initialize(vec![
-        crate::timeline::TimelineEntry::Exchange {
+    presentation.initialize_with_status(
+        vec![crate::timeline::TimelineEntry::Exchange {
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
             exchange: exchange.into(),
             agent_summaries: Default::default(),
-        },
-        crate::timeline::TimelineEntry::Status {
+        }],
+        Some(crate::timeline::StatusState {
             id: "session:status".into(),
-            created_at_ms: 0,
             status: crate::session::state_machine::SessionPhase::Compacting {
                 started_at_ms: 1_000,
                 turn_waiting: true,
@@ -93,8 +92,8 @@ fn assert_periodic_compaction_heading(exchange: crate::exchange::Exchange) -> Re
             status_thoughts: false,
             agents: Vec::new(),
             checks: None,
-        },
-    ])?;
+        }),
+    )?;
     let document = forge_buffer::identity::DocumentId("compaction-heading".into());
     let opened = presentation.open(
         document.clone(),

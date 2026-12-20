@@ -44,6 +44,8 @@ The presentation tracks expansion by node identity. Reflow can change screen row
 
 ## Status
 
+`TimelineStream` owns live session status separately from ordered transcript entries as `StatusState` (`phase`, `status_thoughts`, `agents`, and `checks`). `TimelineEntry::Status` is not stored in `entry_list`, so status-only updates emit `TimelinePatch::status` without mutating transcript entries or advancing the transcript `BufferDocument` revision. When an active plan implementation carries comparison evidence, `SessionPresentation` projects its `Declaration comparison` fold directly from `StatusState::active_comparison` outside chronological exchange ordering.
+
 Harness derives the visible phase and concurrent activity from session state. The editor uses the published metadata for animation, hints and response reveal. For active plan execution, `SessionPhase::Working` carries a slim `ExecutionStatus` with the execution ID, comparison revision, and compact counts (`has_comparison` and `attention_file_count`). The full `Option<Arc<SemanticProgress>>` is shared in memory for local transcript projection and omitted from wire serialization (`#[serde(skip)]`), keeping `document_changed` notifications small. Cancellation updates the status and transcript from the same decision. Acknowledging Stop ends the visible work even while provider cleanup continues.
 
 Between turns the owner checks whether a task continuation, queued input or compaction can actually proceed. For an eligible handoff it keeps the status pane open with `Working` and no elapsed clock until the successor starts. A blocked queue alone cannot keep the pane open. Changes to admission or cancellation cause the owner to reconsider the handoff.

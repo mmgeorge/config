@@ -308,6 +308,7 @@ impl HarnessBroker {
                         base_revision: revision,
                         revision,
                         operation: Vec::new(),
+                        status: None,
                     },
                 };
                 let delivery =
@@ -918,7 +919,7 @@ fn merge_provider_delivery(
 }
 
 fn push_coalesced_update(updates: &mut Vec<SessionUpdate>, update: SessionUpdate) {
-    let SessionUpdate::DocumentChanged { mut patch } = update else {
+    let SessionUpdate::DocumentChanged { patch } = update else {
         updates.push(update);
         return;
     };
@@ -926,18 +927,9 @@ fn push_coalesced_update(updates: &mut Vec<SessionUpdate>, update: SessionUpdate
         && !patch_is_handoff(prev)
     {
         prev.revision = prev.revision.max(patch.revision);
-        if let Some(status_op) =
-            take_last_status_operation(&patch.session_id, &mut patch.operation)
-        {
-            prev.operation.clear();
-            prev.operation.push(status_op);
-        } else if let Some(prev_status) =
-            take_last_status_operation(&prev.session_id, &mut prev.operation)
-        {
-            prev.operation.clear();
-            prev.operation.push(prev_status);
-        } else {
-            prev.operation.clear();
+        prev.operation.clear();
+        if patch.status.is_some() {
+            prev.status = patch.status;
         }
         return;
     }
@@ -952,32 +944,4 @@ fn patch_is_handoff(patch: &TimelinePatch) -> bool {
             ..
         })
     )
-}
-
-fn is_status_operation(
-    session_id: &str,
-    operation: &crate::timeline::stream::TimelineOperation,
-) -> bool {
-    use crate::timeline::stream::{EntryDetail, TimelineOperation};
-    match operation {
-        TimelineOperation::Insert { entry, .. } | TimelineOperation::Replace { entry, .. } => {
-            matches!(entry.detail, EntryDetail::Status { .. })
-        }
-        TimelineOperation::Remove { id, .. } => {
-            id.len() == session_id.len() + ":status".len()
-                && id.starts_with(session_id)
-                && id.ends_with(":status")
-        }
-        _ => false,
-    }
-}
-
-fn take_last_status_operation(
-    session_id: &str,
-    operations: &mut Vec<crate::timeline::stream::TimelineOperation>,
-) -> Option<crate::timeline::stream::TimelineOperation> {
-    let position = operations
-        .iter()
-        .rposition(|operation| is_status_operation(session_id, operation))?;
-    Some(operations.swap_remove(position))
 }

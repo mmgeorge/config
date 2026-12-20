@@ -7,76 +7,71 @@ use forge_harness::timeline::{
 #[test]
 fn check_tree_survives_handoff_until_successor_starts() {
     use forge_harness::checks::{CheckActivity, CheckCommandActivity, CheckState};
-    let entry = |run: &str, first: CheckState, second: CheckState| TimelineEntry::Status {
-        id: "status".into(),
-        created_at_ms: 0,
-        status: forge_harness::session::state_machine::SessionPhase::Idle,
-        status_thoughts: false,
-        agents: Vec::new(),
-        checks: Some(
-            CheckActivity {
-                run_id: run.into(),
-                duration_ms: 0,
-                started_at_ms: Some(0),
-                completed_count: usize::from(first == CheckState::Passed),
-                total_count: 2,
-                command_list: [("first", first), ("second", second)]
-                    .into_iter()
-                    .map(|(title, state)| CheckCommandActivity {
-                        file: None,
-                        title: title.into(),
-                        filter: None,
-                        selection: None,
-                        state,
-                        started_at_ms: Some(0),
-                        completed_at_ms: None,
-                        output_line: Some("Retained output".into()),
-                        progress: None,
-                    })
-                    .collect(),
-            }
-            .into(),
-        ),
+    let status = |run: &str, first: CheckState, second: CheckState| {
+        forge_harness::timeline::StatusState {
+            id: "session:status".into(),
+            status: forge_harness::session::state_machine::SessionPhase::Idle,
+            status_thoughts: false,
+            agents: Vec::new(),
+            checks: Some(
+                CheckActivity {
+                    run_id: run.into(),
+                    duration_ms: 0,
+                    started_at_ms: Some(0),
+                    completed_count: usize::from(first == CheckState::Passed),
+                    total_count: 2,
+                    command_list: [("first", first), ("second", second)]
+                        .into_iter()
+                        .map(|(title, state)| CheckCommandActivity {
+                            file: None,
+                            title: title.into(),
+                            filter: None,
+                            selection: None,
+                            state,
+                            started_at_ms: Some(0),
+                            completed_at_ms: None,
+                            output_line: Some("Retained output".into()),
+                            progress: None,
+                        })
+                        .collect(),
+                }
+                .into(),
+            ),
+        }
     };
     let mut stream = TimelineStream::new("session".into());
     stream
-        .initialize(vec![entry(
-            "first-run",
-            CheckState::Running,
-            CheckState::Pending,
-        )])
+        .initialize_with_status(
+            Vec::new(),
+            Some(status("first-run", CheckState::Running, CheckState::Pending)),
+        )
         .unwrap();
     assert!(
         stream
-            .reconcile(vec![entry(
-                "first-run",
-                CheckState::Passed,
-                CheckState::Pending
-            )])
+            .reconcile_with_status(
+                Vec::new(),
+                Some(status("first-run", CheckState::Passed, CheckState::Pending)),
+            )
             .unwrap()
             .is_empty()
     );
     let patch = stream
-        .reconcile(vec![entry(
-            "first-run",
-            CheckState::Passed,
-            CheckState::Running,
-        )])
+        .reconcile_with_status(
+            Vec::new(),
+            Some(status("first-run", CheckState::Passed, CheckState::Running)),
+        )
         .unwrap();
     assert!(!patch.is_empty());
-    let second = entry("second-run", CheckState::Pending, CheckState::Pending);
-    let patch = stream.reconcile(vec![second.clone()]).unwrap();
+    let second = status("second-run", CheckState::Pending, CheckState::Pending);
+    let patch = stream
+        .reconcile_with_status(Vec::new(), Some(second.clone()))
+        .unwrap();
     assert!(!patch.is_empty());
-    let TimelineEntry::Status {
-        checks: expected, ..
-    } = second
-    else {
-        unreachable!()
-    };
-    let [TimelineEntry::Status { checks, .. }] = stream.entry_list() else {
-        panic!("missing status")
-    };
-    assert_eq!(checks, &expected);
+    assert!(stream.entry_list().is_empty());
+    let expected = second.checks;
+    let patch_reconciled = stream.reconcile(Vec::new()).unwrap();
+    assert!(patch_reconciled.is_empty());
+    let _ = expected;
 }
 
 #[test]

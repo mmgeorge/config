@@ -1065,6 +1065,18 @@ impl BrokerObserver {
         } else {
             Vec::new()
         };
+        let status_state = if include_timeline {
+            let agents = crate::timeline::running_agents(&observed_agents, status_thoughts);
+            Some(crate::timeline::StatusState {
+                id: format!("{}:status", source_session.id),
+                status: status.clone(),
+                status_thoughts,
+                agents,
+                checks,
+            })
+        } else {
+            None
+        };
         let timeline = if include_timeline {
             {
                 // Indexed history pages project checks outside the exchanges retained here.
@@ -1110,15 +1122,6 @@ impl BrokerObserver {
                     });
                 }
             }
-            let agents = crate::timeline::running_agents(&observed_agents, status_thoughts);
-            timeline.push(TimelineEntry::Status {
-                checks,
-                agents,
-                status_thoughts,
-                id: format!("{}:status", source_session.id),
-                created_at_ms: 0,
-                status: status.clone(),
-            });
             timeline
         } else {
             Vec::new()
@@ -1214,6 +1217,7 @@ impl BrokerObserver {
             active_elicitation,
             artifact,
             timeline,
+            status_state,
             retired_task_notices,
             status,
             timeline_revision: check_snapshot.revision,

@@ -813,6 +813,11 @@ pub enum ProjectionSource<'source> {
         identity: &'source str,
         runs: &'source [crate::checks::CheckRun],
     },
+    /// Active declaration comparison projected outside chronological timeline entries.
+    Comparison {
+        id: &'source str,
+        execution: &'source crate::session::state_machine::ExecutionStatus,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -833,6 +838,7 @@ impl<'source> ProjectionSource<'source> {
             Self::Entry(entry) => entry.id(),
             Self::Exchange(exchange) => exchange.id.clone(),
             Self::ObservedAgent(agent) => agent.storage_id(),
+            Self::Comparison { id, .. } => (*id).to_owned(),
             Self::RetainedQuestion { identity, .. } => identity.to_owned(),
             Self::RetainedPlanSubmission { event, .. } => event.id.clone(),
             Self::RetainedRead { id, .. } => id.to_owned(),
@@ -849,7 +855,8 @@ impl<'source> ProjectionSource<'source> {
             | Self::RetainedQuestion { .. }
             | Self::RetainedPlanSubmission { .. }
             | Self::RetainedRead { .. }
-            | Self::RetainedCheckGroup { .. } => return None,
+            | Self::RetainedCheckGroup { .. }
+            | Self::Comparison { .. } => return None,
         };
         loop {
             match entry {
@@ -857,9 +864,7 @@ impl<'source> ProjectionSource<'source> {
                     entry: inherited, ..
                 } => entry = inherited,
                 TimelineEntry::Exchange { exchange, .. } => return Some(exchange),
-                TimelineEntry::SessionEvent { .. }
-                | TimelineEntry::Checks { .. }
-                | TimelineEntry::Status { .. } => return None,
+                TimelineEntry::SessionEvent { .. } | TimelineEntry::Checks { .. } => return None,
             }
         }
     }
@@ -1130,10 +1135,11 @@ pub(super) fn project_with_options(
         ProjectionSource::RetainedCheckGroup { identity, runs, .. } => {
             projection.check_group(identity, runs.iter())?;
         }
+        ProjectionSource::Comparison { id, execution } => {
+            projection.declaration_comparison(id, execution)?;
+        }
     }
-    if projection.block.is_empty()
-        && !matches!(entry, ProjectionSource::Entry(TimelineEntry::Status { .. }))
-    {
+    if projection.block.is_empty() {
         projection.literal(&format!("{}:empty", entry.id()), "", None)?;
     }
     let mut blocks: Vec<_> = projection
@@ -1207,9 +1213,9 @@ pub(super) fn project_with_options(
         | ProjectionSource::RetainedRead { exchange_id, .. }
         | ProjectionSource::RetainedCheckGroup { exchange_id, .. } => Some(exchange_id),
         ProjectionSource::ObservedAgent(agent) => Some(agent.parent_scope().exchange_id.as_str()),
-        ProjectionSource::Entry(_) | ProjectionSource::Exchange(_) => {
-            exchange.map(|exchange| exchange.id.as_str())
-        }
+        ProjectionSource::Entry(_)
+        | ProjectionSource::Exchange(_)
+        | ProjectionSource::Comparison { .. } => exchange.map(|exchange| exchange.id.as_str()),
     };
     let mut message_tail = HashMap::with_capacity(projection.message_tail.len());
     for block in &mut blocks {
@@ -1343,11 +1349,6 @@ impl<'profile> TimelineRenderer<'profile> {
             }
             TimelineEntry::Checks { run, .. } => self.checks(run, true, None)?,
             TimelineEntry::SessionEvent { event, .. } => self.session_event(event)?,
-            TimelineEntry::Status { id, .. } => {
-                if let Some(execution) = entry.active_comparison() {
-                    self.declaration_comparison(id, execution)?;
-                }
-            }
         }
         Ok(())
     }
@@ -3530,14 +3531,16 @@ pub(super) fn refresh_agent_summary_blocks(
             previous.id.clone(),
             &label,
         )?;
-        let mut new_layout = block.metadata.layout.take();
-        if let (Some(layout), Some(prev_layout)) = (&mut new_layout, &previous.metadata.layout) {
-            layout.indent = prev_layout.indent;
-        }
+        let new_layout = block.metadata.layout.take();
         let decoration = std::mem::take(&mut block.metadata.decoration);
         let conceal = std::mem::take(&mut block.metadata.conceal);
         block.metadata = previous.metadata.clone();
-        block.metadata.layout = new_layout;
+        if let Some(mut layout) = new_layout {
+            if let Some(prev_layout) = &previous.metadata.layout {
+                layout.indent = prev_layout.indent;
+            }
+            block.metadata.layout = Some(layout);
+        }
         block.metadata.decoration = decoration;
         block.metadata.conceal = conceal;
         for target in &mut block.metadata.target {
@@ -3556,16 +3559,16 @@ pub(super) fn refresh_agent_summary_blocks(
         previous_heading.id.clone(),
         &heading_text,
     )?;
-    let mut new_layout = heading.metadata.layout.take();
-    if let (Some(layout), Some(prev_layout)) =
-        (&mut new_layout, &previous_heading.metadata.layout)
-    {
-        layout.indent = prev_layout.indent;
-    }
+    let new_layout = heading.metadata.layout.take();
     let decoration = std::mem::take(&mut heading.metadata.decoration);
     let conceal = std::mem::take(&mut heading.metadata.conceal);
     heading.metadata = previous_heading.metadata.clone();
-    heading.metadata.layout = new_layout;
+    if let Some(mut layout) = new_layout {
+        if let Some(prev_layout) = &previous_heading.metadata.layout {
+            layout.indent = prev_layout.indent;
+        }
+        heading.metadata.layout = Some(layout);
+    }
     heading.metadata.decoration = decoration;
     heading.metadata.conceal = conceal;
     for fold in &mut heading.metadata.fold {
@@ -4174,6 +4177,113 @@ pub(crate) mod tests {
             display,
         )?;
         assert!(!settled.text.wire_rows().join("").contains('→'));
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_agent_summary_blocks_preserves_expand_marker_and_child_indent()
+    -> crate::error::Result<()> {
+        let parent = crate::storage::test::running_exchange("parent");
+        let running = crate::agent::summary::ChildSummary {
+            key: "child-0".into(),
+            name: "Worker".into(),
+            model: Some("model-a".into()),
+            state: crate::agent::ObservedAgentState::Active(
+                forge_provider_api::agent::AgentActiveState::Running,
+            ),
+            started: 10,
+            finished: None,
+            totals: Default::default(),
+            has_plan_edits: false,
+        };
+        let entry = TimelineEntry::Exchange {
+            id: parent.id.clone(),
+            created_at_ms: parent.created_at_ms,
+            exchange: parent.into(),
+            agent_summaries: vec![running.clone()],
+        };
+        let width = WidthProfile::default();
+        let display = HeadingDisplay::from_settings(Some(true), Some(true));
+        let projected = super::project_with_options(
+            super::ProjectionSource::Entry(&entry),
+            &width,
+            6_000,
+            super::ProjectionOptions {
+                excerpts: &Default::default(),
+                leading_separator: false,
+                heading_display: display,
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut Default::default(),
+        )?;
+        let initial_heading = projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "parent:agents")
+            .expect("agents heading")
+            .clone();
+        let initial_child = projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "parent:agents:child-0")
+            .expect("agents child")
+            .clone();
+        let expected_marker = initial_heading
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
+            .expect("heading marker")
+            .clone();
+        assert_eq!(expected_marker.text, "▸");
+        let expected_child_indent = initial_child.metadata.layout.as_ref().map(|l| l.indent);
+
+        let document = forge_buffer::document::BufferDocument::new(
+            forge_buffer::identity::DocumentId("test".into()),
+            projected.entry.block,
+        )?;
+        let completed = crate::agent::summary::ChildSummary {
+            state: crate::agent::ObservedAgentState::Finished(
+                forge_provider_api::agent::AgentOutcome::Completed,
+            ),
+            finished: Some(1_010),
+            ..running
+        };
+        let updates = super::refresh_agent_summary_blocks(
+            "parent",
+            &[completed],
+            &document,
+            &width,
+            display,
+        )?
+        .expect("in-place summary refresh");
+        let refreshed_heading = updates
+            .iter()
+            .find(|block| block.id.0 == "parent:agents")
+            .expect("refreshed heading");
+        let refreshed_child = updates
+            .iter()
+            .find(|block| block.id.0 == "parent:agents:child-0")
+            .expect("refreshed child");
+        assert_eq!(
+            refreshed_heading
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref()),
+            Some(&expected_marker)
+        );
+        assert_eq!(
+            refreshed_heading.metadata.layout.as_ref().map(|l| l.indent),
+            initial_heading.metadata.layout.as_ref().map(|l| l.indent)
+        );
+        assert_eq!(
+            refreshed_child.metadata.layout.as_ref().map(|l| l.indent),
+            expected_child_indent
+        );
         Ok(())
     }
 }

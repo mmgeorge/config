@@ -34,13 +34,11 @@ pub(super) enum StatusProjection {
 
 impl StatusProjection {
     pub fn render(
-        entry: &crate::timeline::TimelineEntry,
+        state: &crate::timeline::StatusState,
         width: &WidthProfile,
         now_ms: i64,
     ) -> Result<Self> {
-        let Some(view) = StatusView::from_entry(entry) else {
-            return Ok(Self::Unchanged);
-        };
+        let view = StatusView::from_status(state);
         Ok(Self::Replace {
             source: view.id.to_owned(),
             rendered: Box::new(view.render(width, now_ms)?),
@@ -238,25 +236,14 @@ pub(super) struct StatusView<'source> {
 }
 
 impl<'source> StatusView<'source> {
-    pub(super) fn from_entry(entry: &'source crate::timeline::TimelineEntry) -> Option<Self> {
-        let crate::timeline::TimelineEntry::Status {
-            id,
-            status,
-            agents,
-            status_thoughts,
-            checks,
-            ..
-        } = entry
-        else {
-            return None;
-        };
-        Some(Self {
-            id,
-            status,
-            agents,
-            status_thoughts: *status_thoughts,
-            checks: checks.as_ref(),
-        })
+    pub(super) fn from_status(state: &'source crate::timeline::StatusState) -> Self {
+        Self {
+            id: &state.id,
+            status: &state.status,
+            agents: &state.agents,
+            status_thoughts: state.status_thoughts,
+            checks: state.checks.as_ref(),
+        }
     }
 
     /// Render status and side activity in one block so timers and layout commit atomically.

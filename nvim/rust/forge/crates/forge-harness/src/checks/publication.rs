@@ -119,6 +119,7 @@ mod tests {
                     base_revision: revision - 1,
                     revision,
                     operation: Vec::new(),
+                    status: None,
                 },
             );
         }

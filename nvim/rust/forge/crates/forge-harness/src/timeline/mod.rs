@@ -21,6 +21,46 @@ pub(crate) use status_agent::running_agents;
 
 pub use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
 
+/// Live session status owned separately from ordered transcript entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusState {
+    pub id: String,
+    pub status: SessionPhase,
+    /// Controls the status preview independently of retained thought messages.
+    pub status_thoughts: bool,
+    /// Unfinished observed child exchanges across the root session, independent of its phase.
+    pub agents: Vec<StatusAgent>,
+    /// Active checks independent of the main workflow phase.
+    pub checks: Option<crate::checks::CheckStatus>,
+}
+
+impl StatusState {
+    pub(crate) fn idle(session_id: &str, status_thoughts: bool) -> Self {
+        Self {
+            id: format!("{session_id}:status"),
+            status: SessionPhase::Idle,
+            status_thoughts,
+            agents: Vec::new(),
+            checks: None,
+        }
+    }
+
+    pub(crate) fn active_comparison(
+        &self,
+    ) -> Option<&crate::session::state_machine::ExecutionStatus> {
+        use crate::session::state_machine::WorkflowActivity;
+
+        match &self.status {
+            SessionPhase::Working {
+                execution: Some(execution),
+                activity: WorkflowActivity::Implementing,
+                ..
+            } if execution.has_comparison() && execution.progress.is_some() => Some(execution),
+            _ => None,
+        }
+    }
+}
+
 /// Owns one projected timeline entry and the exchanges placed beneath it.
 /// Live patches identify this entry so the renderer can borrow it from its owner.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -48,18 +88,6 @@ pub enum TimelineEntry {
         created_at_ms: i64,
         run: Box<crate::checks::CheckRun>,
     },
-    #[serde(skip_deserializing)]
-    Status {
-        id: String,
-        created_at_ms: i64,
-        status: SessionPhase,
-        /// Controls the status preview independently of retained thought messages.
-        status_thoughts: bool,
-        /// Unfinished observed child exchanges across the root session, independent of its phase.
-        agents: Vec<StatusAgent>,
-        /// Active checks independent of the main workflow phase.
-        checks: Option<crate::checks::CheckStatus>,
-    },
 }
 
 impl TimelineEntry {
@@ -71,10 +99,9 @@ impl TimelineEntry {
     fn id_ref(&self) -> &str {
         match self {
             Self::Inherited { entry, .. } => entry.id_ref(),
-            Self::Exchange { id, .. }
-            | Self::SessionEvent { id, .. }
-            | Self::Checks { id, .. }
-            | Self::Status { id, .. } => id,
+            Self::Exchange { id, .. } | Self::SessionEvent { id, .. } | Self::Checks { id, .. } => {
+                id
+            }
         }
     }
 
@@ -109,27 +136,7 @@ impl TimelineEntry {
             Self::Inherited { entry, .. } => entry.created_at_ms(),
             Self::Exchange { created_at_ms, .. }
             | Self::SessionEvent { created_at_ms, .. }
-            | Self::Checks { created_at_ms, .. }
-            | Self::Status { created_at_ms, .. } => *created_at_ms,
-        }
-    }
-
-    pub(crate) fn active_comparison(
-        &self,
-    ) -> Option<&crate::session::state_machine::ExecutionStatus> {
-        use crate::session::state_machine::WorkflowActivity;
-
-        match self {
-            Self::Status {
-                status:
-                    SessionPhase::Working {
-                        execution: Some(execution),
-                        activity: WorkflowActivity::Implementing,
-                        ..
-                    },
-                ..
-            } if execution.has_comparison() && execution.progress.is_some() => Some(execution),
-            _ => None,
+            | Self::Checks { created_at_ms, .. } => *created_at_ms,
         }
     }
 
@@ -139,7 +146,6 @@ impl TimelineEntry {
             Self::Inherited { entry, .. } => return entry.display_order(),
             Self::Exchange { .. } => DisplayKind::Exchange,
             Self::Checks { .. } | Self::SessionEvent { .. } => DisplayKind::Notice,
-            Self::Status { .. } => return None,
         };
         let id = self.id_ref().rsplit(':').next()?.parse().ok()?;
         Some(DisplayOrder(self.created_at_ms(), kind, id))

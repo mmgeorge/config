@@ -217,14 +217,16 @@ fn blocked_tasks_offer_no_interrupt_hint() -> Result<()> {
 /// Read the phase as the editor receives it when opening a document.
 fn phase_status(status: SessionPhase) -> Result<forge_buffer::block::BufferBlock> {
     let mut owner = SessionPresentation::new("session".into());
-    owner.initialize(vec![TimelineEntry::Status {
-        id: "session:status".into(),
-        created_at_ms: 0,
-        status,
-        status_thoughts: false,
-        agents: Vec::new(),
-        checks: None,
-    }])?;
+    owner.initialize_with_status(
+        Vec::new(),
+        Some(forge_harness::timeline::StatusState {
+            id: "session:status".into(),
+            status,
+            status_thoughts: false,
+            agents: Vec::new(),
+            checks: None,
+        }),
+    )?;
     owner
         .open(
             DocumentId("transcript".into()),
