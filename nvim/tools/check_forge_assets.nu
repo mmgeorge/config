@@ -1,8 +1,8 @@
 const repository_root = path self | path dirname | path dirname | path dirname
 const asset_manifests = [
-  nvim/rust/forge/crates/forge-syntax/grammar/manifest.json
-  nvim/rust/forge/crates/forge-syntax/query/manifest.json
-  nvim/rust/forge/vendor/grammar-manifest.json
+  nvim/plugins/forge/rust/crates/forge-syntax/grammar/manifest.json
+  nvim/plugins/forge/rust/crates/forge-syntax/query/manifest.json
+  nvim/plugins/forge/rust/vendor/grammar-manifest.json
 ]
 
 def verify-asset [root: path, entry: record] {

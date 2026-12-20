@@ -1,4 +1,4 @@
-# The single runner for the Neovim Lua tests. Each plugin keeps them in `nvim/lua/<plugin>/tests/`:
+# The single runner for the Neovim Lua tests. Each plugin keeps them in `nvim/plugins/<plugin>/tests/`:
 # unit tests under `tests/unit/` and integration tests under `tests/integration/`, both mirroring the
 # plugin's source tree, and every test file ends in `.test.lua` and returns a `MiniTest.new_set()`.
 # A unit test file runs as one shard, its cases in sequence in one headless Neovim; an integration
@@ -17,7 +17,7 @@ const startup_argument_list = [
 ]
 # Every test process runs its file through this bootstrap. The runner clones the pinned mini.test
 # commit once into a commit-named cache directory and puts it on each process's 'runtimepath'.
-const minitest_shard_path = "nvim/lua/forge/tests/support/minitest_shard.lua"
+const minitest_shard_path = "nvim/plugins/forge/tests/support/minitest_shard.lua"
 const minitest_repository = "https://github.com/nvim-mini/mini.test"
 const minitest_commit = "0d0c3257cf799a6a1869fdb4bdda8f330bb63e03"
 
@@ -40,11 +40,11 @@ def repository_relative [entry: string] {
 # Forge uses integration cases. Other plugins can also keep mirrored unit files.
 # Helpers and recorded payloads stay outside both discovery trees.
 def is_unit_test_path [relative: string] {
-  $relative =~ '^nvim/lua/[^/]+/tests/unit/.+\.test\.lua$'
+  $relative =~ '^nvim/plugins/[^/]+(?:/lua/[^/]+)?/tests/unit/.+\.test\.lua$'
 }
 
 def is_integration_fixture_path [relative: string] {
-  $relative =~ '^nvim/lua/[^/]+/tests/integration/.+\.test\.lua$'
+  $relative =~ '^nvim/plugins/[^/]+(?:/lua/[^/]+)?/tests/integration/.+\.test\.lua$'
 }
 
 def is_fixture_path [relative: string] {
@@ -52,11 +52,11 @@ def is_fixture_path [relative: string] {
 }
 
 def is_test_tree_path [relative: string] {
-  $relative =~ '^nvim/lua/[^/]+/tests/'
+  $relative =~ '^nvim/plugins/[^/]+(?:/lua/[^/]+)?/tests/'
 }
 
 def fixture_file_list [] {
-  glob nvim/lua/*/tests/{unit,integration}/**/*.test.lua
+  glob nvim/plugins/{*,*/lua/*}/tests/{unit,integration}/**/*.test.lua
   | each {|file| repository_relative $file } | uniq | where {|file| is_fixture_path $file }
 }
 
@@ -65,11 +65,16 @@ def fixture_name [relative: string] {
   $relative | path basename | str replace --regex '\.test\.lua$' ''
 }
 
+# Main modules use plugin-level tests. Auxiliary modules keep their own tests beside the source.
+def source_layout [relative: string] {
+  $relative | str replace --regex '^(nvim/plugins/[^/]+)/lua/(forge|cursor_picker|keyhelp)(/|$)' '$1$3'
+}
+
 # The unit test file that covers a source file, by mirroring its path under `tests/unit/`.
 def unit_test_for_source [relative: string] {
-  let parts = $relative | parse --regex '^nvim/lua/(?<plugin>[^/]+)/(?<source>.+)\.lua$'
+  let parts = source_layout $relative | parse --regex '^nvim/plugins/(?<plugin>[^/]+(?:/lua/(?:github|rust_sidecar))?)/(?<source>.+)\.lua$'
   if ($parts | is-empty) or ($relative | str contains "/tests/") { return null }
-  $"nvim/lua/($parts.0.plugin)/tests/unit/($parts.0.source).test.lua"
+  $"nvim/plugins/($parts.0.plugin)/tests/unit/($parts.0.source).test.lua"
 }
 
 # The top-level cases a test file declares as `T["name"] = ...` at column zero, which `path::name`
@@ -97,27 +102,27 @@ def all_fixture_list [] {
 # source directory selects matching integration and unit directories where present.
 # A plugin root selects its whole tests directory.
 def mirrored_test_directory_list [directory: string] {
-  if $directory == "nvim/lua" { return ["nvim/lua"] }
+  if $directory == "nvim/plugins" { return ["nvim/plugins"] }
   if (is_test_tree_path $"($directory)/") { return [$directory] }
-  let parts = $directory | parse --regex '^nvim/lua/(?<plugin>[^/]+)(?:/(?<source>.+))?$'
+  let parts = source_layout $directory | parse --regex '^nvim/plugins/(?<plugin>[^/]+(?:/lua/(?:github|rust_sidecar))?)(?:/(?<source>.+))?$'
   if ($parts | is-empty) { return [] }
-  let plugin_tests = $"nvim/lua/($parts.0.plugin)/tests"
+  let plugin_tests = $"nvim/plugins/($parts.0.plugin)/tests"
   let source = $parts.0.source
   if ($source | is-empty) { [$plugin_tests] } else { [$"($plugin_tests)/unit/($source)" $"($plugin_tests)/integration/($source)"] }
 }
 
-# A `--suite` or path argument that names a directory under `nvim/lua`, normalized to its
+# A `--suite` or path argument that names a directory under `nvim/plugins`, normalized to its
 # repository path; null for anything else.
 def test_directory [value: string] {
   let relative = repository_relative $value | str trim --right --char '/'
-  if ($relative =~ '^nvim/lua(/|$)') and ($relative | path type) == "dir" { $relative } else { null }
+  if ($relative =~ '^nvim/plugins(/|$)') and ($relative | path type) == "dir" { $relative } else { null }
 }
 
 # A suite name such as `status`, `lsp`, or `client`: the source area whose mirrored integration
 # directory has that name, with its unit mirror.
 def named_area_directory_list [name: string] {
   if not ($name =~ '^[a-z_]+$') { return [] }
-  let candidates = glob nvim/lua/*/tests/integration/**/ | each {|directory| repository_relative $directory | str trim --right --char '/' }
+  let candidates = glob nvim/plugins/{*,*/lua/*}/tests/integration/**/ | each {|directory| repository_relative $directory | str trim --right --char '/' }
   | where {|directory| ($directory | path basename) == $name }
   if ($candidates | length) != 1 { return [] }
   let integration = $candidates | first
@@ -148,9 +153,9 @@ def suite_fixture_list [suite: string] {
 # the file's own directory or an ancestor, where a top-level module's area is the directory named
 # after it. Null when the plugin has no such directory.
 def integration_area_for_source [relative: string] {
-  let parts = $relative | parse --regex '^nvim/lua/(?<plugin>[^/]+)/(?<source>.+)\.lua$'
+  let parts = source_layout $relative | parse --regex '^nvim/plugins/(?<plugin>[^/]+(?:/lua/(?:github|rust_sidecar))?)/(?<source>.+)\.lua$'
   if ($parts | is-empty) { return null }
-  let integration = $"nvim/lua/($parts.0.plugin)/tests/integration"
+  let integration = $"nvim/plugins/($parts.0.plugin)/tests/integration"
   let segments = $parts.0.source | split row "/"
   let candidates = (($segments | length) - 1)..0 | each {|count|
     let directory = $segments | first ([$count 1] | math max) | str join "/"
@@ -199,13 +204,13 @@ def affected_fixture_list [path_list: list<string>] {
   $path_list | each {|file|
     if (is_fixture_path $file) {
       if ($file | path exists) { expand_cases $file } else { [] }
-    } else if (is_test_tree_path $file) or not ($file =~ '^nvim/lua/[^/]+/.+\.lua$') {
+    } else if (is_test_tree_path $file) or not ($file =~ '^nvim/plugins/[^/]+/lua/[^/]+/.+\.lua$') {
       all_fixture_list
     } else {
       let unit_test = unit_test_for_source $file
       let mirrored = if $unit_test != null and ($unit_test | path exists) { expand_cases $unit_test } else { [] }
       let area = integration_area_for_source $file
-      let plugin_tests = $file | str replace --regex '^(nvim/lua/[^/]+)/.*$' '$1/tests'
+      let plugin_tests = source_layout $file | str replace --regex '^(nvim/plugins/[^/]+(?:/lua/(?:github|rust_sidecar))?)/.*$' '$1/tests'
       let covering = if $area != null { directory_fixture_list [$area] } else if ($plugin_tests | path type) == "dir" { directory_fixture_list [$plugin_tests] } else { all_fixture_list }
       $covering | append $mirrored
     }
@@ -459,11 +464,11 @@ def default_jobs [] {
 # Run Forge Lua tests in parallel, each case under a five-second deadline.
 #
 # Positional arguments select tests; with none, `--suite` selects them. Each argument is one of:
-#   a test file        nvim/lua/forge/tests/integration/client/client.test.lua
+#   a test file        nvim/plugins/forge/tests/integration/client/client.test.lua
 #   a test name        client selects every file named client.test.lua
 #   one case           client::publication_replay, or a test file path followed by ::case
-#   a source file      nvim/lua/forge/client.lua selects its integration area
-#   a directory        nvim/lua/forge/lsp selects the matching test directories
+#   a source file      nvim/plugins/forge/lua/forge/client.lua selects its integration area
+#   a directory        nvim/plugins/forge/lua/forge/lsp selects the matching test directories
 #                      or any directory under a plugin's tests/
 # `--filter` then keeps only the cases whose `path::case` entry matches a regular expression, so
 # `--filter rename` runs every case whose file or case name mentions renaming, and
@@ -475,11 +480,11 @@ def default_jobs [] {
 #   nu .forge/checks/lua-tests.nu client::publication_replay             one case
 #   nu .forge/checks/lua-tests.nu --suite status                      a source area's unit and integration tests
 #   nu .forge/checks/lua-tests.nu --filter 'harper|wordlist'          every matching case in the repository
-#   nu .forge/checks/lua-tests.nu --affected nvim/lua/forge/client.lua  tests covering changed paths
+#   nu .forge/checks/lua-tests.nu --affected nvim/plugins/forge/lua/forge/client.lua  tests covering changed paths
 #   nu .forge/checks/lua-tests.nu --lua "vim.g.forge_test_language = 'rust'" buffer  setup before each test
 def main [
   ...test_path: string  # Test files, source files, directories, test names, or name::case; changed paths with --affected
-  --suite: string = "all"  # all, a source area such as status, or a directory under nvim/lua
+  --suite: string = "all"  # all, a source area such as status, or a directory under nvim/plugins
   --affected  # Treat the paths as changed repository paths and run the tests that cover them
   --filter: string  # Regular expression a case's path::case entry must match to run
   --jobs: int  # Maximum concurrent fixtures; defaults to a sixth of the logical CPUs
@@ -567,7 +572,7 @@ def adapter_items [cases: list, files: list<string> = []] {
     $items = $items | append {id: $file, parent: $parent, label: ($file | path basename), case: false, path: $file}
     mut directory = $parent
     loop {
-      let root = $directory =~ '^nvim/lua/[^/]+/tests$'
+      let root = $directory =~ '^nvim/plugins/[^/]+(?:/lua/[^/]+)?/tests$'
       let next = $directory | path dirname | str replace --all '\' '/'
       let node = {id: $directory, label: ($directory | path basename), case: false}
       $items = $items | append (if $root { $node } else { $node | insert parent $next })
@@ -585,7 +590,7 @@ def adapter_files [ids: list<string>] {
   if ($ids | is-empty) { return $defaults }
   $ids | each {|id|
     let file = (split_fixture_entry $id).path
-    if ($file =~ '^nvim/lua/[^/]+/tests/.+\.test\.lua$') and not ($file | split row '/' | any {|part| $part == '..' }) and ($file | path type) == 'file' {
+    if ($file =~ '^nvim/plugins/[^/]+(?:/lua/[^/]+)?/tests/.+\.test\.lua$') and not ($file | split row '/' | any {|part| $part == '..' }) and ($file | path type) == 'file' {
       [$file]
     } else {
       $defaults | where {|candidate| $candidate | str starts-with $"($file)/" }
@@ -599,13 +604,13 @@ def adapter_affected_files [paths: list<string>] {
   $paths | each {|file|
     if (is_fixture_path $file) {
       if ($file | path type) == 'file' { [$file] } else { [] }
-    } else if (is_test_tree_path $file) or not ($file =~ '^nvim/lua/[^/]+/.+\.lua$') {
+    } else if (is_test_tree_path $file) or not ($file =~ '^nvim/plugins/[^/]+/lua/[^/]+/.+\.lua$') {
       $defaults
     } else {
       let unit = unit_test_for_source $file
       let units = if $unit != null and ($unit | path type) == 'file' { [$unit] } else { [] }
       let area = integration_area_for_source $file
-      let directory = if $area != null { $area } else { $file | str replace --regex '^(nvim/lua/[^/]+)/.*$' '$1/tests' }
+      let directory = if $area != null { $area } else { source_layout $file | str replace --regex '^(nvim/plugins/[^/]+(?:/lua/(?:github|rust_sidecar))?)/.*$' '$1/tests' }
       $defaults | where {|candidate| $candidate | str starts-with $"($directory)/" } | append $units
     }
   } | flatten | uniq | sort
@@ -697,7 +702,7 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
       $group.cases | each {|case| {fixture: $case.id, remaining: [$case.id]} }
     }
   } | flatten | sort-by fixture
-  let widened = $affected | where {|file| (is_test_tree_path $file) and not (is_fixture_path $file) or not ($file =~ '^nvim/lua/[^/]+/.+\.lua$') }
+  let widened = $affected | where {|file| (is_test_tree_path $file) and not (is_fixture_path $file) or not ($file =~ '^nvim/plugins/[^/]+/lua/[^/]+/.+\.lua$') }
   mut plan = {event: "plan", cases: ($cases | get id), items: (adapter_items $cases)}
   if not ($widened | is-empty) { $plan = $plan | insert widened $"Shared test infrastructure changed: ($widened | str join ', ')" }
   adapter_emit $request.events $plan

@@ -4,6 +4,8 @@
 
 (defcfg
   process-unmapped-keys yes
+  notify-error no
+  notify-cfg-reload no
 )
 
 (defsrc
@@ -31,7 +33,15 @@
   w      g    d    f    b    q    l    u    o    y
   r      s    t    h    k    j    n    e    a    i
   c      m    p    v    x    z    ;    ,    .    /
-  @escctl @alt spc _    tab  lrld-next
+  @escctl @alt spc _    tab  (layer-switch qwerty)
+)
+
+(deflayer qwerty
+  1    2    3    4    5    6    7    8    9    0
+  q    w    e    r    t    y    u    i    o    p
+  a    s    d    f    g    h    j    k    l    ;
+  z    x    c    v    b    n    m    ,    .    /
+  caps lalt spc ret tab (layer-switch base)
 )
 
 ;; Use the same leftward rotation for Meta's bottom-left symbols as for the letters.

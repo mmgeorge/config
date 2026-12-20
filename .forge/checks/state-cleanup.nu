@@ -11,7 +11,7 @@ def --env main [] {
   'old user preference' | save ($data | path join 'provider.json')
   'old unclassified content' | save ($data | path join 'discarded.txt')
   {checks: {probe: {trigger: {}, action: {category: 'custom', command: [$nu.current-exe '--no-config-file' '-c' 'exit 0']}}}} | to json | save ($workspace | path join '.forge.json')
-  let executable = $repository | path join 'nvim/rust/forge/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
+  let executable = $repository | path join 'nvim/plugins/forge/rust/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   try {
     host_initialize

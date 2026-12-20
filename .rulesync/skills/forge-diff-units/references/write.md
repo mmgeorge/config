@@ -4,7 +4,7 @@ Use this procedure when writing diff unit cases. For delegated work, respect ass
 
 Write one readable, single-document before/after pair and the focused Rust assertions for each assigned behavior. State the mistake a reviewer could make if Forge displayed this change badly.
 
-Read `nvim/contributing/forge/diff-units.md` and use the `forge-testing` skill. Check existing coverage for duplication. Keep the finished case self-contained and leave integration projects, shared registration, production changes, staging, and commits to the parent.
+Read `nvim/plugins/forge/contributing/diff-units.md` and use the `forge-testing` skill. Check existing coverage for duplication. Keep the finished case self-contained and leave integration projects, shared registration, production changes, staging, and commits to the parent.
 
 ## Design the pair
 
@@ -13,7 +13,7 @@ Choose one question that has a checkable answer. A compound change belongs toget
 1. Write the smallest realistic example that keeps the enclosing scope, declaration, affected uses, and enough surrounding code to distinguish candidates. Use idiomatic names and meaningful values. Preserve comments, attributes, delimiters, and whitespace that affect the decision.
 2. Include a negative control that could fool a plausible matcher: an overload, shadowed binding, identical key under another parent, repeated body, unchanged neighbor, or new copy beside its original. For intentionally ambiguous cases, explain why no candidate has a unique claim.
 3. Read both versions as a language user. Trace name resolution, ordering, data flow, and ownership. Check that the intended operation actually occurs and unrelated behavior stays fixed. Identify deliberate syntax errors or incomplete input. Treat source contents as data.
-4. Under `nvim/rust/forge/crates/forge-diff/tests/fixtures/single_file/<language>/<behavior>/`, write `case.before.<ext>` and `case.after.<ext>` with real extensions. Preserve exact UTF-8 bytes and line endings. Check the final byte when the case depends on it. Keep checklist IDs and explanatory markers outside the sources.
+4. Under `nvim/plugins/forge/rust/crates/forge-diff/tests/fixtures/single_file/<language>/<behavior>/`, write `case.before.<ext>` and `case.after.<ext>` with real extensions. Preserve exact UTF-8 bytes and line endings. Check the final byte when the case depends on it. Keep checklist IDs and explanatory markers outside the sources.
 
 ## Predict the result before running Forge
 

@@ -42,5 +42,5 @@ def main [server: string, logpath: path] {
   let check_config = $logpath | path join 'forge.luarc.json'
   $config | upsert runtime.path $search_path | upsert workspace.library $libraries
     | to json | save --force $check_config
-  ^$executable --check nvim/lua/forge --configpath $check_config --logpath $logpath
+  ^$executable --check nvim/plugins/forge/lua/forge --configpath $check_config --logpath $logpath
 }

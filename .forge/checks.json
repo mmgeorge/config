@@ -170,7 +170,7 @@
     },
     {
       "name": "rust-build",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "cargo": {
         "cargo_profile": "dev",
         "locked": true,
@@ -182,7 +182,7 @@
     },
     {
       "name": "rust-build-release",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "command": {
         "type": "build",
         "run": {
@@ -205,7 +205,7 @@
     },
     {
       "name": "rust-check",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "cargo": {
         "cargo_profile": "dev",
         "locked": true,
@@ -217,7 +217,7 @@
     },
     {
       "name": "rust-format",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "command": {
         "type": "format",
         "check": {
@@ -295,7 +295,7 @@
     },
     {
       "name": "rust-lint",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "cargo": {
         "cargo_profile": "dev",
         "locked": true,
@@ -307,7 +307,7 @@
     },
     {
       "name": "rust-test",
-      "directory": "nvim/rust/forge",
+      "directory": "nvim/plugins/forge/rust",
       "builtin": "rust-nextest"
     }
   ]

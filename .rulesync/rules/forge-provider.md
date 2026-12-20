@@ -1,23 +1,23 @@
 ---
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
-  - 'nvim/rust/forge/crates/forge-provider*/**/*'
-  - 'nvim/rust/forge/crates/forge-harness/src/provider/**/*'
-  - 'nvim/rust/forge/crates/forge-harness/src/exchange/input*.rs'
-  - 'nvim/rust/forge/crates/forge-harness/src/tools/runtime.rs'
-  - 'nvim/rust/forge/crates/forge-harness-service/tests/service/runtime/retry.rs'
-  - 'nvim/rust/forge/crates/forge-harness-service/tests/service/**/steering.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-provider*/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/provider/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/exchange/input*.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/tools/runtime.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/runtime/retry.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/**/steering.rs'
 ---
 # Forge providers
 
-Treat any shared Forge feature or cross-adapter defect as applying to **every selectable provider** unless the user restricts the scope. The provider running the current session, a sample trace, or the first working adapter does not narrow the scope. For a defect observed in one adapter, check sibling adapters under `nvim/rust/forge/crates/forge-provider-*` plus `forge-provider-runtime` and `forge-harness/src/provider/`, fix shared causes once, and keep native fixes local to affected adapters.
+Treat any shared Forge feature or cross-adapter defect as applying to **every selectable provider** unless the user restricts the scope. The provider running the current session, a sample trace, or the first working adapter does not narrow the scope. For a defect observed in one adapter, check sibling adapters under `nvim/plugins/forge/rust/crates/forge-provider-*` plus `forge-provider-runtime` and `forge-harness/src/provider/`, fix shared causes once, and keep native fixes local to affected adapters.
 
 ## Establish coverage
 
 Before designing or editing, trace the operation from the Harness caller through the provider boundary:
 
-1. Read `providers.md` and `harness.md` in `nvim/contributing/forge/architecture/`, and inspect the closest operation in `nvim/rust/forge/crates/forge-provider-api/src/provider.rs` and its callers.
-2. Enumerate every selectable entry in `nvim/rust/forge/crates/forge-providers/src/registry.rs`, following each to `forge-provider-<name>/definition/src/lib.rs` (declared support), `src/registration.rs` (factory), and its native implementation (negotiated support). Keep the ordered catalog in `forge-test` in sync when adding an adapter. Antigravity uses ACP in `forge-provider-antigravity`, shared execution lives in `forge-provider-runtime`, and `forge-provider-mock` cannot prove native support.
+1. Read `providers.md` and `harness.md` in `nvim/plugins/forge/contributing/architecture/`, and inspect the closest operation in `nvim/plugins/forge/rust/crates/forge-provider-api/src/provider.rs` and its callers.
+2. Enumerate every selectable entry in `nvim/plugins/forge/rust/crates/forge-providers/src/registry.rs`, following each to `forge-provider-<name>/definition/src/lib.rs` (declared support), `src/registration.rs` (factory), and its native implementation (negotiated support). Keep the ordered catalog in `forge-test` in sync when adding an adapter. Antigravity uses ACP in `forge-provider-antigravity`, shared execution lives in `forge-provider-runtime`, and `forge-provider-mock` cannot prove native support.
 3. For each provider, identify the native operation, preconditions, and verification test from the installed SDK, protocol schema, negotiated capabilities, and wire fixtures. A CLI command or incoming event alone does not prove the adapter can issue a request.
 
 When a provider cannot implement the requested behavior, **tell the user as soon as the gap is clear**: name the provider, the missing or conditional operation, the evidence, and the user-visible effect. Continue the supported work, and ask before altering agreed behavior or adding a workaround with different effects.
@@ -38,4 +38,4 @@ For retry changes, verify the final native result and preceding lifecycle agains
 
 End a turn with the provider's native interrupt and keep its process and conversation alive. Never terminate or restart a provider to stop a turn, end a process the turn started, or clean up afterward (including shell commands, running tools, background terminals, unanswered starts or steers, and opening providers).
 
-If a process outlives an interrupt, fix it in that adapter's interrupt path or report it. Keep Copilot's existing exception (ending the interrupted foreground command's own processes because Copilot cancels only the wrapper), and require evidence before adding the same behavior elsewhere. The only two other exceptions are Stop with child agents unreachable by a root interrupt, and recovery after an interrupt fails or goes unanswered past `STOP_INTERRUPT_DEADLINE` (report the interrupt error first). Get explicit user approval before adding another exception. See `nvim/contributing/forge/architecture/providers.md`.
+If a process outlives an interrupt, fix it in that adapter's interrupt path or report it. Keep Copilot's existing exception (ending the interrupted foreground command's own processes because Copilot cancels only the wrapper), and require evidence before adding the same behavior elsewhere. The only two other exceptions are Stop with child agents unreachable by a root interrupt, and recovery after an interrupt fails or goes unanswered past `STOP_INTERRUPT_DEADLINE` (report the interrupt error first). Get explicit user approval before adding another exception. See `nvim/plugins/forge/contributing/architecture/providers.md`.

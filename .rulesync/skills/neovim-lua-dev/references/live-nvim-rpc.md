@@ -85,7 +85,7 @@ Select windows with `vim.api.nvim_list_wins()` and `vim.api.nvim_set_current_win
 
 ```powershell
 nvim --server $env:NVIM --remote-send ':echo "hello"<CR>'
-nvim --server $env:NVIM --remote nvim/lua/forge/init.lua
+nvim --server $env:NVIM --remote nvim/plugins/forge/lua/forge/init.lua
 ```
 
 ## Common Diagnostic Queries

@@ -1,6 +1,6 @@
 # Refresh native protocol recordings without running repository test cases.
 const repository = path self | path dirname | path dirname | path dirname
-const fixtures = $repository | path join 'nvim/rust/forge/crates/forge-check-adapters/src/rust_nextest/fixtures'
+const fixtures = $repository | path join 'nvim/plugins/forge/rust/crates/forge-check-adapters/src/rust_nextest/fixtures'
 use std/assert
 
 def normalize [text: string, workspace: path] {

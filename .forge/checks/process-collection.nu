@@ -12,7 +12,7 @@ def main [--probe: path] {
   assert equal $compiled.exit_code 0 $compiled.stderr
   let ready = $scratch | path join 'ready.json'
   let release = $scratch | path join 'release'
-  let process_probe = $probe | default ($repository | path join 'nvim/rust/forge/target/debug/examples' (if $nu.os-info.name == 'windows' { 'process_collection.exe' } else { 'process_collection' }))
+  let process_probe = $probe | default ($repository | path join 'nvim/plugins/forge/rust/target/debug/examples' (if $nu.os-info.name == 'windows' { 'process_collection.exe' } else { 'process_collection' }))
   assert ($process_probe | path exists) 'Build forge-process --example process_collection before running this fixture'
   for ending in ['released' 'cancelled'] {
     let direct_ready = $scratch | path join $"direct-($ending).json"
@@ -96,7 +96,7 @@ def main [--probe: path] {
   ^git -C $workspace add fixture.txt
   ^git -C $workspace -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m fixture
   $env.FORGE_REPOSITORY_RESERVATIONS_DIR = $scratch | path join 'reservations'
-  let executable = $repository | path join 'nvim/rust/forge/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
+  let executable = $repository | path join 'nvim/plugins/forge/rust/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   print $"Process collection evidence: ($scratch)"
   try {

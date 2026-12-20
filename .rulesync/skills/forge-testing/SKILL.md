@@ -18,7 +18,7 @@ Name the failure a user would notice, check existing coverage, and ask which com
 | Jump to a definition | The host authorizes access and resolves the proposal target. | Neovim opens the file at the right byte column and jump back restores the review. |
 | Deliver a response | The host sends the expected response data. | The Lua client routes interleaved replies to the right callbacks and releases pending requests on disconnect. |
 
-Choose one side unless each catches a distinct failure. If the assertion only needs the host result, cover it in Rust. When both sides depend on wire data, verify the committed recording in Rust and replay it through the real Lua consumer. See `nvim/contributing/forge/editor-tests.md`.
+Choose one side unless each catches a distinct failure. If the assertion only needs the host result, cover it in Rust. When both sides depend on wire data, verify the committed recording in Rust and replay it through the real Lua consumer. See `nvim/plugins/forge/contributing/editor-tests.md`.
 
 ## Choose the Rust suite
 
@@ -58,6 +58,6 @@ See [working examples](references/recipes.md) for full scenarios.
 Use `mini-test` and `neovim-lua-dev` alongside `.rulesync/rules/forge-tests.md`.
 
 - **RPC mocking:** In Lua production modules, bind one `local rpc = require("forge.rpc")` and call named operations such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or isolation hook, install `mock_client.new()` from `tests/support/mock_client.lua`, and register replies with `host:respond`, `host:handle`, `host:defer`, and `host:take`. Never override `client.request` or replace `package.loaded["forge.client"]` (which leaves captured references pointing at a real host). For client transport tests, keep the real client and mock the process instead.
-- **Provider smoke sync:** When adding a selectable provider, add its single `smoke_<provider>` case in `nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua` and update the expected smoke list in `.forge/checks/lua-adapter.test.nu` in the same change.
+- **Provider smoke sync:** When adding a selectable provider, add its single `smoke_<provider>` case in `nvim/plugins/forge/tests/integration/views/harness/provider_smoke.test.lua` and update the expected smoke list in `.forge/checks/lua-adapter.test.nu` in the same change.
 
-Follow the `rust` and `nextest` skills for language and runner details. Inside Harness use configured checks, and outside Harness follow `nvim/contributing/forge/building-and-testing.md`.
+Follow the `rust` and `nextest` skills for language and runner details. Inside Harness use configured checks, and outside Harness follow `nvim/plugins/forge/contributing/building-and-testing.md`.

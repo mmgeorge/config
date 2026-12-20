@@ -38,7 +38,7 @@ export def --env host_request [method: string, params: record = {}] {
 }
 
 export def --env host_initialize [] {
-  let path = $repository | path join 'nvim/forge/protocol-version.txt'
+  let path = $repository | path join 'nvim/plugins/forge/forge/protocol-version.txt'
   let contents = open --raw $path
   assert ($contents =~ '^[0-9]+\n\z') $"Expected an unsigned decimal version and LF in ($path)"
   let version = $contents | str trim | into int
@@ -463,7 +463,7 @@ def main [probe_workspace?: path, probe_root?: path, --nextest-only, --measureme
   if $probe_workspace != null {
     if $probe_root == null { error make {msg: 'Probe storage root is required'} }
     mkdir $probe_root
-    let executable = $repository | path join 'nvim/rust/forge/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
+    let executable = $repository | path join 'nvim/plugins/forge/rust/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
     host_start $executable $probe_root
     try {
       host_initialize
@@ -702,7 +702,7 @@ test = false
     $definitions | insert $case.name {trigger: {}, action: {category: 'format', adapter: {script: {command: [$nu.current-exe '--stdin' '--no-config-file' $fixture $case.name]}}}}
   }
   {checks: $definitions} | to json | save ($workspace | path join '.forge.json')
-  let executable = $repository | path join 'nvim/rust/forge/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
+  let executable = $repository | path join 'nvim/plugins/forge/rust/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   print $"Integration evidence: ($scratch)"
   try {
@@ -1015,7 +1015,7 @@ test = false
     error make {msg: $"($failure.msg)\nEvidence: ($scratch)"}
   }
   let probe = do {
-    cd ($repository | path join 'nvim/rust/forge')
+    cd ($repository | path join 'nvim/plugins/forge/rust')
     ^cargo build -p forge-process --example process_collection --locked | complete
   }
   assert equal $probe.exit_code 0 $probe.stderr

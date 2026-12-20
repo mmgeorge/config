@@ -55,6 +55,7 @@
       "Get-DnsClientServerAddress *": "allow",
       "Get-FileHash": "allow",
       "Get-FileHash *": "allow",
+      "Get-Host *": "allow",
       "Get-Item": "allow",
       "Get-Item *": "allow",
       "Get-ItemProperty": "allow",

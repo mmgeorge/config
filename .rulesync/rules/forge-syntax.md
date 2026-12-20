@@ -1,16 +1,16 @@
 ---
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
-  - 'nvim/rust/forge/crates/forge-syntax/**/*'
-  - 'nvim/rust/forge/vendor/tree-sitter-powershell/**/*'
-  - 'nvim/rust/forge/vendor/grammar-manifest.json'
-  - 'nvim/rust/forge/Cargo.toml'
+  - 'nvim/plugins/forge/rust/crates/forge-syntax/**/*'
+  - 'nvim/plugins/forge/rust/vendor/tree-sitter-powershell/**/*'
+  - 'nvim/plugins/forge/rust/vendor/grammar-manifest.json'
+  - 'nvim/plugins/forge/rust/Cargo.toml'
   - 'nvim/queries/**/*'
   - 'nvim/tools/check_forge_assets.nu'
 ---
 # Forge language support
 
-Read `nvim/contributing/forge/architecture/languages.md`. Identify the requested capabilities, filetypes, aliases and path extensions. Use the pinned toolchain, a C compiler and small local dependency fixtures. Paths below start at `nvim/rust/forge/crates/forge-syntax/` unless stated otherwise.
+Read `nvim/plugins/forge/contributing/architecture/languages.md`. Identify the requested capabilities, filetypes, aliases and path extensions. Use the pinned toolchain, a C compiler and small local dependency fixtures. Paths below start at `nvim/plugins/forge/rust/crates/forge-syntax/` unless stated otherwise.
 
 ## Register or update a grammar
 

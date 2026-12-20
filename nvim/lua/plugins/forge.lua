@@ -1,7 +1,9 @@
+local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
+
 return {
   {
     "forge-local",
-    dir = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)))),
+    dir = vim.fs.joinpath(config_root, "plugins", "forge"),
     dependencies = { "folke/snacks.nvim" },
     keys = {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
@@ -111,6 +113,7 @@ return {
       end, { desc = "Review git changes" })
     end,
     opts = {
+      harness = { config_dir = vim.fs.dirname(config_root) },
       diff_logging = true,
       log_level = "info",
       status_cursor_prewarm = true,

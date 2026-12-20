@@ -1,0 +1,27 @@
+# Agent LSP tools
+
+Forge can answer questions about a source file directly or ask a language server about the wider project. The Rust host owns access policy and filesystem changes. Neovim owns language-server configuration, running clients and unsaved buffers. The [tool reference](../../docs/lsp-tools.md) lists available operations.
+
+## Request flow
+
+Harness ties each request to the calling turn and its permissions. It authorizes source paths before the editor reads them and checks paths returned by the server before exposing results. Cancelling a request prevents a late reply from reaching a later turn.
+
+Source queries use the current editor text when available and otherwise read the file. The shared syntax service extracts declarations, signatures and nesting without requiring a language server. This supports local navigation even when project analysis is unavailable.
+
+## Editor adapter
+
+Workspace discovery identifies project roots without launching servers. Semantic requests select a workspace by path and language. Forge uses Neovim's enabled configurations and reuses a matching client or starts the selected configuration. Ambiguous selection fails so that a single request cannot silently combine answers from different projects or servers.
+
+Each request waits for the selected client to initialize and report readiness. Concurrent requests can share startup work. Cancelling one request leaves editor-owned clients running.
+
+## Result accuracy
+
+The adapter checks document versions because a file can change while a server is working. A name lookup also needs enough evidence to identify a unique target. An ambiguous name, an incomplete search or a server failure can prevent a reliable answer.
+
+Workspace diagnostics combine authorized project findings with refreshed reports for changed files. A failed refresh remains visible as a failure. Querying diagnostics leaves the server settings unchanged and does not launch a separate compiler check.
+
+## Rename ownership
+
+A server proposes a workspace edit. Neovim checks the affected buffers for unsaved changes and version drift. Rust requires existing write permission for every affected path and stages the complete change with the original contents needed for recovery.
+
+Once commit starts, the host retains responsibility for completion or recovery even if the caller stops waiting. After a successful commit, Neovim updates buffers and notifies the server. Harness attributes the committed changes to the originating tool call.

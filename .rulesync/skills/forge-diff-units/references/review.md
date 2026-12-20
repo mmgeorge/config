@@ -4,7 +4,7 @@ Apply this read-only two-pass procedure when reviewing diff unit cases. Find the
 
 ## First pass: predict from source
 
-Read only the assigned `case.before.<ext>` and `case.after.<ext>` under `nvim/rust/forge/crates/forge-diff/tests/fixtures/single_file/`. Read both files in full, retaining whitespace, Unicode, and line endings. Ignore hints in the folder name. If you already saw relevant expectations, tests, prior findings, or output, disclose that exposure and request a fresh independent prediction.
+Read only the assigned `case.before.<ext>` and `case.after.<ext>` under `nvim/plugins/forge/rust/crates/forge-diff/tests/fixtures/single_file/`. Read both files in full, retaining whitespace, Unicode, and line endings. Ignore hints in the folder name. If you already saw relevant expectations, tests, prior findings, or output, disclose that exposure and request a fresh independent prediction.
 
 Use one-based lines and zero-based half-open UTF-8 byte columns. Record the source snapshot or file digests. Answer each question from the two sources:
 
@@ -27,9 +27,9 @@ Neutral controls | permitted alternatives | misleading result
 
 ## Second pass: challenge the result
 
-Verify the same inputs (request a new prediction if either changed). Read `nvim/contributing/forge/diff-units.md` and `nvim/contributing/forge/architecture/diff-presentation.md`. Compare the recorded prediction with the assigned intent, preserve disagreements grounded in source, and flag any fixture that fails to exercise its intended operation.
+Verify the same inputs (request a new prediction if either changed). Read `nvim/plugins/forge/contributing/diff-units.md` and `nvim/plugins/forge/contributing/architecture/diff-presentation.md`. Compare the recorded prediction with the assigned intent, preserve disagreements grounded in source, and flag any fixture that fails to exercise its intended operation.
 
-Inspect the actual display before reading the tests using `nvim/contributing/forge/verification-by-area.md` and the `tui-test` skill. Use a dedicated Neovim session with the current build, verify its process, socket, working directory, and active mappings before sending input, and never drive the user's editor.
+Inspect the actual display before reading the tests using `nvim/plugins/forge/contributing/verification-by-area.md` and the `tui-test` skill. Use a dedicated Neovim session with the current build, verify its process, socket, working directory, and active mappings before sending input, and never drive the user's editor.
 
 1. Open `:ForgeDiffBeforeAfter` from the pair directory and expand the matching heading. Record the build, mode, filters, and viewport. Inspect every affected row and control across folds, wraps, page boundaries, and Full vs. Semantic modes.
 2. Check each predicted row against both terminal cells and underlying revised text, recording gutters and styled fragments (a text dump cannot prove strikethrough). Verify strike anchors on combined replacements, added backgrounds, and Tab split/recombine behavior.

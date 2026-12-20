@@ -1,8 +1,10 @@
 # Set up Kanata
 
-`setup-kanata.nu` installs Kanata when missing, validates `layer.kbd` and
-`default.kbd`, and registers automatic startup. Both platforms use the same
-profiles. The custom layout loads first.
+`setup-kanata.nu` installs Kanata when missing, validates the selected configuration,
+and registers automatic startup. The default `layer.kbd` starts in APTv3.
+Press backslash to toggle between APTv3 and QWERTY without reloading.
+Windows error and reload notifications are disabled. The optional standalone
+`default.kbd` keeps standard QWERTY, including a literal backslash.
 
 Run commands from the repository root with Nushell installed. Windows requires
 WinGet. macOS requires Homebrew and an administrator account. Run setup as your
@@ -61,7 +63,7 @@ sudo launchctl kickstart system/local.dotfiles.kanata
 ```
 
 The Mac setup does not install a menu bar application. To make the vanilla
-profile active at startup, rerun setup with it first:
+profile active at startup, select it during setup:
 
 ```nu
 nu kanata/setup-kanata.nu --config kanata/default.kbd

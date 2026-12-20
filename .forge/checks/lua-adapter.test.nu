@@ -40,8 +40,8 @@ def run_adapter_tests [] {
   assert equal (open --raw $combined | lines | length) 1
 
   let positive_events = $scratch | path join "positive.jsonl"
-  let positive_fixture = "nvim/lua/forge/tests/integration/notifications/notifications.test.lua"
-  assert equal (resolve_argument "nvim/lua/forge/notifications.lua") [$positive_fixture]
+  let positive_fixture = "nvim/plugins/forge/tests/integration/notifications/notifications.test.lua"
+  assert equal (resolve_argument "nvim/plugins/forge/lua/forge/client.lua") ["nvim/plugins/forge/tests/integration/client/client.test.lua"]
   let request = {version: 1, op: "run", select: {ids: [$positive_fixture], affected: []}, events: $positive_events}
   let positive = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter --jobs 2 | complete
   assert equal $positive.exit_code 0
@@ -53,15 +53,15 @@ def run_adapter_tests [] {
   ]
 
   let failure_events = $scratch | path join "failure.jsonl"
-  let request = {version: 1, op: "run", select: {ids: ["nvim/lua/forge/tests/fixtures/check_adapter_failure.test.lua"], affected: []}, events: $failure_events}
+  let request = {version: 1, op: "run", select: {ids: ["nvim/plugins/forge/tests/fixtures/check_adapter_failure.test.lua"], affected: []}, events: $failure_events}
   let negative = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter | complete
   assert equal $negative.exit_code 1
   let events = open --raw $failure_events | lines | each {|line| $line | from json }
   assert equal ($events | where event == "finished" | first | get status) "failed"
-  assert equal ($events | where event == "finished" | first | get failures | first | get path) "nvim/lua/forge/tests/fixtures/check_adapter_failure.test.lua"
+  assert equal ($events | where event == "finished" | first | get failures | first | get path) "nvim/plugins/forge/tests/fixtures/check_adapter_failure.test.lua"
 
   let exit_events = $scratch | path join 'exit.jsonl'
-  let request = {version: 1, op: 'run', select: {ids: ['nvim/lua/forge/tests/fixtures/check_adapter_exit.test.lua'], affected: []}, events: $exit_events}
+  let request = {version: 1, op: 'run', select: {ids: ['nvim/plugins/forge/tests/fixtures/check_adapter_exit.test.lua'], affected: []}, events: $exit_events}
   let exited = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter | complete
   assert equal $exited.exit_code 1
   let events = open --raw $exit_events | lines | each {|line| $line | from json }
@@ -69,7 +69,7 @@ def run_adapter_tests [] {
   assert equal ($events | where event == 'finished' | first | get status) 'failed'
   assert equal ($events | last | get event) 'complete'
 
-  let fixture = "nvim/lua/forge/tests/fixtures/check_adapter_collection.test.lua"
+  let fixture = "nvim/plugins/forge/tests/fixtures/check_adapter_collection.test.lua"
   let discovery_path = $scratch | path join "discovery.json"
   let request = {version: 1, op: "discover", within: [$fixture], files: [], mode: "exact", result: $discovery_path}
   let discovered = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter --jobs 2 | complete
@@ -114,11 +114,11 @@ def run_adapter_tests [] {
   assert equal ($events | where event == "finished" | get id) [$"($fixture)::computed_entry"]
 
   # Only provider smoke tests may launch Forge. Extend this list with the selectable registry.
-  let smoke = "nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua"
+  let smoke = "nvim/plugins/forge/tests/integration/views/harness/provider_smoke.test.lua"
   let live = fixture_file_list | each {|file| case_requirements $file } | flatten | where requires_host
   assert equal ($live | get path | uniq) [$smoke]
   assert equal ($live | get name | sort) ["smoke_antigravity" "smoke_claude" "smoke_codex" "smoke_copilot"]
-  let client = "nvim/lua/forge/tests/integration/client/client.test.lua"
+  let client = "nvim/plugins/forge/tests/integration/client/client.test.lua"
   let declared = (adapter_cases $client) | append (adapter_cases $smoke)
   let non_host = partition_cases $declared "non-host"
   let host = partition_cases $declared "host"

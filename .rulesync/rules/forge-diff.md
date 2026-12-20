@@ -1,23 +1,23 @@
 ---
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
-  - 'nvim/rust/forge/crates/forge-diff/**/*'
-  - 'nvim/rust/forge/crates/forge-diff-view/**/*'
-  - 'nvim/rust/forge/crates/forge-syntax/**/*'
-  - 'nvim/rust/forge/crates/forge-source-view/**/*'
-  - 'nvim/rust/forge/crates/forge-git-status/**/*'
-  - 'nvim/rust/forge/crates/forge-plan-review/src/review_diff.rs'
-  - 'nvim/lua/forge/render/hunk*.lua'
-  - 'nvim/rust/forge/crates/forge-plan-review/src/review_alignment.rs'
-  - 'nvim/rust/forge/crates/forge-github-review/**/*'
-  - 'nvim/lua/forge/*diff*.lua'
-  - 'nvim/lua/forge/render/*diff*.lua'
-  - 'nvim/lua/forge/inline_removals.lua'
-  - 'nvim/lua/forge/views/status/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-diff/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-diff-view/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-syntax/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-source-view/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-git-status/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-plan-review/src/review_diff.rs'
+  - 'nvim/plugins/forge/lua/forge/render/hunk*.lua'
+  - 'nvim/plugins/forge/rust/crates/forge-plan-review/src/review_alignment.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-github-review/**/*'
+  - 'nvim/plugins/forge/lua/forge/*diff*.lua'
+  - 'nvim/plugins/forge/lua/forge/render/*diff*.lua'
+  - 'nvim/plugins/forge/lua/forge/inline_removals.lua'
+  - 'nvim/plugins/forge/lua/forge/views/status/**/*'
 ---
 # Forge diff engine
 
-Read `nvim/contributing/forge/architecture/diff-presentation.md` and `languages.md` before changing comparison behavior. Use the same engine for buffers, Git, captured edits, plans and review. Keep repository access, generation checks and write authorization in the caller. Pass loaded sources or a lazy document resolver into the engine. Listing changed paths must not parse their contents. Keep cross-document matching off by default and restrict it to explicitly selected unresolved candidates.
+Read `nvim/plugins/forge/contributing/architecture/diff-presentation.md` and `languages.md` before changing comparison behavior. Use the same engine for buffers, Git, captured edits, plans and review. Keep repository access, generation checks and write authorization in the caller. Pass loaded sources or a lazy document resolver into the engine. Listing changed paths must not parse their contents. Keep cross-document matching off by default and restrict it to explicitly selected unresolved candidates.
 
 - **Normalize syntax before deciding diff behavior.** Map grammar nodes to shared source facts in the language's Tree-sitter queries. Extend that vocabulary when a fact is missing. Do not teach filters, presenters, or editor renderers a language name, node spelling, or example-specific token pattern. Preserve the raw edit when syntax evidence is unavailable or ambiguous.
 - **Select edits once, then present them.** File membership, Full rows, and Semantic headings must agree on which original edits survive all active filters. Choose context once for those edits in the requested presentation. Context and spacing must never admit a hidden edit or keep an empty declaration alive. Apply syntax highlights to final display coordinates and resolve navigation and writes against original source coordinates.

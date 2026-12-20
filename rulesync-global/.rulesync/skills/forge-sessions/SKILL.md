@@ -18,10 +18,10 @@ Forge Harness owns durable sessions, exchanges, tasks, permissions, checks, and 
 Call `harness_config` without arguments to inspect the current configuration and absolute source/settings locations. Its result includes the dotfiles config root, Forge Rust and Lua directories, contributor documentation, permission file, session database, settings database, project checks, and session log location.
 
 Source normally lives beneath the configured dotfiles root:
-- `nvim/rust/forge/crates/forge-harness/src/` owns Harness behavior.
-- `nvim/lua/forge/views/harness/` owns editor views.
-- `nvim/contributing/forge/README.md` indexes contributor architecture and procedures.
-- `nvim/docs/forge/` documents user-facing behavior.
+- `nvim/plugins/forge/rust/crates/forge-harness/src/` owns Harness behavior.
+- `nvim/plugins/forge/lua/forge/views/harness/` owns editor views.
+- `nvim/plugins/forge/contributing/README.md` indexes contributor architecture and procedures.
+- `nvim/plugins/forge/docs/` documents user-facing behavior.
 
 Use the returned paths rather than assuming a home directory or the active workspace contains Harness source. Inspect code through authorized source-reading tools only when the reported state does not explain the behavior.
 

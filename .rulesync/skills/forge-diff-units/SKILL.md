@@ -15,7 +15,7 @@ Coordinate single-file diff unit authoring and independent two-pass review witho
 
 ## Workflow
 
-1. **Assign disjoint roles.** For new cases, assign one writer per language using [references/write.md](references/write.md) and the relevant rows in `nvim/contributing/forge/diff-units.md`. Keep shared registration, saved checks, and any shared TUI session on the parent.
+1. **Assign disjoint roles.** For new cases, assign one writer per language using [references/write.md](references/write.md) and the relevant rows in `nvim/plugins/forge/contributing/diff-units.md`. Keep shared registration, saved checks, and any shared TUI session on the parent.
 2. **Review existing cases blind first.** Give an independent reviewer only [references/review.md](references/review.md) and the `case.before.<ext>` / `case.after.<ext>` source pairs in a fresh context. Keep the checklist, author reports, and expected output hidden until all Pass 1 predictions are recorded.
 3. **Challenge and reconcile.** Release Pass 2 against the live display, tests, and `diff-units.md`. Preserve disagreements and resolve them against source, reconciling one record per assigned pair.
 

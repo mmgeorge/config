@@ -37,7 +37,12 @@ if not (vim.uv or vim.loop).fs_stat(lazypath) then
 end
 
 local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
-vim.opt.rtp:prepend(config_root)
+-- Cursor Picker and Forge capture editor state before lazy.nvim starts.
+local runtime_roots = { config_root }
+for _, plugin in ipairs({ "cursor-picker", "forge", "keyhelp" }) do
+  table.insert(runtime_roots, vim.fs.joinpath(config_root, "plugins", plugin))
+end
+vim.opt.rtp:prepend(runtime_roots)
 vim.opt.rtp:prepend(lazypath)
 
 -- Capture Neovim's built-in selector before plugins load.
@@ -52,7 +57,7 @@ require("lazy").setup("plugins", {
   },
   performance = {
     rtp = {
-      paths = { config_root },
+      paths = runtime_roots,
     },
   },
   change_detection = {

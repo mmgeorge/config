@@ -1,8 +1,8 @@
 ---
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
-  - 'nvim/rust/forge/crates/forge-permissions/**/*'
-  - 'nvim/rust/forge/crates/forge-shell/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-permissions/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-shell/**/*'
 ---
 # Command permissions
 

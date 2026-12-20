@@ -9,7 +9,6 @@ def main [
 ] {
     const adapter = path self kanata-startup.ps1
     const default_config_path = path self layer.kbd
-    const vanilla_config_path = path self default.kbd
     let config_path = ($config | default $default_config_path | path expand)
     let platform = (sys host | get name)
     if $preview and $platform != 'Windows' {
@@ -72,7 +71,7 @@ def main [
     if $platform == 'Windows' and (($validator_path == $executable_path) or not ($validator_path | path exists)) {
         error make {msg: 'Select a kanata_windows_gui_* executable with its matching kanata_windows_tty_* validator installed beside it.'}
     }
-    let config_path_list = [$config_path $vanilla_config_path]
+    let config_path_list = [$config_path]
     for profile_path in $config_path_list {
         if not ($profile_path | path exists) {
             error make {msg: $'Kanata configuration does not exist: ($profile_path)'}

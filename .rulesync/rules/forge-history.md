@@ -1,18 +1,18 @@
 ---
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
-  - 'nvim/rust/forge/crates/forge-harness*/**/*'
-  - 'nvim/rust/forge/crates/forge-session-view/**/*'
-  - 'nvim/rust/forge/crates/forge-transcript/**/*'
-  - 'nvim/rust/forge/crates/forge-exchange/**/*'
-  - 'nvim/rust/forge/crates/forge-stream/**/*'
-  - 'nvim/rust/forge/crates/forge-protocol/**/*'
-  - 'nvim/rust/forge/src/**/*'
-  - 'nvim/lua/forge/harness/**/*'
-  - 'nvim/lua/forge/views/harness/**/*'
-  - 'nvim/lua/forge/tests/integration/views/harness/**/*'
-  - 'nvim/lua/forge/init.lua'
-  - 'nvim/lua/forge/session.lua'
+  - 'nvim/plugins/forge/rust/crates/forge-harness*/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-session-view/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-transcript/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-exchange/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-stream/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-protocol/**/*'
+  - 'nvim/plugins/forge/rust/src/**/*'
+  - 'nvim/plugins/forge/lua/forge/harness/**/*'
+  - 'nvim/plugins/forge/lua/forge/views/harness/**/*'
+  - 'nvim/plugins/forge/tests/integration/views/harness/**/*'
+  - 'nvim/plugins/forge/lua/forge/init.lua'
+  - 'nvim/plugins/forge/lua/forge/session.lua'
 ---
 # Forge sessions and history
 
@@ -26,7 +26,7 @@ globs:
 
 ## Persisted history
 
-- **Track migration debt.** When compatibility requires a compromise, such as leaving a column nullable even though every new row requires a value, update `nvim/contributing/forge/migration-debt.md` in the same change. Record the intended invariant, why existing data prevents it, how readers handle older rows, and what to tighten or remove at the next approved breaking format change. Review the list at that change and remove resolved entries.
+- **Track migration debt.** When compatibility requires a compromise, such as leaving a column nullable even though every new row requires a value, update `nvim/plugins/forge/contributing/migration-debt.md` in the same change. Record the intended invariant, why existing data prevents it, how readers handle older rows, and what to tighten or remove at the next approved breaking format change. Review the list at that change and remove resolved entries.
 
 `storage::state::VERSION` selects `state/vN/`. The history SQLite database's `user_version` identifies the schema revision within that directory. Apply the repository's approval rules for table changes and state directory version bumps separately.
 
