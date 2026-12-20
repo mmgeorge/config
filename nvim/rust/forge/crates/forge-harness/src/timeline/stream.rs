@@ -45,8 +45,9 @@ pub enum TimelineOperation {
         entry: EntryPublication,
         exchange_id: String,
     },
-    /// Refresh only the parent exchange's compact Agents summary fold.
+    /// Refresh the parent summary and any changed Thought activity.
     AgentSummaries {
+        activity_changed: bool,
         index: usize,
         entry_id: String,
     },
@@ -2689,6 +2690,7 @@ impl TimelineStream {
                 agent_summaries, ..
             } = &mut self.entry_list[parent_index]
         {
+            let mut activity_changed = !summary.profile_pending;
             let changed = match agent_summaries
                 .iter_mut()
                 .find(|existing| existing.key == summary.key)
@@ -2696,6 +2698,12 @@ impl TimelineStream {
                 Some(existing) if *existing == summary => false,
                 Some(existing) => {
                     let started_changed = existing.started != summary.started;
+                    activity_changed = existing.profile_pending != summary.profile_pending
+                        || (!summary.profile_pending
+                            && (started_changed
+                                || existing.name != summary.name
+                                || existing.profile != summary.profile
+                                || existing.model != summary.model));
                     *existing = summary;
                     if started_changed {
                         agent_summaries.sort_by(|left, right| {
@@ -2714,6 +2722,7 @@ impl TimelineStream {
             };
             if changed {
                 operation.push(TimelineOperation::AgentSummaries {
+                    activity_changed,
                     index: parent_index,
                     entry_id: parent_id.to_owned(),
                 });

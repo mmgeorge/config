@@ -1146,13 +1146,16 @@ fn append_agents(
     width: &WidthProfile,
     live_clocks: bool,
 ) -> Result<()> {
+    let groups = agent_groups(&mut agents.iter().peekable(), 0);
+    let heading = heading && (agents.len() > 1 || groups.is_empty());
+    if !heading && groups.is_empty() {
+        return Ok(());
+    }
     let mut rows = block.text.wire_rows().into_iter().map(str::to_owned).collect::<Vec<_>>();
     let start = rows.len();
-    let heading = heading && agents.len() > 1;
     if heading {
         rows.push(format!("└ {}", agents_heading(agents)));
     }
-    let groups = agent_groups(&mut agents.iter().peekable(), 0);
     append_agent_groups(&groups, block, &mut rows, heading, width, now_ms, live_clocks)?;
     block.metadata.decoration.push(Decoration {
         range: TextRange {
@@ -1178,6 +1181,10 @@ fn agent_groups<'a>(
 ) -> Vec<AgentGroup<'a>> {
     let mut groups = Vec::<AgentGroup<'a>>::new();
     while let Some(agent) = agents.next_if(|agent| agent.depth >= depth) {
+        if agent.profile_pending {
+            groups.extend(agent_groups(agents, agent.depth + 1));
+            continue;
+        }
         let index = groups.iter().position(|group| group.matches(agent)).unwrap_or_else(|| {
             groups.push(AgentGroup {
                 first: agent,
@@ -1951,6 +1958,7 @@ mod tests {
             label: label.into(),
             parent_id: (depth > 0).then(|| "parent".into()),
             profile: Some("scout".into()),
+            profile_pending: false,
             model_label: Some("model-a · medium".into()),
             starting: false,
             clock: crate::exchange::ExchangeClock::Running {
@@ -2035,15 +2043,22 @@ mod tests {
         picker.profile = Some("picker".into());
         let mut survey = running_agent("soil", 0, (2, 3), None);
         survey.model_label = Some("model-a · high".into());
+        let [north, south] = ["north", "south"].map(|name| {
+            let mut agent = running_agent(name, 0, (1, 1), None);
+            agent.profile = None;
+            agent
+        });
         let agents = [
             running_agent("east", 0, (1, 1), None),
             picker,
             survey,
             running_agent("west", 0, (1, 1), None),
+            north,
+            south,
         ];
         let block = StatusView {
             id: "status",
-            status: &SessionPhase::WaitingForAgent { agent_count: 4 },
+            status: &SessionPhase::WaitingForAgent { agent_count: 6 },
             agents: &agents,
             status_thoughts: false,
             checks: None,
@@ -2052,11 +2067,13 @@ mod tests {
         .block
         .unwrap();
         let rows = block.text.wire_rows();
-        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows.len(), 7, "{rows:?}");
         assert_eq!(rows[1], "├ scout · model-a · medium");
         assert!(rows[2].contains("◐ east") && rows[2].contains("◐ west"));
         assert!(rows[3].starts_with("├ ◐ pears · picker · model-a · medium"));
-        assert!(rows[4].starts_with("└ ◐ soil · scout · model-a · high"));
+        assert!(rows[4].starts_with("├ ◐ soil · scout · model-a · high"));
+        assert_eq!(rows[5], "└ model-a · medium");
+        assert!(rows[6].contains("◐ north") && rows[6].contains("◐ south"));
         Ok(())
     }
 

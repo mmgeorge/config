@@ -2,9 +2,8 @@ use forge_harness::error::Result;
 
 #[test]
 fn stop_commit_restores_the_running_clock_on_rejection() -> Result<()> {
-    use forge_harness::exchange::{Exchange, ExchangeState};
-    let mut exchange = Exchange::agent_admission("root", 1, "Investigate".into(), 30);
-    exchange.resume(30)?;
+    use forge_harness::exchange::ExchangeState;
+    let mut exchange = forge_exchange::test_support::running_exchange("stop-clock");
     exchange.metrics.user_wait_resume = true;
     exchange.cancellation_requested = true;
     let clock = exchange.clock;

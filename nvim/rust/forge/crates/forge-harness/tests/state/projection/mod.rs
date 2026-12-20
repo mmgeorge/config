@@ -67,62 +67,6 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::er
     Ok(())
 }
 
-/// Preserve a user's identical text while suppressing a managed child report.
-#[test]
-fn child_result_inputs_are_hidden_by_their_report_identity() -> Result<()> {
-    use forge_harness::exchange::{ExchangeNode, InputConsumption, InputIntent};
-    for restored in [false, true] {
-        let mut exchange = forge_exchange::test_support::running_exchange("child-report");
-        let address = forge_exchange::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        exchange.append_delegation("worker", "spawn", "writer", 1)?;
-        let Some(ExchangeNode::AgentReference { agent }) = exchange.node_list.last() else {
-            panic!("missing child delegation")
-        };
-        let report = forge_exchange::agent::AgentTask::report_id(&agent.child_exchange_id);
-        for (ordinal, id) in [(2, report), (3, "user-authored".to_owned())] {
-            let text = "Child results".to_owned();
-            if restored {
-                exchange.restore_retained_steering(
-                    ordinal,
-                    id,
-                    text,
-                    InputConsumption::Consumed,
-                    ordinal,
-                    None,
-                );
-            } else {
-                exchange.append_dispatched_input(
-                    &address.scope,
-                    Some(id),
-                    None,
-                    InputIntent::user_text(text.clone()),
-                    text,
-                    ordinal,
-                )?;
-            }
-        }
-        let projected = project_exchange_at(&exchange, 4)?;
-        assert!(
-            projected
-                .prompt
-                .iter()
-                .any(|id| id.0 == "user-authored:prompt")
-        );
-        assert_eq!(
-            projected
-                .entry
-                .block
-                .iter()
-                .flat_map(|block| block.text.rows())
-                .filter(|row| row.contains("Child results"))
-                .count(),
-            1
-        );
-    }
-    Ok(())
-}
-
 fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Result<ProjectedEntry> {
     project(
         entry,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::error::{Context, Result};
@@ -22,9 +22,10 @@ use super::document::TranscriptEntry;
 use super::tool::ToolOutputView;
 use super::transcript::TranscriptRenderer;
 
+mod activity;
 mod checks;
 mod compaction;
-use forge_transcript::agent::{agent_reference_label, observed_heading_text};
+use forge_transcript::agent::observed_heading_text;
 use forge_transcript::event::session_event_text;
 pub(crate) use forge_transcript::event::turn_stop_notice;
 use forge_transcript::heading;
@@ -689,7 +690,7 @@ pub(crate) enum ContentGroupKind {
     Instructions,
     Skills,
     SpawnedAgents,
-    ResumedAgents,
+    InteractedAgents,
 }
 
 impl ContentGroupKind {
@@ -698,7 +699,7 @@ impl ContentGroupKind {
             Self::Instructions => format!("≡ Loaded {count} instructions"),
             Self::Skills => format!("≡ Used {count} skills"),
             Self::SpawnedAgents => format!("Spawned {count} agents"),
-            Self::ResumedAgents => format!("Resumed {count} agents"),
+            Self::InteractedAgents => format!("Interacted with {count} agents"),
         }
     }
 
@@ -707,7 +708,7 @@ impl ContentGroupKind {
             Self::Instructions => "instructions",
             Self::Skills => "skills",
             Self::SpawnedAgents => "spawned-agents",
-            Self::ResumedAgents => "resumed-agents",
+            Self::InteractedAgents => "interacted-agents",
         }
     }
 }
@@ -1276,27 +1277,6 @@ fn submitted_artifact_label(event: &crate::plan::ExchangePlanEvent) -> Option<St
 }
 
 impl<'profile> TimelineRenderer<'profile> {
-    fn agent_reference(
-        &mut self,
-        delegation: &crate::agent::Delegation,
-        run: Option<&crate::agent::Agent>,
-        resumed: bool,
-    ) -> Result<()> {
-        let text = agent_reference_label(
-            run.map_or("agent", |run| run.label()),
-            run.and_then(|run| run.selection.as_ref())
-                .map(|selection| selection.model.as_str()),
-            resumed,
-        );
-        self.literal(
-            &delegation.id,
-            &text,
-            Some(TranscriptAction::Agent {
-                run_id: run.map_or_else(|| delegation.child_agent_id.clone(), |run| run.id.clone()),
-            }),
-        )
-    }
-
     fn entry(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.entry_content(entry, depth))
     }
@@ -1768,19 +1748,6 @@ impl<'profile> TimelineRenderer<'profile> {
         let interaction = section.exchange;
         let id = section.id();
         let turns = section.turns();
-        if section
-            .nodes()
-            .any(|node| matches!(node, ExchangeNode::AgentReference { .. }))
-            && turns.is_empty()
-        {
-            self.content(
-                section,
-                depth,
-                &section.content(&section.nodes().collect::<Vec<_>>(), true)?,
-                None,
-            )?;
-            return self.agent_results(section, agent_summaries);
-        }
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
@@ -1832,12 +1799,20 @@ impl<'profile> TimelineRenderer<'profile> {
                 )?;
             }
         }
+        let split = layout.output.filter(|_| !layout.live.is_empty()).map_or(
+            agent_summaries.len(),
+            |(_, message)| agent_summaries.partition_point(|child| child.started < message.opened_at_ms()),
+        );
+        let (earlier, live) = agent_summaries.split_at(split);
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.
         if !(agent_summaries.is_empty() && interaction.is_settled_output_free_task_notice()) {
             let fold =
                 self.begin_exchange_activity(section, layout.output.map(|(node, _)| node.id()))?;
-            self.content(section, depth, &layout.thinking, Some(&layout.questions))?;
+            self.content(
+                section, depth, &layout.thinking, Some(&layout.questions),
+                activity::ordered(&interaction.id, &layout.thinking, agent_summaries, earlier),
+            )?;
             if depth == 0
                 && layout.output.is_none()
                 && layout.questions.group.is_empty()
@@ -1878,7 +1853,10 @@ impl<'profile> TimelineRenderer<'profile> {
         }
         if !layout.live.is_empty() {
             layout.thinking.part = layout.live;
-            self.content(section, depth, &layout.thinking, Some(&layout.questions))?;
+            self.content(
+                section, depth, &layout.thinking, Some(&layout.questions),
+                activity::ordered(&interaction.id, &layout.thinking, agent_summaries, live),
+            )?;
             if grouped {
                 mark_progress(&mut self.block[response_position])?;
             }
@@ -2289,19 +2267,22 @@ impl<'profile> TimelineRenderer<'profile> {
         depth: usize,
         content: &crate::exchange::ExchangeContentView<'exchange>,
         questions: Option<&super::question::QuestionHistory<'exchange>>,
+        parts: Vec<activity::Part<'_, 'exchange>>,
     ) -> Result<()> {
         use crate::exchange::EntryPart;
-        let parts = content
-            .part
-            .iter()
-            .map(|part| ActivityPart::resident(content, part));
-        let mut sections = commentary_sections(parts).into_iter().peekable();
+        use activity::Part;
+        let mut sections = commentary_sections(parts.iter().map(|part| part.activity(content))).into_iter().peekable();
         let mut active = None;
         let mut pending = Vec::new();
-        for (position, part) in content.part.iter().enumerate() {
+        for (position, part) in parts.into_iter().enumerate() {
             match part {
-                EntryPart::Event(nodes) => pending.extend_from_slice(nodes),
-                EntryPart::Commentary(index) => {
+                Part::Agents(kind, notices) => {
+                    self.content_nodes(section, depth, &pending, questions)?;
+                    pending.clear();
+                    self.agent_notices(&section.exchange.id, kind, notices)?;
+                }
+                Part::Resident(EntryPart::Event(nodes)) => pending.extend_from_slice(nodes),
+                Part::Resident(EntryPart::Commentary(index)) => {
                     self.content_nodes(section, depth, &pending, questions)?;
                     pending.clear();
                     let thought = &content.commentary[*index];
@@ -2421,31 +2402,11 @@ impl<'profile> TimelineRenderer<'profile> {
             return Ok(());
         }
         let interaction = section.exchange;
-        let mut seen_agents = HashSet::new();
-        let resumed = interaction
-            .node_list
-            .iter()
-            .filter_map(|node| {
-                if let ExchangeNode::AgentReference { agent } = node
-                    && !seen_agents.insert(agent.child_agent_id.as_str())
-                {
-                    return Some(agent.id.as_str());
-                }
-                None
-            })
-            .collect::<HashSet<_>>();
         let group_kinds = visible
             .iter()
             .map(|node| match node {
                 ExchangeNode::SkillRead { .. } => Some(ContentGroupKind::Skills),
                 ExchangeNode::InstructionRead { .. } => Some(ContentGroupKind::Instructions),
-                ExchangeNode::AgentReference { agent } => {
-                    Some(if !resumed.contains(agent.id.as_str()) {
-                        ContentGroupKind::SpawnedAgents
-                    } else {
-                        ContentGroupKind::ResumedAgents
-                    })
-                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -2484,13 +2445,6 @@ impl<'profile> TimelineRenderer<'profile> {
                             }
                             ExchangeNode::InstructionRead { id, read, .. } => {
                                 self.read_row(id, ReadRow::Instruction(read))?;
-                            }
-                            ExchangeNode::AgentReference { agent } => {
-                                self.agent_reference(
-                                    agent,
-                                    None,
-                                    kind == ContentGroupKind::ResumedAgents,
-                                )?;
                             }
                             _ => unreachable!("activity group contains a different node kind"),
                         }
@@ -2622,13 +2576,6 @@ impl<'profile> TimelineRenderer<'profile> {
                     };
                     self.prompt.push(block.id.clone());
                     self.push(block)?;
-                }
-                ExchangeNode::AgentReference { agent } => {
-                    self.agent_reference(
-                        agent,
-                        None,
-                        group_kinds[position] == Some(ContentGroupKind::ResumedAgents),
-                    )?;
                 }
                 ExchangeNode::QuestionPresented {
                     id,
@@ -2972,11 +2919,13 @@ impl<'profile> TimelineRenderer<'profile> {
         self.prompt.push(block.id.clone());
         self.push(block)?;
         let section = self.begin_section(2);
+        let content = exchange.content(&clarification.content, false)?;
         self.content(
             exchange,
             depth,
-            &exchange.content(&clarification.content, false)?,
+            &content,
             None,
+            activity::ordered(&exchange.exchange.id, &content, &[], &[]),
         )?;
         self.finish_section(section, &id, closed);
         Ok(())
@@ -4090,6 +4039,8 @@ pub(crate) mod tests {
         );
         let child_summary = ChildSummary {
             key: "child-0".into(),
+            native_id: None,
+            profile_pending: false,
             name: "research".into(),
             line_counts: None,
             profile: None,
@@ -4196,6 +4147,8 @@ pub(crate) mod tests {
         let parent = crate::storage::test::running_exchange("parent");
         let running = crate::agent::summary::ChildSummary {
             key: "child-0".into(),
+            native_id: None,
+            profile_pending: false,
             name: "Worker".into(),
             line_counts: None,
             profile: None,

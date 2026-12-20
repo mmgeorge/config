@@ -215,7 +215,7 @@ impl CodexProvider {
             context.clear_calls();
         }
         *session.resources.lock().await = next_resources;
-        session.child_parents.lock().await.clear();
+        *session.child_threads.lock().await = Default::default();
         session.native_agents.store(native_agents, Ordering::Release);
         *session.model.lock().await = model;
         *session.native_confirmation.lock().await = native_confirmation;

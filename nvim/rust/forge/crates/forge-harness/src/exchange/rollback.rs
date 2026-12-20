@@ -665,16 +665,9 @@ mod tests {
 
     /// Build a finished primary exchange whose provider turn reported `checkpoint-<id>`.
     fn finished_exchange(id: &str, ordinal: u64) -> Exchange {
-        let delegation = crate::agent::Delegation {
-            id: format!("delegation-{id}"),
-            parent_exchange_id: String::new(),
-            parent_turn_id: None,
-            child_agent_id: forge_thread_identity::primary_agent_id("session"),
-            child_exchange_id: id.into(),
-            task: format!("prompt {id}"),
-            created_at_ms: ordinal as i64,
-        };
-        let mut exchange = Exchange::delegated("session", &delegation, ordinal);
+        let mut exchange = forge_exchange::test_support::running_exchange(id);
+        exchange.ordinal = ordinal;
+        exchange.created_at_ms = ordinal as i64;
         exchange.phase = crate::exchange::ExchangePhase::fixture(
             crate::exchange::ExchangeState::Complete,
             Some(ordinal as i64),

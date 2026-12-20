@@ -331,7 +331,7 @@ async fn register(
                 parent_item_id: Some(tool.item_id.clone()),
             }),
             thread_id: None,
-            definition: role.subagent_type.clone(),
+            definition: role.subagent_type.clone().into(),
             nickname: None,
             task: role.description.clone(),
         },

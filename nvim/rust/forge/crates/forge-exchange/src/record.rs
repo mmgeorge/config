@@ -1476,94 +1476,12 @@ impl Exchange {
             .map(|checkpoint| checkpoint.as_str())
             .or(self.provider_checkpoint_id.as_deref())
     }
-    /// Create a causal root record for manual child admission without a root model turn.
-    pub fn agent_admission(session_id: &str, ordinal: u64, prompt: String, now_ms: i64) -> Self {
-        let delegation = Delegation {
-            id: uuid::Uuid::new_v4().to_string(),
-            child_agent_id: forge_thread_identity::primary_agent_id(session_id),
-            child_exchange_id: uuid::Uuid::new_v4().to_string(),
-            parent_exchange_id: String::new(),
-            parent_turn_id: None,
-            task: prompt,
-            created_at_ms: now_ms,
-        };
-        let mut exchange = Self::delegated(session_id, &delegation, ordinal);
-        exchange.phase = super::ExchangePhase::Running;
-        exchange
-    }
-
-    /// Append the reserved task identity without allocating a second child exchange.
-    pub fn append_agent_task(
-        &mut self,
-        task: &crate::agent::AgentTask,
-    ) -> crate::error::Result<bool> {
-        crate::error::ensure!(
-            task.session_id == self.session_id && task.parent_exchange_id == self.id,
-            "child admission crosses causal ownership"
-        );
-        let appended = self.append_delegation(
-            &task.agent_id,
-            &task.operation_id,
-            &task.message,
-            task.created_at_ms,
-        )?;
-        if appended && let Some(ExchangeNode::AgentReference { agent }) = self.node_list.last_mut()
-        {
-            agent.child_exchange_id = task.id.clone();
-        }
-        Ok(appended)
-    }
     /// Return the latest readable reasoning summary from the active provider turn.
     pub fn latest_reasoning_summary(&self) -> Option<&str> {
         self.turn
             .last()
             .filter(|turn| turn.state() == crate::turn::TurnState::Running)
             .and_then(crate::turn::Turn::latest_reasoning_summary)
-    }
-
-    /// Admit a delegated request before its first provider turn arrives.
-    pub fn delegated(session_id: &str, delegation: &Delegation, ordinal: u64) -> Self {
-        Self {
-            id: delegation.child_exchange_id.clone(),
-            session_id: session_id.to_owned(),
-            agent_id: delegation.child_agent_id.clone(),
-            ordinal,
-            prompt: delegation.task.clone(),
-            opening: crate::ExchangeOpening::user_text(delegation.task.clone()),
-            opening_access_label: None,
-            approval_mode: None,
-            phase: crate::ExchangePhase::Queued,
-            finalization_error: None,
-            collection: None,
-            cancellation_requested: false,
-            stop_unrecorded_provider_work: false,
-            check_owner: None,
-            input_message_id: None,
-            provider_retry: None,
-            checkpoint_before: None,
-            checkpoint_after: None,
-            attributed_diff_text: None,
-            checkpoint_diff_text: None,
-            attributed_matches_checkpoint: false,
-            provider_checkpoint_id: None,
-            approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
-            host_file_changes: Vec::new(),
-            check_setup: None,
-            created_at_ms: delegation.created_at_ms,
-            tool_counter: Default::default(),
-            content_index: Default::default(),
-            entry: Default::default(),
-            node_list: Default::default(),
-            turn: Vec::new(),
-            turn_by_invocation: Default::default(),
-            metrics: ExchangeMetrics::default(),
-            comment: Vec::new(),
-            closed_input_consumption: Vec::new(),
-
-            question: crate::ExchangeQuestion::None,
-            clock: crate::ExchangeClock::Paused { elapsed_ms: 0 },
-        }
     }
 
     /// Freeze execution for persistence, allowing later cleanup or capture failure to downgrade the outcome.
@@ -2013,10 +1931,11 @@ impl Exchange {
                 }
             }
             ProviderEvent::Agent {
+                agent_id,
                 event: forge_provider_api::agent::AgentEvent::Interaction(interaction),
-                ..
             } => edit.apply_agent_interaction(
                 &address(&interaction.thread_id, &interaction.turn_id),
+                agent_id,
                 interaction,
                 now_ms,
             ),
@@ -3271,51 +3190,6 @@ impl Exchange {
         Ok(true)
     }
 
-    /// Preserve provider delegations, including in-flight work observed during cleanup.
-    pub fn append_delegation(
-        &mut self,
-        run_id: &str,
-        operation_id: &str,
-        task: &str,
-        now_ms: i64,
-    ) -> crate::error::Result<bool> {
-        crate::error::ensure!(
-            matches!(
-                self.state(),
-                ExchangeState::Running | ExchangeState::Finalizing
-            ),
-            "delegation requires a current running exchange"
-        );
-        let delegation_id = Delegation::reference_id(&self.id, run_id, operation_id);
-        if let Some(position) = self.content_node_position(&delegation_id) {
-            crate::error::ensure!(
-                matches!(
-                    &self.node_list[position],
-                    ExchangeNode::AgentReference { .. }
-                ),
-                "delegation identity belongs to another content kind"
-            );
-            return Ok(false);
-        }
-        self.append_content_node(ExchangeNode::AgentReference {
-            agent: Delegation {
-                id: delegation_id,
-                child_agent_id: run_id.to_owned(),
-                child_exchange_id: uuid::Uuid::new_v4().to_string(),
-                parent_exchange_id: self.id.clone(),
-                parent_turn_id: self
-                    .turn
-                    .iter()
-                    .rev()
-                    .find(|turn| turn.state() == crate::turn::TurnState::Running)
-                    .map(|turn| turn.id().to_owned()),
-                task: task.to_owned(),
-                created_at_ms: now_ms,
-            },
-        });
-        Ok(true)
-    }
-
     /// Append one acknowledged steering prompt at the current timeline tail.
     pub fn append_input(
         &mut self,
@@ -3878,20 +3752,6 @@ impl Exchange {
         Some((&turn.provider().scope, message.submission_id()?))
     }
 
-    // Saved steering retains this report ID even though hydration rebuilds its content as user text.
-    fn is_child_result_input(&self, prompt: &ExchangeInput) -> bool {
-        let Some(child_exchange_id) = prompt.id.strip_prefix("child-report:") else {
-            return false;
-        };
-        self.node_list.iter().any(|node| {
-            matches!(
-                node,
-                ExchangeNode::AgentReference { agent }
-                    if agent.child_exchange_id == child_exchange_id
-            )
-        })
-    }
-
     /// Report whether the transcript shows this node at its exchange position.
     ///
     /// Ordinary steering awaiting confirmation belongs to status. Typed question responses
@@ -3900,7 +3760,6 @@ impl Exchange {
     /// in history without appearing as answers in the transcript.
     pub fn displays_node(&self, node: &ExchangeNode) -> bool {
         match node {
-            ExchangeNode::ExchangeInput { prompt } if self.is_child_result_input(prompt) => false,
             ExchangeNode::ExchangeInput { prompt }
                 if matches!(
                     &prompt.intent,
@@ -3970,7 +3829,6 @@ impl Exchange {
 
     pub fn input_waits_in_status(&self, input: &ExchangeInput) -> bool {
         if self.is_finished()
-            || self.is_child_result_input(input)
             || matches!(&input.intent, InputIntent::User { content }
             if content.is_question_reply() || input.is_check_result())
         {

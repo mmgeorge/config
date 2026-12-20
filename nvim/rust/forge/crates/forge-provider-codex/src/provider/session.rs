@@ -135,8 +135,7 @@ pub(super) struct BackgroundReader {
 pub(super) struct CodexBinding {
     pub(super) interactive: bool,
     pub(super) native_agents: AtomicBool,
-    /// Retain only verified native parent edges across turns on this connection.
-    pub(super) child_parents: Mutex<std::collections::HashMap<String, String>>,
+    pub(super) child_threads: Mutex<super::children::ChildThreads>,
     pub(super) binding: SessionBinding,
     pub(super) history: std::sync::Mutex<NativeHistory>,
     pub(super) native_tools: Vec<forge_provider_api::control::ControlToolDefinition>,

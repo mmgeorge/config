@@ -46,7 +46,7 @@ pub mod objects;
 mod ownership;
 pub(crate) mod preferences;
 mod question;
-pub(crate) use ownership::{DescendantObligation, DescendantUnsettled};
+pub(crate) use ownership::DescendantUnsettled;
 pub(crate) type HistoryReader =
     forge_harness_storage::reader::HistoryReader<writer::SessionHistory>;
 pub(crate) use forge_harness_storage::exchange::lifecycle::ExchangeCloseIntent;

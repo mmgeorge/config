@@ -11,17 +11,6 @@ pub fn observed_heading_text(name: &str, model: Option<&str>, state: &str) -> St
     }
 }
 
-/// Format a live or saved assignment without interpreting numeric task suffixes.
-pub fn agent_reference_label(name: &str, model: Option<&str>, resumed: bool) -> String {
-    let action = if resumed { "Resumed" } else { "Spawned" };
-    let mut label = format!("◇ {action} {name}");
-    if let Some(model) = model {
-        label.push_str(" · ");
-        label.push_str(model);
-    }
-    label
-}
-
 /// Format the aggregate heading for a parent's child exchanges.
 pub fn totals_label(
     totals: &forge_exchange::agent::AgentTotals,

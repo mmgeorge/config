@@ -90,25 +90,12 @@ pub(super) struct CodexResources {
     /// Retain private copies through publication and the entire native binding.
     role_files: BTreeMap<String, tempfile::NamedTempFile>,
     confirmed_roles: std::collections::BTreeSet<String>,
-    /// Child creation observations without a role on the notification stream.
-    pub(super) pending_roles: BTreeMap<String, RoleObservation>,
     selection: ResourceOverrides,
     native_name: HashMap<String, String>,
     native: crate::catalog::ServerConfig,
 }
 
-#[derive(Clone, PartialEq)]
-pub(super) struct RoleObservation {
-    pub parent: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-}
-
 impl CodexResources {
-    pub(super) fn needs_role_confirmation(&self) -> bool {
-        !self.role_files.is_empty()
-    }
-
     /// Build native MCP aliases from already admitted normalized resources.
     pub(super) fn new(selection: ResourceOverrides) -> Self {
         let native_name = selection
@@ -137,7 +124,6 @@ impl CodexResources {
         Self {
             role_files: BTreeMap::new(),
             confirmed_roles: std::collections::BTreeSet::new(),
-            pending_roles: BTreeMap::new(),
             selection,
             native_name,
             native: crate::catalog::ServerConfig::default(),

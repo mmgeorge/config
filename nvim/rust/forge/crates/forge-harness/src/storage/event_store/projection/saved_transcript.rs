@@ -604,6 +604,10 @@ fn section_version(
             .position(|member| member.id == block.metadata.fold[0].end.block)
             .context("activity group end is missing from its projected entry")?;
         let members = &blocks[index + 1..=end];
+        if matches!(kind, "spawned-agents" | "interacted-agents") {
+            let ids = members.iter().map(|member| &member.id).collect::<Vec<_>>();
+            return fingerprint(&(&entry.agent_summary_version, ids)).map(Some);
+        }
         if matches!(kind, "skills" | "instructions") {
             let prefix = if kind == "skills" {
                 "skill-read:"
@@ -695,7 +699,7 @@ fn section_version(
                     )
                 )
             });
-            return fingerprint(&(activity, notices)).map(Some);
+            return fingerprint(&(activity, notices, &entry.agent_summary_version)).map(Some);
         }
         Some("agents") => {
             if let Some(version) = &entry.agent_summary_version {

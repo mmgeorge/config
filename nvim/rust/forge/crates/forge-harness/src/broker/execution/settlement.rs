@@ -397,11 +397,8 @@ impl ForegroundFinalization {
             .finalization_outcome()
             .context("exchange has no finalization outcome")?;
         if broker.checkpoint.is_none() {
-            broker
-                .require_settled_resident_descendants(exchange)
-                .context("exchange finalization requires settled child work")?;
             let mut changes = crate::exchange::ProviderDiffBuilder::default();
-            broker.visit_provider_exchanges(exchange, |_, item| changes.record(item))?;
+            changes.record(exchange);
             exchange.attributed_diff_text = changes.finish();
             exchange.attributed_matches_checkpoint = false;
         }

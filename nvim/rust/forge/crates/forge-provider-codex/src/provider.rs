@@ -704,7 +704,6 @@ impl Provider for CodexProvider {
             .map_err(|error| read_failure().with_source(error))?
             .map_err(|error| read_failure().with_source(error))?;
         if let Some(session) = binding {
-            children::recover_roles(&session).await;
             let resources = session.resources.lock().await;
             if session.is_fenced() || session.native_agents.load(Ordering::Acquire) != interactive {
                 return Err(failure(

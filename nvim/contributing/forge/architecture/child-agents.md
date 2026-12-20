@@ -8,7 +8,7 @@ Main can start [project checks](project-checks.md#explicit-selection-and-executi
 
 The [provider runtime](../../../rust/forge/crates/forge-provider-runtime/src/agent.rs) registers a child against the original parent turn before publishing its items. The link can also identify the delegating tool. Each child has its own turn address and activity writer on the provider stream. The [broker](../../../rust/forge/crates/forge-harness/src/broker/observed_agents.rs) scopes child identities and threads to the binding, keeping delayed events separate from a replacement conversation. `ObservedChildren` stores each live `ObservedAgent` in a flat map and validates binding, thread, and turn ownership against the registered head before mutating the child's exchanges in place. A child completion updates its own record. It cannot settle the parent's turn or advance a task.
 
-The [timeline](timeline.md#exchange-content) mirrors live children into a flat `observed_agents` side store keyed by `(parent_exchange_id, history_key)` and mutates them in place as incremental changes arrive. Child timelines never embed inside the parent exchange's `Thought` fold. Instead, a child update refreshes only the targets whose state changed: the parent exchange's `Agents` summary fold via `ChildSummary`, the status bar's running `StatusAgent` rows fed directly from `observed_agents`, and any open `SelectAgent` view scoped to that child. At parent settlement, the settlement writer flushes all observed children for that exchange together with the parent in one SQLite transaction.
+The [timeline](timeline.md#exchange-content) mirrors live children into a flat `observed_agents` side store keyed by `(parent_exchange_id, history_key)` and updates those records as observations arrive. The parent exchange uses the child record for its spawn row and `Agents` summary. The status area reads running children from the same store. A `SelectAgent` view opens the child's own transcript on demand and receives updates while open. At parent settlement, the settlement writer commits the observed children and parent together in one SQLite transaction.
 
 A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
 
@@ -38,6 +38,10 @@ A provider can route [approval requests](permissions.md#native-child-callbacks) 
 ## Agent definitions
 
 [Provider configuration](provider-configuration.md#agent-preferences) determines which roles Forge can inspect or customize. A reported name provides no execution authority. The provider may still reject a role, apply its own tool restrictions or resolve a different model. Reported execution settings belong to the observed run.
+
+Claude Code and Copilot supply a profile through their native agent metadata when available. Antigravity has no linked profile in its observed child data. Codex uses the profile on the child thread notification when present. If the notification omits it, the adapter reads the thread metadata once in the background, without loading turns, and publishes the result as a child update.
+
+Harness counts an observed child immediately and holds the child's individual status and timeline rows while profile resolution is pending. A resolved profile determines the initial grouping. If resolution ends without a profile, Forge shows the observed task and available settings. Profile lookup runs alongside child activity and does not delay Stop or exchange settlement.
 
 ## Session inspection
 

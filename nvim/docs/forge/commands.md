@@ -1853,9 +1853,12 @@ The **Agents** fold lists each child once per exchange. Expand it to compare
 outcomes, timing, tool calls and token usage. Children with the same profile,
 model, and reasoning effort share a heading. A single child shows those
 settings alongside its task name. Open a task row to inspect the child.
-During a live exchange, **Thought** also links to the child. The child row shows
-its model and thinking level when reported. A missing child transcript can limit
-the view to the invocation and its result.
+
+Expand **Thought** in a live or saved exchange to see spawn activity in context.
+Open a spawn row to inspect the child. The row includes the profile, model,
+and reasoning effort when available. Consecutive spawns share a collapsed
+**Spawned N agents** heading. A single spawn appears inline. A missing child
+transcript can limit the view to the invocation and its result.
 
 When line counts are available, the **Agents** fold displays them alongside
 the file count, as in `2 files +8 -3`. Additions and deletions accumulate over
@@ -1869,13 +1872,22 @@ heading and list task names in two columns when the window is wide enough.
 Enable **Status thoughts** to see each running agent's latest reasoning summary
 when the provider reports one and space permits.
 
+Forge counts a child as soon as it observes the launch. If profile lookup is
+pending, the individual row appears after the lookup finishes so it can start
+in the right group. If the profile is unavailable, the row shows the known
+settings.
+
 In a saved exchange, expand **Questions** to see the sets introduced there.
 Open a set to review its choices and discussion. An answer submitted in a later
 exchange also appears in that exchange's opening.
 
 If a provider reports conflicting child identities, Forge can warn and skip
 the affected activity while Main continues. The child timeline may have gaps.
-Codex messages between agents do not appear as separate timeline entries.
+
+When Codex reports an interaction, **Thought** shows a row such as
+`Interacted with sampler · worker`. Open the row to read the message when
+Codex includes one. Consecutive interactions share a collapsed
+**Interacted with N agents** heading.
 
 After Stop, **Incomplete** means Forge stopped receiving updates before it saw
 a final child result. Open the child to inspect its last reported state. A

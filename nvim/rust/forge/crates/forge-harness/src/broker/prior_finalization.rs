@@ -128,15 +128,6 @@ impl HarnessBroker {
             .exchange
             .finalization_outcome()
             .context("prior finalization outcome is missing")?;
-        if let Err(error) = self
-            .require_settled_resident_descendants(&state.exchange)
-            .context("prior exchange finalization requires settled child work")
-        {
-            state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
-            self.store
-                .save_event_finalization(&state.exchange, self.clock.now_ms())?;
-            return Err(error);
-        }
         if let Some(runtime) = self
             .exchange_runtime
             .as_mut()
@@ -158,7 +149,7 @@ impl HarnessBroker {
         }
         if self.checkpoint.is_none() {
             let mut changes = crate::exchange::ProviderDiffBuilder::default();
-            self.visit_provider_exchanges(&state.exchange, |_, exchange| changes.record(exchange))?;
+            changes.record(&state.exchange);
             state.exchange.attributed_diff_text = changes.finish();
             state.exchange.attributed_matches_checkpoint = false;
             return self.close_prior_without_checkpoint(state, outcome, events);
@@ -236,7 +227,6 @@ impl HarnessBroker {
         outcome: crate::exchange::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
-        self.require_settled_resident_descendants(&state.exchange)?;
         self.prepare_agent_totals(&mut state.exchange)?;
         let now_ms = self.clock.now_ms();
         let task_close = self.task_owns_question_gate(&state.exchange)?;

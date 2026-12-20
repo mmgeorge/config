@@ -1286,7 +1286,7 @@ impl AcpSessionState {
                 parent_agent_id: None,
                 delegation: None,
                 thread_id: None,
-                definition: None,
+                definition: AgentProfile::Unavailable,
                 nickname: None,
                 task: None,
             },

@@ -914,24 +914,6 @@ impl Exchange {
         result
     }
 
-    /// Hold a delegation at the tail while the child admission commits.
-    pub fn commit_agent_task<T, E: From<crate::error::ExchangeError>>(
-        &mut self,
-        task: &crate::agent::AgentTask,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
-    ) -> crate::error::Result<T, E> {
-        let entry_next = self.entry.next;
-        let appended = self.append_agent_task(task)?;
-        let result = commit(self);
-        if appended && result.is_err() {
-            let node = self.node_list.pop().expect("staged delegation");
-            self.entry.remove(&self.entry.by_id[node.id()].clone());
-            self.entry.next = entry_next;
-            self.content_index.nodes.remove(node.id());
-        }
-        result
-    }
-
     /// Stage execution artifacts and a final report while the task transaction borrows them.
     pub fn commit_execution_content<T, E: From<crate::error::ExchangeError>>(
         &mut self,
@@ -1343,7 +1325,6 @@ impl Exchange {
                     self.node_list[next],
                     ExchangeNode::TurnContent { .. }
                         | ExchangeNode::TimelineEvent { .. }
-                        | ExchangeNode::AgentReference { .. }
                         | ExchangeNode::ArtifactChange { .. }
                         | ExchangeNode::SkillRead { .. }
                         | ExchangeNode::InstructionRead { .. }

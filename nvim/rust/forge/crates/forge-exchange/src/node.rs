@@ -30,6 +30,8 @@ pub enum ExchangeNode {
     AgentInteraction {
         id: String,
         turn_id: String,
+        /// Provider identity of the receiving agent.
+        target_id: forge_provider_api::AgentId,
         interaction: forge_provider_api::agent::AgentInteraction,
         observed_at_ms: i64,
     },
@@ -67,9 +69,6 @@ pub enum ExchangeNode {
         id: String,
         turn_id: String,
         item: crate::turn::TurnItem,
-    },
-    AgentReference {
-        agent: Delegation,
     },
     ExchangeInput {
         prompt: ExchangeInput,
@@ -109,17 +108,20 @@ impl PartialEq for ExchangeNode {
                 Self::AgentInteraction {
                     id,
                     turn_id,
+                    target_id,
                     interaction,
                     observed_at_ms,
                 },
                 Self::AgentInteraction {
                     id: other_id,
                     turn_id: other_turn_id,
+                    target_id: other_target_id,
                     interaction: other_interaction,
                     observed_at_ms: other_observed_at_ms,
                 },
             ) => id == other_id
                 && turn_id == other_turn_id
+                && target_id == other_target_id
                 && interaction == other_interaction
                 && observed_at_ms == other_observed_at_ms,
             (
@@ -190,9 +192,6 @@ impl PartialEq for ExchangeNode {
                     item: other_item,
                 },
             ) => id == other_id && turn_id == other_turn_id && item == other_item,
-            (Self::AgentReference { agent }, Self::AgentReference { agent: other_agent }) => {
-                agent == other_agent
-            }
             (
                 Self::ExchangeInput { prompt },
                 Self::ExchangeInput {
@@ -330,7 +329,6 @@ impl ExchangeNode {
             Self::QuestionWithdrawn { id, .. } => id,
             Self::PlanEvent { event } => &event.id,
             Self::TurnContent { id, .. } => id,
-            Self::AgentReference { agent } => &agent.id,
             Self::ExchangeInput { prompt } => &prompt.id,
             Self::PlanCommentResolution { resolution } => &resolution.id,
             Self::ArtifactChange { change } => &change.id,
@@ -557,24 +555,6 @@ pub struct ActiveWait {
     pub exchange_id: String,
     pub started_at_ms: i64,
     pub agent_count: usize,
-}
-
-/// Records the task and causal exchange independently of the reusable child identity.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct Delegation {
-    pub id: String,
-    pub parent_exchange_id: String,
-    pub parent_turn_id: Option<String>,
-    pub child_agent_id: String,
-    pub child_exchange_id: String,
-    pub task: String,
-    pub created_at_ms: i64,
-}
-
-impl Delegation {
-    pub fn reference_id(parent_exchange_id: &str, agent_id: &str, operation_id: &str) -> String {
-        format!("{parent_exchange_id}:agent:{agent_id}:{operation_id}")
-    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]

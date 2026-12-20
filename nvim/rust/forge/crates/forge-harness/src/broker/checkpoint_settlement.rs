@@ -208,8 +208,6 @@ impl HarnessBroker {
                 || (interaction.cancellation_requested && interaction.state() == outcome.state()),
             "checkpoint capture requires the admitted finalization outcome"
         );
-        self.require_settled_resident_descendants(interaction)
-            .context("checkpoint capture requires settled child work")?;
         let owner = match interaction
             .turn
             .last()
@@ -261,7 +259,7 @@ impl HarnessBroker {
             owner,
             before,
             paths: self
-                .interaction_provider_change_index(interaction)?
+                .interaction_provider_change_index(interaction)
                 .paths()
                 .clone(),
             outcome,
@@ -305,12 +303,10 @@ impl HarnessBroker {
             || interaction
                 .finalization_outcome()
                 .is_some_and(|outcome| outcome != captured.outcome)
-            || self.interaction_provider_change_index(interaction)?.paths() != &captured.paths
+            || self.interaction_provider_change_index(interaction).paths() != &captured.paths
         {
             return Ok(None);
         }
-        self.require_settled_resident_descendants(interaction)
-            .context("closing checkpoint requires settled child work")?;
         captured.checkpoint.id = self.store.checkpoint_identity(&captured.checkpoint)?;
         Ok(Some(captured))
     }
@@ -449,7 +445,6 @@ impl HarnessBroker {
         events: &mut Vec<SessionEvent>,
         phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<()> {
-        self.require_settled_resident_descendants(exchange.record())?;
         exchange.prepare_agent_totals(self)?;
         let approval = self.approval_prepare(exchange.record(), outcome)?;
         let task_close = phase.is_some()
@@ -527,8 +522,7 @@ impl HarnessBroker {
         }
         if exchange.checkpoint_after.is_none() {
             let result = self
-                .require_settled_resident_descendants(&exchange)
-                .and_then(|_| self.prepare_agent_totals(&mut exchange))
+                .prepare_agent_totals(&mut exchange)
                 .and_then(|_| {
                     let observed_children =
                         self.observed_children.settled_children(&exchange.id)?;

@@ -9,12 +9,14 @@ use sha2::{Digest, Sha256};
 use crate::exchange::{Exchange, ExchangeChange, ExchangeOpening};
 use crate::provider::{EventScope, InvocationScope, ThreadOwner};
 use crate::tools::lsp::HostFileChange;
-use forge_provider_api::agent::{AgentActiveState, AgentDescription, AgentId, AgentOutcome};
+use forge_provider_api::agent::{
+    AgentActiveState, AgentDescription, AgentId, AgentOutcome, AgentProfile,
+};
 use forge_provider_api::{BindingId, EventSequence, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Preserve a native child's observed state without creating a managed AgentTask.
+/// Preserve a native child's observed state across provider events.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ObservedAgentState {
@@ -762,8 +764,14 @@ impl ObservedAgentHead {
                         .reasoning_effort
                         .clone_from(&agent.reasoning_effort);
                 }
-                if agent.definition.is_some() {
+                if agent.definition.as_deref().is_some() {
                     self.description.definition.clone_from(&agent.definition);
+                } else if self.description.definition.is_pending()
+                    && (matches!(self.state, ObservedAgentState::Finished(_))
+                        || matches!(event, AgentLifecycleEvent::Updated { .. })
+                            && agent.definition == AgentProfile::Unavailable)
+                {
+                    self.description.definition = AgentProfile::Unavailable;
                 }
                 if agent.nickname.is_some() {
                     self.description.nickname.clone_from(&agent.nickname);
@@ -895,7 +903,7 @@ mod tests {
             parent_agent_id: None,
             delegation: None,
             thread_id: Some(thread_id.clone()),
-            definition: Some("explorer".to_owned()),
+            definition: AgentProfile::Known("explorer".to_owned()),
             nickname: Some("Scout".to_owned()),
             task: None,
         };
@@ -931,7 +939,7 @@ mod tests {
                         parent_agent_id: None,
                         delegation: None,
                         thread_id: Some(thread_id.clone()),
-                        definition: Some("explorer".to_owned()),
+                        definition: AgentProfile::Known("explorer".to_owned()),
                         nickname: Some("Scout".to_owned()),
                         task: None,
                     }),
@@ -960,7 +968,7 @@ mod tests {
                         parent_agent_id: None,
                         delegation: None,
                         thread_id: Some(thread_id),
-                        definition: None,
+                        definition: AgentProfile::Unavailable,
                         nickname: Some("Scout-Renamed".to_owned()),
                         task: None,
                     }),
@@ -1005,7 +1013,7 @@ mod tests {
                         parent_agent_id: None,
                         delegation: None,
                         thread_id: Some(thread_id),
-                        definition: None,
+                        definition: AgentProfile::Unavailable,
                         nickname: Some("Scout".to_owned()),
                         task: None,
                     }),
@@ -1044,7 +1052,7 @@ mod tests {
                         parent_agent_id: None,
                         delegation: None,
                         thread_id: Some(thread_id.clone()),
-                        definition: None,
+                        definition: AgentProfile::Unavailable,
                         nickname: Some("Scout".to_owned()),
                         task: None,
                     }),
@@ -1105,7 +1113,7 @@ mod tests {
                         parent_agent_id: None,
                         delegation: None,
                         thread_id: Some(thread_id.clone()),
-                        definition: None,
+                        definition: AgentProfile::Unavailable,
                         nickname: Some("Scout".to_owned()),
                         task: None,
                     }),

@@ -2171,7 +2171,7 @@ mod native_agent_replay_tests {
                 forge_provider_api::AgentDescription {
                     model: None,
                     reasoning_effort: None,
-                    definition: Some(data.agent_name.clone()),
+                    definition: forge_provider_api::AgentProfile::Known(data.agent_name.clone()),
                     nickname: None,
                     parent_agent_id: None,
                     delegation: None,

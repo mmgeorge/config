@@ -125,12 +125,81 @@ pub struct AgentDescription {
     pub delegation: Option<AgentDelegation>,
     /// Identify the child's own normalized conversation when known.
     pub thread_id: Option<crate::ThreadId>,
-    /// Preserve the normalized agent definition when available.
-    pub definition: Option<String>,
+    /// Profile name or its resolution state.
+    #[serde(default)]
+    pub definition: AgentProfile,
     /// Preserve the user-visible child label when available.
     pub nickname: Option<String>,
     /// Preserve the observed task summary when available.
     pub task: Option<String>,
+}
+
+/// Report whether the provider has resolved the child's profile.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum AgentProfile {
+    /// Provider metadata is still expected.
+    Pending,
+    /// Provider-reported profile name.
+    Known(String),
+    /// No profile name is available.
+    #[default]
+    Unavailable,
+}
+
+impl AgentProfile {
+    /// Get the resolved profile name when available.
+    pub fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Known(name) => Some(name),
+            Self::Pending | Self::Unavailable => None,
+        }
+    }
+
+    /// Check whether the provider is still resolving the profile.
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
+impl From<Option<String>> for AgentProfile {
+    fn from(name: Option<String>) -> Self {
+        name.map_or(Self::Unavailable, Self::Known)
+    }
+}
+
+impl Serialize for AgentProfile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Pending => AgentProfileWire::Pending(ProfileResolution::Pending),
+            Self::Known(name) => AgentProfileWire::Known(name.as_str()),
+            Self::Unavailable => AgentProfileWire::Unavailable,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match AgentProfileWire::deserialize(deserializer)? {
+            AgentProfileWire::Pending(_) => Self::Pending,
+            AgentProfileWire::Known(name) => Self::Known(name),
+            AgentProfileWire::Unavailable => Self::Unavailable,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum AgentProfileWire<Name> {
+    Known(Name),
+    Pending(ProfileResolution),
+    Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ProfileResolution {
+    Pending,
 }
 
 /// Describe a follow-up on the turn that sent it, independently of child lifecycle.

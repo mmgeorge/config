@@ -10,11 +10,12 @@ use forge_provider_api::{
     AdapterActivity, AgentDescription, AgentEvent, AgentId, AgentInteraction, InvocationScope,
     ProviderError, ProviderOperation, SanitizedMessage, TurnAddress, TurnResult,
 };
+use forge_provider_api::agent::AgentProfile;
 use forge_provider_runtime::agent::ObservedAgent;
 use forge_provider_runtime::error::now_ms;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// Keep the child's normalization and approvals separate from the root's item namespace.
 pub(super) struct Child {
@@ -27,8 +28,8 @@ pub(super) struct Child {
 /// Own only the descendants admitted for one native root invocation.
 #[derive(Default)]
 pub(super) struct Children {
-    pub(super) parents: HashMap<String, String>,
-    roles: HashMap<String, StartedThread>,
+    pub(super) threads: ChildThreads,
+    role_reads: RoleReads,
     links: HashMap<String, Link>,
     running: HashMap<String, Child>,
     early: HashMap<String, Vec<NativeMessage>>,
@@ -36,12 +37,69 @@ pub(super) struct Children {
     interactions: HashSet<(String, String, String)>,
 }
 
+/// Retain verified native child identities and completed lookup attempts on this connection.
+#[derive(Default)]
+pub(super) struct ChildThreads {
+    parents: HashMap<String, String>,
+    roles: HashMap<String, StartedThread>,
+    requested: HashSet<String>,
+}
+
 impl Children {
+    /// Keep only metadata whose parent edge belonged to this binding.
+    pub(super) fn into_threads(mut self) -> ChildThreads {
+        self.threads.roles.retain(|id, role| {
+            self.threads.parents.get(id) == Some(&role.parent_thread_id)
+        });
+        self.threads
+    }
+
     /// Keep the native role name separate from nicknames and display paths.
-    pub(super) fn thread_started(&mut self, message: &NativeMessage) {
-        if let Ok(Started { thread }) = Started::deserialize(&message.params) {
-            self.roles.insert(thread.id.clone(), thread);
+    pub(super) async fn thread_started(
+        &mut self,
+        message: &NativeMessage,
+    ) -> Result<(), ProviderError> {
+        let Ok(Started { thread }) = Started::deserialize(&message.params) else {
+            return Ok(());
+        };
+        if self.threads.parents.get(&thread.id).is_some_and(|parent| *parent != thread.parent_thread_id) {
+            return Ok(());
         }
+        if let Some(child) = self.running.get_mut(&thread.id)
+            && thread.agent_role.is_some()
+        {
+            self.role_reads.pending.remove(&thread.id);
+            child.agent.resolve_profile(thread.agent_role.clone()).await?;
+        }
+        self.threads.remember(thread);
+        Ok(())
+    }
+
+    /// Collect metadata without waiting for it before other native notifications.
+    pub(super) async fn role_reply(&mut self) -> RoleReply {
+        self.role_reads.replies.recv().await.expect("the turn owns a sender")
+    }
+
+    /// Apply a reply only while its original child execution is active.
+    pub(super) async fn apply_role_reply(&mut self, reply: RoleReply) -> Result<(), ProviderError> {
+        if self.role_reads.pending.remove(&reply.thread).is_none() {
+            return Ok(());
+        }
+        let Some(child) = self.running.get_mut(&reply.thread) else {
+            return Ok(());
+        };
+        let role = reply.metadata.and_then(|metadata| {
+            let role = metadata.agent_role.clone();
+            self.threads.remember(metadata);
+            role
+        });
+        child.agent.resolve_profile(role).await
+    }
+
+    /// Retire enrichment requests when the invocation stops.
+    pub(super) fn stop_role_reads(&mut self) {
+        self.role_reads.stopped = true;
+        self.role_reads.pending.clear();
     }
 
     /// Reject callbacks from unknown, stale or completed turns even on a known thread.
@@ -95,7 +153,17 @@ impl Children {
                 continue;
             }
             let target_label = interaction.label.or_else(|| self.agent_label(root, &target));
-            let summary = format!("Interacted with {}", target_label.as_deref().unwrap_or("a subagent"));
+            let name = target_label.as_deref()
+                .map(|label| label.strip_prefix("/root/").unwrap_or(label))
+                .unwrap_or("a subagent");
+            let role = self.threads.roles.get(&target)
+                .filter(|role| self.threads.parents.get(&target) == Some(&role.parent_thread_id))
+                .and_then(|role| role.agent_role.as_deref())
+                .filter(|role| *role != name);
+            let summary = match role {
+                Some(role) => format!("Interacted with {name} · {role}"),
+                None => format!("Interacted with {name}"),
+            };
             let agent_id = self.running.get(&target).map(|child| child.id.clone())
                 .or_else(|| AgentId::new(target).ok());
             let Some(agent_id) = agent_id else {
@@ -121,7 +189,9 @@ impl Children {
             return Some("Main".to_owned());
         }
         self.links.get(thread).and_then(|link| link.path.clone())
-            .or_else(|| self.roles.get(thread).and_then(|role| role.agent_role.clone()))
+            .or_else(|| self.threads.roles.get(thread)
+                .filter(|role| self.threads.parents.get(thread) == Some(&role.parent_thread_id))
+                .and_then(|role| role.agent_role.clone()))
     }
 
     /// Establish an edge only from the addressed parent turn. Replay early notifications
@@ -158,7 +228,7 @@ impl Children {
             }
             // Codex reports the recipient of a message, including Main or a sibling.
             // Only a known child can resume work through an interaction.
-            if interaction && self.parents.get(thread).map(String::as_str) != Some(sender) {
+            if interaction && self.threads.parents.get(thread).map(String::as_str) != Some(sender) {
                 return false;
             }
             let reason = if event.parent_thread_id.as_deref() != Some(sender) {
@@ -170,7 +240,7 @@ impl Children {
             } else if thread == sender {
                 Some("Codex child link skipped because the target is the sender.")
             } else if self.links.get(thread).is_some_and(|link| link.parent != parent)
-                || self.parents.get(thread).is_some_and(|owner| owner != sender) {
+                || self.threads.parents.get(thread).is_some_and(|owner| owner != sender) {
                 Some("Codex child link skipped because the thread already has a different parent.")
             } else {
                 None
@@ -185,7 +255,7 @@ impl Children {
                     event.status = crate::events::decode::NativeAgentStatus::Active;
                 }
             } else if event.starts_child {
-                self.parents.insert(thread.to_owned(), sender.to_owned());
+                self.threads.parents.insert(thread.to_owned(), sender.to_owned());
             }
             let link = self.links.entry(thread.to_owned()).or_insert_with(|| Link {
                 sender: sender.to_owned(),
@@ -241,7 +311,7 @@ impl Children {
         let Some(child) = turn.id.text().and_then(|id| self.caller(thread, id)) else {
             return Ok(false);
         };
-        let Some(started) = self.roles.get(thread) else { return Ok(false) };
+        let Some(started) = self.threads.roles.get(thread) else { return Ok(false) };
         let address = child.agent.address();
         if turn.status.text() != Some("completed")
             || started.ephemeral != Some(false)
@@ -328,9 +398,17 @@ impl Children {
                 let link = self.links.get_mut(thread).ok_or_else(|| {
                     protocol_error("Codex child turn/started has no delegation link")
                 })?;
-                let role = self.roles.get(thread)
+                let role = self.threads.roles.get(thread)
                     .filter(|started| started.parent_thread_id == link.sender)
                     .and_then(|started| started.agent_role.clone());
+                let role = if role.is_none() && !self.role_reads.stopped
+                    && self.threads.requested.insert(thread.to_owned())
+                {
+                    self.role_reads.start(session, thread, &link.sender);
+                    AgentProfile::Pending
+                } else {
+                    AgentProfile::from(role)
+                };
                 let child = Child::start(session, link, thread, turn, role).await?;
                 link.awaiting_start = false;
                 self.running.insert(thread.to_owned(), child);
@@ -344,24 +422,19 @@ impl Children {
             let child = self.running.remove(thread).ok_or_else(|| {
                 protocol_error("Codex completed child has no active turn to collect")
             })?;
+            self.role_reads.pending.remove(thread);
             self.completed.insert((thread.to_owned(), child.turn));
             child.agent.collected(result, now_ms()).await?;
             if let Some(link) = self.links.get_mut(thread)
                 && (link.model.is_some() || link.effort.is_some())
             {
-                let mut resources = session.resources.lock().await;
                 let model = link.model.take();
                 let effort = link.effort.take();
-                if let Some(started) = self.roles.get(thread)
+                if let Some(started) = self.threads.roles.get(thread)
+                    && started.parent_thread_id == link.sender
                     && let Some(role) = &started.agent_role
                 {
-                    if started.parent_thread_id == link.sender {
-                        resources.observe_role(role, model.as_deref(), effort.as_deref());
-                    }
-                } else if resources.needs_role_confirmation() {
-                    resources.pending_roles.insert(thread.to_owned(), crate::resources::RoleObservation {
-                        parent: link.sender.clone(), model, effort,
-                    });
+                    session.resources.lock().await.observe_role(role, model.as_deref(), effort.as_deref());
                 }
             }
         }
@@ -369,29 +442,84 @@ impl Children {
     }
 }
 
-/// A role can be absent from thread/started even when the child was observed.
-/// Resolve only the missing identity on explicit inspection, never on the turn path.
-pub(super) async fn recover_roles(session: &CodexBinding) {
-    let pending = session.resources.lock().await.pending_roles.clone();
-    for (id, evidence) in pending {
-        let reply = session.rpc.lock().await.request::<Started>(
-            "thread/read",
-            crate::transport::requests::ReadThread { thread_id: &id, include_turns: false },
-            ProviderOperation::Inspect,
-        ).await;
-        let Ok(result) = reply else { continue };
-        let mut resources = session.resources.lock().await;
-        if resources.pending_roles.get(&id) != Some(&evidence) {
-            continue;
-        }
-        resources.pending_roles.remove(&id);
-        if let Ok(Started { thread }) = result
-            && thread.id == id && thread.parent_thread_id == evidence.parent
-            && let Some(role) = thread.agent_role
+impl ChildThreads {
+    /// Merge observations for a thread only when they report the same parent.
+    fn remember(&mut self, mut thread: StartedThread) {
+        if let Some(previous) = self.roles.get_mut(&thread.id)
+            && previous.parent_thread_id == thread.parent_thread_id
         {
-            resources.observe_role(&role, evidence.model.as_deref(), evidence.effort.as_deref());
+            thread.ephemeral = thread.ephemeral.or(previous.ephemeral);
+            thread.agent_role = thread.agent_role.or_else(|| previous.agent_role.take());
+        }
+        self.roles.insert(thread.id.clone(), thread);
+    }
+}
+
+struct RoleReads {
+    pending: HashMap<String, oneshot::Sender<()>>,
+    reply_sender: mpsc::UnboundedSender<RoleReply>,
+    replies: mpsc::UnboundedReceiver<RoleReply>,
+    stopped: bool,
+}
+
+impl Default for RoleReads {
+    fn default() -> Self {
+        let (reply_sender, replies) = mpsc::unbounded_channel();
+        Self {
+            pending: HashMap::new(),
+            reply_sender,
+            replies,
+            stopped: false,
         }
     }
+}
+
+impl RoleReads {
+    /// Dispatch a metadata-only request without occupying the notification reader.
+    fn start(&mut self, session: &CodexBinding, thread: &str, parent: &str) {
+        let (retire, retired) = oneshot::channel();
+        self.pending.insert(thread.to_owned(), retire);
+        let rpc = session.rpc.clone();
+        let thread = thread.to_owned();
+        let parent = parent.to_owned();
+        let replies = self.reply_sender.clone();
+        tokio::spawn(async move {
+            let metadata = read_role(rpc, &thread, &parent, retired).await;
+            let _ = replies.send(RoleReply { thread, metadata });
+        });
+    }
+}
+
+pub(super) struct RoleReply {
+    thread: String,
+    metadata: Option<StartedThread>,
+}
+
+async fn read_role(
+    rpc: crate::transport::rpc::RpcHandle,
+    thread: &str,
+    parent: &str,
+    mut retired: oneshot::Receiver<()>,
+) -> Option<StartedThread> {
+    let rpc = rpc.lock().await;
+    if matches!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed)) {
+        return None;
+    }
+    let request = rpc.send_request(
+        "thread/read",
+        crate::transport::requests::ReadThread { thread_id: thread, include_turns: false },
+    ).await.ok()?;
+    let request_id = request.id;
+    let reply = tokio::select! {
+        biased;
+        _ = &mut retired => {
+            rpc.abandon_response(request_id).await;
+            return None;
+        }
+        result = rpc.wait_response::<Started>(request, ProviderOperation::Inspect) => result,
+    };
+    let Started { thread: metadata } = reply.ok()?.ok()?;
+    (metadata.id == thread && metadata.parent_thread_id == parent).then_some(metadata)
 }
 
 #[derive(Deserialize)]
@@ -482,7 +610,7 @@ impl Child {
         link: &Link,
         thread: &str,
         turn: &str,
-        role: Option<String>,
+        role: AgentProfile,
     ) -> Result<Self, ProviderError> {
         let id = AgentId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
             protocol_error("Codex could not assign a local identity to the child").with_source(source)

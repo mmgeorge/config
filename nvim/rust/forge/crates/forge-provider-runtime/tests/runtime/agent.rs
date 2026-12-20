@@ -1,5 +1,5 @@
 use forge_provider_api::{
-    AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, BindingId,
+    AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, AgentProfile, BindingId,
     InvocationScope, ItemEvent, ItemId, ItemStart, ProviderEvent, TurnEvent, TurnResult, events,
     testing::root_thread, turn::TurnOutcome,
 };
@@ -15,7 +15,7 @@ async fn native_siblings_keep_item_ownership_and_independent_collection() {
         let description = AgentDescription {
             model: None,
             reasoning_effort: None,
-            definition: None, nickname: Some(name.into()), task: None,
+            definition: AgentProfile::Pending, nickname: Some(name.into()), task: None,
             parent_agent_id: None, delegation: None, thread_id: None,
         };
         let agent = ObservedAgent::start(
@@ -46,7 +46,36 @@ async fn native_siblings_keep_item_ownership_and_independent_collection() {
             ProviderEvent::Turn { event: TurnEvent::Completed(_), turn_id, .. } if turn_id == address.turn_id));
         assert!(matches!(stream.recv().await.unwrap().unwrap().event,
             ProviderEvent::Agent { event: AgentEvent::Lifecycle {
-                event: AgentLifecycleEvent::Finished { outcome: AgentOutcome::Interrupted, .. },
-            }, .. }));
+                event: AgentLifecycleEvent::Finished { agent, outcome: AgentOutcome::Interrupted },
+            }, .. } if agent.definition == AgentProfile::Unavailable));
     }
+}
+
+#[tokio::test]
+async fn pending_agent_profile_is_published_after_resolution() {
+    let parent = InvocationScope::new(root_thread("orchard"), "harvest");
+    let (sink, mut stream) = events::channel(BindingId::new("orchard").unwrap(), parent.clone());
+    let description = AgentDescription {
+        model: None,
+        reasoning_effort: None,
+        definition: AgentProfile::Pending,
+        nickname: None,
+        task: None,
+        parent_agent_id: None,
+        delegation: None,
+        thread_id: None,
+    };
+    let id = AgentId::new("north").unwrap();
+    let mut agent = ObservedAgent::start(&sink, &parent, id.clone(), description, 1).await.unwrap();
+    let started = stream.recv().await.unwrap().unwrap().event;
+    assert!(matches!(started, ProviderEvent::Agent { event: AgentEvent::Lifecycle {
+        event: AgentLifecycleEvent::Started { agent, .. },
+    }, .. } if agent.definition.is_pending()));
+    let _turn = stream.recv().await.unwrap().unwrap();
+
+    agent.resolve_profile(Some("surveyor".into())).await.unwrap();
+    let update = stream.recv().await.unwrap().unwrap().event;
+    assert!(matches!(update, ProviderEvent::Agent { agent_id, event: AgentEvent::Lifecycle {
+        event: AgentLifecycleEvent::Updated { agent, .. },
+    }, .. } if agent_id == id && agent.definition.as_deref() == Some("surveyor")));
 }

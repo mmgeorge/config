@@ -87,7 +87,7 @@ pub(in crate::storage) fn write_settled_exchange_contents(
     let tool_ids =
         write_root_turns_and_items(tx, exchange, exchange_row_id, payload.diff_revisions, now_ms)?;
     write_root_reads(tx, exchange, exchange_row_id, now_ms, &tool_ids)?;
-    write_agent_interactions(tx, exchange, exchange_row_id)?;
+    write_agent_interactions(tx, exchange, exchange_row_id, payload.observed_children)?;
     write_root_steers(tx, exchange, payload.deferred_steers)?;
     write_root_approvals(tx, exchange, exchange_row_id)?;
     write_root_host_file_changes(tx, objects, exchange, now_ms)?;
@@ -102,11 +102,17 @@ pub(in crate::storage) fn write_settled_exchange_contents(
     Ok(())
 }
 
-fn write_agent_interactions(tx: &Connection, exchange: &Exchange, exchange_id: i64) -> Result<()> {
+fn write_agent_interactions(
+    tx: &Connection,
+    exchange: &Exchange,
+    exchange_id: i64,
+    children: &[SettledObservedChild<'_>],
+) -> Result<()> {
     for node in &exchange.node_list {
         let ExchangeNode::AgentInteraction {
             id,
             turn_id,
+            target_id,
             interaction,
             observed_at_ms,
         } = node
@@ -117,6 +123,10 @@ fn write_agent_interactions(tx: &Connection, exchange: &Exchange, exchange_id: i
             .turn_by_id(turn_id)
             .context("interaction lost its turn")?;
         let turn_id = row_id(turn.provider().scope.turn_id.as_str())?;
+        let heading = children
+            .iter()
+            .find(|child| child.summary.native_id.as_ref() == Some(target_id))
+            .map(|child| child.summary.interaction_heading());
         let body = interaction.detail.as_deref().map(|detail| {
             let body = NoticeBody {
                 stream_id: id.clone(),
@@ -135,7 +145,7 @@ fn write_agent_interactions(tx: &Connection, exchange: &Exchange, exchange_id: i
                 item_id: Some(id),
                 detail_json: None,
                 display_at_ms: *observed_at_ms,
-                heading: interaction.summary.as_str(),
+                heading: heading.as_deref().unwrap_or_else(|| interaction.summary.as_str()),
                 body: body.as_ref().map(|(body, detail)| (body, *detail)),
                 kind: NoticeKind::Status(StatusNotice::AgentInteraction),
             },
@@ -869,7 +879,7 @@ fn write_observed_children(
                 serde_json::to_string(&agent.head)?,
                 Option::<&str>::None,
                 description.nickname,
-                description.definition,
+                description.definition.as_deref(),
                 description.task,
                 description.model,
                 description.reasoning_effort,

@@ -527,7 +527,7 @@ async fn run_benchmark_turn(
                 parent_item_id: Some(delegation_item.clone()),
             }),
             thread_id: Some(child_turn.thread_id.clone()),
-            definition: Some((*name).into()),
+            definition: forge_provider_api::agent::AgentProfile::Known((*name).into()),
             nickname: Some((*name).into()),
             task: Some(format!("Verify widget_builder batch {idx}")),
         });

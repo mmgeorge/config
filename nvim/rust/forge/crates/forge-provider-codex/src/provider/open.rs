@@ -191,7 +191,7 @@ impl CodexProvider {
         let retained = Arc::new(CodexBinding {
             interactive,
             native_agents: AtomicBool::new(native_agents),
-            child_parents: Mutex::default(),
+            child_threads: Mutex::default(),
             binding: binding.clone(),
             history: std::sync::Mutex::new(if resume.is_none() {
                 NativeHistory::Virgin(session_id)

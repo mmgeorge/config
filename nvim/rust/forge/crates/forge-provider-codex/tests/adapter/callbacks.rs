@@ -1,6 +1,6 @@
 //! Drive native callbacks on the same connection as ordinary turn observations.
 use super::*;
-use forge_provider_api::{ItemCompletion, ItemEvent, tool::ToolOutcome};
+use forge_provider_api::{ItemCompletion, ItemEvent, agent::AgentProfile, tool::ToolOutcome};
 
 #[tokio::test]
 async fn unsupported_user_input_returns_an_error_and_allows_turn_completion() {
@@ -161,6 +161,21 @@ struct RoleThread {
     parent_thread_id: &'static str,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildLookup {
+    thread_id: String,
+    include_turns: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RoleEvidence {
+    Announced,
+    Reply,
+    WrongParent,
+    Withheld,
+}
+
 async fn surveyor(provider: &impl Provider, session: &Session) -> forge_provider_api::catalog::AgentDefinition {
     let binding = forge_provider_api::QueryContext::Binding(session.binding.id.clone());
     provider.agent_definition_list(context(), binding).await.unwrap().unwrap()
@@ -170,12 +185,22 @@ async fn surveyor(provider: &impl Provider, session: &Session) -> forge_provider
 /// A child can start before the parent reports its relationship and finish after the parent.
 #[tokio::test]
 async fn v2_routes_early_child_turn_to_its_own_callback_and_waits_for_collection() {
-    observe_role_settings(true).await;
+    observe_role_settings(RoleEvidence::Announced).await;
 }
 
 #[tokio::test]
-async fn v2_recovers_missing_role_on_inspection_without_attaching_to_the_child() {
-    observe_role_settings(false).await;
+async fn v2_recovers_missing_role_during_child_activity() {
+    observe_role_settings(RoleEvidence::Reply).await;
+}
+
+#[tokio::test]
+async fn v2_ignores_profile_metadata_for_another_parent() {
+    observe_role_settings(RoleEvidence::WrongParent).await;
+}
+
+#[tokio::test]
+async fn v2_child_completion_does_not_wait_for_profile_metadata() {
+    observe_role_settings(RoleEvidence::Withheld).await;
 }
 
 async fn open_v2() -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
@@ -247,7 +272,7 @@ async fn native_child_unlinked_activity_warns_and_rejects_only_its_callback() {
     provider.shutdown(context()).await.unwrap();
 }
 
-async fn observe_role_settings(announced: bool) {
+async fn observe_role_settings(evidence: RoleEvidence) {
     let (provider, session, mut events, mut socket) = open_v2().await;
     let role = surveyor(&provider, &session).await;
     assert!(role.controls.model && role.controls.effort);
@@ -265,10 +290,10 @@ async fn observe_role_settings(announced: bool) {
         thread: RoleThread {
             id: "sonar",
             agent_role: "port-surveyor",
-            parent_thread_id: peer::THREAD,
+            parent_thread_id: if evidence == RoleEvidence::WrongParent { "another-harbor" } else { peer::THREAD },
         },
     };
-    if announced {
+    if evidence == RoleEvidence::Announced {
         send(&mut socket, peer::Notification {
             method: "thread/started",
             params: identity(),
@@ -293,6 +318,11 @@ async fn observe_role_settings(announced: bool) {
         },
     }).await;
     no_background_terminals(&mut socket).await;
+    let mut metadata_request = if evidence == RoleEvidence::Announced {
+        None
+    } else {
+        Some(socket.next().await.unwrap().unwrap())
+    };
     // A report to Main and a message to a peer neither spawn nor reparent the recipient.
     for (id, target) in [("report", peer::THREAD), ("compare", "buoy")] {
         send(&mut socket, peer::Notification {
@@ -315,12 +345,41 @@ async fn observe_role_settings(announced: bool) {
     let frame = socket.next().await.unwrap().unwrap();
     let reply: ChildReply = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert!(reply.result.success);
+    let profile = match evidence {
+        RoleEvidence::Announced | RoleEvidence::Reply => AgentProfile::Known("port-surveyor".into()),
+        RoleEvidence::WrongParent | RoleEvidence::Withheld => AgentProfile::Unavailable,
+    };
+    let mut early_interactions = Vec::new();
+    if evidence != RoleEvidence::Withheld && let Some(frame) = metadata_request.take() {
+        let lookup = reply_native_request(&mut socket, frame, "thread/read", Reply::Result(identity())).await
+            .parameters::<ChildLookup>();
+        assert_eq!(lookup.thread_id, "sonar");
+        assert!(!lookup.include_turns);
+        // Leave a completion barrier until the active child sees the matching reply.
+        loop {
+            match events.recv().await.unwrap().unwrap().event {
+                ProviderEvent::Agent {
+                    event: forge_provider_api::AgentEvent::Lifecycle {
+                        event: forge_provider_api::AgentLifecycleEvent::Updated { agent, .. },
+                    },
+                    ..
+                } => {
+                    assert_eq!(agent.definition, profile);
+                    break;
+                }
+                ProviderEvent::Agent { event: forge_provider_api::AgentEvent::Interaction(interaction), .. } => {
+                    early_interactions.push(interaction);
+                }
+                _ => {}
+            }
+        }
+    }
     send(&mut socket, completed("harbor", "completed")).await;
     let mut terminal = completed("depth", "completed");
     terminal.params.thread_id = "sonar";
     send(&mut socket, terminal).await;
     let mut finished = false;
-    let mut interactions = Vec::new();
+    let mut interactions = early_interactions;
     loop {
         match events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Agent {
@@ -335,6 +394,7 @@ async fn observe_role_settings(announced: bool) {
             } => {
                 assert_eq!(agent.model.as_deref(), Some("native-model"));
                 assert_eq!(agent.reasoning_effort.as_deref(), Some("low"));
+                assert_eq!(agent.definition, profile);
                 finished = true;
             }
             ProviderEvent::Turn {
@@ -349,24 +409,18 @@ async fn observe_role_settings(announced: bool) {
     assert_eq!(interactions.len(), 2);
     assert!(interactions.iter().all(|event| event.thread_id == session.binding.thread_id));
     assert_eq!(interactions[0].target_label.as_deref(), Some("Main"));
-    let role = if announced {
-        surveyor(&provider, &session).await
-    } else {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Lookup {
-            thread_id: String,
-            include_turns: bool,
+    let role = surveyor(&provider, &session).await;
+    if profile == AgentProfile::Unavailable {
+        assert!(role.applied.is_none());
+        if let Some(frame) = metadata_request {
+            let lookup = reply_native_request(&mut socket, frame, "thread/read", Reply::Result(identity())).await
+                .parameters::<ChildLookup>();
+            assert_eq!(lookup.thread_id, "sonar");
+            assert!(!lookup.include_turns);
         }
-        let (role, frame) = tokio::join!(
-            surveyor(&provider, &session),
-            answer_native_request(&mut socket, "thread/read", Reply::Result(identity())),
-        );
-        let lookup = frame.parameters::<Lookup>();
-        assert_eq!(lookup.thread_id, "sonar");
-        assert!(!lookup.include_turns);
-        role
-    };
+        provider.shutdown(context()).await.unwrap();
+        return;
+    }
     let applied = role.applied.unwrap();
     assert_eq!(applied.model.as_deref(), Some("native-model"));
     assert_eq!(applied.effort.as_deref(), Some("low"));
@@ -434,6 +488,7 @@ async fn observe_role_settings(announced: bool) {
 #[serde(rename_all = "camelCase")]
 struct SurveyThread {
     id: &'static str,
+    agent_role: &'static str,
     parent_thread_id: &'static str,
     ephemeral: bool,
     turns: Vec<SurveyTurn>,
@@ -472,7 +527,8 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
     input.permissions = Arc::new(DelegationAuthority);
     start(&provider, &session, &mut socket, input, "bay").await;
     let thread = SurveyThread {
-        id: "soundings", parent_thread_id: peer::THREAD, ephemeral: false, turns: Vec::new(),
+        id: "soundings", agent_role: "cartographer", parent_thread_id: peer::THREAD,
+        ephemeral: false, turns: Vec::new(),
     };
     send(&mut socket, peer::Notification {
         method: "thread/started",
@@ -514,7 +570,7 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
     let frame = socket.next().await.unwrap().unwrap();
     let frame = if let Some(parent_thread_id) = parent_thread_id {
         let history = peer::Thread { thread: SurveyThread {
-            id: "soundings", parent_thread_id, ephemeral: false,
+            id: "soundings", agent_role: "cartographer", parent_thread_id, ephemeral: false,
             turns: vec![turn("bank", "deep"), turn("reef", "shallow")],
         }};
         reply_native_request(&mut socket, frame, "thread/read", Reply::Result(history)).await

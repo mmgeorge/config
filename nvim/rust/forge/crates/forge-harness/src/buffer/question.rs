@@ -193,7 +193,6 @@ impl<'exchange> QuestionHistory<'exchange> {
                         node,
                         ExchangeNode::TurnContent { .. }
                             | ExchangeNode::TimelineEvent { .. }
-                            | ExchangeNode::AgentReference { .. }
                             | ExchangeNode::ArtifactChange { .. }
                             | ExchangeNode::SkillRead { .. }
                             | ExchangeNode::InstructionRead { .. }

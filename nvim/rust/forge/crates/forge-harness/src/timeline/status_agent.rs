@@ -28,6 +28,9 @@ pub struct StatusAgent {
     pub label: String,
     /// Child profile reported by the provider.
     pub profile: Option<String>,
+    /// Profile lookup still in progress.
+    #[serde(skip)]
+    pub(crate) profile_pending: bool,
     /// Child model and reasoning effort when known.
     pub model_label: Option<String>,
     /// Whether the child exchange is still waiting to start.
@@ -102,6 +105,7 @@ impl StatusCollector<'_> {
                     parent_id: parent_id.map(str::to_owned),
                     label: agent.task_label().to_owned(),
                     profile: profile_label(agent),
+                    profile_pending: agent.description().definition.is_pending(),
                     model_label: agent.model_label_for(None, " · "),
                     starting: state == forge_provider_api::agent::AgentActiveState::Starting,
                     clock: ExchangeClock::Running {
@@ -201,6 +205,7 @@ fn exchange_status(
         parent_id: parent_id.map(str::to_owned),
         label: agent.task_label().to_owned(),
         profile: profile_label(agent),
+        profile_pending: agent.description().definition.is_pending(),
         model_label: agent
             .model_label_for(resolved_model.map(|model| model.model_id.as_str()), " · "),
         starting: false,

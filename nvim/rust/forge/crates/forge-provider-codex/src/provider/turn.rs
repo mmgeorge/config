@@ -405,7 +405,7 @@ async fn observe_execution(
     let mut children = super::children::Children::default();
     let native_agents = session.native_agents.load(Ordering::Acquire);
     if native_agents {
-        children.parents = std::mem::take(&mut *session.child_parents.lock().await);
+        children.threads = std::mem::take(&mut *session.child_threads.lock().await);
     }
     let mut parent_terminal = None::<Completion>;
     let mut root_completion = None;
@@ -424,7 +424,7 @@ async fn observe_execution(
                 )).await?;
             }
             if native_agents {
-                *session.child_parents.lock().await = children.parents;
+                *session.child_threads.lock().await = children.into_threads();
             }
             break terminal;
         }
@@ -435,10 +435,15 @@ async fn observe_execution(
                 signal = cancel.recv(), if !cancelled => {
                     if signal.is_some() {
                         cancelled = true;
+                        children.stop_role_reads();
                         let mut errors = Vec::new();
                         record_interrupt_attempt(interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
                         if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
                     }
+                    continue;
+                }
+                reply = children.role_reply(), if native_agents && !cancelled => {
+                    children.apply_role_reply(reply).await?;
                     continue;
                 }
                 message = async { session.rpc.lock().await.receive().await } => message,
@@ -472,7 +477,7 @@ async fn observe_execution(
             continue;
         }
         if native_agents && method == Some("thread/started") && id.is_none() {
-            children.thread_started(&message);
+            children.thread_started(&message).await?;
         }
         if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
             && (!native_agents || params.thread_id.is_none_or(|id| id == native_address.thread_id))
@@ -608,6 +613,9 @@ async fn observe_execution(
                 }
                 handled = handle_native_request(&session, &request, message, child) => handled,
             };
+            if cancelled {
+                children.stop_role_reads();
+            }
             if let Err(error) = handled {
                 return Err(lose_observation(
                     &session,
@@ -653,6 +661,7 @@ async fn observe_execution(
                     match children.recover_reply(&session, thread_id, &message, &mut queued, &mut cancel).await {
                         Ok(true) => {
                             cancelled = true;
+                            children.stop_role_reads();
                             let mut errors = Vec::new();
                             record_interrupt_attempt(
                                 interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await,

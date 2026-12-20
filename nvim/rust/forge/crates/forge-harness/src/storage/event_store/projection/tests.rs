@@ -90,6 +90,10 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
 #[test]
 fn collapsed_root_history_skips_detail_tables() -> Result<()> {
     let (_history, store) = saved_history()?;
+    store.connection.execute(
+        "UPDATE exchange_summary SET thinking_has_detail = 0 WHERE exchange_id = 1",
+        [],
+    )?;
     store.connection.flush_prepared_statement_cache();
     store.connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
@@ -106,6 +110,11 @@ fn collapsed_root_history_skips_detail_tables() -> Result<()> {
         .collect::<Vec<_>>();
     assert!(entries.iter().any(|block| block.id.0 == "1:questions"));
     assert!(entries.iter().any(|block| block.id.0 == "1:agents"));
+    let thought = entries
+        .iter()
+        .find(|block| block.id.0 == "1:summary")
+        .context("missing saved Thought heading")?;
+    assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
     assert!(
         entries
             .iter()
@@ -464,7 +473,7 @@ fn saved_agent_interaction_stays_in_commentary_after_the_response_timestamp() ->
     let (_history, store) = saved_history()?;
     let tx = store.connection.unchecked_transaction()?;
     tx.execute_batch("UPDATE exchange_text SET kind = 0, display_at_ms = 10 WHERE id = 3;")?;
-    let id = insert_saved_interaction(&tx)?;
+    let id = insert_saved_interaction(&tx, "west-ridge")?;
     tx.commit()?;
 
     let entry = expanded(&store, "session")?.context("missing saved exchange")?;
@@ -488,19 +497,81 @@ fn saved_agent_interaction_stays_in_commentary_after_the_response_timestamp() ->
     Ok(())
 }
 
-fn insert_saved_interaction(tx: &rusqlite::Connection) -> Result<i64> {
-    use forge_harness_storage::notice::{self, NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice};
+#[test]
+fn saved_agent_activity_groups_keep_their_detail_targets() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let tx = store.connection.unchecked_transaction()?;
+    tx.execute_batch(
+        "UPDATE exchange_text SET kind = 0 WHERE id = 3;
+         UPDATE exchange_summary SET agent_completed_count = 2, agent_revision = 2 WHERE exchange_id = 1;
+         UPDATE agent SET definition = 'surveyor', started_at_ms = 10 WHERE id = 'fixture-child';
+         INSERT INTO agent (exchange_id, id, origin_turn_id, invocation_key, native_id,
+                            identity_json, nickname, state, started_at_ms)
+         VALUES (1, 'cartography', 10, 'read-terrain', 'map', '{}', '/root/map', 'completed', 10);",
+    )?;
+    let note = insert_saved_interaction(&tx, "west-ridge")?;
+    insert_saved_interaction(&tx, "east-ridge")?;
+    tx.commit()?;
+
+    let width = WidthProfile::default();
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let (_, children) = open_saved_section(&store, targets, "1:summary")?;
+    let (commentary, groups) = open_saved_section(&store, children, "exchange-text:3")?;
+    let spawn = "1:activity-group:spawned-agents:1:spawn:cartography";
+    let interaction = format!("1:activity-group:interacted-agents:notice:{note}");
+    for id in [spawn, &interaction] {
+        let heading = commentary
+            .iter()
+            .find(|block| block.id.0 == id)
+            .with_context(|| format!("missing activity group {id}"))?;
+        assert!(heading.metadata.section.iter().any(|section| !section.open));
+    }
+
+    let (spawns, _) = open_saved_section(&store, groups.clone(), spawn)?;
+    let spawn_rows = spawns
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
+    ordered(&spawn_rows, &["Spawned map", "Spawned Research · surveyor"])?;
+    let (_, notices) = open_saved_section(&store, groups, &interaction)?;
+    let (message, _) = open_saved_section(&store, notices, &format!("notice:{note}"))?;
+    assert!(message.iter().any(|block| {
+        block.text.rows().any(|text| text.contains("Check the west ridge."))
+    }));
+    Ok(())
+}
+
+fn open_saved_section(
+    store: &SqliteStore,
+    targets: Vec<SavedTranscriptTarget>,
+    id: &str,
+) -> Result<(Vec<BufferBlock>, Vec<SavedTranscriptTarget>)> {
+    match store.saved_transcript_detail(
+        "session",
+        &WidthProfile::default(),
+        SHOWN,
+        target(targets, id)?,
+    )? {
+        SavedTranscriptDetail::Ok { block, target, .. } => Ok((block, target)),
+        _ => crate::error::bail!("could not open saved section {id}"),
+    }
+}
+
+fn insert_saved_interaction(tx: &rusqlite::Connection, key: &str) -> Result<i64> {
+    use forge_harness_storage::notice::{
+        self, NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice,
+    };
 
     let detail = "Check the west ridge.";
     let body = NoticeBody {
-        stream_id: "fixture-interaction".into(),
+        stream_id: key.into(),
         end_byte: detail.len() as u64,
     };
     Ok(notice::insert_row(
         tx,
         NoticeRowWrite {
             owner: NoticeOwner::Exchange { session_id: "session", exchange_id: 1, turn_id: Some(10) },
-            item_id: Some("fixture-interaction"),
+            item_id: Some(key),
             detail_json: None,
             display_at_ms: 12,
             heading: "Sent note to Cartographer",
@@ -552,6 +623,11 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
     ));
     assert!(matches!(
         expanded.action.get(&TargetId("1:agents:fixture-child".into())),
+        Some(TranscriptAction::AgentExchange { session_id, exchange_id })
+            if session_id == "fixture-child" && exchange_id == "1"
+    ));
+    assert!(matches!(
+        expanded.action.get(&TargetId("1:spawn:fixture-child".into())),
         Some(TranscriptAction::AgentExchange { session_id, exchange_id })
             if session_id == "fixture-child" && exchange_id == "1"
     ));

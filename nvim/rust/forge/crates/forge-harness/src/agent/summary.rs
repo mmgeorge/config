@@ -9,10 +9,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildSummary {
     pub key: String,
+    /// Live native identity used to match interaction targets.
+    #[serde(skip)]
+    pub native_id: Option<forge_provider_api::AgentId>,
     pub name: String,
     /// Native profile reported for the child.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Profile lookup still in progress for a live child.
+    #[serde(skip)]
+    pub profile_pending: bool,
     pub model: Option<String>,
     pub state: ObservedAgentState,
     pub started: i64,
@@ -35,8 +41,11 @@ impl ChildSummary {
         };
         Self {
             key: agent.history_key(),
+            native_id: Some(agent.key().agent_id().clone()),
             name: agent.task_label().to_owned(),
-            profile: agent.description().definition.clone(),
+            profile: agent.description().definition.as_deref().map(str::to_owned),
+            profile_pending: matches!(state, ObservedAgentState::Active(_))
+                && agent.description().definition.is_pending(),
             model: measurements.model,
             state,
             started: agent.created_at_ms(),
@@ -46,6 +55,31 @@ impl ChildSummary {
             line_counts: measurements.line_counts,
             has_plan_edits: measurements.has_plan_edits,
         }
+    }
+
+    /// Format the child's spawn with known profile and model settings.
+    pub(crate) fn spawn_label(&self) -> String {
+        let metadata = metadata_label(self.distinct_profile(), self.model.as_deref());
+        let mut label = format!("Spawned {}", self.name);
+        if !metadata.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&metadata);
+        }
+        label
+    }
+
+    /// Format the child identity used in interaction notices.
+    pub(crate) fn interaction_label(&self) -> String {
+        metadata_label(Some(&self.name), self.distinct_profile())
+    }
+
+    /// Format an interaction notice with the child's resolved metadata.
+    pub(crate) fn interaction_heading(&self) -> String {
+        format!("Interacted with {}", self.interaction_label())
+    }
+
+    fn distinct_profile(&self) -> Option<&str> {
+        self.profile.as_deref().filter(|profile| *profile != self.name)
     }
 
     fn row(&self, metadata: Option<String>, display: HeadingDisplay) -> AgentResultRow {
@@ -81,7 +115,7 @@ pub(crate) fn labels<'child>(
     width: forge_buffer::width::LayoutWidth<'_>,
 ) -> crate::error::Result<Vec<SummaryRow<'child>>> {
     let mut groups: Vec<Vec<&ChildSummary>> = Vec::new();
-    for child in children {
+    for child in children.iter().filter(|child| !child.profile_pending) {
         let existing = groups.iter_mut().find(|members| {
             let first = members[0];
             (child.profile.is_some() || child.model.is_some())
@@ -119,10 +153,7 @@ fn append_group<'child>(
         .iter()
         .map(|child| {
             let metadata = (!grouped)
-                .then(|| {
-                    let profile = child.profile.as_deref().filter(|name| *name != child.name);
-                    metadata_label(profile, child.model.as_deref())
-                })
+                .then(|| metadata_label(child.distinct_profile(), child.model.as_deref()))
                 .filter(|label| !label.is_empty());
             child.row(metadata, display)
         })

@@ -5029,7 +5029,7 @@ fn apply_projection<'operation>(
             changed.extend(changes);
             continue;
         }
-        if let TimelineOperation::AgentSummaries { index: _, entry_id } = operation
+        if let TimelineOperation::AgentSummaries { activity_changed: false, entry_id, .. } = operation
             && let Some(TimelineEntry::Exchange {
                 agent_summaries, ..
             }) = timeline.entry(entry_id)
@@ -5260,7 +5260,7 @@ fn apply_projection<'operation>(
                 &entry.id,
                 exchange_id,
             )?),
-            TimelineOperation::AgentSummaries { index, entry_id } => Some(reproject_exchange(
+            TimelineOperation::AgentSummaries { index, entry_id, .. } => Some(reproject_exchange(
                 open, timeline, *index, entry_id, entry_id,
             )?),
             TimelineOperation::Message {
@@ -8213,7 +8213,7 @@ mod tests {
         use crate::provider::{InvocationScope, NativeEventSource, ThreadOwner};
         use forge_provider_api::agent::{
             AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent,
-            AgentOutcome,
+            AgentOutcome, AgentProfile,
         };
         use forge_provider_api::turn::{TurnOutcome, TurnStarted};
         use forge_provider_api::{
@@ -8240,7 +8240,7 @@ mod tests {
         )?;
         let document = DocumentId("transcript:live".into());
         let view = ViewId("transcript:live:view".into());
-        presentation.open(document.clone(), view, WidthProfile::default())?;
+        presentation.open(document.clone(), view.clone(), WidthProfile::default())?;
 
         let binding = BindingId::new("binding-alpha")?;
         let agent_id = AgentId::new("child-scout")?;
@@ -8248,13 +8248,13 @@ mod tests {
         let parent_scope = InvocationScope::new(parent_owner, "exchange-parent");
         let child_owner = ThreadOwner::new("session-orchard".into(), agent_id.clone())?;
         let thread_id = child_owner.thread_id();
-        let description = AgentDescription {
+        let mut description = AgentDescription {
             model: Some("model-a".to_owned()),
             reasoning_effort: None,
             parent_agent_id: None,
             delegation: None,
             thread_id: Some(thread_id.clone()),
-            definition: Some("explorer".to_owned()),
+            definition: AgentProfile::Pending,
             nickname: Some("Scout".to_owned()),
             task: None,
         };
@@ -8295,6 +8295,73 @@ mod tests {
             "child registration must never emit parent Replace: {patch:?}"
         );
 
+        let spawn_id = BlockId(format!("exchange-parent:spawn:{history_key}"));
+        let pending = presentation.snapshot(&document)?;
+        let open = presentation.open.as_ref().context("open transcript")?;
+        assert!(open.view.transcript.document.block(&spawn_id).is_none());
+        let pending_text = pending
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pending_text.contains("Agents ·"), "{pending_text}");
+        assert!(!pending_text.contains("Scout"), "{pending_text}");
+
+        description.definition = AgentProfile::Known("explorer".into());
+        child.observe(
+            &NativeEventSource {
+                binding_id: binding.clone(),
+                sequence: EventSequence::new(2),
+            },
+            &parent_scope.clone().into(),
+            &ProviderEvent::Agent {
+                agent_id: agent_id.clone(),
+                event: AgentEvent::Lifecycle {
+                    event: AgentLifecycleEvent::Updated {
+                        agent: Arc::new(description.clone()),
+                        state: AgentActiveState::Running,
+                    },
+                },
+            },
+            110,
+        )?;
+        presentation.publish_observed_child(&child, None)?;
+        let open = presentation.open.as_mut().context("open transcript")?;
+        open.view.sections.set(
+            &mut open.view.transcript,
+            super::super::sections::SectionRequest {
+                view: view.clone(),
+                sequence: 1,
+                id: "exchange-parent:exchange",
+                expanded: true,
+                more: false,
+                page: None,
+            },
+        )?;
+        open.view.apply_projection()?;
+        let captured = presentation.snapshot(&document)?;
+        let spawn = captured
+            .block
+            .iter()
+            .find(|block| block.id == spawn_id)
+            .context("spawn row is missing after profile resolution")?;
+        assert!(
+            spawn
+                .text
+                .rows()
+                .any(|row| row.contains("Spawned Scout · explorer · model-a")),
+            "{:?}",
+            spawn.text
+        );
+        let target = spawn
+            .metadata
+            .target
+            .first()
+            .context("spawn row has no action target")?
+            .id
+            .clone();
+
         // Start a child turn and stream a message delta while viewing Main.
         let child_scope = InvocationScope::new(child_owner, "exchange-parent");
         let child_turn_id = child_scope.turn_id()?;
@@ -8310,7 +8377,7 @@ mod tests {
             .observe(
                 &NativeEventSource {
                     binding_id: binding.clone(),
-                    sequence: EventSequence::new(2),
+                    sequence: EventSequence::new(3),
                 },
                 &child_scope.clone().into(),
                 &turn_start,
@@ -8337,7 +8404,7 @@ mod tests {
             .observe(
                 &NativeEventSource {
                     binding_id: binding.clone(),
-                    sequence: EventSequence::new(3),
+                    sequence: EventSequence::new(4),
                 },
                 &child_scope.clone().into(),
                 &msg_start,
@@ -8361,12 +8428,32 @@ mod tests {
         assert!(main_text.contains("Agents ·"), "{main_text}");
         assert!(!main_text.contains("First clue"), "{main_text}");
 
+        let action = presentation.action(DocumentInput {
+            document: document.clone(),
+            revision: captured.revision,
+            view,
+            sequence: InputSequence(2),
+            action: "activate".into(),
+            block: spawn_id,
+            position: forge_buffer::block::TextPosition { row: 0, column: 0 },
+            target: Some(target),
+        })?;
+        let TranscriptAction::AgentExchange {
+            session_id,
+            exchange_id,
+        } = action
+        else {
+            panic!("expected native spawn navigation, got {action:?}");
+        };
+        assert_eq!(session_id, history_key);
+        assert_eq!(exchange_id, "exchange-parent");
+
         // SelectAgent opens the live child from the flat side store without saved history.
         presentation.dispatch(PresentationRequest::SelectAgent {
             document: document.clone(),
-            sequence: 1,
-            run_id: Some(history_key.clone()),
-            exchange_id: Some("exchange-parent".into()),
+            sequence: 3,
+            run_id: Some(session_id),
+            exchange_id: Some(exchange_id),
         })?;
         let child_text = presentation
             .snapshot(&document)?
@@ -8390,7 +8477,7 @@ mod tests {
             .observe(
                 &NativeEventSource {
                     binding_id: binding.clone(),
-                    sequence: EventSequence::new(4),
+                    sequence: EventSequence::new(5),
                 },
                 &child_scope.clone().into(),
                 &msg_delta,
@@ -8418,7 +8505,7 @@ mod tests {
         // Return to Main and finish the child; Agents summary updates in place without parent Replace.
         presentation.dispatch(PresentationRequest::SelectAgent {
             document: document.clone(),
-            sequence: 2,
+            sequence: 4,
             run_id: None,
             exchange_id: None,
         })?;
@@ -8442,7 +8529,7 @@ mod tests {
         child.observe(
             &NativeEventSource {
                 binding_id: binding.clone(),
-                sequence: EventSequence::new(5),
+                sequence: EventSequence::new(6),
             },
             &child_scope.into(),
             turn_done.as_ref(),
@@ -8460,7 +8547,7 @@ mod tests {
         child.observe(
             &NativeEventSource {
                 binding_id: binding,
-                sequence: EventSequence::new(6),
+                sequence: EventSequence::new(7),
             },
             &parent_scope.into(),
             &finished_event,

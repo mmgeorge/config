@@ -192,7 +192,8 @@ pub(in crate::buffer) fn first_tool_group(
                 return Ok(None);
             }
             let fold = renderer.begin_exchange_activity(section, None)?;
-            renderer.content(section, 0, &content, None)?;
+            let parts = super::activity::ordered(&section.exchange.id, &content, &[], &[]);
+            renderer.content(section, 0, &content, None, parts)?;
             renderer.finish_exchange_activity(section, fold);
             renderer.offset_layout(0, indent.saturating_sub(2) / 2);
         }

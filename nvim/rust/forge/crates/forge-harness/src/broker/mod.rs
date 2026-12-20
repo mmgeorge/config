@@ -5428,15 +5428,6 @@ impl HarnessBroker {
         let Some(mut exchange) = self.owner_finalizing_exchange()? else {
             return Ok(None);
         };
-        if let Err(error) = self
-            .require_settled_resident_descendants(&exchange)
-            .context("finalization retry requires settled child work")
-        {
-            exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
-            self.store
-                .save_event_finalization(&exchange, self.clock.now_ms())?;
-            return Err(error);
-        }
         let outcome = exchange
             .finalization_outcome()
             .context("finalization outcome is missing")?;
@@ -5464,8 +5455,6 @@ impl HarnessBroker {
                 self.refresh_settlement(interaction, scope).await?;
             }
             let outcome = interaction.finalization_outcome().unwrap_or(outcome);
-            self.require_settled_resident_descendants(interaction)
-                .context("checkpoint save requires settled child work")?;
             if outcome == crate::exchange::ExchangeOutcome::Cancelled
                 && let Some(runtime) = self.exchange_runtime.as_mut().filter(|runtime| {
                     runtime.exchange_id == interaction.id && runtime.tools_blocked()
@@ -5479,7 +5468,7 @@ impl HarnessBroker {
                 runtime.checkpoint.take();
             } else if self.checkpoint.is_none() {
                 let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                self.visit_provider_exchanges(interaction, |_, exchange| changes.record(exchange))?;
+                changes.record(interaction);
                 interaction.attributed_diff_text = changes.finish();
                 interaction.attributed_matches_checkpoint = false;
             } else {
@@ -5506,7 +5495,6 @@ impl HarnessBroker {
                     }
                 }
             }
-            self.require_settled_resident_descendants(interaction)?;
             self.prepare_agent_totals(interaction)?;
             let outcome = interaction.finalization_outcome().unwrap_or(outcome);
             interaction.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
@@ -5527,75 +5515,10 @@ impl HarnessBroker {
     fn interaction_provider_change_index(
         &self,
         interaction: &Exchange,
-    ) -> Result<ProviderChangeIndex> {
+    ) -> ProviderChangeIndex {
         let mut index = ProviderChangeIndex::default();
-        self.visit_provider_exchanges(interaction, |_, exchange| index.record(exchange))?;
-        Ok(index)
-    }
-
-    fn visit_provider_exchanges(
-        &self,
-        interaction: &Exchange,
-        mut visit: impl FnMut(Option<&str>, &Exchange),
-    ) -> Result<()> {
-        use crate::storage::{DescendantObligation, DescendantUnsettled};
-
-        let children = |exchange: &Exchange| {
-            exchange
-                .node_list
-                .iter()
-                .filter_map(|node| match node {
-                    ExchangeNode::AgentReference { agent } => Some((
-                        exchange.id.clone(),
-                        agent.child_agent_id.clone(),
-                        agent.child_exchange_id.clone(),
-                    )),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        visit(None, interaction);
-        let mut pending = children(interaction);
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let presentation = self
-            .presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        let mut visited = HashSet::new();
-        visited.insert(interaction.id.clone());
-        while let Some((parent_id, child_session_id, exchange_id)) = pending.pop() {
-            if !visited.insert(exchange_id.clone()) {
-                continue;
-            }
-            let record = presentation.resident_exchange(&exchange_id);
-            // A managed route identifies a child session whose primary agent owns the exchange.
-            let agent_id = forge_thread_identity::primary_agent_id(&child_session_id);
-            let obligation = match record {
-                None => Some(DescendantObligation::Missing),
-                Some(child)
-                    if child.session_id != child_session_id || child.agent_id != agent_id =>
-                {
-                    Some(DescendantObligation::OwnerMismatch)
-                }
-                Some(_) => None,
-            };
-            if let Some(obligation) = obligation {
-                return Err(DescendantUnsettled {
-                    parent_exchange_id: Some(parent_id),
-                    agent_id,
-                    exchange_id,
-                    state: record.map(Exchange::state),
-                    obligation,
-                }
-                .into());
-            }
-            let record = record.expect("validated resident assignment");
-            visit(Some(&parent_id), record);
-            pending.extend(children(record));
-        }
-        Ok(())
+        index.record(interaction);
+        index
     }
 
     /// Snapshot native counters without traversing the parent transcript.
@@ -5606,40 +5529,6 @@ impl HarnessBroker {
             self.questions
                 .decision_counts(parent, runtime.active_plan.as_deref()),
         );
-        Ok(())
-    }
-
-    /// Confirm child settlement from retained executions while the parent still owns them.
-    fn require_settled_resident_descendants(&self, parent: &Exchange) -> Result<()> {
-        use crate::storage::{DescendantObligation, DescendantUnsettled};
-
-        let mut unresolved = None;
-        self.visit_provider_exchanges(parent, |parent_id, exchange| {
-            let Some(parent_id) = parent_id else { return };
-            let obligation = if exchange
-                .turn
-                .iter()
-                .any(|turn| turn.completed_at_ms().is_none())
-            {
-                Some(DescendantObligation::RunningTurn)
-            } else if !exchange.is_finished() {
-                Some(DescendantObligation::Unfinished)
-            } else {
-                None
-            };
-            if let Some(obligation) = obligation {
-                unresolved.get_or_insert_with(|| DescendantUnsettled {
-                    parent_exchange_id: Some(parent_id.to_owned()),
-                    agent_id: exchange.agent_id.clone(),
-                    exchange_id: exchange.id.clone(),
-                    state: Some(exchange.state()),
-                    obligation,
-                });
-            }
-        })?;
-        if let Some(unsettled) = unresolved {
-            return Err(unsettled.into());
-        }
         Ok(())
     }
 

@@ -549,8 +549,10 @@ impl NativeCallbackRouter for CallbackRouter {
             forge_provider_api::AgentDescription {
                 model: None,
                 reasoning_effort: None,
-                definition: Some(data.agent_type.as_ref().filter(|name| !name.is_empty())
-                    .unwrap_or(&data.agent_name).clone()),
+            definition: forge_provider_api::AgentProfile::Known(
+                    data.agent_type.as_ref().filter(|name| !name.is_empty())
+                        .unwrap_or(&data.agent_name).clone(),
+                ),
                 nickname: Some(data.agent_display_name.clone()),
                 delegation: None, thread_id: None, parent_agent_id: None, task: None,
             }, now_ms,

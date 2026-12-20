@@ -17,7 +17,7 @@ fn offline(state: &str) -> &'static str {
     }
 }
 
-/// Read compact headers only when expanding the Agents section.
+/// Read compact child headers for the expanded Agents and Thought sections.
 pub(crate) fn observed_summaries(
     connection: &Connection,
     exchange: i64,
@@ -43,8 +43,10 @@ pub(crate) fn observed_summaries(
         let name: String = row.get(1)?;
         children.push(ChildSummary {
             key: row.get(0)?,
+            native_id: None,
             name: crate::agent::observed::task_label(&name).to_owned(),
             profile: row.get(16)?,
+            profile_pending: false,
             state,
             has_plan_edits: false,
             model: match (model, effort) {

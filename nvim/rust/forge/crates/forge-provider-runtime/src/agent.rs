@@ -2,8 +2,8 @@
 
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentActiveState, AgentDelegation, AgentDescription,
-    AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, InvocationScope, ItemEvent, ItemId,
-    ProviderError, ProviderEventSink, TurnAddress, TurnPublisher, TurnResult,
+    AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, AgentProfile, InvocationScope, ItemEvent,
+    ItemId, ProviderError, ProviderEventSink, TurnAddress, TurnPublisher, TurnResult,
     turn::TurnOutcome,
 };
 use std::sync::Arc;
@@ -71,6 +71,23 @@ impl ObservedAgent {
         description.reasoning_effort = effort.map(str::to_owned);
     }
 
+    /// Publish the result of resolving a pending profile.
+    pub async fn resolve_profile(&mut self, role: Option<String>) -> Result<(), ProviderError> {
+        if !self.description.definition.is_pending() {
+            return Ok(());
+        }
+        let mut agent = (*self.description).clone();
+        agent.definition = role.into();
+        let agent = Arc::new(agent);
+        self.lifecycle(AgentLifecycleEvent::Updated {
+            agent: agent.clone(),
+            state: AgentActiveState::Running,
+        })
+        .await?;
+        self.description = agent;
+        Ok(())
+    }
+
     /// Publish display metadata changes for the running child. Omitted fields
     /// retain their values and explicit clears remove the previous value.
     pub async fn update_metadata(
@@ -114,12 +131,15 @@ impl ObservedAgent {
     }
 
     /// Publish the collected turn result before the final child lifecycle event.
-    pub async fn collected(self, result: TurnResult, collected_at_ms: i64) -> Result<(), ProviderError> {
+    pub async fn collected(mut self, result: TurnResult, collected_at_ms: i64) -> Result<(), ProviderError> {
         let outcome = match result.outcome() {
             TurnOutcome::Completed { .. } => AgentOutcome::Completed,
             TurnOutcome::Interrupted => AgentOutcome::Interrupted,
             TurnOutcome::Failed { error, .. } => AgentOutcome::Failed(error),
         };
+        if self.description.definition.is_pending() {
+            Arc::make_mut(&mut self.description).definition = AgentProfile::Unavailable;
+        }
         self.publisher.completed(result, collected_at_ms).await?;
         self.writer.send_wait(AdapterActivity::Agent {
             agent_id: self.id,

@@ -6,9 +6,8 @@ pub(crate) mod preferences;
 mod registry;
 pub(crate) mod summary;
 
-pub use forge_exchange::Delegation;
 pub use forge_exchange::agent::{
-    AgentMessage, AgentSelection, AgentSource, AgentTask, MessageDelivery, MessageOutcome,
+    AgentMessage, AgentSelection, AgentSource, MessageDelivery, MessageOutcome,
 };
 pub use identity::{Agent, AgentState};
 pub(crate) use observed::ObservedAgentError;

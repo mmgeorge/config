@@ -352,7 +352,6 @@ impl HarnessBroker {
         exchange: &mut Exchange,
         outcome: ExchangeOutcome,
     ) -> Result<()> {
-        self.require_settled_resident_descendants(exchange)?;
         self.prepare_agent_totals(exchange)?;
         let now_ms = self.clock.now_ms();
         exchange.commit_finish(outcome, now_ms, |settled, _| {
@@ -933,9 +932,7 @@ impl HarnessBroker {
                 self.persist_failed_exchange(&staged.exchange, now_ms)?;
                 if self.checkpoint.is_none() {
                     let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                    self.visit_provider_exchanges(&staged.exchange, |_, exchange| {
-                        changes.record(exchange)
-                    })?;
+                    changes.record(&staged.exchange);
                     staged.exchange.attributed_diff_text = changes.finish();
                     staged.exchange.attributed_matches_checkpoint = false;
                     self.finish_failed_exchange(&mut staged.exchange, outcome)?;
@@ -1334,9 +1331,7 @@ impl HarnessBroker {
                     }
                     if self.checkpoint.is_none() {
                         let mut changes = crate::exchange::ProviderDiffBuilder::default();
-                        self.visit_provider_exchanges(interaction.record(), |_, exchange| {
-                            changes.record(exchange)
-                        })?;
+                        changes.record(interaction.record());
                         interaction.record_attributed_diff(changes.finish());
                         interaction.finish_failed_exchange(self, outcome)?;
                         return Ok(None);

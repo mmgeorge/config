@@ -561,7 +561,7 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
             parent_item_id: None,
         }),
         thread_id: Some(turn.thread_id.child(&agent_id).expect("valid fixture thread")),
-        definition: Some("surveyor".into()),
+        definition: forge_provider_api::AgentProfile::Known("surveyor".into()),
         nickname: None,
         task: None,
     });

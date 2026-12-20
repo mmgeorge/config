@@ -714,7 +714,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                                     parent_item_id: None,
                                 }),
                                 thread_id: Some(child_address.thread_id.clone()),
-                                definition: None,
+                                definition: forge_provider_api::agent::AgentProfile::Unavailable,
                                 nickname: None,
                                 task: None,
                             }

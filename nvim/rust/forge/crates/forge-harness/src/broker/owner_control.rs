@@ -497,11 +497,8 @@ impl HarnessBroker {
                 // Stop can commit outside normal foreground finalization.
                 // Freeze the visible children before writing the single Stop settlement transaction.
                 events.extend(self.retire_foreground_observations(&exchange_id)?);
-                let defer_close = (exchange.checkpoint_before.is_some()
-                    && exchange.checkpoint_after.is_none())
-                    || self
-                        .require_settled_resident_descendants(&exchange)
-                        .is_err();
+                let defer_close =
+                    exchange.checkpoint_before.is_some() && exchange.checkpoint_after.is_none();
                 self.prepare_agent_totals(&mut exchange)?;
                 let observed_children = self.observed_children.settled_children(&exchange_id)?;
                 let store = &mut self.store;

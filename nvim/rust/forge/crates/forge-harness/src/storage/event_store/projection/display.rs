@@ -11,6 +11,7 @@ use forge_harness_storage::projection::exchange::{self as records, Opening};
 use forge_provider_api::usage::TokenUsage;
 use rusqlite::Connection;
 
+use crate::agent::summary::ChildSummary;
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
     self, ActivityPart, ContentGroupKind, ProjectedEntry, ProjectionSource, TranscriptAction,
@@ -161,7 +162,6 @@ struct OrderedThoughtRow {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ThoughtRowKind {
     Steer,
-    AgentInteraction,
     Tool,
     Commentary,
     Boundary,
@@ -239,7 +239,7 @@ impl SavedExchange {
     }
 
     fn has_thought(&self) -> bool {
-        if self.notices.iter().any(agent_interaction_notice) {
+        if self.has_agents || self.notices.iter().any(agent_interaction_notice) {
             return true;
         }
         match &self.summary {
@@ -591,9 +591,14 @@ fn render_expanded_sections(
             );
         }
     }
-    if exchange.has_agents && folds.contains(&FoldId(format!("{key}:agents"))) {
-        let children =
-            crate::storage::history_observed::observed_summaries(connection, exchange_id)?;
+    let agent_summary_open = folds.contains(&FoldId(format!("{key}:agents")));
+    let thought_open = folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought();
+    let children = if exchange.has_agents && (agent_summary_open || thought_open) {
+        crate::storage::history_observed::observed_summaries(connection, exchange_id)?
+    } else {
+        Vec::new()
+    };
+    if agent_summary_open && !children.is_empty() {
         let labels = crate::agent::summary::labels(&children, heading_display, width.into())?;
         let renderer = TranscriptRenderer::new(width)?;
         for label in labels {
@@ -627,7 +632,7 @@ fn render_expanded_sections(
             folds,
         )?);
     }
-    if folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought() {
+    if thought_open {
         let rows = activity::exchange(connection, exchange_id)?;
         let tool_positions: HashMap<_, _> = rows
             .iter()
@@ -645,7 +650,10 @@ fn render_expanded_sections(
             }
         }
         let renderer = TranscriptRenderer::new(width)?;
-        let mut entries = Vec::new();
+        let mut entries = children
+            .iter()
+            .map(|child| render_agent_spawn(width, &renderer, &key, child))
+            .collect::<Result<Vec<_>>>()?;
         for notice in exchange
             .notices
             .iter()
@@ -654,7 +662,7 @@ fn render_expanded_sections(
             entries.push(OrderedThoughtRow {
                 position: DisplayOrder(notice.display_at_ms, DisplayKind::Notice, notice.id),
                 after_tool: false,
-                kind: ThoughtRowKind::AgentInteraction,
+                kind: ThoughtRowKind::Group(ContentGroupKind::InteractedAgents),
                 rows: vec![render_notice(
                     width,
                     &renderer,
@@ -748,6 +756,33 @@ fn render_expanded_sections(
     Ok(sections)
 }
 
+fn render_agent_spawn(
+    width: &WidthProfile,
+    renderer: &TranscriptRenderer<'_>,
+    exchange_id: &str,
+    child: &ChildSummary,
+) -> Result<OrderedThoughtRow> {
+    let id = BlockId(format!("{exchange_id}:spawn:{}", child.key));
+    let mut block = renderer.notice_heading(id, &child.spawn_label())?;
+    block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+    let mut row = ProjectedEntry::retained_block(block, width, false)?;
+    retained_row_action(
+        &mut row,
+        TranscriptAction::AgentExchange {
+            session_id: child.key.clone(),
+            exchange_id: exchange_id.to_owned(),
+        },
+    );
+    Ok(OrderedThoughtRow {
+        // Keep the query's child order and place spawns before notices with the same timestamp.
+        position: DisplayOrder(child.started, DisplayKind::Notice, 0),
+        after_tool: false,
+        kind: ThoughtRowKind::Group(ContentGroupKind::SpawnedAgents),
+        rows: vec![row],
+        group_notices: Vec::new(),
+    })
+}
+
 fn render_plan_patches(
     width: &WidthProfile,
     viewing_session_id: &str,
@@ -808,12 +843,17 @@ fn render_activity(
             row.kind,
             ThoughtRowKind::Commentary
                 | ThoughtRowKind::Tool
-                | ThoughtRowKind::AgentInteraction
+                | ThoughtRowKind::Group(
+                    ContentGroupKind::SpawnedAgents | ContentGroupKind::InteractedAgents
+                )
                 | ThoughtRowKind::Boundary
         )
     }) && matches!(
         ordered[first].kind,
-        ThoughtRowKind::Tool | ThoughtRowKind::AgentInteraction
+        ThoughtRowKind::Tool
+            | ThoughtRowKind::Group(
+                ContentGroupKind::SpawnedAgents | ContentGroupKind::InteractedAgents
+            )
     )
     {
         let heading = ProjectedEntry::retained_prose(
@@ -841,10 +881,7 @@ fn render_activity(
         },
         ThoughtRowKind::Tool
         | ThoughtRowKind::Steer
-        | ThoughtRowKind::AgentInteraction
-        | ThoughtRowKind::Group(ContentGroupKind::Instructions | ContentGroupKind::Skills) => {
-            ActivityPart::Activity
-        }
+        | ThoughtRowKind::Group(_) => ActivityPart::Activity,
         ThoughtRowKind::Boundary => ActivityPart::Boundary,
         _ => ActivityPart::Event,
     }));

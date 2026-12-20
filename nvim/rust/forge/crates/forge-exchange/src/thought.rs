@@ -174,13 +174,9 @@ impl<'source> ConversationSection<'source> {
             .collect();
         let mut visible_tools = HashMap::<&str, Vec<((usize, usize), ThoughtCall<'source>)>>::new();
         let mut has_question = false;
-        let mut delegating_turns = HashSet::new();
         for node in self.nodes() {
             match node {
                 ExchangeNode::QuestionPresented { .. } => has_question = true,
-                ExchangeNode::AgentReference { agent } => {
-                    delegating_turns.extend(agent.parent_turn_id.as_deref());
-                }
                 ExchangeNode::TurnContent {
                     turn_id,
                     item: TurnItem::Tool { id },
@@ -303,10 +299,7 @@ impl<'source> ConversationSection<'source> {
                     let ThoughtCall { turn, tool, .. } = call;
                     if tool.state() == ToolState::Completed && !tool.failed {
                         let title = tool.title.split('(').next().unwrap_or_default().trim();
-                        if (has_question && title.ends_with("question_ask"))
-                            || (delegating_turns.contains(turn.id())
-                                && title.ends_with("agent_spawn"))
-                        {
+                        if has_question && title.ends_with("question_ask") {
                             continue;
                         }
                     }

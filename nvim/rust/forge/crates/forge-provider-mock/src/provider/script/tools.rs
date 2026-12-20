@@ -67,7 +67,7 @@ pub(super) async fn run_native_subagent(
             parent_item_id: None,
         }),
         thread_id: Some(child.thread_id.clone()),
-        definition: Some(name.clone()),
+        definition: forge_provider_api::AgentProfile::Known(name.clone()),
         nickname: Some(name),
         task: None,
     });

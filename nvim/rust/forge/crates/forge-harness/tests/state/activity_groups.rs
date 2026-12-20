@@ -7,17 +7,27 @@ use forge_harness::{
 use std::collections::HashMap;
 
 #[test]
-fn consecutive_reads_and_agent_followups_collapse_by_kind() -> Result<()> {
+fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
+    use forge_provider_api::{AgentId, SanitizedMessage, agent::AgentInteraction};
+
     let mut exchange = forge_exchange::test_support::running_exchange("activity-groups");
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;
-    for (agent, operation, at) in [
-        ("writer-1", "spawn-1", 1),
-        ("writer-2", "spawn-2", 2),
-        ("writer-1", "resume-1", 3),
-        ("writer-2", "resume-2", 4),
-    ] {
-        exchange.append_delegation(agent, operation, "code-writer", at)?;
+    for (name, at) in [("mason", 1), ("planter", 2)] {
+        let target = AgentId::new(name)?;
+        exchange.edit(&address.scope)?.apply_agent_interaction(
+            &address,
+            &target,
+            &AgentInteraction {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                sender_label: None,
+                target_label: Some(name.into()),
+                summary: SanitizedMessage::new(format!("Interacted with {name}")).unwrap(),
+                detail: Some("Review the garden layout".into()),
+            },
+            at,
+        )?;
     }
     for (path, at) in [("/one/AGENTS.md", 5), ("/two/AGENTS.md", 6)] {
         let event = forge_exchange::turn::test_support::turn_event(
@@ -60,8 +70,10 @@ fn consecutive_reads_and_agent_followups_collapse_by_kind() -> Result<()> {
         .collect::<Vec<_>>();
     let transcript = rows.join("\n");
 
-    assert!(transcript.contains("Spawned 2 agents"), "{transcript}");
-    assert!(transcript.contains("Resumed 2 agents"), "{transcript}");
+    assert!(transcript.contains("Interacted with 2 agents"), "{transcript}");
+    for label in ["mason", "planter", "Review the garden layout"] {
+        assert!(transcript.contains(label), "{transcript}");
+    }
     assert!(transcript.contains("Loaded 2 instructions"), "{transcript}");
     assert_eq!(
         rows.iter()
@@ -82,7 +94,7 @@ fn consecutive_reads_and_agent_followups_collapse_by_kind() -> Result<()> {
                 .any(|fold| fold.id.0.contains(":activity-group:"))
         })
         .collect::<Vec<_>>();
-    assert_eq!(group_heads.len(), 4);
+    assert_eq!(group_heads.len(), 3);
     for label in ["Loaded 2 instructions", "Used 2 skills"] {
         let heading = group_heads
             .iter()
@@ -95,17 +107,6 @@ fn consecutive_reads_and_agent_followups_collapse_by_kind() -> Result<()> {
         group_heads
             .iter()
             .all(|block| block.metadata.fold[0].closed)
-    );
-    assert_eq!(
-        projected
-            .action
-            .values()
-            .filter(|action| matches!(
-                action,
-                forge_harness::buffer::projection::TranscriptAction::Agent { .. }
-            ))
-            .count(),
-        4
     );
     assert_eq!(
         projected

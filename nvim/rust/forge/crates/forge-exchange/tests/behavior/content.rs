@@ -199,49 +199,6 @@ fn commentary_tool_groups_retain_order_after_reload_and_admission_rollback() -> 
 }
 
 #[test]
-fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
-    let mut exchange = forge_exchange::test_support::running_exchange("parent");
-    let task = forge_exchange::agent::AgentTask {
-        id: "child-task".into(),
-        session_id: exchange.session_id.clone(),
-        agent_id: "child-agent".into(),
-        operation_id: "spawn".into(),
-        ordinal: 1,
-        source: forge_exchange::agent::AgentSource::Model,
-        parent_exchange_id: exchange.id.clone(),
-        message: "Inspect the source".into(),
-        state: forge_exchange::ExchangeState::Queued,
-        final_response: None,
-        error: None,
-        parent_reported: false,
-        cancelled_by: None,
-        created_at_ms: 3,
-        last_activity_at_ms: None,
-        completed_at_ms: None,
-    };
-    let prior = exchange.clone();
-    let order = exchange.source_node_count();
-    let error = exchange
-        .commit_agent_task::<(), forge_exchange::ExchangeError>(&task, |staged| {
-            assert!(
-                matches!(staged.node_list.last(), Some(ExchangeNode::AgentReference { agent })
-            if agent.child_exchange_id == task.id)
-            );
-            Err(forge_exchange::ExchangeError::Rejected(
-                "child admission refused".into(),
-            ))
-        })
-        .unwrap_err();
-    assert_eq!(error.to_string(), "child admission refused");
-    assert_eq!(exchange, prior);
-    assert_eq!(exchange.source_node_count(), order);
-    assert!(!exchange.has_content_node("parent:agent:child-agent:spawn"));
-    exchange.commit_agent_task(&task, |_| Ok::<_, forge_exchange::ExchangeError>(()))?;
-    assert_eq!(exchange.source_node_count(), order + 1);
-    Ok(())
-}
-
-#[test]
 fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
     let mut exchange = forge_exchange::test_support::running_exchange("execution");
     let report = |object_id: &str| ExchangeNode::ImplementationReport {

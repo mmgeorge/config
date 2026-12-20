@@ -92,6 +92,7 @@ impl<'a> ExchangeEdit<'a> {
     pub fn apply_agent_interaction(
         &mut self,
         address: &TurnAddress,
+        target_id: &forge_provider_api::AgentId,
         interaction: &forge_provider_api::agent::AgentInteraction,
         now_ms: i64,
     ) -> Result<ExchangeChange> {
@@ -112,6 +113,7 @@ impl<'a> ExchangeEdit<'a> {
             .append_content_node(super::ExchangeNode::AgentInteraction {
                 id: uuid::Uuid::new_v4().to_string(),
                 turn_id,
+                target_id: target_id.clone(),
                 interaction: interaction.clone(),
                 observed_at_ms: now_ms,
             });

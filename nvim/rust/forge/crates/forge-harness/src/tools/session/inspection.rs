@@ -87,11 +87,6 @@ enum ExchangeActivity<'a> {
         id: &'a str,
         detail: &'a forge_exchange::timeline::SessionEventKind,
     },
-    Agent {
-        agent_id: &'a str,
-        exchange_id: &'a str,
-        task: &'a str,
-    },
     Question {
         id: &'a str,
         question: &'a forge_plan::PlanQuestionSet,
@@ -565,14 +560,6 @@ impl HarnessInspectionScope {
                                     })?
                                 }
                             },
-                            ExchangeNode::AgentReference { agent } => {
-                                page.push(ExchangeActivity::Agent {
-                                    agent_id: &agent.child_agent_id,
-                                    exchange_id: &agent.child_exchange_id,
-                                    task: &agent.task,
-                                })?
-                            }
-
                             ExchangeNode::QuestionPresented {
                                 id,
                                 question,

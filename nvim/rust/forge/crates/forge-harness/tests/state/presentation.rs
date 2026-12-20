@@ -1,15 +1,12 @@
 use forge_buffer::{
-    identity::{DocumentId, InputSequence, ViewId},
-    input::DocumentInput,
+    identity::{DocumentId, ViewId},
     width::WidthProfile,
 };
-use forge_exchange::test_support::running_exchange;
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    buffer::{projection::TranscriptAction, session::SessionPresentation},
+    buffer::session::SessionPresentation,
     exchange::ExchangeCollection,
     session::state_machine::SessionPhase,
-    timeline::TimelineEntry,
 };
 
 #[test]
@@ -58,63 +55,6 @@ fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
     owner.update_live(None, SessionPhase::Idle, false)?;
     owner.sync(&document, comparison.revision)?;
     assert!(owner.snapshot(&document)?.block.is_empty());
-    Ok(())
-}
-
-#[test]
-fn spawn_row_opens_its_child_after_the_transcript_changes() -> Result<()> {
-    let mut exchange = running_exchange("parent");
-    let delegation = forge_harness::agent::Delegation {
-        id: "delegation".into(),
-        parent_exchange_id: "parent".into(),
-        parent_turn_id: None,
-        child_agent_id: "child-agent".into(),
-        child_exchange_id: "child-exchange".into(),
-        task: "Inspect the parser".into(),
-        created_at_ms: 0,
-    };
-    exchange
-        .node_list
-        .push(forge_harness::exchange::ExchangeNode::AgentReference { agent: delegation });
-    let document = DocumentId("timeline:spawn".into());
-    let view = ViewId("timeline:spawn:view".into());
-    let mut owner = SessionPresentation::new("session".into());
-    owner.initialize(vec![TimelineEntry::Exchange {
-        id: exchange.id.clone(),
-        created_at_ms: exchange.created_at_ms,
-        exchange: Box::new(exchange),
-        agent_summaries: Default::default(),
-    }])?;
-    owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-    let captured = owner.snapshot(&document)?;
-    let spawn = captured
-        .block
-        .iter()
-        .find(|block| block.text.wire_rows()[0].starts_with("◇ Spawned"))
-        .context("spawn row is missing")?;
-    let target = spawn
-        .metadata
-        .target
-        .first()
-        .map(|target| target.id.clone())
-        .context("spawn row has no action target")?;
-    owner.update_live(Some(running_exchange("later")), SessionPhase::Idle, false)?;
-    let current = owner.snapshot(&document)?;
-    assert!(current.revision > captured.revision);
-    let action = owner.action(DocumentInput {
-        document: document.clone(),
-        revision: captured.revision,
-        view,
-        sequence: InputSequence(1),
-        action: "activate".into(),
-        block: spawn.id.clone(),
-        position: forge_buffer::block::TextPosition { row: 0, column: 0 },
-        target: Some(target),
-    })?;
-    assert!(
-        matches!(&action, TranscriptAction::Agent { run_id } if run_id == "child-agent"),
-        "{action:?}"
-    );
     Ok(())
 }
 
