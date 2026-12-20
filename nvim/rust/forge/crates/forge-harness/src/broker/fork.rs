@@ -7,6 +7,7 @@ use crate::session::{ForkCreation, HarnessSession, SessionPurpose, SessionStore}
 use crate::error::{Context, Result};
 use crate::protocol::session::ForkSession;
 use forge_harness_storage::fork::{NativeBoundary, ResidentCheckpoint};
+use forge_harness_storage::fork_lineage::ForkNotice;
 
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ pub(crate) struct ForkPreparation {
     pub child: HarnessSession,
     pub storage: crate::storage::PreparedSessionFork,
     pub creation: ForkCreation,
+    pub notice: Option<ForkNotice>,
     pub provider_request: Option<ProviderForkRequest>,
 }
 
@@ -207,10 +209,16 @@ impl HarnessBroker {
             .native()
             .map(|point| provider_fork_request(&source.id, &child, point))
             .transpose()?;
+        let notice = matches!(&creation, ForkCreation::Fork { .. }).then(|| ForkNotice {
+            parent_id: source.id,
+            parent_name: source.name,
+            created_at_ms: child.created_at_ms,
+        });
         Ok(ForkPreparation {
             child,
             storage,
             creation,
+            notice,
             provider_request,
         })
     }

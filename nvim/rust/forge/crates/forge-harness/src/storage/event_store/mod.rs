@@ -29,6 +29,7 @@ pub(crate) use fork::PreparedSessionFork;
 pub(crate) mod pending_messages;
 mod plan;
 mod projection;
+pub(crate) use projection::display::fork_notice;
 pub use projection::IndexedPlanPatch;
 pub(crate) use projection::{
     DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,

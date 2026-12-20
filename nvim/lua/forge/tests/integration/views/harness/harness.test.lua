@@ -5241,6 +5241,47 @@ T["worktree destination acknowledges literal prompt only after input admission"]
   eq(vim.fn.readfile(receipt), { "17 " .. vim.fn.getpid() })
 end
 
+T["enter on a saved fork notice opens the source session"] = function()
+  local tabs = session_tabs()
+  local parent = tabs.create("orchard")
+  local navigation = require("forge.views.harness.saved_navigation")
+  local saved = require("forge.views.harness.saved_transcript")
+  local row = "◇ Forked from Orchard · 1 minute ago"
+  local result = { session = { id = "harvest", name = "Orchard", provider = "mock", workspace = vim.fn.getcwd() },
+    target = {}, show_transcript_guides = false, show_exchange_timestamps = false, show_sticky_prompt = false,
+    block = { { id = "fork-notice:harvest", text = { row }, metadata = { target = {
+      { id = "fork-source:orchard", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #row } } },
+    } } } } }
+  local view
+  saved.prepare(result, function() return true end, function(ready, failure) view = assert(ready, failure) end)
+  wait_until(function() return view ~= nil end, "saved fork did not render")
+  MiniTest.finally(function() pcall(saved.release, view) end)
+  navigation.open_tab(view, vim.api.nvim_get_current_tabpage())
+  local window = assert(view.destination).window
+  for _, column in ipairs({ 0, assert(row:find("Orchard", 1, true)) - 1, #row - 1 }) do
+    vim.api.nvim_set_current_win(window)
+    vim.api.nvim_win_set_cursor(window, { 1, column })
+    keymap.invoke("<CR>")
+    eq(vim.api.nvim_get_current_tabpage(), parent.timeline_tab)
+    keymap.invoke(",")
+    eq(vim.api.nvim_get_current_win(), window)
+    eq(vim.api.nvim_win_get_cursor(window), { 1, column })
+  end
+end
+
+T["an unavailable parent leaves the child timeline open"] = function()
+  local tabs = session_tabs()
+  local child = tabs.create("harvest")
+  vim.api.nvim_set_current_win(child.transcript_win)
+  tabs.host:handle(require("forge.rpc").session.resume, function(request)
+    request:fail("session not found", { code = "request_failed" })
+  end)
+  require("forge.views.harness.session_navigation").open_parent("orchard")
+  wait_until(function() return #tabs.failures > 0 end, "missing parent error")
+  eq(tabs.failures:messages(), { "session not found" })
+  eq(vim.api.nvim_get_current_win(), child.transcript_win)
+end
+
 T["session filters reach other repositories without changing the resume destination"] = function()
   local tabs, rpc = session_tabs(), require("forge.rpc")
   local current = tabs.create("current")

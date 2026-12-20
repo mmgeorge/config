@@ -12,6 +12,7 @@ pub(crate) use event_store::authored_prompt::insert as authored_insert;
 pub(crate) use event_store::checkpoint::EditsSummary;
 pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
+pub(crate) use event_store::fork_notice;
 pub(crate) use event_store::pending_messages;
 pub(crate) use event_store::prepare_pending_steering;
 pub(crate) use event_store::SettledObservedChild;

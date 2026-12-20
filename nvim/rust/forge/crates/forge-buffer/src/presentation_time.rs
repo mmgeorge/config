@@ -46,12 +46,24 @@ pub fn relative(value: &str) -> String {
     relative_at(value, now)
 }
 
+/// Format a Unix millisecond timestamp relative to the supplied Unix millisecond clock.
+pub fn relative_ms(timestamp_ms: i64, now_ms: i64) -> String {
+    let epoch = timestamp_ms.div_euclid(1_000);
+    relative_epoch(epoch, now_ms.div_euclid(1_000), || civil_date(epoch))
+}
+
 fn relative_at(value: &str, now: i64) -> String {
     let value = value.trim();
     let Some(timestamp) = parse(value) else {
         return value.into();
     };
-    let seconds = now.saturating_sub(timestamp.epoch);
+    relative_epoch(timestamp.epoch, now, || {
+        (timestamp.year, timestamp.month, timestamp.day)
+    })
+}
+
+fn relative_epoch(epoch: i64, now: i64, date: impl FnOnce() -> (i64, i64, i64)) -> String {
+    let seconds = now.saturating_sub(epoch);
     if seconds < 60 {
         return "just now".into();
     }
@@ -61,13 +73,14 @@ fn relative_at(value: &str, now: i64) -> String {
     if seconds < 86400 {
         return ago(seconds / 3600, "hour");
     }
-    let days = now.div_euclid(86400) - timestamp.epoch.div_euclid(86400);
+    let days = now.div_euclid(86400) - epoch.div_euclid(86400);
     match days {
         1 => "Yesterday".into(),
         2..=6 | 14..=29 => ago(days, "day"),
         7..=13 => "Last week".into(),
         30..=59 => "Last month".into(),
         _ => {
+            let (year, month, day) = date();
             let months = [
                 "January",
                 "February",
@@ -82,14 +95,24 @@ fn relative_at(value: &str, now: i64) -> String {
                 "November",
                 "December",
             ];
-            format!(
-                "{} {}, {}",
-                months[timestamp.month as usize - 1],
-                timestamp.day,
-                timestamp.year
-            )
+            format!("{} {day}, {year}", months[month as usize - 1])
         }
     }
+}
+
+fn civil_date(epoch: i64) -> (i64, i64, i64) {
+    // Count from the same March-based Gregorian era as the timestamp parser.
+    let days = epoch.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn ago(count: i64, unit: &str) -> String {

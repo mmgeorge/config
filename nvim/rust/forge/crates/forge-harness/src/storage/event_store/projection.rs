@@ -382,35 +382,37 @@ impl SqliteStore {
         limit: Option<usize>,
         lineage: Option<&fork_lineage::PreparedLineage>,
     ) -> Result<DocumentPage> {
-        let (mut records, mut notices, mut compactions) = self.read_snapshot(|| {
-            let inherited_ids = if let Some(lineage) = lineage {
-                lineage.exchange_window(
-                    &self.connection,
-                    before,
-                    limit.map(|limit| limit.saturating_add(1)),
-                )?
+        let (mut records, mut notices, mut compactions, fork_notice) = self.read_snapshot(|| {
+            let sample = limit.map(|limit| limit.saturating_add(1));
+            let (inherited_ids, fork_notice) = if let Some(lineage) = lineage {
+                (
+                    lineage.exchange_window(&self.connection, before, sample)?,
+                    lineage.notice.clone(),
+                )
             } else if known_root {
-                Vec::new()
-            } else if let Some(limit) = limit {
-                fork_lineage::inherited_exchange_window(
-                    &self.connection,
-                    session_id,
-                    before,
-                    limit.saturating_add(1),
-                )?
+                (Vec::new(), None)
             } else {
-                fork_lineage::inherited_exchange_ids(&self.connection, session_id)?
+                let lineage =
+                    fork_lineage::timeline_lineage(&self.connection, session_id, before, sample)?;
+                (lineage.exchange_ids, lineage.notice)
             };
-            let (records, notices, compactions) = if let Some(limit) = limit {
-                let sample = limit.saturating_add(1);
+            // Reuse the local streams' seek when paging entirely within inherited history.
+            let local_before = before.map(|order| match order.1 {
+                DisplayKind::InheritedExchange | DisplayKind::ForkNotice => {
+                    DisplayOrder(i64::MIN, DisplayKind::Exchange, i64::MIN)
+                }
+                _ => order,
+            });
+            let (records, notices, compactions) = if let Some(sample) = sample {
                 let started = std::time::Instant::now();
                 let records = persisted::exchange::collapsed_exchange_window(
                     &self.connection,
                     session_id,
                     &inherited_ids,
                     crate::buffer::sections::PAGE_BYTES,
-                    before,
+                    local_before,
                     Some(sample),
+                    fork_notice.is_some(),
                 )?;
                 tracing::info!(
                     event_name = "startup.sql",
@@ -428,7 +430,7 @@ impl SqliteStore {
                     &self.connection,
                     session_id,
                     &ids,
-                    before,
+                    local_before,
                     sample,
                 )?;
                 tracing::info!(
@@ -442,7 +444,7 @@ impl SqliteStore {
                 let compactions = activity::standalone_compaction_window(
                     &self.connection,
                     session_id,
-                    before,
+                    local_before,
                     sample,
                 )?;
                 tracing::info!(
@@ -467,13 +469,18 @@ impl SqliteStore {
                 );
                 (records, notices, compactions)
             };
-            Ok((records, notices, compactions))
+            Ok((records, notices, compactions, fork_notice))
         })?;
+        let has_fork_notice = fork_notice.is_some();
+        let mut fork_notice =
+            fork_notice.filter(|notice| before.is_none_or(|before| notice.display_order() < before));
         let mut next_before = None;
         if let Some(limit) = limit {
             ensure!(limit > 0, "timeline window must contain at least one entry");
             let exchange_order = |row: &persisted::exchange::TimelineExchange| {
-                DisplayOrder(row.opening.opened_at_ms, DisplayKind::Exchange, row.id)
+                let kind =
+                    exchange_display_kind(has_fork_notice, &row.opening.session_id, session_id);
+                DisplayOrder(row.opening.opened_at_ms, kind, row.id)
             };
             let notice_order = |row: &forge_harness_storage::notice::Notice| {
                 DisplayOrder(row.display_at_ms, DisplayKind::Notice, row.id)
@@ -488,6 +495,11 @@ impl SqliteStore {
                         .map(notice_order),
                 )
                 .chain(compactions.iter().map(activity::ActivityRow::display_order))
+                .chain(
+                    fork_notice
+                        .iter()
+                        .map(fork_lineage::ForkNotice::display_order),
+                )
                 .collect::<Vec<_>>();
             positions.sort_unstable();
             if positions.len() > limit {
@@ -502,6 +514,7 @@ impl SqliteStore {
                     )
                 });
                 compactions.retain(|row| row.display_order() >= boundary);
+                fork_notice = fork_notice.filter(|notice| notice.display_order() >= boundary);
             }
         }
         let render_started = std::time::Instant::now();
@@ -527,8 +540,20 @@ impl SqliteStore {
         )?;
         let mut rows = exchanges
             .into_iter()
-            .map(|(position, entry)| (position, entry, true))
+            .map(|(mut position, entry)| {
+                if let Some((owner, _)) = &entry.saved_exchange {
+                    position.1 = exchange_display_kind(has_fork_notice, owner, session_id);
+                }
+                (position, entry, true)
+            })
             .collect::<Vec<_>>();
+        if let Some(notice) = fork_notice {
+            rows.push((
+                notice.display_order(),
+                display::fork_notice(session_id, &notice, width)?,
+                false,
+            ));
+        }
         rows.extend(
             display::standalone_notices(standalone_notices, session_id, width)?
                 .into_iter()
@@ -633,6 +658,13 @@ impl SqliteStore {
         snapshot.commit()?;
         Ok(page)
     }
+}
+
+fn exchange_display_kind(has_fork_notice: bool, owner: &str, session_id: &str) -> DisplayKind {
+    if has_fork_notice && owner != session_id {
+        return DisplayKind::InheritedExchange;
+    }
+    DisplayKind::Exchange
 }
 
 fn windowed_document_body(bytes: Vec<u8>, offset: usize, limit: usize) -> DocumentBodyPage {

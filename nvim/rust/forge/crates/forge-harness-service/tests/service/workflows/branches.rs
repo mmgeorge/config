@@ -379,6 +379,15 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
     assert!(fork.fork.fork_performance.provider_pending);
     let child = fork.fork.snapshot.session.id;
     assert!(test.store.load_session(&child)?.is_none());
+    let marker = format!("fork-notice:{child}");
+    assert!(
+        fork.attachment
+            .document
+            .transcript
+            .block
+            .iter()
+            .any(|block| block.id.0 == marker)
+    );
     if !warm {
         use forge_harness::buffer::session::PresentationRequest;
         let document = fork.attachment.document;

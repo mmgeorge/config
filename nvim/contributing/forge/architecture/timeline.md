@@ -24,6 +24,8 @@ An exchange summary carries the totals for its Questions and Agents folds. Openi
 
 An open source can supply a warm fork with a committed, collapsed prefix at the same width and heading preferences. The fork shares immutable text pages and gets its own navigation, folds and body paging. A missing prefix, expanded detail or changed render profile selects the indexed history reader.
 
+The timeline places a standalone notice at the boundary between a conversation fork's inherited history and its own entries. The session relationship supplies the source ID and the fork's creation time. When opening or previewing saved history, the host reads the source name from the session row that the lineage query already joins in the page's snapshot. A warm fork uses the source metadata available during preparation. Both paths derive the notice from session records, so older forks display it too.
+
 ## Exchange content
 
 An exchange groups an opening request, steering messages, reasoning, tools, child summaries and the final response. Each event retains its owner even when a later exchange has started. Child timelines stay out of the parent `Thought` fold and render on demand when the reader opens a `SelectAgent` view, preserving the parent session.

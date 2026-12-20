@@ -3135,6 +3135,10 @@ async fn start_session_fork(
             prefix
         });
 
+    let fork_notice = fork_prefix
+        .as_ref()
+        .and(preparation.notice.as_ref())
+        .cloned();
     let native_fork = preparation.provider_request.is_some();
     let controller = if native_fork {
         // Both attached editors and callers collecting the completed copy use the same owner.
@@ -3209,7 +3213,7 @@ async fn start_session_fork(
             lock_started,
         );
         let stage_started = Instant::now();
-        presentation.stage_fork_prefix(prefix);
+        presentation.stage_fork_prefix(prefix, fork_notice.as_ref())?;
         drop(presentation);
         record_fork_timing(
             &mut timing,

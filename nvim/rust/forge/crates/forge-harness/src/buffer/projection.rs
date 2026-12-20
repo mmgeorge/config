@@ -554,8 +554,17 @@ pub(crate) fn retained_saved_question_action(
 
 /// Bind a historical block's complete text range to its saved action target.
 pub(crate) fn retained_row_action(entry: &mut ProjectedEntry, action: TranscriptAction) {
+    let target = TargetId(entry.entry.block[0].id.0.clone());
+    retained_row_action_at(entry, target, action);
+}
+
+/// Bind all rows in the historical block to the supplied action address.
+pub(crate) fn retained_row_action_at(
+    entry: &mut ProjectedEntry,
+    target: TargetId,
+    action: TranscriptAction,
+) {
     let block = &mut entry.entry.block[0];
-    let target = TargetId(block.id.0.clone());
     block.metadata.target.push(TargetRange {
         id: target.clone(),
         range: super::changes::whole_block(block),

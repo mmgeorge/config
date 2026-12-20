@@ -3184,10 +3184,11 @@ impl HarnessBroker {
                 Arc::clone(&clock),
             )))
         });
-        if let Some(lineage) = native_fork
-            .as_ref()
-            .and_then(|fork| fork.preparation.storage.lineage())
-        {
+        if let Some(lineage) = native_fork.as_ref().and_then(|fork| {
+            fork.preparation
+                .storage
+                .lineage(fork.preparation.notice.clone())
+        }) {
             presentation
                 .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?

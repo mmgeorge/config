@@ -2067,6 +2067,12 @@ If that turn has no usable checkpoint, Forge explains why instead of falling bac
 to an earlier turn. Codex, GitHub Copilot, and Claude Code support checkpoint
 forks. Claude cannot fork through a checkpoint made unreachable by compaction.
 
+The child timeline marks where its own conversation begins with a diamond notice
+such as `◇ Forked from Refactor API client · 1 minute ago`. The time refers to
+when Forge created the child. Press Enter anywhere on the notice to open the
+source session. If the source is unavailable, Forge reports the error and keeps
+the child open.
+
 `/btw <question>` opens an aside: a fork in a new tab whose agent is told that you are
 asking about the session you came from. The question is sent to the aside at once, and
 the origin session keeps running undisturbed. The aside's agent reads the origin's

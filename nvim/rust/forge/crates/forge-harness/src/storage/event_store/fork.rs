@@ -2,6 +2,7 @@
 use super::session::SessionSettings;
 use forge_harness_storage::fork::Preparation;
 pub(super) use forge_harness_storage::fork::{Boundary, commit, newest_compaction, prepare};
+use forge_harness_storage::fork_lineage::{ForkNotice, PreparedLineage};
 use forge_harness_storage::session::row::SessionConfiguration;
 
 #[derive(Clone)]
@@ -10,11 +11,16 @@ pub(crate) struct PreparedSessionFork(
 );
 
 impl PreparedSessionFork {
-    pub(crate) fn lineage(&self) -> Option<forge_harness_storage::fork_lineage::PreparedLineage> {
-        Some(forge_harness_storage::fork_lineage::PreparedLineage {
+    /// Capture the boundary and display metadata before the child has a saved row.
+    pub(crate) fn lineage(&self, notice: Option<ForkNotice>) -> Option<PreparedLineage> {
+        if notice.is_none() && self.0.child.source_turn_id.is_none() {
+            return None;
+        }
+        Some(PreparedLineage {
             parent_id: self.0.child.parent.history_source()?.to_owned(),
-            source_turn_id: self.0.child.source_turn_id?,
+            source_turn_id: self.0.child.source_turn_id,
             created_at_ms: self.0.child.created_at_ms,
+            notice,
         })
     }
 

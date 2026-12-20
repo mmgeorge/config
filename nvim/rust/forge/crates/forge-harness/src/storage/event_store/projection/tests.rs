@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet, time::Instant};
 
 use crate::error::{Context, Result};
 use forge_buffer::{
@@ -8,6 +8,7 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
 use super::super::activity;
 use super::{
@@ -237,6 +238,7 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
 #[test]
 fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()> {
     use crate::buffer::session::SessionPresentation;
+    use forge_harness_storage::fork_lineage::ForkNotice;
 
     let (_history, store) = saved_history()?;
     let mut source = SessionPresentation::new("session".into());
@@ -252,7 +254,12 @@ fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()>
         .capture_fork_prefix("1", false)
         .context("missing warm prefix")?;
     let mut fork = SessionPresentation::new("fork".into());
-    fork.stage_fork_prefix(prefix);
+    let notice = ForkNotice {
+        parent_id: "session".into(),
+        parent_name: "Conversation".into(),
+        created_at_ms: 15,
+    };
+    fork.stage_fork_prefix(prefix, Some(&notice))?;
     store.connection.flush_prepared_statement_cache();
     store
         .connection
@@ -269,6 +276,10 @@ fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()>
     let blocks = &opened.transcript.block;
     assert!(blocks.iter().any(|block| block.id.0 == "1:response"));
     assert!(blocks.iter().any(|block| block.id.0 == "2:prompt"));
+    assert_eq!(
+        blocks.last().context("missing fork notice")?.id.0,
+        "fork-notice:fork"
+    );
     assert!(
         !blocks
             .iter()
@@ -1076,7 +1087,7 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
             .indexed_preview_window("fork-full", &width, SHOWN, 8)?
             .entries
             .len(),
-        2
+        3
     );
     assert!(
         store
@@ -1095,7 +1106,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     let connection = &store.connection;
     fork_at_last_turn(&store)?;
     deny_event_replay(&store)?;
-    // A local opening with an earlier clock reading sorts before both inherited rows.
+    // An earlier local clock reading must still leave the local opening after the fork.
     connection.execute_batch(
         "BEGIN;
          INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
@@ -1110,7 +1121,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
             .iter()
             .map(|row| row.entry.id.as_str())
             .collect::<Vec<_>>(),
-        ["13", "2", "1"],
+        ["2", "1", "fork-notice:fork-full", "13"],
     );
     connection.execute(
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
@@ -1123,19 +1134,12 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
         [],
     )?;
-    assert!(
-        store
-            .saved_transcript("fork", &width, SHOWN, None)?
-            .0
-            .block
-            .is_empty()
-    );
-    assert!(
-        store
-            .indexed_preview_window("fork", &width, SHOWN, 8)?
-            .entries
-            .is_empty()
-    );
+    let (saved, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
+    assert_eq!(saved.block.len(), 1);
+    assert_eq!(saved.block[0].id.0, "fork-notice:fork");
+    let preview = store.indexed_preview_window("fork", &width, SHOWN, 8)?;
+    assert_eq!(preview.entries.len(), 1);
+    assert_eq!(preview.entries[0].entry.id, "fork-notice:fork");
     assert!(
         store
             .indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
@@ -1160,6 +1164,148 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
         .is_none()
     );
     Ok(())
+}
+
+/// A full transcript cannot expose duplicate or missing notices at page boundaries.
+#[test]
+fn fork_notice_survives_single_entry_pages() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    fork_at_last_turn(&store)?;
+    store.connection.execute_batch(
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+         VALUES (13, 'fork-full', 3, 10, 16, 0, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (13);
+         COMMIT;",
+    )?;
+    let width = WidthProfile::default();
+    let mut before = None;
+    for expected in ["13", "fork-notice:fork-full", "1", "2"] {
+        let page =
+            store.collapsed_document_window("fork-full", &width, SHOWN, false, before, Some(1))?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].entry.id, expected);
+        before = page.before;
+    }
+    assert!(before.is_none());
+    Ok(())
+}
+
+/// Read the resumed selection and check its immediate source after an offline rename.
+#[test]
+fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    fork_at_last_turn(&store)?;
+    store.connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms, source_turn_id)
+         VALUES ('nested', 'workspace', 'Nursery', 5, 'fork-full', 'mock', '{}', 0, 20, 20, 11);
+         UPDATE session SET name = 'Renamed garden' WHERE id = 'fork-full';",
+    )?;
+    let preview = store.indexed_preview_window("nested", &WidthProfile::default(), SHOWN, 1)?;
+    let entry = &preview.entries[0];
+    assert_eq!(entry.entry.id, "fork-notice:nested");
+    assert!(
+        entry.entry.block[0]
+            .text
+            .rows()
+            .any(|row| row.contains("Renamed garden"))
+    );
+    assert!(matches!(
+        entry.action.get(&TargetId("fork-source:fork-full".into())),
+        Some(TranscriptAction::Session { session_id }) if session_id == "fork-full"
+    ));
+    Ok(())
+}
+
+/// Display output cannot reveal an extra SQL statement or write during a saved load.
+#[test]
+fn fork_notice_adds_no_sql_statements_on_saved_load() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    fork_at_last_turn(&store)?;
+    seed_long_saved_history(&store)?;
+    let mut measurements = Vec::new();
+    for session_id in ["aside-full", "fork-full", "session"] {
+        let preview = measure_saved_read(&store, session_id, "preview", || {
+            let page =
+                store.indexed_preview_window(session_id, &WidthProfile::default(), SHOWN, 8)?;
+            assert_eq!(page.entries.len(), 8);
+            Ok(())
+        })?;
+        let resumed = measure_saved_read(&store, session_id, "resume", || {
+            open_saved_window(&store, session_id)
+        })?;
+        measurements.push((preview, resumed));
+    }
+    assert_eq!(measurements[0].0, measurements[1].0, "preview statements");
+    assert_eq!(measurements[0].1, measurements[1].1, "resume statements");
+    Ok(())
+}
+
+fn seed_long_saved_history(store: &SqliteStore) -> Result<()> {
+    store.connection.execute_batch(
+        "BEGIN;
+         INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms, source_turn_id)
+         VALUES ('aside-full', 'workspace', 'Aside full', 1, 'session', 'mock', '{}', 0, 15, 15, 11);
+         WITH RECURSIVE sequence(id) AS (VALUES(100) UNION ALL SELECT id+1 FROM sequence WHERE id<299)
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
+                               workspace_path, opening_stream_id, opening_text, opening_text_end_byte)
+         SELECT id, 'session', 3, 5, 6, 0, 'workspace', 'seed:' || id, 'Catalog the seeds', 17 FROM sequence;
+         INSERT INTO exchange_summary (exchange_id, opening_text_end_byte)
+         SELECT id, 17 FROM exchange WHERE id >= 100;
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         SELECT id, id, 'mock', 2, 5, 6 FROM exchange WHERE id >= 100;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
+fn open_saved_window(store: &SqliteStore, session_id: &str) -> Result<()> {
+    let mut presentation = crate::buffer::session::SessionPresentation::new(session_id.into());
+    if session_id == "session" {
+        presentation.mark_root_history();
+    }
+    let opened = presentation.open_attachment_window(
+        store,
+        DocumentId("transcript".into()),
+        ViewId("view".into()),
+        WidthProfile::default(),
+        Some(8),
+    )?;
+    assert!(opened.history_pending);
+    Ok(())
+}
+
+fn measure_saved_read(
+    store: &SqliteStore,
+    session_id: &str,
+    operation: &str,
+    read: impl FnOnce() -> Result<()>,
+) -> Result<usize> {
+    thread_local! {
+        static STATEMENTS: Cell<usize> = const { Cell::new(0) };
+    }
+    let connection = &store.connection;
+    let changes = connection.total_changes();
+    STATEMENTS.set(0);
+    connection.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(..) = event {
+                STATEMENTS.update(|count| count + 1);
+            }
+        }),
+    );
+    let start = Instant::now();
+    let result = read();
+    let elapsed = start.elapsed();
+    connection.trace_v2(TraceEventCodes::empty(), None);
+    assert_eq!(connection.total_changes(), changes, "saved timeline writes");
+    result?;
+    let statements = STATEMENTS.get();
+    eprintln!("{session_id} {operation} took {elapsed:?} and executed {statements} statements");
+    Ok(statements)
 }
 
 /// Seed immutable evidence that the editor cannot produce through public operations.

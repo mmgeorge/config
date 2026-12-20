@@ -87,6 +87,7 @@ pub fn collapsed_exchanges(
         preview_bytes,
         None,
         None,
+        false,
     )
 }
 
@@ -98,6 +99,7 @@ pub fn collapsed_exchange_window(
     preview_bytes: usize,
     before: Option<DisplayOrder>,
     limit: Option<usize>,
+    has_fork_notice: bool,
 ) -> Result<Vec<TimelineExchange>> {
     let seek = before.map_or("", |cursor| match DisplayKind::Exchange.cmp(&cursor.1) {
         std::cmp::Ordering::Less => "AND owner.opened_at_ms <= :before_time",
@@ -117,6 +119,23 @@ pub fn collapsed_exchange_window(
             LEFT JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
             WHERE {local}
             ORDER BY owner.opened_at_ms DESC, owner.id DESC {limit_clause}"
+        )
+    } else if has_fork_notice {
+        // Both streams are bounded before sorting by their position relative to the marker.
+        format!(
+            "WITH local AS (
+                SELECT owner.id, owner.opened_at_ms FROM exchange AS owner WHERE {local}
+                ORDER BY owner.opened_at_ms DESC, owner.id DESC {limit_clause}
+             ), visible AS (
+                SELECT id, opened_at_ms, 1 AS is_local FROM local
+                UNION ALL
+                SELECT owner.id, owner.opened_at_ms, 0 AS is_local FROM exchange AS owner
+                    WHERE owner.id IN (SELECT value FROM json_each(:inherited))
+                ORDER BY is_local DESC, opened_at_ms DESC, id DESC {limit_clause}
+             )
+             SELECT {columns} FROM visible JOIN exchange AS owner ON owner.id = visible.id
+             LEFT JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
+             ORDER BY visible.is_local DESC, owner.opened_at_ms DESC, owner.id DESC"
         )
     } else {
         format!(

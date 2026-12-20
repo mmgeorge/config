@@ -9,6 +9,7 @@ use forge_buffer::identity::{
 use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
+use forge_harness_storage::fork_lineage::ForkNotice;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -2798,11 +2799,26 @@ impl SessionPresentation {
         })
     }
 
-    /// Stage a captured prefix after the child commits and before its first document opens.
-    pub(crate) fn stage_fork_prefix(&mut self, prefix: ForkPresentationPrefix) {
-        if self.open.is_none() {
-            self.fork_prefix = Some(prefix);
+    /// Stage a captured prefix and the child marker before its first document opens.
+    pub(crate) fn stage_fork_prefix(
+        &mut self,
+        mut prefix: ForkPresentationPrefix,
+        notice: Option<&ForkNotice>,
+    ) -> Result<()> {
+        if self.open.is_some() {
+            return Ok(());
         }
+        if let Some(notice) = notice {
+            for entry in &mut prefix.page.entries {
+                if let Some(order) = &mut entry.order {
+                    order.1 = forge_exchange::timeline::order::DisplayKind::InheritedExchange;
+                }
+            }
+            let marker = crate::storage::fork_notice(&self.session_id, notice, &prefix.width)?;
+            prefix.page.entries.push(marker);
+        }
+        self.fork_prefix = Some(prefix);
+        Ok(())
     }
 
     pub(crate) fn stage_fork_lineage(

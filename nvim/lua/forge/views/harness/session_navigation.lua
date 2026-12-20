@@ -949,22 +949,28 @@ end
 
 ---@param session_id string
 function M.open_parent(session_id)
-  local state = session.harness
-  if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-    vim.api.nvim_win_call(state.transcript_win, function() vim.cmd("normal! m'") end)
+  local source = vim.api.nvim_get_current_win()
+  local buffer = vim.api.nvim_win_get_buf(source)
+  local function at_source()
+    return vim.api.nvim_win_is_valid(source) and vim.api.nvim_win_get_buf(source) == buffer
   end
-  local parent_state = state_by_session_id[session_id] or session.harness_by_id[session_id]
-  if parent_state then
-    if valid_view(parent_state) then
-      vim.api.nvim_set_current_tabpage(parent_state.timeline_tab)
-      if parent_state.composer_win and vim.api.nvim_win_is_valid(parent_state.composer_win) then
-        vim.api.nvim_set_current_win(parent_state.composer_win)
+  M.resume(session_id, {
+    open_mode = "tab",
+    on_open = function(state)
+      local window = state.transcript_win
+      if not window or not at_source() or vim.api.nvim_get_current_tabpage() ~= state.timeline_tab then return end
+      local jump = require("forge.infra.jump")
+      jump.link(window, jump.push(source))
+      vim.api.nvim_set_current_win(window)
+    end,
+    on_failed = function(failure)
+      local parent = state_by_session_id[session_id]
+      if parent and parent.timeline_tab == vim.api.nvim_get_current_tabpage() and at_source() then
+        vim.api.nvim_set_current_win(source)
       end
-    end
-    activate_state(parent_state)
-    return
-  end
-  M.resume(session_id, { open_mode = "tab" })
+      notifications.error(failure, "Harness session")
+    end,
+  })
 end
 
 ---@return table<string, ForgeHarnessPresentationState>, table<integer, ForgeHarnessPresentationState>

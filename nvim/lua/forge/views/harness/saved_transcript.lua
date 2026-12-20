@@ -188,6 +188,15 @@ local function commands(view, retry)
   command_set.register(set, "retry_saved", retry)
   command_set.register(set, "open_timeline", function()
     if require("forge.shared.diff_jump").open_diff_line(view.transcript, view.session.workspace) then return end
+    if not view.refreshing and M.is_displayed(view) then
+      local cursor = vim.api.nvim_win_get_cursor(assert(view.destination).window)
+      local location = replica.locate(view.transcript, cursor[1] - 1, cursor[2])
+      local source = location and location.target and location.target:match("^fork%-source:(.+)$")
+      if source then
+        require("forge.views.harness.session_navigation").open_parent(source)
+        return
+      end
+    end
     view.details.activate()
   end)
   command_set.register(set, "toggle_activity", function() view.details.activate() end)

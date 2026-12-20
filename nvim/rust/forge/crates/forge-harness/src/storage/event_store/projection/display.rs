@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
-use forge_buffer::identity::{BlockId, FoldId};
+use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
 use forge_buffer::width::WidthProfile;
 use forge_harness_storage::projection::exchange::{self as records, Opening};
@@ -15,7 +15,7 @@ use crate::agent::summary::ChildSummary;
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
     self, ActivityPart, ContentGroupKind, ProjectedEntry, ProjectionSource, TranscriptAction,
-    retained_row_action, retained_saved_question_action,
+    retained_row_action, retained_row_action_at, retained_saved_question_action,
 };
 use crate::exchange::ExchangeState;
 use crate::storage::objects::ObjectStore;
@@ -411,6 +411,32 @@ pub(in crate::storage::event_store) fn saved_exchange(
     let mut exchange = SavedExchange::from_record(record);
     exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
     Ok(Some(exchange))
+}
+
+/// Render a conversation fork's immediate origin and bind the whole row to its source.
+pub(crate) fn fork_notice(
+    session_id: &str,
+    notice: &fork_lineage::ForkNotice,
+    width: &WidthProfile,
+) -> Result<ProjectedEntry> {
+    let renderer = TranscriptRenderer::new(width)?;
+    let age = forge_buffer::presentation_time::relative_ms(
+        notice.created_at_ms,
+        crate::provider::retry::now_ms(),
+    );
+    let label = format!("Forked from {} · {age}", notice.parent_name);
+    let id = BlockId(format!("fork-notice:{session_id}"));
+    let heading = renderer.notice_heading(id, &label)?;
+    let mut entry = ProjectedEntry::retained_block(heading, width, false)?;
+    entry.order = Some(notice.display_order());
+    retained_row_action_at(
+        &mut entry,
+        TargetId(format!("fork-source:{}", notice.parent_id)),
+        TranscriptAction::Session {
+            session_id: notice.parent_id.clone(),
+        },
+    );
+    Ok(entry)
 }
 
 /// Project standalone notices from the same saved records used by fork snapshots.

@@ -60,7 +60,7 @@ forge-provider-runtime = { workspace = true, features = ["test-fixtures"] }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
 forge-plan-review = { workspace = true, features = ["test-fixtures"] }
 forge-git = { workspace = true, features = ["test-fixtures"] }
-rusqlite = { workspace = true, features = ["hooks"] }
+rusqlite = { workspace = true, features = ["hooks", "trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
