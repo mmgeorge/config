@@ -26,4 +26,4 @@ Source positions use one-based lines and zero-based UTF-8 byte columns. The [edi
 
 ## Syntax analysis
 
-A cache identifies a parse by grammar, content and source representation. An edit can reuse the previous tree while earlier readers retain their snapshot. The new snapshot builds its own indexes so a cached offset cannot silently point into changed text. Eviction releases the cache's reference. Open views can continue using the snapshot until they release it.
+A cache identifies a parse by grammar, content and source representation. An edit can reuse the previous tree while earlier readers retain their snapshot. The new snapshot builds its own indexes so a cached offset cannot silently point into changed text. Diff consumers can attach a scoped highlight handle to a parsed root so highlight, context and injection queries run lazily per 128-row window rather than across untouched parts of the file. Eviction releases the cache's reference. Open views can continue using the snapshot until they release it.

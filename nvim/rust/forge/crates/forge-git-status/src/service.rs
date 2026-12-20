@@ -19,7 +19,9 @@ use forge_buffer::{
     patch::{BufferPatch, BufferSnapshot},
 };
 use forge_diff::engine::DiffEngine;
-use forge_diff_view::{projection::optional_syntax, source_filter::SourceFilters};
+use forge_diff_view::{
+    projection::optional_scoped_syntax_pair, source_filter::SourceFilters,
+};
 use forge_git::{
     snapshot::LineStats,
     store::RepositoryStore,
@@ -1295,14 +1297,7 @@ impl StatusService {
                     if let Some(statistics) = statistics {
                         file.retain_statistics(statistics);
                     }
-                    file.source_view = Some(
-                        forge_diff_view::source_projection::SourceDiffProjection::new(
-                            analysis.clone(),
-                            old_syntax.clone(),
-                            new_syntax.clone(),
-                            Default::default(),
-                        ),
-                    );
+                    file.source_view = None;
                     file.projection = crate::document::SourceProjection::loaded(analysis);
                     file.old_syntax = old_syntax;
                     file.new_syntax = new_syntax;
@@ -2124,35 +2119,22 @@ impl StatusService {
         let Some(language) = crate::source::diff_language(&record.path, source) else {
             return (None, None, None);
         };
-        let ((old_syntax, old_diagnostic), (new_syntax, new_diagnostic)) = tokio::join!(
-            optional_syntax(
-                &self.syntax,
-                ParseRequest {
-                    source: source.old().clone(),
-                    language,
-                    priority: WorkPriority::Visible,
-                    deadline: None,
-                },
-            ),
-            optional_syntax(
-                &self.syntax,
-                ParseRequest {
-                    source: source.new_side().clone(),
-                    language,
-                    priority: WorkPriority::Visible,
-                    deadline: None,
-                },
-            ),
-        );
-        let diagnostic = old_diagnostic
-            .into_iter()
-            .chain(new_diagnostic)
-            .collect::<Vec<_>>();
-        (
-            old_syntax,
-            new_syntax,
-            (!diagnostic.is_empty()).then(|| diagnostic.join("\n")),
+        optional_scoped_syntax_pair(
+            &self.syntax,
+            ParseRequest {
+                source: source.old().clone(),
+                language,
+                priority: WorkPriority::Visible,
+                deadline: None,
+            },
+            ParseRequest {
+                source: source.new_side().clone(),
+                language,
+                priority: WorkPriority::Visible,
+                deadline: None,
+            },
         )
+        .await
     }
 }
 

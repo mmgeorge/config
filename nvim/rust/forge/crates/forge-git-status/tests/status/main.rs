@@ -2687,7 +2687,7 @@ async fn unchanged_refresh_keeps_generations_of_deleted_and_binary_paths() {
 #[tokio::test]
 async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
     let (directory, service, _, _) = fixture().await;
-    let content = "line\n".repeat(2050);
+    let content = "line\n".repeat(130);
     std::fs::write(directory.path().join("added.txt"), &content).unwrap();
     let snapshot = service
         .open(DocumentId("status".into()), directory.path().to_owned())
@@ -2701,7 +2701,7 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
             .unwrap();
         if sequence == 1 {
             let snapshot = delivery.snapshot.unwrap();
-            assert_eq!(rows(&snapshot).len(), 2049);
+            assert_eq!(rows(&snapshot).len(), 129);
             first = Some(snapshot.block[1].clone());
         } else {
             let patch = delivery.patch.unwrap();
@@ -2719,14 +2719,14 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
         assert_eq!(delivery.more, sequence == 1);
     }
     let loaded = body(&service, &snapshot, file(&snapshot, "added.txt", None)).await;
-    assert_eq!(rows(&loaded).len(), 2051);
+    assert_eq!(rows(&loaded).len(), 131);
     assert_eq!(
         loaded
             .block
             .iter()
             .filter(|block| block.id.0.contains(":source:"))
             .count(),
-        2050
+        130
     );
     assert_eq!(loaded.block[1], first.unwrap());
     assert_eq!(

@@ -69,6 +69,13 @@ struct DiffOwner {
     request: DiffViewRequest,
 }
 
+/// Bounded page budget for Status file expansion and continuation.
+const STATUS_PAGE_LIMITS: forge_diff::ChunkLimits = forge_diff::ChunkLimits {
+    rows: 128,
+    text_bytes: 128 * 1024,
+    decorations: 8192,
+};
+
 pub(crate) enum SourceViewChange {
     Options(DiffViewOptions),
     Restore {
@@ -473,21 +480,12 @@ impl StatusService {
                 SourcePreparation::capture(&document, target.clone(), file)?,
             )
         };
-        let mut work = work;
+        let work = work;
         if work
             .projection
             .as_ref()
             .is_none_or(|projection| projection.options() != options)
         {
-            let projection = work.projection.take().unwrap_or_else(|| {
-                SourceDiffProjection::new(
-                    work.analysis.clone(),
-                    work.old.clone(),
-                    work.new.clone(),
-                    Default::default(),
-                )
-            });
-            work.projection = Some(projection);
             let prepared = self
                 .prepare_source_view(document_id, work, SourceViewChange::Options(options))
                 .await?;
@@ -586,46 +584,84 @@ impl SourcePreparation {
     }
 
     fn prepare(self, document: DocumentId, change: SourceViewChange) -> Result<PreparedSource> {
-        let mut projection = self
-            .projection
-            .unwrap_or_else(|| {
-                SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
-            })
-            .with_inline_replacements();
-        let limits = forge_diff::ChunkLimits::MAX;
+        let limits = STATUS_PAGE_LIMITS;
         use forge_diff_view::view::projection::PageCursor;
         let mut start = 0;
-        let restored_rows = match &change {
-            SourceViewChange::Restore { rows, .. } => *rows,
-            SourceViewChange::Options(options)
-                if options.tree_sitter_diff != projection.options().tree_sitter_diff
-                    || options.hide_rename_references
-                        != projection.options().hide_rename_references =>
-            {
-                projection.retained_source_rows()
-            }
-            _ => 0,
-        };
-        match change {
-            SourceViewChange::Options(options) | SourceViewChange::Restore { options, .. } => {
-                projection = projection.into_reconfigured(options)?;
+        let (mut projection, restored_rows) = match (self.projection, change) {
+            (None, SourceViewChange::Options(options)) => {
+                let mut projection = SourceDiffProjection::for_options(
+                    self.analysis,
+                    self.old,
+                    self.new,
+                    Default::default(),
+                    options,
+                    true,
+                )?;
                 if !projection.materialized() {
                     projection.demand(limits)?;
                 }
+                (projection, 0)
             }
-            SourceViewChange::Demand => {
-                let page = projection.prepare(limits)?;
-                if self.body.block_count() > 0 {
-                    start = page.start;
+            (None, SourceViewChange::Restore { options, rows }) => {
+                let mut projection = SourceDiffProjection::for_options(
+                    self.analysis,
+                    self.old,
+                    self.new,
+                    Default::default(),
+                    options,
+                    true,
+                )?;
+                if !projection.materialized() {
+                    projection.demand(limits)?;
                 }
+                (projection, rows)
             }
-            SourceViewChange::Declaration { identity, expanded } => {
-                projection.declaration(&identity, expanded, limits)?
+            (existing, change) => {
+                let mut projection = existing
+                    .unwrap_or_else(|| {
+                        SourceDiffProjection::new(
+                            self.analysis,
+                            self.old,
+                            self.new,
+                            Default::default(),
+                        )
+                    })
+                    .with_inline_replacements();
+                let restored_rows = match &change {
+                    SourceViewChange::Restore { rows, .. } => *rows,
+                    SourceViewChange::Options(options)
+                        if options.tree_sitter_diff != projection.options().tree_sitter_diff
+                            || options.hide_rename_references
+                                != projection.options().hide_rename_references =>
+                    {
+                        projection.retained_source_rows()
+                    }
+                    _ => 0,
+                };
+                match change {
+                    SourceViewChange::Options(options)
+                    | SourceViewChange::Restore { options, .. } => {
+                        projection = projection.into_reconfigured(options)?;
+                        if !projection.materialized() {
+                            projection.demand(limits)?;
+                        }
+                    }
+                    SourceViewChange::Demand => {
+                        let page = projection.prepare(limits)?;
+                        if self.body.block_count() > 0 {
+                            start = page.start;
+                        }
+                    }
+                    SourceViewChange::Declaration { identity, expanded } => {
+                        projection.declaration(&identity, expanded, limits)?
+                    }
+                    SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
+                    SourceViewChange::Extraction(line) => projection.toggle_extraction(line)?,
+                    SourceViewChange::Replacement(line) => projection.toggle_replacement(line)?,
+                }
+                (projection, restored_rows)
             }
-            SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
-            SourceViewChange::Extraction(line) => projection.toggle_extraction(line)?,
-            SourceViewChange::Replacement(line) => projection.toggle_replacement(line)?,
-        }
+        };
         while projection.options().presentation == DiffPresentation::Full
             && projection.retained_source_rows() < restored_rows
             && projection.more()

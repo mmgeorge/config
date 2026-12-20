@@ -1,4 +1,5 @@
-use std::ops::ControlFlow;
+use once_cell::sync::OnceCell;
+use std::ops::{ControlFlow, Range as ByteRange};
 use std::sync::Arc;
 
 use tree_sitter::{
@@ -50,6 +51,8 @@ pub struct SyntaxCapture {
     pub tree: usize,
     /// Position in the capture stream, with host trees before their injections.
     pub(crate) order: usize,
+    /// Scoped highlight window index when produced lazily, or zero for complete highlights.
+    pub(crate) window: usize,
     pub priority: u16,
     pub conceal: Option<Arc<str>>,
     pub conceal_line: bool,
@@ -70,11 +73,49 @@ pub struct SyntaxInjection {
     pub available: bool,
 }
 
-/// A root with completed capture queries and embedded languages.
+const SCOPED_WINDOW_ROWS: usize = 128;
+
+/// A root with complete or lazily window-scoped capture queries and embedded languages.
 #[derive(Clone)]
 pub struct HighlightedSource {
     pub(crate) root: Arc<ParsedSource>,
-    pub(super) highlights: Arc<Highlights>,
+    backing: HighlightBacking,
+}
+
+#[derive(Clone)]
+enum HighlightBacking {
+    Complete(Arc<Highlights>),
+    Scoped(Arc<ScopedHighlights>),
+}
+
+pub(super) struct ScopedHighlights {
+    windows: Box<[OnceCell<Highlights>]>,
+}
+
+impl ScopedHighlights {
+    fn new(line_count: usize) -> Self {
+        let count = line_count.div_ceil(SCOPED_WINDOW_ROWS).max(1);
+        let windows = (0..count).map(|_| OnceCell::new()).collect();
+        Self { windows }
+    }
+
+    fn window(&self, root: &ParsedSource, index: usize) -> &Highlights {
+        self.windows[index].get_or_init(|| prepare_window(root, index))
+    }
+
+    pub(super) fn account(&self) -> (usize, usize, usize) {
+        let mut trees = 0;
+        let mut captures = 0;
+        let mut initialized = 0;
+        for cell in self.windows.iter() {
+            if let Some(window) = cell.get() {
+                initialized += 1;
+                trees += window.tree.len();
+                captures += window.capture.len();
+            }
+        }
+        (trees, captures, initialized)
+    }
 }
 
 impl std::ops::Deref for HighlightedSource {
@@ -99,9 +140,21 @@ struct CaptureIndex {
     maximum_end: usize,
 }
 
+enum CaptureRowsSource<'a> {
+    Complete(&'a Highlights),
+    Scoped {
+        root: &'a ParsedSource,
+        scoped: &'a ScopedHighlights,
+        first_window: usize,
+        next_window: usize,
+        end_window: usize,
+        current_window: usize,
+        current: Option<&'a Highlights>,
+    },
+}
+
 struct CaptureRows<'a> {
-    capture: &'a [SyntaxCapture],
-    index: &'a [CaptureIndex],
+    source: CaptureRowsSource<'a>,
     pending: Vec<(usize, usize)>,
     start: usize,
     end: usize,
@@ -113,16 +166,71 @@ struct ParseSession<'a> {
     active_injection: Vec<(SyntaxLanguage, Vec<Range>)>,
     line: &'a [usize],
     root: &'a Tree,
+    byte_range: Option<ByteRange<usize>>,
+    window: usize,
 }
 
 impl HighlightedSource {
+    pub(super) fn from_complete(root: Arc<ParsedSource>, highlights: Arc<Highlights>) -> Self {
+        Self {
+            root,
+            backing: HighlightBacking::Complete(highlights),
+        }
+    }
+
+    /// Create a handle that highlights only the 128-row windows requested by display callers.
+    /// Reuses an existing full highlight cache on the same parsed root when already present.
+    pub fn scoped(root: Arc<ParsedSource>) -> Self {
+        if let Some(highlights) = root.highlights.get() {
+            return Self::from_complete(Arc::clone(&root), Arc::clone(highlights));
+        }
+        let scoped = Arc::clone(
+            root.scoped_highlights
+                .get_or_init(|| Arc::new(ScopedHighlights::new(root.line.len()))),
+        );
+        Self {
+            root,
+            backing: HighlightBacking::Scoped(scoped),
+        }
+    }
+
+    fn complete_highlights(&self) -> &Highlights {
+        match &self.backing {
+            HighlightBacking::Complete(highlights) => highlights,
+            HighlightBacking::Scoped(_) => self
+                .root
+                .highlights
+                .get_or_init(|| {
+                    Arc::new(
+                        prepare(&self.root, &WorkBudget::new(0, None))
+                            .unwrap_or_else(|_| Highlights::empty(self.root.source().clone())),
+                    )
+                }),
+        }
+    }
+
+    pub(super) fn tree_for(&self, capture: &SyntaxCapture) -> Option<&Tree> {
+        if capture.tree == 0 {
+            return Some(&self.root.tree);
+        }
+        match &self.backing {
+            HighlightBacking::Complete(highlights) => highlights.tree.get(capture.tree - 1),
+            HighlightBacking::Scoped(scoped) => scoped
+                .windows
+                .get(capture.window)?
+                .get()?
+                .tree
+                .get(capture.tree - 1),
+        }
+    }
+
     /// Take the parsed root for comparison without retaining highlight data.
     pub fn into_root(self) -> Arc<ParsedSource> {
         self.root
     }
 
     pub fn captures(&self) -> &[SyntaxCapture] {
-        &self.highlights.capture
+        &self.complete_highlights().capture
     }
     /// Visits captures intersecting an end-exclusive source row range without scanning the document.
     ///
@@ -133,23 +241,59 @@ impl HighlightedSource {
         start: usize,
         end: usize,
     ) -> impl Iterator<Item = &SyntaxCapture> {
-        CaptureRows {
-            capture: &self.highlights.capture,
-            index: &self.highlights.index,
-            pending: if start < end {
-                vec![(0, self.highlights.index.len())]
-            } else {
-                Vec::new()
+        match &self.backing {
+            HighlightBacking::Complete(highlights) => CaptureRows {
+                source: CaptureRowsSource::Complete(highlights),
+                pending: if start < end && !highlights.index.is_empty() {
+                    vec![(0, highlights.index.len())]
+                } else {
+                    Vec::new()
+                },
+                start,
+                end,
             },
-            start,
-            end,
+            HighlightBacking::Scoped(scoped) => {
+                let (first_window, end_window) = if start < end && !scoped.windows.is_empty() {
+                    let first = (start / SCOPED_WINDOW_ROWS).min(scoped.windows.len());
+                    let last = ((end - 1) / SCOPED_WINDOW_ROWS + 1).min(scoped.windows.len());
+                    (first, last.max(first))
+                } else {
+                    (0, 0)
+                };
+                CaptureRows {
+                    source: CaptureRowsSource::Scoped {
+                        root: &self.root,
+                        scoped,
+                        first_window,
+                        next_window: first_window,
+                        end_window,
+                        current_window: first_window,
+                        current: None,
+                    },
+                    pending: Vec::new(),
+                    start,
+                    end,
+                }
+            }
         }
     }
     pub fn injections(&self) -> &[SyntaxInjection] {
-        &self.highlights.injection
+        &self.complete_highlights().injection
     }
     pub fn tree_count(&self) -> usize {
-        self.highlights.tree.len() + 1
+        self.complete_highlights().tree.len() + 1
+    }
+}
+
+impl Highlights {
+    fn empty(source: SourceVersion) -> Self {
+        Self {
+            source,
+            capture: Vec::new(),
+            index: Vec::new(),
+            injection: Vec::new(),
+            tree: Vec::new(),
+        }
     }
 }
 
@@ -157,17 +301,13 @@ impl HighlightedSource {
 pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highlights, SyntaxError> {
     let timer = budget.profile.measure("syntax.highlight");
     let mut session = ParseSession {
-        parsed: Highlights {
-            source: root.source().clone(),
-            capture: Vec::new(),
-            index: Vec::new(),
-            injection: Vec::new(),
-            tree: Vec::new(),
-        },
+        parsed: Highlights::empty(root.source().clone()),
         budget,
         active_injection: Vec::new(),
         line: &root.line,
         root: &root.tree,
+        byte_range: None,
+        window: 0,
     };
     session.parse_language(root.language(), &[])?;
     session.parsed.index = capture_index(&session.parsed.capture);
@@ -180,29 +320,102 @@ pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highli
     Ok(session.parsed)
 }
 
+fn prepare_window(root: &ParsedSource, window: usize) -> Highlights {
+    let start_row = window * SCOPED_WINDOW_ROWS;
+    let start_byte = root.line.get(start_row).copied().unwrap_or(0);
+    let end_row = (window + 1) * SCOPED_WINDOW_ROWS;
+    let end_byte = root
+        .line
+        .get(end_row)
+        .copied()
+        .unwrap_or(root.source().bytes().len());
+    if start_byte >= end_byte {
+        return Highlights::empty(root.source().clone());
+    }
+    let budget = WorkBudget::new(0, None);
+    let mut session = ParseSession {
+        parsed: Highlights::empty(root.source().clone()),
+        budget: &budget,
+        active_injection: Vec::new(),
+        line: &root.line,
+        root: &root.tree,
+        byte_range: Some(start_byte..end_byte),
+        window,
+    };
+    if session.parse_language(root.language(), &[]).is_err() {
+        return Highlights::empty(root.source().clone());
+    }
+    session.parsed.index = capture_index(&session.parsed.capture);
+    session.parsed
+}
+
 impl<'a> Iterator for CaptureRows<'a> {
     type Item = &'a SyntaxCapture;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some((start, end)) = self.pending.pop() {
-            if start == end {
-                continue;
+        loop {
+            while let Some((start, end)) = self.pending.pop() {
+                if start == end {
+                    continue;
+                }
+                let (highlights, min_start_row) = match &self.source {
+                    CaptureRowsSource::Complete(highlights) => (*highlights, 0),
+                    CaptureRowsSource::Scoped {
+                        current,
+                        first_window,
+                        current_window,
+                        ..
+                    } => {
+                        let min_row = if *current_window > *first_window {
+                            current_window * SCOPED_WINDOW_ROWS
+                        } else {
+                            0
+                        };
+                        (current.expect("active scoped window"), min_row)
+                    }
+                };
+                let middle = start + (end - start) / 2;
+                let node = &highlights.index[middle];
+                if node.maximum_end <= self.start {
+                    continue;
+                }
+                let capture = &highlights.capture[node.capture];
+                if capture.range.start.row < self.end {
+                    self.pending.push((middle + 1, end));
+                }
+                self.pending.push((start, middle));
+                if capture.range.start.row < self.end
+                    && capture_end_row(capture) > self.start
+                    && capture.range.start.row >= min_start_row
+                {
+                    return Some(capture);
+                }
             }
-            let middle = start + (end - start) / 2;
-            let node = &self.index[middle];
-            if node.maximum_end <= self.start {
-                continue;
-            }
-            let capture = &self.capture[node.capture];
-            if capture.range.start.row < self.end {
-                self.pending.push((middle + 1, end));
-            }
-            self.pending.push((start, middle));
-            if capture.range.start.row < self.end && capture_end_row(capture) > self.start {
-                return Some(capture);
+            match &mut self.source {
+                CaptureRowsSource::Complete(_) => return None,
+                CaptureRowsSource::Scoped {
+                    root,
+                    scoped,
+                    next_window,
+                    end_window,
+                    current_window,
+                    current,
+                    ..
+                } => {
+                    if *next_window >= *end_window {
+                        return None;
+                    }
+                    let window = *next_window;
+                    *next_window += 1;
+                    *current_window = window;
+                    let highlights = scoped.window(root, window);
+                    *current = Some(highlights);
+                    if !highlights.index.is_empty() {
+                        self.pending.push((0, highlights.index.len()));
+                    }
+                }
             }
         }
-        None
     }
 }
 
@@ -279,6 +492,9 @@ impl ParseSession<'_> {
             let start = self.parsed.capture.len();
             let mut cursor = QueryCursor::new();
             cursor.set_match_limit(u32::MAX);
+            if let Some(range) = &self.byte_range {
+                cursor.set_byte_range(range.clone());
+            }
             let mut query_progress = |_: &tree_sitter::QueryCursorState| {
                 if budget.check().is_ok() {
                     ControlFlow::Continue(())
@@ -403,6 +619,7 @@ impl ParseSession<'_> {
                         pattern: matched.pattern_index,
                         tree: tree_index,
                         order: self.parsed.capture.len(),
+                        window: self.window,
                         priority,
                         conceal,
                         conceal_line,

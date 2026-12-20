@@ -300,7 +300,32 @@ impl SourceDiffProjection {
         new_syntax: Option<HighlightedSource>,
         presentation: PresentationOptions,
     ) -> Self {
-        Self::from_parts(diff, old_syntax, new_syntax, Arc::new(presentation))
+        Self::from_parts(diff, old_syntax, new_syntax, Arc::new(presentation), true)
+    }
+
+    /// Construct directly for target view options without building a throwaway default cursor.
+    pub fn for_options(
+        diff: AnalysisHandle,
+        old_syntax: Option<HighlightedSource>,
+        new_syntax: Option<HighlightedSource>,
+        presentation: PresentationOptions,
+        options: DiffViewOptions,
+        inline_replacements: bool,
+    ) -> Result<Self, ContractError> {
+        let mut projection = Self::from_parts(
+            diff,
+            old_syntax,
+            new_syntax,
+            Arc::new(presentation),
+            options == DiffViewOptions::default(),
+        );
+        if inline_replacements {
+            projection = projection.with_inline_replacements();
+        }
+        if options != DiffViewOptions::default() {
+            projection.configure(options)?;
+        }
+        Ok(projection)
     }
 
     fn from_parts(
@@ -308,13 +333,16 @@ impl SourceDiffProjection {
         old_syntax: Option<HighlightedSource>,
         new_syntax: Option<HighlightedSource>,
         presentation: Arc<PresentationOptions>,
+        build_default_full: bool,
     ) -> Self {
         Self {
-            full: Some(SourcePage::new(SourceViewCursor::full(
-                diff.clone(),
-                old_syntax.as_ref(),
-                new_syntax.as_ref(),
-            ))),
+            full: build_default_full.then(|| {
+                SourcePage::new(SourceViewCursor::full(
+                    diff.clone(),
+                    old_syntax.as_ref(),
+                    new_syntax.as_ref(),
+                ))
+            }),
             diff,
             inline_replacements: false,
             expanded_calls: Default::default(),
@@ -542,7 +570,7 @@ impl SourceDiffProjection {
         old: Option<HighlightedSource>,
         new: Option<HighlightedSource>,
     ) -> Self {
-        let mut next = Self::from_parts(diff, old, new, Arc::clone(&self.presentation));
+        let mut next = Self::from_parts(diff, old, new, Arc::clone(&self.presentation), true);
         if self.inline_replacements {
             next = next.with_inline_replacements();
         }

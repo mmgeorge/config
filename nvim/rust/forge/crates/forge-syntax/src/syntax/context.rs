@@ -23,11 +23,7 @@ impl HighlightedSource {
                 && capture.name.as_ref() == "context.leading"
                 && final_row(capture.range) >= row
         })?;
-        let root = if anchor.tree == 0 {
-            self.root_node()
-        } else {
-            self.highlights.tree.get(anchor.tree - 1)?.root_node()
-        };
+        let root = self.tree_for(anchor)?.root_node();
         let mut node = root.named_descendant_for_byte_range(
             anchor.range.start_byte, anchor.range.end_byte,
         )?;
@@ -115,16 +111,21 @@ impl HighlightedSource {
         scope.truncate(3);
         let mut names = Vec::new();
         for scope in scope.iter().rev() {
-            if let Some(name) = self
-                .captures_intersecting_rows(scope.range.start.row, final_row(scope.range) + 1)
-                .filter(|capture| {
-                    capture.family == SyntaxFamily::Context
-                        && capture.name.as_ref() == "scope.name"
-                        && capture.tree == scope.tree
-                        && capture.range.start_byte >= scope.range.start_byte
-                        && capture.range.end_byte <= scope.range.end_byte
-                })
-                .min_by_key(|capture| capture.range.start_byte)
+            let scope_end = final_row(scope.range) + 1;
+            let header_end = scope.range.start.row.saturating_add(16).min(scope_end);
+            let find_name = |start_row: usize, end_row: usize| {
+                self.captures_intersecting_rows(start_row, end_row)
+                    .filter(|capture| {
+                        capture.family == SyntaxFamily::Context
+                            && capture.name.as_ref() == "scope.name"
+                            && capture.tree == scope.tree
+                            && capture.range.start_byte >= scope.range.start_byte
+                            && capture.range.end_byte <= scope.range.end_byte
+                    })
+                    .min_by_key(|capture| capture.range.start_byte)
+            };
+            if let Some(name) = find_name(scope.range.start.row, header_end)
+                .or_else(|| (header_end < scope_end).then(|| find_name(header_end, scope_end)).flatten())
             {
                 names.push(
                     self.source()
@@ -137,11 +138,7 @@ impl HighlightedSource {
         if names.is_empty() {
             return None;
         }
-        let root = if selected.tree == 0 {
-            self.root_node()
-        } else {
-            self.highlights.tree.get(selected.tree - 1)?.root_node()
-        };
+        let root = self.tree_for(selected)?.root_node();
         let mut node = row_node(root, &self.line, self.source().text(), row)?;
         let target_parent = node.parent();
         let mut before = BTreeSet::new();

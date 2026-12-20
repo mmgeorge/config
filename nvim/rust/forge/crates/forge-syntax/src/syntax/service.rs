@@ -185,7 +185,7 @@ impl SourceAnalysis {
             .get()
             .expect("completed highlight stage")
             .clone();
-        Ok(HighlightedSource { root, highlights })
+        Ok(HighlightedSource::from_complete(root, highlights))
     }
 
     /// Build newly discovered inputs inline without waiting on queued pool work.

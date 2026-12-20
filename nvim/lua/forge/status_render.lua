@@ -477,7 +477,9 @@ local function source_blocks(session, prepared)
       cache[id] = { block = entry, entry = entry, base = entry.metadata }
       return
     end
-    local metadata = retained and retained.entry == entry and retained.base or vim.deepcopy(entry.metadata)
+    local has_chunks = entry.chunk and #entry.chunk > 0
+    local metadata = retained and retained.entry == entry and retained.base
+      or (has_chunks and vim.deepcopy(entry.metadata) or vim.tbl_extend("force", {}, entry.metadata))
     metadata.fold = metadata.fold or {}
     local column
     local spans = metadata.decoration
@@ -628,7 +630,7 @@ local function publish_file(session, key, model, expanded, fold_id, patch)
     local previous = owner.choice[fold_id]
     owner.choice[fold_id] = not expanded
     local ok, failure = pcall(require("forge.projection_region").replace, session, retained.blocks,
-      retained.blocks, false, id, retained.source)
+      retained.blocks, false, id, retained.source, nil, retained.cache)
     if not ok then owner.choice[fold_id] = previous error(failure, 0) end
     session.publication_revision = session.publication_revision + 1
     trace(session, "status.file.applied", { file = key, blocks = #retained.blocks, elapsed_us = elapsed(started), cached = true })
@@ -660,9 +662,9 @@ local function publish_file(session, key, model, expanded, fold_id, patch)
     fold_id = fold_id or id
     local previous_choice = owner.choice[fold_id]
     if expanded ~= nil then owner.choice[fold_id] = not expanded end
-    local ok, fragment = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
+    local ok, fragment, region_cache = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
     if not ok then owner.choice[fold_id] = previous_choice error(fragment, 0) end
-    model.region = { source = fragment, blocks = source.block }
+    model.region = { source = fragment, blocks = source.block, cache = region_cache }
     for _, block in ipairs(before) do
       session.source_entry[block.id], session.source_block_cache[block.id], session.body_owner[block.id] = nil, nil, nil
       for _, fold in ipairs(block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end

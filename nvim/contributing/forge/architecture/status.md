@@ -6,7 +6,7 @@ Status displays changes across three versions of a checkout. Staged changes comp
 
 ## Status documents
 
-Listing paths does not require parsing file contents. Expanding a file requests a comparison of the captured source pair. Counts and file bodies can arrive independently. The service checks the file generation before attaching either result to the document.
+Listing paths does not require parsing file contents. Expanding a file requests a comparison of the captured source pair. Counts and file bodies can arrive independently, and up to four distinct file demands can run concurrently. Each body delivery is bounded to 128 rows, and Lua requests continuation pages only when the viewport approaches the end of the loaded body. The service checks the file generation before attaching either result to the document.
 
 The [diff presenter](diff-presentation.md) can group raw hunks under one heading, combine two sides of an edit or reveal more context. Each actionable row retains its original targets. This allows the reader to change the presentation without changing what a selection means.
 

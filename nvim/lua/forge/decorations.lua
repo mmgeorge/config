@@ -325,14 +325,67 @@ vim.api.nvim_set_decoration_provider(namespace, {
 ---@field hunk_header? table<integer, boolean>
 ---@field hunk_gap? table<integer, boolean>
 
+local EMPTY_OVERLAY = {}
+
+local function sort_and_build(raw)
+  local count = raw and #raw or 0
+  if count == 0 then return nil end
+  if count == 1 then return build(raw, 1, 1) end
+  local ordered = true
+  local previous = raw[1].range.start.row
+  for index = 2, count do
+    local row = raw[index].range.start.row
+    if row < previous then ordered = false break end
+    previous = row
+  end
+  if ordered then return build(raw, 1, count) end
+  local values = vim.list_extend({}, raw)
+  local order = {}
+  for index, span in ipairs(values) do order[span] = index end
+  table.sort(values, function(left, right)
+    if left.range.start.row ~= right.range.start.row then return left.range.start.row < right.range.start.row end
+    return order[left] < order[right]
+  end)
+  return build(values, 1, count)
+end
+
+---Prepare only the structural row markers needed by non-buffer fragments and filters.
+---@param entry ForgeDecoratedEntry
+function M.prepare_fragment(entry)
+  entry.hunk_gap = nil
+  for _, gap in ipairs(entry.metadata.gaps or {}) do
+    entry.hunk_gap = entry.hunk_gap or {}
+    entry.hunk_gap[gap.row] = true
+  end
+  for _, span in ipairs(entry.metadata.visible_decoration or {}) do
+    if span.capture == "ForgeHunkBoundary" then
+      entry.hunk_gap = entry.hunk_gap or {}
+      entry.hunk_gap[span.range.start.row] = true
+    end
+  end
+  entry.hunk_header = nil
+  for _, span in ipairs(entry.metadata.decoration or {}) do
+    if span.capture == "ForgeHunkHeader" then
+      entry.hunk_header = entry.hunk_header or {}
+      entry.hunk_header[span.range.start.row] = true
+    end
+  end
+end
+
 ---@param entry ForgeDecoratedEntry
 ---@param read_row? fun(row: integer): string
 function M.prepare(entry, read_row)
-  entry.source_overlay_row = {}
-  for _, overlay in ipairs(entry.metadata.source_overlay or {}) do
-    local row = overlay.range.start.row
-    entry.source_overlay_row[row] = entry.source_overlay_row[row] or {}
-    entry.source_overlay_row[row][#entry.source_overlay_row[row] + 1] = overlay
+  local overlays = entry.metadata.source_overlay
+  if overlays and #overlays > 0 then
+    local by_row = {}
+    for _, overlay in ipairs(overlays) do
+      local row = overlay.range.start.row
+      by_row[row] = by_row[row] or {}
+      by_row[row][#by_row[row] + 1] = overlay
+    end
+    entry.source_overlay_row = by_row
+  else
+    entry.source_overlay_row = EMPTY_OVERLAY
   end
   require("forge.content_layout").prepare(entry, read_row)
   local background = {}
@@ -355,18 +408,16 @@ function M.prepare(entry, read_row)
     end
     if M.full_width(span.capture) then background[#background + 1] = span end
   end
-  table.sort(background, function(left, right) return left.range.start.row < right.range.start.row end)
-  entry.row_background = build(background, 1, #background)
-  for _, kind in ipairs({ "visible_decoration", "source_highlight" }) do
-    local values = vim.list_extend({}, entry.metadata[kind] or {})
-    local order = {}
-    for index, span in ipairs(values) do order[span] = index end
-    table.sort(values, function(left, right)
-      if left.range.start.row ~= right.range.start.row then return left.range.start.row < right.range.start.row end
-      return order[left] < order[right]
-    end)
-    entry[kind] = build(values, 1, #values)
+  if #background == 0 then
+    entry.row_background = nil
+  elseif #background == 1 then
+    entry.row_background = build(background, 1, 1)
+  else
+    table.sort(background, function(left, right) return left.range.start.row < right.range.start.row end)
+    entry.row_background = build(background, 1, #background)
   end
+  entry.visible_decoration = sort_and_build(entry.metadata.visible_decoration)
+  entry.source_highlight = sort_and_build(entry.metadata.source_highlight)
 end
 
 function M.attach(session)

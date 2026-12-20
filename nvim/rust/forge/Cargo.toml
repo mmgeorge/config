@@ -260,9 +260,24 @@ lto = "off"
 opt-level = 3
 debug = 0
 
-# Neovim runs the development host. Optimize its per-heading prediction loop
-# without changing the profile for the host, Harness, or other workspace crates.
+# Neovim runs the development host. Optimize the status and diff/syntax pipeline
+# crates without changing the profile for the host, Harness, or other workspace crates.
+[profile.dev.package.forge-buffer]
+opt-level = 2
+
+[profile.dev.package.forge-diff]
+opt-level = 2
+
+[profile.dev.package.forge-diff-view]
+opt-level = 2
+
+[profile.dev.package.forge-git]
+opt-level = 2
+
 [profile.dev.package.forge-git-status]
+opt-level = 2
+
+[profile.dev.package.forge-syntax]
 opt-level = 2
 
 [profile.release]

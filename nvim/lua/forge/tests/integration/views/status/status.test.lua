@@ -5246,4 +5246,74 @@ T["omitted context advances as its hunk and cannot stage as a Visual line"] = fu
   eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "@@ two", 1 })
 end
 
+T["continuation demand waits until viewport approaches the end of loaded rows"] = function()
+  local status = require("forge.status")
+  local state, take = review_status("unstaged")
+  local rows = { "@@ one" }
+  for index = 1, 128 do rows[#rows + 1] = "line " .. index end
+  local first = review_body(state.document, 1, rows)
+  first.more, first.state = true, { state = "partial" }
+  eq(require("forge.status_render").apply_body(state.replica, first, true).kind, "Applied")
+  state.done[1] = false
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd("normal! zt")
+  status.demand(state)
+  vim.wait(80, function() return state.pending end)
+  eq(state.pending, false)
+
+  -- Scrolling near the end of the loaded 128 rows triggers continuation demand.
+  local total = vim.api.nvim_buf_line_count(state.replica.buffer)
+  vim.api.nvim_win_set_cursor(0, { total, 0 })
+  vim.cmd("normal! zb")
+  status.demand(state)
+  local request = take("demand")
+  eq(request.spec.params.input.location.id, 1)
+  request:reply({ document = state.document, file = 1, generation = 1, more = false, state = { state = "ready" } })
+  wait_until(function() return state.done[1] and not state.pending and not state.request_active end, "continuation did not settle")
+end
+
+T["expanding two files dispatches concurrent demand requests"] = function()
+  local state, take, go = review_status("unstaged")
+  go("A.txt")
+  keymap.invoke("<Tab>")
+  local first = take("demand")
+  eq(first.spec.params.input.location.id, 1)
+
+  -- Pressing Tab on the second file dispatches immediately without waiting for the first reply.
+  go("B.txt")
+  keymap.invoke("<Tab>")
+  local second = take("demand")
+  eq(second.spec.params.input.location.id, 2)
+  eq(state.pending, true)
+
+  local second_body = review_body(state.document, 1, { "@@ beta", "beta row" })
+  second_body.file = 2
+  second_body.snapshot.document = "body:2:1"
+  for index, block in ipairs(second_body.snapshot.block) do block.id = "row:2:" .. index end
+  second:reply(second_body)
+  wait_until(function() return state.done[2] end, "second file did not apply")
+  eq(state.pending, true)
+
+  first:reply(review_body(state.document, 1, { "@@ alpha", "alpha row" }))
+  wait_until(function() return state.done[1] and not state.pending and not state.request_active end, "first file did not apply")
+end
+
+T["cached file toggle reuses region projection cache"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "@@ one", "first line", "second line" })
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  state.done[1] = true
+  local model = state.replica.file[1]
+  assert(model and model.region and model.region.cache, "first expand should populate region cache")
+  local cached_block = model.region.cache["row:1:2"] and model.region.cache["row:1:2"].block
+  assert(cached_block, "region cache should retain body block")
+
+  go("A.txt")
+  keymap.invoke("<Tab>")
+  assert(require("forge.nodes").closed(state.replica, "file:1"), "file should collapse")
+  keymap.invoke("<Tab>")
+  assert(not require("forge.nodes").closed(state.replica, "file:1"), "file should reopen")
+  eq(state.replica.projection.cache["row:1:2"].block, cached_block)
+end
+
 return T

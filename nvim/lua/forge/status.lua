@@ -9,6 +9,7 @@ local position = require("forge.views.status.position")
 local stashes = require("forge.views.status.stashes")
 local perf = require("forge.infra.perf")
 local next_document = 0
+local MAX_CONCURRENT_DEMANDS = 4
 local runner_for_test
 local host_unavailable_message = "Forge host stopped or restarted; refresh or reopen this document"
 
@@ -60,6 +61,9 @@ end
 ---@field view table<integer, ForgeStatusView>
 ---@field active boolean
 ---@field pending boolean
+---@field demand_count? integer
+---@field demand_active_count? integer
+---@field demand_inflight? table<integer|string, boolean>
 ---@field pending_file? table<integer, ForgeFileReservation> Outstanding file moves.
 ---@field move_input? table<string, table> File command context awaiting an accepted Status update.
 ---@field extraction_jump? { window: integer, location: table, destination: ForgeGithubBlockAnchor, cursor: integer[] }
@@ -75,7 +79,6 @@ end
 ---@field group integer
 ---@field request_queue? function[]
 ---@field request_active? string|false
----@field refresh_body_active? boolean
 ---@field opening_failed? boolean Initial request failed before a usable snapshot arrived.
 ---@field stashes? ForgeStatusStashController
 ---@field finish_open? fun(failure?: string) Completes startup timing on ready, failure, or close.
@@ -147,8 +150,13 @@ local function request(state, params, callback, operation, prepare)
     local request_started = vim.uv.hrtime()
     require("forge.startup_log").write("status.request", { document = state.document, method = method, operation = params.operation,
       queue_wait_us = math.floor((request_started - queued_at) / 1000) })
-    local parallel_body = params.operation == "demand" and state.request_active == "refresh"
-    if parallel_body then state.refresh_body_active = true else state.request_active = params.operation or method end
+    local is_demand = params.operation == "demand"
+    if is_demand then
+      state.demand_active_count = (state.demand_active_count or 0) + 1
+      if not state.request_active then state.request_active = "demand" end
+    else
+      state.request_active = params.operation or method
+    end
     local delivered = false
     local function receive(result, failure)
       if delivered then return end
@@ -168,13 +176,13 @@ local function request(state, params, callback, operation, prepare)
           failure = params.operation ~= "close" and host_unavailable_message or nil
         end
         if state.active or params.operation == "close" or params.operation == "expand_gap" then callback(result, failure) end
-        if parallel_body then
-          state.refresh_body_active = false
-          if state.request_active == "refresh" then
-            M.demand(state)
+        if is_demand then
+          state.demand_active_count = math.max(0, (state.demand_active_count or 1) - 1)
+          if state.request_active == "refresh" or state.demand_active_count > 0 then
+            if state.active then M.demand(state) end
             return
           end
-        elseif state.refresh_body_active then
+        elseif (state.demand_active_count or 0) > 0 then
           state.request_active = "demand"
           return
         end
@@ -204,8 +212,11 @@ local function request(state, params, callback, operation, prepare)
     end)
     if not ok then receive(nil, tostring(failure)) end
   end
-  if state.request_active and not (state.request_active == "refresh" and params.operation == "demand"
-    and not state.refresh_body_active and #state.request_queue == 0) then
+  local can_parallel = params.operation == "demand"
+    and (state.request_active == "refresh" or state.request_active == "demand")
+    and (state.demand_active_count or 0) < MAX_CONCURRENT_DEMANDS
+    and #state.request_queue == 0
+  if state.request_active and not can_parallel then
     if #state.request_queue >= 64 and params.operation ~= "close" then
       vim.schedule(function() if state.active then callback(nil, "Status request admission is full") end end)
     else state.request_queue[#state.request_queue + 1] = start end
@@ -573,8 +584,27 @@ local function reveal_extraction(state, window, location, destination, revision)
 end
 
 ---@param state ForgeNativeStatus
+---@param key integer|string
+---@param viewport_limit integer Zero-based inclusive row bound with viewport lookahead.
+---@return boolean
+local function needs_continuation(state, key, viewport_limit)
+  if state.fold_open then return true end
+  local model = state.replica.file[key]
+  if not model or not model.body then return true end
+  local id = type(key) == "number" and ("file:" .. string.format("%.0f", key)) or ("file:" .. key)
+  local fold = state.replica.fold and state.replica.fold.record and state.replica.fold.record[id]
+  local finish = fold and fold.fold and fold.fold["end"]
+  if not finish then return true end
+  local _, start_row = state.replica.sequence:position(finish.block)
+  if not start_row then return true end
+  return start_row + finish.position.row - 1 <= viewport_limit
+end
+
+---@param state ForgeNativeStatus
 ---@return ForgeStatusInput|{commit: string, stash?: ForgeStashTarget, side?: string}|nil
+---@return integer|string|nil file_key
 local function visible_demand(state)
+  local inflight = state.demand_inflight or {}
   for window, view in pairs(state.view) do
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then
       close_view(state, window, view)
@@ -585,7 +615,7 @@ local function visible_demand(state)
     local function file_demand(id)
       view.sequence = view.sequence + 1
       return history.input(state.replica, { document = state.document, revision = state.replica.revision,
-        view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = id } })
+        view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = id } }), id
     end
     local jump = state.extraction_jump
     if jump and jump.window == window then
@@ -599,7 +629,7 @@ local function visible_demand(state)
           reveal_extraction(state, window, location, jump.destination, file.body.revision)
         elseif not state.done[location.file] then
           state.extraction_jump = jump
-          return file_demand(location.file)
+          if not inflight[location.file] then return file_demand(location.file) end
         end
       end
     end
@@ -607,12 +637,12 @@ local function visible_demand(state)
       local model = state.replica.file[id]
       if not model or model.record.generation ~= generation then
         state.pending_expansion[id] = nil
-      elseif not state.done[id] then
+      elseif not state.done[id] and not inflight[id] then
         return file_demand(id)
       end
     end
     local question_file = state.diff_questions and state.diff_questions.demand(state.done)
-    if question_file then return file_demand(question_file) end
+    if question_file and not inflight[question_file] then return file_demand(question_file) end
     local first, limit = require("forge.shared.diff_view").viewport(window)
     local last = state.fold_open and vim.api.nvim_buf_line_count(state.replica.buffer) - 1 or limit - 1
     local row = first - 1
@@ -642,7 +672,9 @@ local function visible_demand(state)
       end
       if (folded < row + 1 or deferred_open) and semantic and (semantic.kind == "file" or semantic.kind == "body") then
         local file = semantic.kind == "file" and semantic.id or semantic.file
-        if not state.done[file] then return file_demand(file) end
+        if not state.done[file] and not inflight[file] and needs_continuation(state, file, limit - 1) then
+          return file_demand(file)
+        end
       end
       row = not state.fold_open and folded >= row + 1 and folded or row + 1
     end
@@ -673,8 +705,16 @@ end
 
 ---@param state ForgeNativeStatus
 local function expansion_during_refresh(state)
-  return state.request_active == "refresh" and not state.refresh_body_active
-    and #state.request_queue == 0 and state.pending_expansion and next(state.pending_expansion) ~= nil
+  return state.request_active == "refresh"
+    and (state.demand_active_count or 0) < MAX_CONCURRENT_DEMANDS
+    and #(state.request_queue or {}) == 0 and state.pending_expansion and next(state.pending_expansion) ~= nil
+end
+
+---@param state ForgeNativeStatus
+local function can_dispatch_parallel_demand(state)
+  return state.request_active == "demand"
+    and (state.demand_count or 0) < MAX_CONCURRENT_DEMANDS
+    and #(state.request_queue or {}) == 0
 end
 
 function M.demand(state)
@@ -683,26 +723,30 @@ function M.demand(state)
     local window = vim.fn.win_findbuf(state.replica.buffer)[1]
     if window then state.diff_questions.sync(window, function() M.demand(state) end) end
   end
-  if not state.active or state.navigation or (state.request_active and not expansion_during_refresh(state)) or state.replacement
-    or state.pending or state.scheduled or state.replica.status ~= "Applied" then return end
+  local parallel = can_dispatch_parallel_demand(state)
+  local expanding = expansion_during_refresh(state)
+  if not state.active or state.navigation or (state.request_active and not expanding and not parallel) or state.replacement
+    or (state.demand_count or 0) >= MAX_CONCURRENT_DEMANDS or state.scheduled or state.replica.status ~= "Applied" then return end
   state.scheduled = true
   vim.schedule(function()
     state.scheduled = false
     if not host_current(state) then return end
-    local expanding = expansion_during_refresh(state)
-    if not state.active or state.navigation or (state.request_active and not expanding) or state.replacement
-      or state.pending or state.replica.status ~= "Applied" then return end
-    if not expanding then prune_commits(state) end
-    if state.request_active and not expanding then return end
+    local expanding_now = expansion_during_refresh(state)
+    local parallel_now = can_dispatch_parallel_demand(state)
+    if not state.active or state.navigation or (state.request_active and not expanding_now and not parallel_now) or state.replacement
+      or (state.demand_count or 0) >= MAX_CONCURRENT_DEMANDS or state.replica.status ~= "Applied" then return end
+    if not expanding_now and not parallel_now then prune_commits(state) end
+    if state.request_active and not expanding_now and not parallel_now then return end
     local choice = state.replica.projection and state.replica.projection.choice
-    if not expanding and choice and require("forge.diff_filters").active(choice) then
+    if not expanding_now and not parallel_now and choice and require("forge.diff_filters").active(choice) then
       if require("forge.views.status.filter_files").prepare(state, function(params, receive)
         request(state, params, receive)
       end, function() M.demand(state) end, notice) then return end
     end
-    local demand = visible_demand(state)
-    if expanding and not (demand and demand.location and demand.location.kind == "file"
+    local demand, demand_key = visible_demand(state)
+    if expanding_now and not (demand and demand.location and demand.location.kind == "file"
       and demand.document == state.document and state.pending_expansion[demand.location.id]) then return end
+    if parallel_now and not (demand and demand_key ~= nil) then return end
     if not demand then
       require("forge.views.status.line_counts").demand(state, function(params, receive)
         if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
@@ -720,7 +764,7 @@ function M.demand(state)
       end
       return
     end
-    if state.request_active and not expanding then return end
+    if state.request_active and not expanding_now and not parallel_now then return end
     if demand.section then M.source_section(state, demand.section, true) return end
     if demand.commit then
       local owner = history.new(state.document, demand.commit, demand.stash, demand.side)
@@ -749,20 +793,22 @@ function M.demand(state)
       end)
       return
     end
+    state.demand_inflight = state.demand_inflight or {}
+    if demand_key ~= nil then state.demand_inflight[demand_key] = true end
+    state.demand_count = (state.demand_count or 0) + 1
     state.pending = true
-    local expanded_generation = expanding and state.pending_expansion[demand.location.id]
+    local expanded_generation = expanding_now and state.pending_expansion[demand.location.id]
     request(state, { operation = "demand", input = demand }, function(result, failure)
-      state.pending = false
+      if demand_key ~= nil and state.demand_inflight then state.demand_inflight[demand_key] = nil end
+      state.demand_count = math.max(0, (state.demand_count or 1) - 1)
+      state.pending = state.demand_count > 0
       if expanded_generation then
         local model = state.replica.file[demand.location.id]
         if not model or model.record.generation ~= expanded_generation
           or result and result.generation ~= expanded_generation then return end
       end
       if failure or not result then
-        local key = demand.location.id
-        for _, owner in pairs(state.replica.commit) do
-          if owner.document == demand.document then key = history.file_key(owner, key) break end
-        end
+        local key = demand_key or demand.location.id
         state.done[key] = true
         if state.pending_expansion then state.pending_expansion[key] = nil end
         notice(failure or "Missing status body delivery")
@@ -800,6 +846,7 @@ function M.demand(state)
       if result.state and result.state.state == "failed" then notice(result.state.diagnostic) end
       M.demand(state)
     end)
+    if state.demand_count < MAX_CONCURRENT_DEMANDS then M.demand(state) end
   end)
 end
 

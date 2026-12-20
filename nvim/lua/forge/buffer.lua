@@ -532,7 +532,11 @@ function M.preflight(session, patch, options)
         position[id] = start_row
         validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row }, read_row, region,
           validate_boundary)
-        decorations.prepare(entry, function(row) return read_row(start_row + row) end)
+        if session.fragment then
+          decorations.prepare_fragment(entry)
+        else
+          decorations.prepare(entry, function(row) return read_row(start_row + row) end)
+        end
         for _, editable_region in ipairs(entry.metadata.editable_region) do
           assert(not session.region_owner[editable_region.id] or released_region[editable_region.id], "duplicate editable region")
           region_owner[editable_region.id] = id
@@ -1342,7 +1346,7 @@ function M.fragment(snapshot, editable_source, previous)
     local entry = previous and previous.block[block.id]
     if not entry or entry.text ~= block.text or entry.metadata ~= block.metadata then
       entry = { row_count = #rows(block.text), text = block.text, metadata = block.metadata }
-      decorations.prepare(entry)
+      decorations.prepare_fragment(entry)
     end
     fragment.block[block.id] = entry
     order[#order + 1], entries[#entries + 1] = block.id, { id = block.id, entry = entry }

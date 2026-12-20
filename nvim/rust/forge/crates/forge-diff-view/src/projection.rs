@@ -125,6 +125,69 @@ pub async fn optional_syntax(
     }
 }
 
+/// Parse one source version and defer highlighting to the displayed 128-row windows.
+pub async fn optional_scoped_syntax(
+    engine: &Arc<SourceAnalysis>,
+    request: ParseRequest,
+) -> (Option<HighlightedSource>, Option<String>) {
+    match engine.parse(request).await {
+        Ok(root) => (Some(HighlightedSource::scoped(root)), None),
+        Err(error) => (
+            None,
+            Some(format!("Syntax highlighting unavailable: {error:?}")),
+        ),
+    }
+}
+
+/// Parse both sides for a diff, reusing the baseline tree via incremental reparse when possible,
+/// and defer highlighting to the displayed 128-row windows.
+pub async fn optional_scoped_syntax_pair(
+    engine: &Arc<SourceAnalysis>,
+    old: ParseRequest,
+    new: ParseRequest,
+) -> (
+    Option<HighlightedSource>,
+    Option<HighlightedSource>,
+    Option<String>,
+) {
+    let old_empty = old.source.bytes().is_empty();
+    let new_empty = new.source.bytes().is_empty();
+    if old_empty || new_empty || old.language != new.language {
+        let ((old_syntax, old_diag), (new_syntax, new_diag)) = tokio::join!(
+            optional_scoped_syntax(engine, old),
+            optional_scoped_syntax(engine, new),
+        );
+        let diagnostic = old_diag.into_iter().chain(new_diag).collect::<Vec<_>>();
+        return (
+            old_syntax,
+            new_syntax,
+            (!diagnostic.is_empty()).then(|| diagnostic.join("\n")),
+        );
+    }
+    let old_result = engine.parse(old).await;
+    match old_result {
+        Ok(old_root) => {
+            let new_result = engine.update(Arc::clone(&old_root), new).await;
+            let (new_syntax, new_diag) = match new_result {
+                Ok(new_root) => (Some(HighlightedSource::scoped(new_root)), None),
+                Err(error) => (
+                    None,
+                    Some(format!("Syntax highlighting unavailable: {error:?}")),
+                ),
+            };
+            (Some(HighlightedSource::scoped(old_root)), new_syntax, new_diag)
+        }
+        Err(old_error) => {
+            let (new_syntax, new_diag) = optional_scoped_syntax(engine, new).await;
+            let mut diagnostic = vec![format!("Syntax highlighting unavailable: {old_error:?}")];
+            if let Some(diag) = new_diag {
+                diagnostic.push(diag);
+            }
+            (None, new_syntax, Some(diagnostic.join("\n")))
+        }
+    }
+}
+
 /// Build a file or hunk heading with an independent display margin and unchanged text coordinates.
 pub fn header(
     id: BlockId,

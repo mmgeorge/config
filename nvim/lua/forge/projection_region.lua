@@ -48,7 +48,7 @@ end
 
 ---Replace a leading, trailing or explicitly indexed file region in a folded view.
 ---Keep source and displayed revisions unchanged: this is an editor presentation update.
-function M.replace(session, before, after, trailing, file, retained_source, continuing)
+function M.replace(session, before, after, trailing, file, retained_source, continuing, retained_cache)
   local owner = session.projection
   local source = owner.source
   local first = file and source.sequence:position(file) or trailing and source.sequence:count() - #before or 0
@@ -65,6 +65,9 @@ function M.replace(session, before, after, trailing, file, retained_source, cont
   local local_owner = projection.new(replacement)
   local_owner.inline_removals = owner.inline_removals
   local_owner.choice = owner.choice
+  if retained_cache then
+    for id, item in pairs(retained_cache) do local_owner.cache[id] = item end
+  end
   local visible, mapping = projection.render(local_owner)
   local hidden = file and not session.sequence.node[file]
   local first_visible = file and not hidden and session.sequence:position(file)
@@ -115,13 +118,15 @@ function M.replace(session, before, after, trailing, file, retained_source, cont
     cached.fold = metadata.fold
   end
   for id in pairs(previous_id) do owner.cache[id], owner.mapping[id] = nil, nil end
+  local next_region_cache = retained_cache or {}
   if not hidden then
     for id, item in pairs(local_owner.cache) do
+      next_region_cache[id] = { entry = item.entry, spans = item.spans, fold = item.fold, block = item.block }
       item.entry = source.block[id]
       owner.cache[id], owner.mapping[id] = item, mapping[id]
     end
   end
-  return replacement
+  return replacement, next_region_cache
 end
 
 return M

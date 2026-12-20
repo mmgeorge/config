@@ -241,13 +241,69 @@ local function project(owner)
       item.fold[#item.fold + 1] = fold
     end
   end
+  local function same_spans(left, right)
+    if left == right then return true end
+    if not left or not right or #left ~= #right then return false end
+    for index = 1, #left do
+      local a, b = left[index], right[index]
+      if a.first ~= b.first or a.last ~= b.last or a.offset ~= b.offset then return false end
+    end
+    return true
+  end
+  local function same_folds(left, right)
+    if left == right then return true end
+    if not left or not right or #left ~= #right then return false end
+    if #left == 0 then return true end
+    return vim.deep_equal(left, right)
+  end
+  local function has_inline_removal(metadata)
+    if not owner.inline_removals or not metadata.source_anchor then return false end
+    for _, gutter in ipairs(metadata.gutter or {}) do
+      local chunk = gutter.chunk and gutter.chunk[1]
+      if chunk and chunk.capture == "ForgeInlineRemovedText" then return true end
+    end
+    return false
+  end
   local blocks, next_cache = {}, {}
   for _, item in ipairs(visible) do
-    table.sort(item.fold, function(left, right) return left.id < right.id end)
+    if #item.fold > 1 then table.sort(item.fold, function(left, right) return left.id < right.id end) end
     local entry, spans, cached = item.entry, item.spans, owner.cache[item.id]
     local projected
-    if cached and cached.entry == entry and vim.deep_equal(cached.spans, spans) and vim.deep_equal(cached.fold, item.fold) then
+    if cached and cached.entry == entry and same_spans(cached.spans, spans) and same_folds(cached.fold, item.fold) then
       projected = cached.block
+    elseif #spans == 1 and spans[1].first == 0 and spans[1].last == entry.row_count and spans[1].offset == 0
+      and not has_inline_removal(entry.metadata)
+    then
+      local text = entry.text
+      local metadata = vim.tbl_extend("force", {}, entry.metadata)
+      metadata.fold = item.fold
+      if #item.fold > 0 then
+        metadata.gutter = vim.list_slice(entry.metadata.gutter or {})
+        for _, fold in ipairs(item.fold) do
+          if fold.heading_marker then
+            local heading = text[fold.start.row + 1] or ""
+            metadata.gutter[#metadata.gutter + 1] = {
+              position = { row = fold.start.row, column = #heading:match("^%s*") }, placement = "inline", priority = 200,
+              chunk = { { text = (fold.closed and "▸" or "▾") .. " ", capture = "Normal" } },
+            }
+          end
+          local marker = metadata.node_marker
+          if marker then
+            local marker_row = mapped_row(spans, marker.row)
+            if marker_row then
+              metadata.gutter[#metadata.gutter + 1] = {
+                position = { row = marker_row, column = 0 }, placement = "sign", priority = 200,
+                chunk = { { text = fold.closed and "▸" or "▾", capture = marker.capture } },
+              }
+            end
+          end
+          if fold.closed and fold.collapsed_suffix then
+            if text == entry.text then text = vim.list_slice(text) end
+            text[fold.start.row + 1] = text[fold.start.row + 1] .. fold.collapsed_suffix
+          end
+        end
+      end
+      projected = { id = item.id, text = text, metadata = metadata }
     else
       local text
       if #spans == 1 and spans[1].first == 0 and spans[1].last == entry.row_count then text = entry.text

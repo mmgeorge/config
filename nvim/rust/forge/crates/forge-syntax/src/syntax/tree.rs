@@ -31,6 +31,7 @@ pub struct ParsedSource {
     pub(super) declaration: OnceCell<Arc<[super::SourceDeclaration]>>,
     pub(super) outline: OnceCell<Arc<super::SourceOutline>>,
     pub(super) highlights: OnceCell<Arc<super::highlight::Highlights>>,
+    pub(super) scoped_highlights: OnceCell<Arc<super::highlight::ScopedHighlights>>,
 }
 
 impl ParsedSource {
@@ -83,6 +84,11 @@ impl ParsedSource {
         if let Some(highlights) = self.highlights.get() {
             usage.injected_trees += highlights.tree.len();
             usage.captures += highlights.capture.len();
+        } else if let Some(scoped) = self.scoped_highlights.get() {
+            let (trees, captures, windows) = scoped.account();
+            usage.highlights += usize::from(windows > 0);
+            usage.injected_trees += trees;
+            usage.captures += captures;
         }
         usage.declaration_indexes += usize::from(self.projections.index.get().is_some());
         usage.evidence_sets += [&self.facts, &self.imports, &self.projection]
@@ -168,6 +174,7 @@ fn from_tree(source: SourceVersion, language: SyntaxLanguage, tree: Tree) -> Par
         declaration: OnceCell::new(),
         outline: OnceCell::new(),
         highlights: OnceCell::new(),
+        scoped_highlights: OnceCell::new(),
     }
 }
 

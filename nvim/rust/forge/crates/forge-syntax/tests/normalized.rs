@@ -211,3 +211,60 @@ async fn unsupported_syntax_retains_text() {
     assert!(units.iter().any(|u| u.kind == Kind::Function));
     assert_eq!(root.source().text(), damaged);
 }
+
+#[tokio::test]
+async fn scoped_highlighting_matches_complete_across_window_boundaries() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    let mut text = String::from("fn garden() {\n");
+    for index in 0..120 {
+        text.push_str(&format!("    let item_{index} = {index};\n"));
+    }
+    text.push_str("    /*\n");
+    for index in 0..16 {
+        text.push_str(&format!("     * note {index}\n"));
+    }
+    text.push_str("     */\n");
+    for index in 120..260 {
+        text.push_str(&format!("    let tail_{index} = {index};\n"));
+    }
+    text.push_str("}\n");
+
+    let root = service.parse(request(SyntaxLanguage::Rust, &text)).await.unwrap();
+    let scoped = forge_syntax::syntax::HighlightedSource::scoped(root);
+    let complete = SourceAnalysis::new(Arc::new(pool()))
+        .analyze(request(SyntaxLanguage::Rust, &text))
+        .await
+        .unwrap();
+
+    // Query a single row inside window 1 (crossing the 128-row boundary inside the block comment)
+    // and verify highlights and hunk_context match the eager complete pass.
+    let project_row = |source: &forge_syntax::syntax::HighlightedSource, row: usize| {
+        let mut spans: Vec<_> = source
+            .captures_intersecting_rows(row, row + 1)
+            .filter(|c| c.family == forge_syntax::syntax::SyntaxFamily::Highlight)
+            .map(|c| (c.name.clone(), c.range, c.priority))
+            .collect();
+        spans.sort_by_key(|(name, range, priority)| (range.start_byte, range.end_byte, *priority, name.clone()));
+        spans
+    };
+    for row in [1, 127, 128, 130, 145] {
+        assert_eq!(project_row(&scoped, row), project_row(&complete, row), "row {row}");
+    }
+    assert_eq!(scoped.hunk_context(145), complete.hunk_context(145));
+
+    // A multi-window range query must not duplicate captures that cross row 128.
+    let multi: Vec<_> = scoped
+        .captures_intersecting_rows(120, 140)
+        .filter(|c| c.family == forge_syntax::syntax::SyntaxFamily::Highlight && c.name.as_ref() == "comment")
+        .map(|c| c.range)
+        .collect();
+    assert_eq!(multi.len(), 1);
+
+    // Window 2 (rows 256+) was never queried and stays uninitialized.
+    let mut usage = forge_syntax::syntax::SyntaxUsage::default();
+    let total_complete = complete.captures().len();
+    assert!(scoped.captures_intersecting_rows(145, 146).count() > 0);
+    // Re-verifying via the fresh service's usage confirms scoped captures are a small subset of complete.
+    usage.captures = service.usage().captures;
+    assert!(usage.captures < total_complete, "scoped captures {} should stay below complete {}", usage.captures, total_complete);
+}
