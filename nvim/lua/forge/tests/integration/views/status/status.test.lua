@@ -1846,6 +1846,38 @@ T["replying from another active session adds to the same review thread"] = funct
     { thread.thread_id, "origin", "Please make the change." })
 end
 
+T["reference_rows_fit_the_window_and_expand_again"] = function()
+  local renderer = require("forge.status_render")
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local replica = renderer.open("reference-width", {})
+  MiniTest.finally(function() pcall(renderer.close, replica) end)
+  local commit = { summary = {
+    { text = "91dfedf ", capture = "ForgeStatusObjectId" },
+    { text = "main ", capture = "ForgeStatusPR" },
+    { text = "界abc", capture = "ForgeStatusPR" },
+  } }
+  local snapshot = fixture.snapshot(replica.document, { context = {
+    workspace = vim.fn.getcwd(), head = commit, upstream = commit, push = commit, issues = {}, recent = {},
+  } })
+  local width = 24
+  stub(require("forge.width"), "capture", function() return { columns = width } end)
+  renderer.resize(replica, 0)
+  eq(renderer.apply_snapshot(replica, snapshot).kind, "Applied")
+  local function expect_rows(suffix)
+    for _, label in ipairs({ "Head:   ", "Merge:  ", "Push:   " }) do
+      local row = assert(buffer.find_row(replica.buffer, label))
+      eq(buffer.line(replica.buffer, row), label .. suffix)
+    end
+  end
+  expect_rows("91dfedf main 界…")
+  width = 18
+  renderer.resize(replica, 0)
+  expect_rows("91dfedf m…")
+  width = 26
+  renderer.resize(replica, 0)
+  expect_rows("91dfedf main 界abc")
+end
+
 T["merge_about_and_commit_editor_use_git_message"] = function()
   local ai = require("forge.integrations.ai_commit")
   local context = require("forge.views.status.status_context")

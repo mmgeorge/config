@@ -145,7 +145,7 @@ local function relative_file_path(session, snapshot, path)
 end
 
 local cells = vim.fn.strdisplaywidth
-local clip_path_tail = require("forge.render.display_text").clip_path_tail
+local display_text = require("forge.render.display_text")
 local function header_text(record, display_path, width, chunks, count)
   counter(record.id)
   counter(record.generation)
@@ -175,7 +175,7 @@ local function header_text(record, display_path, width, chunks, count)
   local minimum_path = math.min(cells(display_path), cells("…") + 1)
   if prefix_width + suffix_width + minimum_path > width then suffix, suffix_width = {}, 0 end
   if prefix_width + minimum_path > width then prefix, prefix_width, path[1] = {}, 0, "" end
-  display_path = clip_path_tail(display_path, width - prefix_width - suffix_width)
+  display_path = display_text.clip_path_tail(display_path, width - prefix_width - suffix_width)
   path[1] = path[1] .. display_path
   prefix[#prefix + 1] = path
   vim.list_extend(prefix, suffix)
@@ -197,7 +197,7 @@ local function file_header(record, body, key, display_path, width)
   return header
 end
 
-local function context_entry(role, label, values)
+local function context_entry(role, label, values, width)
   local prefix = label ~= "" and string.format("%-8s", label .. ":") or ""
   local chunk = { { prefix, "ForgeStatusLabel" } }
   vim.list_extend(chunk, values)
@@ -205,6 +205,22 @@ local function context_entry(role, label, values)
   for index, value in ipairs(chunk) do parts[index] = value[1] end
   local text = table.concat(parts)
   assert(not text:find("[%z\r\n]"), "invalid status context text")
+  if role == "head" or role == "upstream" or role == "push" then
+    local visible, retained = display_text.truncate_display_text(text, width)
+    if retained < #text then
+      -- Keep complete highlights and give the ellipsis the first omitted character's color.
+      local offset = 0
+      for index, part in ipairs(chunk) do
+        if offset + #part[1] > retained then
+          chunk[index] = { visible:sub(offset + 1), part[2] }
+          for tail = #chunk, index + 1, -1 do chunk[tail] = nil end
+          break
+        end
+        offset = offset + #part[1]
+      end
+      text = visible
+    end
+  end
   return entry({ text }, { chunk }, { kind = "context", role = role }, "context")
 end
 
@@ -246,7 +262,7 @@ local function context_entries(session, context)
   local leading, recent = {}, {}
   local function append(collection, role, label, chunks)
     collection[#collection + 1] = { id = "status:context:" .. role,
-      entry = context_entry(role, label, chunks) }
+      entry = context_entry(role, label, chunks, session.width) }
   end
   local head = optional(context.head)
   append(leading, "head", "Head", head and commit_chunks(head)

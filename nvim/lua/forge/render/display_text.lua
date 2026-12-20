@@ -24,6 +24,19 @@ function M.take_prefix(value, width, column)
   return { prefix = prefix, remainder = "" }
 end
 
+---Fit one line to a display width, reserving an ellipsis only on overflow.
+---@param text string
+---@param width integer
+---@return string
+---@return integer retained_bytes Number of original bytes before any ellipsis.
+function M.truncate_display_text(text, width)
+  if vim.fn.strdisplaywidth(text) <= width then return text, #text end
+  local available = width - vim.fn.strdisplaywidth("…")
+  if available < 0 then return "", 0 end
+  local prefix = M.take_prefix(text, available).prefix
+  return prefix .. "…", #prefix
+end
+
 ---Fit a path by retaining its longest whole-component suffix, then its filename tail.
 ---@param path string
 ---@param width integer
