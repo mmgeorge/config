@@ -25,6 +25,7 @@ Replace vague self-praise (*"clean separation"*, *"seamless"*, *"robust"*) and u
 
 ## Write Clear, Causal Prose
 
+- **Use plain terms:** Prefer plain words in replies, docs, comments, and new identifiers when equally precise, keeping established technical terms where they fit (for example, `projection` → view/summary, `inventory` → list/registry, `surface` → API/show, `hydrate` → load, `materialize` → build, `orchestrate` → run/coordinate, `reconcile` → compare/merge, `canonical` → primary/standard, `artifact` → file/output, `seam`/`plumbing` → interface/wiring, `payload`/`shape` → data/type, `affordance` → control, `emit`/`consume` → send/read, `land` → merge/apply, `thread through` → pass/forward).
 - **Write in a calm, developer-to-developer voice.** Explain constraints matter-of-factly as operational realities; skip meta-signposting (*"This page documents..."*), slogans, and obvious payoffs.
 - **Keep paragraphs focused and prose-first.** Split heavy clauses into short sentences, and explain related components in subsequent paragraphs—using bullets or tables for parallel items, ordered steps, or comparisons.
 - **Prefer active voice.** Name the acting component (*"The draft store invalidates the cache on save"*) rather than hiding ownership in passive voice (*"The cache is invalidated on save"*).

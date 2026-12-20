@@ -11,7 +11,7 @@ description: >-
 ## Required conventions
 
 - **Parse at the boundary:** Avoid `any`. Accept external data as `unknown`, parse it in the receiving adapter, and keep `unknown`, `object`, and `Record<string, unknown>` out of internal contracts.
-- **Validate once:** Enforce invariants in parsers or static factories with private constructors.
+- **Validate once:** Enforce invariants in parsers or static factories with private constructors. If the contract requires callers to pass a finite number, skip `typeof` and `Number.isFinite` checks on the `number` parameter unless the user requests validation.
 - **Unions over strings:** Prefer literal `type` discriminated unions.
 - **Narrow, do not cast:** Avoid `instanceof`, `as`, and `!` (except `as const` and brand casts inside validating factories).
 - **Flat flow and single-owner async:** Return early, drop `else` after a return, skip single-line wrapper helpers, and centralize complex async mutations behind one owner.
