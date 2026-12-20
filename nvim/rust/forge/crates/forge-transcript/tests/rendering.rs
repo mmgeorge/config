@@ -5,11 +5,10 @@ use forge_buffer::{
     text::BufferText,
     width::WidthProfile,
 };
-use forge_exchange::{ExchangeState, checks::CheckRun};
-use forge_provider_api::ServiceTier;
+use forge_exchange::{agent::AgentTotals, checks::CheckRun};
 use forge_transcript::error::{Context, Result};
 use forge_transcript::{
-    agent::{AgentModel, AgentResult, aligned_agent_results, totals_label},
+    agent::{AgentResultRow, aligned_agent_results, totals_label},
     checks::summary::check_summary,
     discussion::answer_thought,
     duration::{duration_label, tool_duration},
@@ -150,91 +149,53 @@ fn speed_only_workspace_heading_preserves_separators_and_flattens_errors() {
         HeadingDisplay::from_settings(Some(false), Some(true)),
         None,
     );
-    assert_eq!(hidden.text, "✓ Ran │ 1 file changed");
+    assert_eq!(hidden.text, "✓ Ran │ 1 file");
 }
 
 #[test]
-fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() -> Result<()> {
-    let measurements = HeadingMeasurements {
-        elapsed_ms: Some(2_999),
-        tools: Default::default(),
-        tool_duration_ms: None,
-        usage: Default::default(),
-        output_tokens: None,
-        estimated_model_active_ms: 0,
-        context_before: None,
-        context_after: None,
+fn agent_result_rows_show_task_settings_and_files() -> Result<()> {
+    let totals = AgentTotals {
+        agent_elapsed_ms: Some(2_999),
+        agent_file_changed_count: Some(1),
+        ..Default::default()
     };
-    let child = AgentResult {
-        state: ExchangeState::Complete,
-        name: "explorer",
-        number: 1,
-        model: Some(AgentModel::Saved {
-            model: "model",
-            tier: ServiceTier::Ultrafast,
-        }),
-        changed_files: Some(1),
-        error: None,
-    };
-    let row = child.row(
-        &measurements,
+    let row = AgentResultRow::observed(
+        "harvest-7",
+        Some("scout · model-a · medium".into()),
+        "completed",
+        &totals,
         HeadingDisplay::from_settings(Some(false), None),
     );
     let width = WidthProfile::default();
     let labels = aligned_agent_results(&[row], forge_buffer::width::LayoutWidth::from(&width))?;
-    assert_eq!(labels, ["✓ 2s · #1 explorer · 󱐋 model · 1 file changed"]);
+    assert_eq!(labels, ["✓ harvest-7 · scout · model-a · medium · 2s · 1 file"]);
     Ok(())
 }
 
 #[test]
-fn agent_result_rows_align_duration_number_and_tool_columns() -> Result<()> {
+fn agent_result_rows_align_task_duration_and_tool_columns() -> Result<()> {
     let width = WidthProfile::default();
     let display = HeadingDisplay::from_settings(Some(false), None);
-    let measurements = |elapsed_ms, successful, total, tool_duration_ms| HeadingMeasurements {
-        elapsed_ms: Some(elapsed_ms),
-        tools: ToolTally {
-            successful,
-            denied: 0,
-            total,
-        },
-        tool_duration_ms: Some(tool_duration_ms),
-        usage: Default::default(),
-        output_tokens: None,
-        estimated_model_active_ms: 0,
-        context_before: None,
-        context_after: None,
+    let row = |name: &str, elapsed, successful, total, duration, files| {
+        let totals = AgentTotals {
+            agent_elapsed_ms: Some(elapsed),
+            agent_tool_success_count: Some(successful),
+            agent_tool_count: Some(total),
+            agent_tool_duration_ms: Some(duration),
+            agent_file_changed_count: Some(files),
+            ..Default::default()
+        };
+        AgentResultRow::observed(name, None, "completed", &totals, display)
     };
     let rows = [
-        AgentResult {
-            state: ExchangeState::Complete,
-            name: "code-writer-1",
-            number: 1,
-            model: Some(AgentModel::Saved {
-                model: "gpt-6-luna",
-                tier: ServiceTier::Fast,
-            }),
-            changed_files: Some(9),
-            error: None,
-        }
-        .row(&measurements(670_000, 58, 61, 27_000), display),
-        AgentResult {
-            state: ExchangeState::Complete,
-            name: "code-writer-10",
-            number: 10,
-            model: Some(AgentModel::Saved {
-                model: "gpt-6-luna",
-                tier: ServiceTier::Fast,
-            }),
-            changed_files: Some(5),
-            error: None,
-        }
-        .row(&measurements(37_000, 5, 5, 1_000), display),
+        row("orchard-1", 670_000, 58, 61, 27_000, 9),
+        row("orchard-10", 37_000, 5, 5, 1_000, 5),
     ];
     assert_eq!(
         aligned_agent_results(&rows, forge_buffer::width::LayoutWidth::from(&width))?,
         [
-            "✓ 11.1m ·  #1 code-writer · 󱐌 gpt-6-luna · 58/61 tools · 27s · 9 files changed",
-            "✓   37s · #10 code-writer · 󱐌 gpt-6-luna ·   5/5 tools ·  1s · 5 files changed",
+            "✓ orchard-1  · 11.1m · 58/61 tools · 27s · 9 files",
+            "✓ orchard-10 ·   37s ·   5/5 tools ·  1s · 5 files",
         ]
     );
     Ok(())
@@ -259,11 +220,11 @@ fn agent_totals_heading_uses_exchange_metrics_and_display_preferences() {
     };
     assert_eq!(
         totals_label(&totals, 0, HeadingDisplay::from_settings(Some(true), None)),
-        "Agents · 16/16 completed · 18.2m │ 84 files changed │ 1238/1376 tools · 11 denied · 9.4m │ 482.0k (87% cached) → 96.0k"
+        "Agents · ✓ 16/16 · 18.2m │ 84 files │ 1238/1376 tools · 11 denied · 9.4m │ 482.0k (87% cached) → 96.0k"
     );
     assert_eq!(
         totals_label(&totals, 2, HeadingDisplay::from_settings(Some(false), None)),
-        "Agents · 16 completed · 2 running · 18.2m │ 84 files changed │ 1238/1376 tools · 11 denied · 9.4m"
+        "Agents · ✓ 16 · 2 running · 18.2m │ 84 files │ 1238/1376 tools · 11 denied · 9.4m"
     );
 }
 

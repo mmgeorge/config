@@ -24,9 +24,7 @@ use super::transcript::TranscriptRenderer;
 
 mod checks;
 mod compaction;
-use forge_transcript::agent::{
-    AgentModel, agent_reference_label, observed_heading_text,
-};
+use forge_transcript::agent::{agent_reference_label, observed_heading_text};
 use forge_transcript::event::session_event_text;
 pub(crate) use forge_transcript::event::turn_stop_notice;
 use forge_transcript::heading;
@@ -1287,7 +1285,7 @@ impl<'profile> TimelineRenderer<'profile> {
         let text = agent_reference_label(
             run.map_or("agent", |run| run.label()),
             run.and_then(|run| run.selection.as_ref())
-                .map(AgentModel::Live),
+                .map(|selection| selection.model.as_str()),
             resumed,
         );
         self.literal(
@@ -1630,12 +1628,12 @@ impl<'profile> TimelineRenderer<'profile> {
         let group = self.begin_section(2);
         let labels =
             crate::agent::summary::labels(agent_summaries, self.heading_display, self.width)?;
-        for (child, label) in agent_summaries.iter().zip(labels) {
+        for row in labels {
             self.literal(
-                &format!("{identity}:{}", child.key),
-                &label,
-                Some(TranscriptAction::AgentExchange {
-                    session_id: child.key.clone(),
+                &format!("{identity}:{}", row.suffix),
+                &row.label,
+                row.child_key.map(|key| TranscriptAction::AgentExchange {
+                    session_id: key.to_owned(),
                     exchange_id: exchange.id.clone(),
                 }),
             )?;
@@ -3514,14 +3512,15 @@ pub(super) fn refresh_agent_summary_blocks(
     let Some(end) = document.block_index(&heading_fold.end.block) else {
         return Ok(None);
     };
-    if end != start + summaries.len() {
+    let labels = crate::agent::summary::labels(summaries, heading_display, width.into())?;
+    if end != start + labels.len() {
         return Ok(None);
     }
-    let expected_ids = summaries
+    let expected_ids = labels
         .iter()
-        .map(|child| BlockId(format!("{identity}:{}", child.key)))
+        .map(|row| BlockId(format!("{identity}:{}", row.suffix)))
         .collect::<Vec<_>>();
-    let mut previous_rows = Vec::with_capacity(summaries.len());
+    let mut previous_rows = Vec::with_capacity(labels.len());
     for (offset, expected_id) in expected_ids.iter().enumerate() {
         let Some(block) = document.block(expected_id) else {
             return Ok(None);
@@ -3532,14 +3531,13 @@ pub(super) fn refresh_agent_summary_blocks(
         previous_rows.push(block);
     }
     let heading_text = crate::agent::summary::heading(summaries, heading_display);
-    let labels = crate::agent::summary::labels(summaries, heading_display, width.into())?;
     let mut updates = Vec::new();
     let mut last_row_count = 0;
-    for (previous, label) in previous_rows.into_iter().zip(labels) {
+    for (previous, row) in previous_rows.into_iter().zip(labels) {
         let mut block = activity_literal(
             &TranscriptRenderer::new(heading_width(width, previous))?,
             previous.id.clone(),
-            &label,
+            &row.label,
         )?;
         let new_layout = block.metadata.layout.take();
         let decoration = std::mem::take(&mut block.metadata.decoration);
@@ -4093,6 +4091,7 @@ pub(crate) mod tests {
         let child_summary = ChildSummary {
             key: "child-0".into(),
             name: "research".into(),
+            profile: None,
             model: None,
             state: ObservedAgentState::Finished(AgentOutcome::Completed),
             started: 50,
@@ -4197,6 +4196,7 @@ pub(crate) mod tests {
         let running = crate::agent::summary::ChildSummary {
             key: "child-0".into(),
             name: "Worker".into(),
+            profile: None,
             model: Some("model-a".into()),
             state: crate::agent::ObservedAgentState::Active(
                 forge_provider_api::agent::AgentActiveState::Running,
@@ -4267,6 +4267,7 @@ pub(crate) mod tests {
                 agent_tool_count: Some(5),
                 agent_tool_success_count: Some(5),
                 agent_elapsed_ms: Some(1_000),
+                agent_file_changed_count: Some(2),
                 ..Default::default()
             },
             ..running

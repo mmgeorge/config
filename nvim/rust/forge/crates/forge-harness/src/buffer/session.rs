@@ -8480,7 +8480,7 @@ mod tests {
             .flat_map(|block| block.text.rows())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(main_text.contains("Agents · 1/1 completed"), "{main_text}");
+        assert!(main_text.contains("Agents · ✓ 1/1"), "{main_text}");
         assert!(!main_text.contains("First clue"), "{main_text}");
         Ok(())
     }

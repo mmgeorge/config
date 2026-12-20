@@ -26,7 +26,7 @@ pub(crate) fn observed_summaries(
         "SELECT id, coalesce(nickname, definition, native_id), model_id, reasoning_effort,
                 state, started_at_ms, finished_at_ms, failure_json, tool_count, tool_success_count,
                 tool_denial_count, tool_duration_ms, input_tokens, cached_input_tokens, output_tokens,
-                file_changed_count FROM agent WHERE exchange_id = ?1 ORDER BY started_at_ms, id")?;
+                file_changed_count, definition FROM agent WHERE exchange_id = ?1 ORDER BY started_at_ms, id")?;
     let mut rows = statement.query([exchange])?;
     let mut children = Vec::new();
     while let Some(row) = rows.next()? {
@@ -39,15 +39,17 @@ pub(crate) fn observed_summaries(
         };
         let model: Option<String> = row.get(2)?;
         let effort: Option<String> = row.get(3)?;
+        let name: String = row.get(1)?;
         children.push(ChildSummary {
             key: row.get(0)?,
-            name: row.get(1)?,
+            name: crate::agent::observed::task_label(&name).to_owned(),
+            profile: row.get(16)?,
             state,
             has_plan_edits: false,
-            model: model.map(|name| match effort {
-                Some(level) => format!("{name} {level}"),
-                None => name,
-            }),
+            model: match (model, effort) {
+                (Some(model), Some(effort)) => Some(format!("{model} · {effort}")),
+                (model, effort) => model.or(effort),
+            },
             started: row.get(5)?,
             finished: row.get(6)?,
             totals: forge_exchange::agent::AgentTotals {

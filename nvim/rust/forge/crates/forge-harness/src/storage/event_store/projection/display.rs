@@ -596,18 +596,20 @@ fn render_expanded_sections(
             crate::storage::history_observed::observed_summaries(connection, exchange_id)?;
         let labels = crate::agent::summary::labels(&children, heading_display, width.into())?;
         let renderer = TranscriptRenderer::new(width)?;
-        for (child, label) in children.into_iter().zip(labels) {
-            let id = BlockId(format!("{key}:agents:{}", child.key));
-            let mut block = renderer.literal(id, &label, 2)?;
+        for label in labels {
+            let id = BlockId(format!("{key}:agents:{}", label.suffix));
+            let mut block = renderer.literal(id, &label.label, 2)?;
             block.metadata.transcript_exchange = Some(key.clone());
             let mut row = ProjectedEntry::retained_block(block, width, false)?;
-            retained_row_action(
-                &mut row,
-                TranscriptAction::AgentExchange {
-                    session_id: child.key,
-                    exchange_id: key.clone(),
-                },
-            );
+            if let Some(child_key) = label.child_key {
+                retained_row_action(
+                    &mut row,
+                    TranscriptAction::AgentExchange {
+                        session_id: child_key.to_owned(),
+                        exchange_id: key.clone(),
+                    },
+                );
+            }
             if let Some(group) = &mut sections.agents {
                 group.retain_rows([row]);
             } else {

@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::agent::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
-use crate::exchange::{ExchangeClock, ToolTiming};
+use crate::exchange::{Exchange, ExchangeClock, ToolTiming};
 use crate::provider::ScopeOwner;
 
 /// One unfinished child exchange as the status area renders it.
@@ -22,9 +22,13 @@ pub struct StatusAgent {
     pub exchange_id: String,
     /// Nesting below the root session: zero for a root's direct child.
     pub depth: usize,
+    /// Stable identity of the delegating agent, absent for children of the root session.
+    pub parent_id: Option<String>,
     /// Child task name.
     pub label: String,
-    /// Resolved model with its speed icon, when a selection is known.
+    /// Child profile reported by the provider.
+    pub profile: Option<String>,
+    /// Child model and reasoning effort when known.
     pub model_label: Option<String>,
     /// Whether the child exchange is still waiting to start.
     pub starting: bool,
@@ -41,19 +45,6 @@ pub struct StatusAgent {
 }
 
 impl StatusAgent {
-    /// Return the profile name and stable numeric suffix from the agent's task name.
-    pub(crate) fn display_identity(&self) -> (&str, usize) {
-        // Generated task labels carry their stable number, which must not shift when a sibling
-        // finishes and disappears from the live status snapshot.
-        if let Some((profile, number)) = self.label.rsplit_once('-')
-            && !profile.is_empty()
-            && let Ok(number) = number.parse::<usize>()
-        {
-            return (profile, number);
-        }
-        (&self.label, 1)
-    }
-
     /// Return the child's active execution time at `now_ms`.
     pub fn elapsed_ms(&self, now_ms: i64) -> u64 {
         if self.starting {
@@ -69,10 +60,83 @@ impl StatusAgent {
     }
 }
 
+struct StatusCollector<'a> {
+    records: Vec<&'a ObservedAgent>,
+    children_of: Vec<Vec<usize>>,
+    status_thoughts: bool,
+    seen: HashSet<String>,
+    visited: Vec<bool>,
+    result: Vec<StatusAgent>,
+}
+
+impl StatusCollector<'_> {
+    fn collect(&mut self, index: usize, depth: usize, parent_id: Option<&str>) {
+        if self.visited[index] {
+            return;
+        }
+        self.visited[index] = true;
+        self.collect_agent(self.records[index], depth, parent_id);
+
+        if !self.children_of[index].is_empty() {
+            let id = self.records[index].storage_id();
+            for child in 0..self.children_of[index].len() {
+                self.collect(self.children_of[index][child], depth + 1, Some(&id));
+            }
+        }
+    }
+
+    fn collect_agent(&mut self, agent: &ObservedAgent, depth: usize, parent_id: Option<&str>) {
+        if agent.availability() != ObservedAgentAvailability::Available
+            || matches!(agent.state(), ObservedAgentState::Finished(_))
+        {
+            return;
+        }
+        if agent.exchanges().is_empty()
+            && let ObservedAgentState::Active(state) = agent.state()
+        {
+            let id = agent.storage_id();
+            if self.seen.insert(id.clone()) {
+                self.result.push(StatusAgent {
+                    exchange_id: id,
+                    depth,
+                    parent_id: parent_id.map(str::to_owned),
+                    label: agent.task_label().to_owned(),
+                    profile: profile_label(agent),
+                    model_label: agent.model_label_for(None, " · "),
+                    starting: state == forge_provider_api::agent::AgentActiveState::Starting,
+                    clock: ExchangeClock::Running {
+                        elapsed_ms: 0,
+                        started_at_ms: agent.created_at_ms(),
+                    },
+                    tool_timing: crate::exchange::ExchangeMetrics::default().tool_timing(),
+                    tool_completed: 0,
+                    tool_total: 0,
+                    reasoning_summary: None,
+                });
+            }
+        }
+        for exchange in agent
+            .exchanges()
+            .iter()
+            .filter(|exchange| !exchange.is_finished())
+        {
+            if self.seen.insert(exchange.id.clone()) {
+                self.result.push(exchange_status(
+                    agent,
+                    exchange,
+                    depth,
+                    parent_id,
+                    self.status_thoughts,
+                ));
+            }
+        }
+    }
+}
+
 /// Collect every unfinished observed child exchange from the flat store in creation order.
 pub(crate) fn running_agents<'source>(
     agents: impl IntoIterator<Item = &'source ObservedAgent>,
-    _status_thoughts: bool,
+    status_thoughts: bool,
 ) -> Vec<StatusAgent> {
     let mut records = agents.into_iter().collect::<Vec<_>>();
     records.sort_by_cached_key(|agent| (agent.created_at_ms(), agent.storage_id()));
@@ -109,97 +173,53 @@ pub(crate) fn running_agents<'source>(
             None => roots.push(index),
         }
     }
-    let mut seen = HashSet::new();
-    let mut visited = vec![false; records.len()];
-    let mut result = Vec::new();
+    let mut collector = StatusCollector {
+        visited: vec![false; records.len()],
+        records,
+        children_of,
+        status_thoughts,
+        seen: HashSet::new(),
+        result: Vec::new(),
+    };
     for root in roots {
-        collect(
-            &records,
-            &children_of,
-            root,
-            0,
-            &mut visited,
-            &mut seen,
-            &mut result,
-        );
+        collector.collect(root, 0, None);
     }
-    result
+    collector.result
 }
 
-fn collect(
-    records: &[&ObservedAgent],
-    children_of: &[Vec<usize>],
-    index: usize,
+fn exchange_status(
+    agent: &ObservedAgent,
+    exchange: &Exchange,
     depth: usize,
-    visited: &mut [bool],
-    seen: &mut HashSet<String>,
-    result: &mut Vec<StatusAgent>,
-) {
-    if visited[index] {
-        return;
+    parent_id: Option<&str>,
+    status_thoughts: bool,
+) -> StatusAgent {
+    let resolved_model = exchange.turn.last().and_then(|turn| turn.resolved_model());
+    StatusAgent {
+        exchange_id: exchange.id.clone(),
+        depth,
+        parent_id: parent_id.map(str::to_owned),
+        label: agent.task_label().to_owned(),
+        profile: profile_label(agent),
+        model_label: agent
+            .model_label_for(resolved_model.map(|model| model.model_id.as_str()), " · "),
+        starting: false,
+        clock: exchange.clock,
+        tool_timing: exchange.metrics.tool_timing(),
+        tool_completed: exchange.tool_counter.completed,
+        tool_total: exchange.tool_counter.total,
+        reasoning_summary: status_thoughts
+            .then(|| exchange.latest_reasoning_summary().map(str::to_owned))
+            .flatten(),
     }
-    visited[index] = true;
-    let agent = records[index];
-    if agent.availability() == ObservedAgentAvailability::Available
-        && !matches!(agent.state(), ObservedAgentState::Finished(_))
-    {
-        if agent.exchanges().is_empty()
-            && let ObservedAgentState::Active(state) = agent.state()
-        {
-            let id = agent.storage_id();
-            if seen.insert(id.clone()) {
-                result.push(StatusAgent {
-                    exchange_id: id,
-                    depth,
-                    label: agent.label().to_owned(),
-                    model_label: None,
-                    starting: state == forge_provider_api::agent::AgentActiveState::Starting,
-                    clock: ExchangeClock::Running {
-                        elapsed_ms: 0,
-                        started_at_ms: agent.created_at_ms(),
-                    },
-                    tool_timing: crate::exchange::ExchangeMetrics::default().tool_timing(),
-                    tool_completed: 0,
-                    tool_total: 0,
-                    reasoning_summary: None,
-                });
-            }
-        }
-        for exchange in agent
-            .exchanges()
-            .iter()
-            .filter(|exchange| !exchange.is_finished())
-        {
-            if !seen.insert(exchange.id.clone()) {
-                continue;
-            }
-            result.push(StatusAgent {
-                exchange_id: exchange.id.clone(),
-                depth,
-                label: agent.label().to_owned(),
-                model_label: exchange
-                    .turn
-                    .first()
-                    .and_then(|turn| turn.resolved_model())
-                    .map(|model| model.model_id.as_str().to_owned()),
-                starting: false,
-                clock: exchange.clock,
-                tool_timing: exchange.metrics.tool_timing(),
-                tool_completed: exchange.tool_counter.completed,
-                tool_total: exchange.tool_counter.total,
-                reasoning_summary: None,
-            });
-        }
-    }
-    for &child in &children_of[index] {
-        collect(
-            records,
-            children_of,
-            child,
-            depth + 1,
-            visited,
-            seen,
-            result,
-        );
-    }
+}
+
+fn profile_label(agent: &ObservedAgent) -> Option<String> {
+    agent
+        .description()
+        .definition
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
 }

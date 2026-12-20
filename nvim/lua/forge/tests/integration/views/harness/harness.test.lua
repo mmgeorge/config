@@ -1070,17 +1070,16 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   local lines = status.content.lines
   eq(lines[1]:find(" │ Waiting on the explorers", 1, true) ~= nil, true)
   eq(lines[2], "├ Agents · 3 running")
-  eq(lines[3], "│ └ code-explorer · 󱐌 gpt-6-luna")
-  eq(lines[4], "│   ◐  #1  ·   6/6 · Tracing reservation admission    ◐  #2  · 12/13")
-  eq(lines[5], "│   └ nested-reviewer · 󱐌 gpt-6-luna")
-  eq(lines[6], "│     ◐  #1  ·   0/0")
+  eq(lines[3], "│ └ scout · model-a · medium")
+  eq(lines[4], "│   ◐ orchard-1 ·   6/6 · Tracing reservation admission    ◐ orchard-2 · 12/13")
+  eq(lines[5], "│   └ ◐ harvest · scout · model-a · medium · 0/0")
   eq(lines[#lines], "└ Should this apply to all sessions?")
   local clock_marks = vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })
   eq(#clock_marks, 4)
   eq(clock_marks[1][4].virt_text[1][1], " · 44s")
-  eq(clock_marks[2][4].virt_text[1][1], " 43s")
-  eq(clock_marks[3][4].virt_text[1][1], " 43s")
-  eq(clock_marks[4][4].virt_text[1][1], " 43s")
+  eq(clock_marks[2][4].virt_text[1][1], "  43s")
+  eq(clock_marks[3][4].virt_text[1][1], "  43s")
+  eq(clock_marks[4][4].virt_text[1][1], " · 43s")
   local thought_text = vim.iter(status.content.highlights):filter(function(highlight)
     return highlight.capture == "ForgeHarnessFooterThought"
   end):map(function(highlight)
@@ -1098,11 +1097,11 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
       eq(lines[mark[2] + 1]:sub(mark[3] + 1, mark[3] + #"◐"), "◐")
     end
   end
-  eq(spinner_rows, { 3, 3, 5 })
+  eq(spinner_rows, { 3, 3, 4 })
 end
 
 T["status_keeps_two_agent_previews_and_spinners_on_one_row"] = function()
-  local row = "  ◐  #1  3.2m · 14/15 · First thought    ◐  #2  3.2m · 28/29 · Second thought"
+  local row = "  ◐ apples  3.2m · 14/15 · First thought    ◐ pears  3.2m · 28/29 · Second thought"
   local first_start = row:find("First thought", 1, true) - 1
   local second_start = row:find("Second thought", 1, true) - 1
   local first_spinner = row:find("◐", 1, true) - 1

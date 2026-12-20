@@ -405,7 +405,7 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let survey = |answer: &str| TestPromptStep::NativeSubagent {
-        name: "scout-7".into(),
+        name: "/root/scout-7".into(),
         text: answer.into(),
         finishes_after_cancel: false,
     };
@@ -421,7 +421,7 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
     let frame = transcript.snapshot().await?;
     let visible = text(&frame);
     assert_eq!(
-        visible.matches("Agents · 2/2 completed").count(),
+        visible.matches("Agents · ✓ 2/2").count(),
         1,
         "{visible}"
     );
@@ -430,16 +430,22 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
         .expand(&frame, 1, |node| node.id.0 == group)
         .await?;
     let expanded = transcript.snapshot().await?;
+    let group_heading = format!("{group}:group:");
+    assert!(expanded.block.iter().any(|block| {
+        block.id.0.starts_with(&group_heading)
+            && block.text.rows().any(|line| line.contains("atlas · high"))
+    }));
     let prefix = format!("{group}:");
     let rows = expanded
         .block
         .iter()
-        .filter(|block| block.id.0.starts_with(&prefix))
+        .filter(|block| block.id.0.starts_with(&prefix) && !block.id.0.starts_with(&group_heading))
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].id, rows[1].id);
     for row in rows {
-        assert!(row.text.rows().any(|line| line.contains("scout-7")));
+        assert!(row.text.rows().any(|line| line.contains("✓ scout-7")));
+        assert!(row.text.rows().all(|line| !line.contains("completed")));
     }
     test.shutdown().await
 }
@@ -451,7 +457,7 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
     test.provider()
         .turn([
             TestPromptStep::NativeSubagent {
-                name: "catalog".into(),
+                name: "/root/catalog".into(),
                 text: "Located the blue atlas.".into(),
                 finishes_after_cancel: false,
             },
@@ -467,7 +473,7 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains("Catalog review complete."));
     assert!(!text(&frame).contains("Located the blue atlas."));
-    assert!(text(&frame).contains("Agents · 1/1 completed"));
+    assert!(text(&frame).contains("Agents · ✓ 1/1"));
     let group = format!("{}:agents", exchange.id);
     let frame = transcript.snapshot().await?;
     transcript
@@ -479,7 +485,9 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
         .iter()
         .find(|block| block.id.0.starts_with(&format!("{group}:")))
         .context("missing linked child in the saved summary")?;
-    assert!(row.text.rows().any(|line| line.contains("atlas high")));
+    assert!(row.text.rows().any(|line| line.contains("atlas · high")));
+    assert!(row.text.rows().any(|line| line.contains("✓ catalog")));
+    assert!(row.text.rows().all(|line| !line.contains("completed")));
     let action = transcript.activate(&expanded, &row.id.0, 2).await?;
     let child = transcript.follow_child(action, 3).await?;
     assert!(text(&child).contains("1/1 tools"));
@@ -623,7 +631,7 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         tokio::task::yield_now().await;
     };
     assert_no_private_thought(&live);
-    assert!(text(&live).contains("Agents · 1/1 completed"));
+    assert!(text(&live).contains("Agents · ✓ 1/1"));
     assert!(text(&live).contains("1/1 tools"));
     let [child] = state.observed_agents.as_slice() else {
         forge_harness::error::bail!("expected one native child under the current root");
@@ -649,7 +657,7 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         .await?;
     let expanded = transcript.snapshot().await?;
     let visible = text(&expanded);
-    assert!(visible.contains("Agents · 1/1 completed"), "{visible}");
+    assert!(visible.contains("Agents · ✓ 1/1"), "{visible}");
     assert_no_private_thought(&expanded);
     test.client
         .release(&test.session, "after-live-thought")

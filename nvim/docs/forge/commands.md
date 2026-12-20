@@ -1845,10 +1845,19 @@ return to the parent position. Child timelines are read-only. Return to Main
 before sending a prompt or stopping the turn. A draft stays in the composer.
 
 The **Agents** fold lists each child once per exchange. Expand it to compare
-outcomes, timing, tool calls and token usage. Open a row to inspect the child.
+outcomes, timing, tool calls and token usage. Children with the same profile,
+model, and reasoning effort share a heading. A single child shows those
+settings alongside its task name. Open a task row to inspect the child.
 During a live exchange, **Thought** also links to the child. The child row shows
 its model and thinking level when reported. A missing child transcript can limit
 the view to the invocation and its result.
+
+The live status area groups running sibling agents by profile, model, and
+reasoning effort. A group with one agent fits on one line with its task name,
+available settings, elapsed time, and tool counts. Larger groups share a
+heading and list task names in two columns when the window is wide enough.
+Enable **Status thoughts** to see each running agent's latest reasoning summary
+when the provider reports one and space permits.
 
 In a saved exchange, expand **Questions** to see the sets introduced there.
 Open a set to review its choices and discussion. An answer submitted in a later

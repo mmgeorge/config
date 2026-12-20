@@ -1,4 +1,4 @@
-//! One row per native child, independently of the number of turns it reported.
+//! Group native child results independently of the number of turns each child reported.
 use super::{ObservedAgent, ObservedAgentAvailability, ObservedAgentState};
 use forge_exchange::agent::AgentTotals;
 use forge_provider_api::agent::AgentOutcome;
@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct ChildSummary {
     pub key: String,
     pub name: String,
+    /// Native profile reported for the child.
+    #[serde(default)]
+    pub profile: Option<String>,
     pub model: Option<String>,
     pub state: ObservedAgentState,
     pub started: i64,
@@ -29,7 +32,8 @@ impl ChildSummary {
         };
         Self {
             key: agent.history_key(),
-            name: agent.label().to_owned(),
+            name: agent.task_label().to_owned(),
+            profile: agent.description().definition.clone(),
             model,
             state,
             started: agent.created_at_ms(),
@@ -40,15 +44,14 @@ impl ChildSummary {
         }
     }
 
-    pub fn row(&self, number: usize, display: HeadingDisplay) -> AgentResultRow {
+    fn row(&self, metadata: Option<String>, display: HeadingDisplay) -> AgentResultRow {
         let status = match self.state {
             ObservedAgentState::NotObserved => "incomplete",
             state => crate::buffer::projection::observed_state_label(state),
         };
         AgentResultRow::observed(
-            number,
             &self.name,
-            self.model.clone(),
+            metadata,
             status,
             &self.totals,
             display,
@@ -56,19 +59,86 @@ impl ChildSummary {
     }
 }
 
-pub(crate) fn labels(
-    children: &[ChildSummary],
+/// One visible row in an expanded Agents fold.
+pub(crate) struct SummaryRow<'child> {
+    /// Stable portion of the block ID following the fold ID.
+    pub suffix: String,
+    /// Child inspection target, absent from group headings.
+    pub child_key: Option<&'child str>,
+    /// Rendered label.
+    pub label: String,
+}
+
+/// Build group headings and individually selectable child rows in group creation order.
+pub(crate) fn labels<'child>(
+    children: &'child [ChildSummary],
     display: HeadingDisplay,
     width: forge_buffer::width::LayoutWidth<'_>,
-) -> crate::error::Result<Vec<String>> {
-    let rows = children
+) -> crate::error::Result<Vec<SummaryRow<'child>>> {
+    let mut groups: Vec<Vec<&ChildSummary>> = Vec::new();
+    for child in children {
+        let existing = groups.iter_mut().find(|members| {
+            let first = members[0];
+            (child.profile.is_some() || child.model.is_some())
+                && child.profile == first.profile
+                && child.model == first.model
+        });
+        match existing {
+            Some(group) => group.push(child),
+            None => groups.push(vec![child]),
+        }
+    }
+    let mut rows = Vec::with_capacity(children.len());
+    for group in groups {
+        append_group(&mut rows, &group, display, width)?;
+    }
+    Ok(rows)
+}
+
+fn append_group<'child>(
+    rows: &mut Vec<SummaryRow<'child>>,
+    children: &[&'child ChildSummary],
+    display: HeadingDisplay,
+    width: forge_buffer::width::LayoutWidth<'_>,
+) -> crate::error::Result<()> {
+    let first = children[0];
+    let grouped = children.len() > 1;
+    if grouped {
+        rows.push(SummaryRow {
+            suffix: format!("group:{}", first.key),
+            child_key: None,
+            label: metadata_label(first.profile.as_deref(), first.model.as_deref()),
+        });
+    }
+    let results = children
         .iter()
-        .enumerate()
-        .map(|(index, child)| child.row(index + 1, display))
+        .map(|child| {
+            let metadata = (!grouped)
+                .then(|| {
+                    let profile = child.profile.as_deref().filter(|name| *name != child.name);
+                    metadata_label(profile, child.model.as_deref())
+                })
+                .filter(|label| !label.is_empty());
+            child.row(metadata, display)
+        })
         .collect::<Vec<_>>();
-    Ok(forge_transcript::agent::aligned_agent_results(
-        &rows, width,
-    )?)
+    let labels = forge_transcript::agent::aligned_agent_results(&results, width)?;
+    for (child, label) in children.iter().zip(labels) {
+        rows.push(SummaryRow {
+            suffix: child.key.clone(),
+            child_key: Some(&child.key),
+            label: if grouped { format!("  {label}") } else { label },
+        });
+    }
+    Ok(())
+}
+
+/// Join the reported profile and model settings without empty separators.
+pub(crate) fn metadata_label(profile: Option<&str>, model: Option<&str>) -> String {
+    match (profile, model) {
+        (Some(profile), Some(model)) => format!("{profile} · {model}"),
+        (profile, model) => profile.or(model).unwrap_or_default().to_owned(),
+    }
 }
 
 /// Count lifecycle outcomes once and measure overlapping children by wall time.

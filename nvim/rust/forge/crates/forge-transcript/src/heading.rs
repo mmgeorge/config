@@ -256,7 +256,7 @@ pub fn token_display(tokens: u64) -> String {
 pub(crate) fn agent_file_label(changed: u64) -> Option<String> {
     (changed > 0).then(|| {
         let noun = if changed == 1 { "file" } else { "files" };
-        format!("{changed} {noun} changed")
+        format!("{changed} {noun}")
     })
 }
 

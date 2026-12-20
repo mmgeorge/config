@@ -1098,7 +1098,46 @@ fn append_phase(
     Some(message.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Group live children by profile and model, keeping their activity in aligned status rows.
+struct AgentGroup<'a> {
+    first: &'a StatusAgent,
+    members: Vec<&'a StatusAgent>,
+    children: Vec<AgentGroup<'a>>,
+}
+
+impl AgentGroup<'_> {
+    fn matches(&self, agent: &StatusAgent) -> bool {
+        self.first.depth == agent.depth
+            && self.first.parent_id == agent.parent_id
+            && self.first.profile == agent.profile
+            && self.first.model_label == agent.model_label
+    }
+
+    fn heading(&self) -> String {
+        let agent = self.first;
+        let profile = agent.profile.as_deref()
+            .filter(|name| self.members.len() > 1 || *name != agent.label);
+        crate::agent::summary::metadata_label(profile, agent.model_label.as_deref())
+    }
+}
+
+struct AgentCell<'a> {
+    name: &'a str,
+    elapsed: String,
+    live_clock: Option<(i64, u64)>,
+    tools: String,
+    thought: Option<(BufferBlock, String)>,
+}
+
+#[derive(Default)]
+struct AgentColumns {
+    name: usize,
+    elapsed: usize,
+    tools: usize,
+    preview: [usize; 2],
+    right_start: Option<usize>,
+}
+
+/// Group siblings by profile, model and effort, preserving the order of their subtrees.
 fn append_agents(
     block: &mut BufferBlock,
     agents: &[StatusAgent],
@@ -1107,27 +1146,132 @@ fn append_agents(
     width: &WidthProfile,
     live_clocks: bool,
 ) -> Result<()> {
-    struct DisplayAgent<'agent> {
-        agent: &'agent StatusAgent,
-        profile: &'agent str,
-        number: usize,
-        model: &'agent str,
-        elapsed: String,
-        live_clock: Option<(i64, u64)>,
-        tools: String,
-        thought: Option<(BufferBlock, String)>,
-    }
-
-    let mut rows = block
-        .text
-        .wire_rows()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let mut rows = block.text.wire_rows().into_iter().map(str::to_owned).collect::<Vec<_>>();
     let start = rows.len();
-    let mut display_agents = Vec::with_capacity(agents.len());
-    for agent in agents {
-        let (profile, number) = agent.display_identity();
+    let heading = heading && agents.len() > 1;
+    if heading {
+        rows.push(format!("└ {}", agents_heading(agents)));
+    }
+    let groups = agent_groups(&mut agents.iter().peekable(), 0);
+    append_agent_groups(&groups, block, &mut rows, heading, width, now_ms, live_clocks)?;
+    block.metadata.decoration.push(Decoration {
+        range: TextRange {
+            start: TextPosition {
+                row: start,
+                column: 0,
+            },
+            end: TextPosition {
+                row: rows.len(),
+                column: 0,
+            },
+        },
+        capture: "ForgeStatusHint".into(),
+        priority: 100,
+    });
+    block.text = BufferText::from_rows(rows)?;
+    Ok(())
+}
+
+fn agent_groups<'a>(
+    agents: &mut std::iter::Peekable<std::slice::Iter<'a, StatusAgent>>,
+    depth: usize,
+) -> Vec<AgentGroup<'a>> {
+    let mut groups = Vec::<AgentGroup<'a>>::new();
+    while let Some(agent) = agents.next_if(|agent| agent.depth >= depth) {
+        let index = groups.iter().position(|group| group.matches(agent)).unwrap_or_else(|| {
+            groups.push(AgentGroup {
+                first: agent,
+                members: Vec::new(),
+                children: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        let group = &mut groups[index];
+        group.members.push(agent);
+        if agents.peek().is_some_and(|next| next.depth > agent.depth) {
+            group.children.extend(agent_groups(agents, agent.depth + 1));
+        }
+    }
+    groups
+}
+
+fn append_agent_groups(
+    groups: &[AgentGroup<'_>],
+    block: &mut BufferBlock,
+    rows: &mut Vec<String>,
+    heading: bool,
+    width: &WidthProfile,
+    now_ms: i64,
+    live_clocks: bool,
+) -> Result<()> {
+    for (index, group) in groups.iter().enumerate() {
+        let branch = if index + 1 == groups.len() { "└" } else { "├" };
+        let indent = "  ".repeat(group.first.depth + usize::from(heading));
+        let prefix = format!("{indent}{branch} ");
+        let mut cells = group.members.iter()
+            .map(|agent| AgentCell::new(agent, &block.id, now_ms, width, live_clocks))
+            .collect::<Result<Vec<_>>>()?;
+        group.append_rows(&mut cells, block, rows, prefix, width)?;
+        append_agent_groups(&group.children, block, rows, heading, width, now_ms, live_clocks)?;
+    }
+    Ok(())
+}
+
+impl AgentGroup<'_> {
+    fn append_rows(
+        &self,
+        cells: &mut [AgentCell<'_>],
+        block: &mut BufferBlock,
+        rows: &mut Vec<String>,
+        prefix: String,
+        width: &WidthProfile,
+    ) -> Result<()> {
+        let title = self.heading();
+        if cells.len() == 1 {
+            let mut row = prefix;
+            cells[0].append_identity(block, rows.len(), &mut row, &title);
+            let reserved = cells[0].append_metrics(block, rows.len(), &mut row, None);
+            let available = width.columns.saturating_sub(width.cells(&row, 0)? + reserved + 3);
+            cells[0].append_preview(block, rows.len(), &mut row, available, width)?;
+            rows.push(row);
+            return Ok(());
+        }
+        if !title.is_empty() {
+            rows.push(format!("{prefix}{title}"));
+        }
+        let indent = " ".repeat(width.cells(&prefix, 0)?);
+        let columns = AgentColumns::measure(cells, indent.len(), width)?;
+        for pair in cells.chunks_mut(if columns.right_start.is_some() { 2 } else { 1 }) {
+            let mut row = if title.is_empty() {
+                prefix.clone()
+            } else {
+                indent.clone()
+            };
+            let mut reserved = 0;
+            for (side, cell) in pair.iter_mut().enumerate() {
+                if side == 1 {
+                    let start = columns.right_start.expect("paired agents have two columns");
+                    row.push_str(&" ".repeat(start.saturating_sub(width.cells(&row, 0)? + reserved)));
+                }
+                cell.append_identity(block, rows.len(), &mut row, "");
+                row.push_str(&" ".repeat(columns.name - width.cells(cell.name, 0)?));
+                reserved = cell.append_metrics(block, rows.len(), &mut row, Some(&columns));
+                cell.append_preview(block, rows.len(), &mut row, columns.preview[side], width)?;
+            }
+            rows.push(row);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> AgentCell<'a> {
+    fn new(
+        agent: &'a StatusAgent,
+        id: &BlockId,
+        now_ms: i64,
+        width: &WidthProfile,
+        live_clocks: bool,
+    ) -> Result<Self> {
         let live_clock = if live_clocks && !agent.starting {
             match agent.clock {
                 crate::exchange::ExchangeClock::Running {
@@ -1154,7 +1298,7 @@ fn append_agents(
                 MarkdownRenderer::styled_sentence(
                     BlockId(format!(
                         "{}:agent:{}:thought",
-                        block.id.0, agent.exchange_id
+                        id.0, agent.exchange_id
                     )),
                     reasoning_preview_source(summary),
                     width,
@@ -1171,270 +1315,96 @@ fn append_agents(
                     .to_owned();
                 (thought.block, text)
             });
-        display_agents.push(DisplayAgent {
-            agent,
-            profile,
-            number,
-            model: agent.model_label.as_deref().unwrap_or(""),
-            elapsed,
-            live_clock,
-            tools,
-            thought,
-        });
+        Ok(Self { name: &agent.label, elapsed, live_clock, tools, thought })
     }
 
-    let single_agent = display_agents.len() == 1;
-    let mut groups = Vec::<(usize, String, String, Vec<usize>)>::new();
-    for (index, display) in display_agents.iter().enumerate() {
-        let model = display.model.to_owned();
-        let group = groups.iter_mut().find(|group| {
-            group.0 == display.agent.depth && group.1 == display.profile && group.2 == model
-        });
-        if let Some(group) = group {
-            group.3.push(index);
-        } else {
-            groups.push((
-                display.agent.depth,
-                display.profile.to_owned(),
-                model,
-                vec![index],
-            ));
+    fn append_identity(&self, block: &mut BufferBlock, index: usize, row: &mut String, title: &str) {
+        block.metadata.decoration.push(status_spinner(index, row.len(), "◐"));
+        row.push_str("◐ ");
+        row.push_str(self.name);
+        if !title.is_empty() {
+            row.push_str(" · ");
+            row.push_str(title);
         }
     }
 
-    if heading && !single_agent {
-        rows.push(format!("└ {}", agents_heading(agents)));
-    }
-
-    let number_width = display_agents
-        .iter()
-        .map(|agent| width.cells(&format!("#{}", agent.number), 0))
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or_default();
-    let elapsed_width = display_agents
-        .iter()
-        .map(|agent| {
-            if agent.live_clock.is_some() {
-                Ok(4)
-            } else {
-                width.cells(&agent.elapsed, 0)
-            }
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or_default();
-    let tools_width = display_agents
-        .iter()
-        .map(|agent| width.cells(&agent.tools, 0))
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or_default();
-    let has_thoughts = display_agents.iter().any(|agent| agent.thought.is_some());
-    let mut fixed_prefix = String::from("◐  ");
-    fixed_prefix.push_str(&" ".repeat(number_width));
-    fixed_prefix.push(' ');
-    fixed_prefix.push_str(&" ".repeat(elapsed_width));
-    fixed_prefix.push_str(" · ");
-    fixed_prefix.push_str(&" ".repeat(tools_width));
-    let fixed_width = width.cells(&fixed_prefix, 0)?;
-    let deepest_group = groups.iter().map(|group| group.0).max().unwrap_or_default();
-    let row_indent = deepest_group.saturating_mul(2) + 4;
-    let available_width = width.columns.saturating_sub(row_indent);
-    let two_column_width = available_width.saturating_sub(4) / 2;
-    let use_two_columns = !single_agent && fixed_width <= two_column_width;
-    let thought_widths = if use_two_columns && has_thoughts {
-        let flexible = available_width.saturating_sub(fixed_width * 2 + 4);
-        let widest_left_thought = groups
-            .iter()
-            .flat_map(|group| group.3.iter().step_by(2))
-            .filter_map(|index| {
-                display_agents[*index]
-                    .thought
-                    .as_ref()
-                    .map(|(_, text)| text)
-            })
-            .map(|thought| width.cells(thought, 0))
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .max()
-            .unwrap_or_default();
-        let preview_space = flexible.saturating_sub(6);
-        if preview_space == 0 {
-            (0, 0)
-        } else {
-            let left = widest_left_thought.min(preview_space / 2);
-            (left, preview_space - left)
-        }
-    } else if !single_agent && !use_two_columns && has_thoughts {
-        (available_width.saturating_sub(fixed_width + 3), 0)
-    } else {
-        (0, 0)
-    };
-    if single_agent {
-        let agent = &mut display_agents[0];
-        let depth = agent.agent.depth;
-        let row_number = rows.len();
-        let mut row = format!(
-            "{}└ ◐ {} #{}",
-            "  ".repeat(depth),
-            agent.profile,
-            agent.number
-        );
-        if !agent.model.is_empty() {
-            row.push_str(&format!(" · {}", agent.model));
-        }
-        let reserved_clock_cells = if let Some((started_at_ms, base_elapsed_ms)) = agent.live_clock
-        {
+    fn append_metrics(
+        &self,
+        block: &mut BufferBlock,
+        index: usize,
+        row: &mut String,
+        columns: Option<&AgentColumns>,
+    ) -> usize {
+        let prefix = if columns.is_some() { " " } else { " · " };
+        let reserved = if let Some((started_at_ms, base_elapsed_ms)) = self.live_clock {
             block.metadata.clocks.push(LiveClock {
-                row: row_number,
+                row: index,
                 column: row.len(),
                 started_at_ms: Some(started_at_ms),
                 base_elapsed_ms,
                 countdown_to_ms: None,
-                prefix: " · ".into(),
+                prefix: prefix.into(),
                 suffix: String::new(),
-                width: None,
+                width: columns.map(|columns| columns.elapsed as u8),
                 capture: "ForgeStatusHint".into(),
             });
-            row.push_str(&format!(" · {}", agent.tools));
-            7
+            columns.map_or(7, |columns| columns.elapsed + 1)
         } else {
-            row.push_str(&format!(" · {} · {}", agent.elapsed, agent.tools));
+            let elapsed = columns.map_or(0, |columns| columns.elapsed);
+            row.push_str(&format!("{prefix}{:>elapsed$}", self.elapsed));
             0
         };
-        let max_thought_width = width
-            .columns
-            .saturating_sub(width.cells(&row, 0)? + reserved_clock_cells + 3);
-        let separator = agent.thought.is_some() && max_thought_width > 0;
-        let thought_column = if separator {
-            row.push_str(" · ");
-            Some(row.len())
-        } else {
-            None
-        };
-        if let (Some((thought, source)), Some(column)) = (agent.thought.take(), thought_column) {
-            let preview = append_inline_thought(
-                block,
-                row_number,
-                column,
-                thought,
-                &source,
-                max_thought_width,
-                width,
-            )?;
-            row.push_str(&preview);
-        }
-        block.metadata.decoration.push(status_spinner(
-            row_number,
-            row.find('◐').expect("agent row contains its spinner"),
-            "◐",
-        ));
-        rows.push(row);
-    } else {
-        for (group_index, (depth, profile, model, indexes)) in groups.iter().enumerate() {
-            {
-                let last = groups[group_index + 1..]
-                    .iter()
-                    .take_while(|later| later.0 >= *depth)
-                    .all(|later| later.0 > *depth);
-                let branch = if last { "└" } else { "├" };
-                let model_label = if model.is_empty() {
-                    profile.clone()
-                } else {
-                    format!("{profile} · {model}")
-                };
-                rows.push(format!(
-                    "{}{branch} {model_label}",
-                    "  ".repeat(*depth + usize::from(heading))
-                ));
-            }
-
-            for pair in indexes.chunks(if use_two_columns { 2 } else { 1 }) {
-                let row_number = rows.len();
-                let mut row = "  ".repeat(*depth + 2);
-                let left_width =
-                    fixed_width + usize::from(thought_widths.0 > 0) * 3 + thought_widths.0;
-                let mut left_clock_cells = 0;
-                for (side, index) in pair.iter().enumerate() {
-                    let agent = &mut display_agents[*index];
-                    let preview_width = if side == 0 {
-                        thought_widths.0
-                    } else {
-                        let right_start = (*depth + 2) * 2 + left_width + 4;
-                        let visual_cells = width.cells(&row, 0)? + left_clock_cells;
-                        row.push_str(&" ".repeat(right_start.saturating_sub(visual_cells)));
-                        thought_widths.1
-                    };
-                    block
-                        .metadata
-                        .decoration
-                        .push(status_spinner(row_number, row.len(), "◐"));
-                    if let Some((started_at_ms, base_elapsed_ms)) = agent.live_clock {
-                        row.push_str(&format!("◐  {:>number_width$} ", format!("#{}", agent.number)));
-                        block.metadata.clocks.push(LiveClock {
-                            row: row_number,
-                            column: row.len(),
-                            started_at_ms: Some(started_at_ms),
-                            base_elapsed_ms,
-                            countdown_to_ms: None,
-                            prefix: String::new(),
-                            suffix: String::new(),
-                            width: Some(elapsed_width as u8),
-                            capture: "ForgeStatusHint".into(),
-                        });
-                        if side == 0 {
-                            left_clock_cells = elapsed_width;
-                        }
-                        row.push_str(&format!(" · {:>tools_width$}", agent.tools));
-                    } else {
-                        row.push_str(&format!(
-                            "◐  {:>number_width$} {:>elapsed_width$} · {:>tools_width$}",
-                            format!("#{}", agent.number),
-                            agent.elapsed,
-                            agent.tools
-                        ));
-                    }
-                    if preview_width > 0
-                        && let Some((thought, source)) = agent.thought.take()
-                    {
-                        row.push_str(" · ");
-                        let preview = append_inline_thought(
-                            block,
-                            row_number,
-                            row.len(),
-                            thought,
-                            &source,
-                            preview_width,
-                            width,
-                        )?;
-                        row.push_str(&preview);
-                    }
-                }
-                rows.push(row);
-            }
-        }
+        let tools = columns.map_or(0, |columns| columns.tools);
+        row.push_str(&format!(" · {:>tools$}", self.tools));
+        reserved
     }
 
-    block.metadata.decoration.push(Decoration {
-        range: TextRange {
-            start: TextPosition {
-                row: start,
-                column: 0,
-            },
-            end: TextPosition {
-                row: rows.len(),
-                column: 0,
-            },
-        },
-        capture: "ForgeStatusHint".into(),
-        priority: 100,
-    });
-    block.text = BufferText::from_rows(rows)?;
-    Ok(())
+    fn append_preview(
+        &mut self,
+        block: &mut BufferBlock,
+        index: usize,
+        row: &mut String,
+        available: usize,
+        width: &WidthProfile,
+    ) -> Result<()> {
+        if available > 0 && let Some((thought, source)) = self.thought.take() {
+            row.push_str(" · ");
+            row.push_str(&append_inline_thought(
+                block, index, row.len(), thought, &source, available, width,
+            )?);
+        }
+        Ok(())
+    }
+}
+
+impl AgentColumns {
+    fn measure(cells: &[AgentCell<'_>], indent: usize, width: &WidthProfile) -> Result<Self> {
+        let mut columns = Self::default();
+        let mut left_preview = 0;
+        for (index, cell) in cells.iter().enumerate() {
+            columns.name = columns.name.max(width.cells(cell.name, 0)?);
+            columns.elapsed = columns.elapsed.max(if cell.live_clock.is_some() {
+                4
+            } else {
+                width.cells(&cell.elapsed, 0)?
+            });
+            columns.tools = columns.tools.max(width.cells(&cell.tools, 0)?);
+            if index % 2 == 0 && let Some((_, text)) = &cell.thought {
+                left_preview = left_preview.max(width.cells(text, 0)?);
+            }
+        }
+        let fixed = width.cells("◐   · ", 0)? + columns.name + columns.elapsed + columns.tools;
+        let available = width.columns.saturating_sub(indent);
+        if available < fixed * 2 + 4 {
+            columns.preview[0] = available.saturating_sub(fixed + 3);
+            return Ok(columns);
+        }
+        let spare = available - fixed * 2 - 4;
+        let left = if left_preview == 0 { 0 } else { (left_preview + 3).min(spare / 2) };
+        columns.preview = [left.saturating_sub(3), (spare - left).saturating_sub(3)];
+        columns.right_start = Some(indent + fixed + left + 4);
+        Ok(columns)
+    }
 }
 
 fn append_inline_thought(
@@ -1979,7 +1949,9 @@ mod tests {
             exchange_id: format!("{label}:exchange"),
             depth,
             label: label.into(),
-            model_label: Some("󱐌 gpt-6-luna".into()),
+            parent_id: (depth > 0).then(|| "parent".into()),
+            profile: Some("scout".into()),
+            model_label: Some("model-a · medium".into()),
             starting: false,
             clock: crate::exchange::ExchangeClock::Running {
                 elapsed_ms: 0,
@@ -1997,13 +1969,13 @@ mod tests {
     fn running_agents_render_tool_summary_and_reasoning() -> Result<()> {
         let agents = vec![
             running_agent(
-                "code-explorer-1",
+                "orchard-1",
                 0,
                 (6, 6),
                 Some("**Tracing   reservation admission**\n**Checking the queue**"),
             ),
-            running_agent("code-explorer-2", 0, (12, 13), None),
-            running_agent("nested-reviewer", 1, (0, 0), None),
+            running_agent("harvest", 1, (0, 0), None),
+            running_agent("orchard-2", 0, (12, 13), None),
         ];
         let status = SessionPhase::Working {
             duration_ms: 0,
@@ -2031,12 +2003,13 @@ mod tests {
         .unwrap();
         let rows = block.text.wire_rows();
         assert!(
-            rows.iter().any(|row| row.contains("◐  #1"))
-                && rows.iter().any(|row| row.contains("◐  #2")),
+            rows.iter().any(|row| row.contains("◐ orchard-1"))
+                && rows.iter().any(|row| row.contains("◐ orchard-2")),
             "{rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.matches('◐').count() == 2),
+            rows.iter().any(|row| row.matches('◐').count() == 2)
+                && rows[4].starts_with("    └ ◐ harvest · scout · model-a · medium"),
             "{rows:#?}"
         );
         assert!(
@@ -2053,6 +2026,37 @@ mod tests {
             "status-agents.json",
             &document.snapshot(),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_groups_distinguish_profiles_and_efforts() -> Result<()> {
+        let mut picker = running_agent("pears", 0, (1, 2), None);
+        picker.profile = Some("picker".into());
+        let mut survey = running_agent("soil", 0, (2, 3), None);
+        survey.model_label = Some("model-a · high".into());
+        let agents = [
+            running_agent("east", 0, (1, 1), None),
+            picker,
+            survey,
+            running_agent("west", 0, (1, 1), None),
+        ];
+        let block = StatusView {
+            id: "status",
+            status: &SessionPhase::WaitingForAgent { agent_count: 4 },
+            agents: &agents,
+            status_thoughts: false,
+            checks: None,
+        }
+        .render(&WidthProfile::default(), 44_000)?
+        .block
+        .unwrap();
+        let rows = block.text.wire_rows();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[1], "├ scout · model-a · medium");
+        assert!(rows[2].contains("◐ east") && rows[2].contains("◐ west"));
+        assert!(rows[3].starts_with("├ ◐ pears · picker · model-a · medium"));
+        assert!(rows[4].starts_with("└ ◐ soil · scout · model-a · high"));
         Ok(())
     }
 
@@ -2086,7 +2090,7 @@ mod tests {
         let rows = block.text.wire_rows();
         assert_eq!(rows.len(), 2, "{rows:#?}");
         assert!(
-            rows[1].starts_with("└ ◐ code-writer #1 · 󱐌 gpt-6-luna · 14/15 · "),
+            rows[1].starts_with("└ ◐ code-writer-1 · scout · model-a · medium · 14/15 · "),
             "{rows:#?}"
         );
         assert!(
@@ -2131,7 +2135,7 @@ mod tests {
             running_tool: None,
             execution: None,
         };
-        for columns in [120, 68, 50] {
+        for columns in [120, 68, 56] {
             let width = WidthProfile {
                 columns,
                 ..WidthProfile::default()
@@ -2199,7 +2203,8 @@ mod tests {
             "{rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.contains("#1")) && rows.iter().any(|row| row.contains("#2")),
+            rows.iter().any(|row| row.contains("code-writer-1"))
+                && rows.iter().any(|row| row.contains("code-writer-2")),
             "{rows:#?}"
         );
         assert!(
@@ -2221,8 +2226,8 @@ mod tests {
     #[test]
     fn stopping_parent_keeps_the_waiting_rows_and_marks_the_stop() -> Result<()> {
         let agents = vec![
-            running_agent("code-explorer-5", 0, (0, 0), None),
-            running_agent("code-explorer-6", 0, (0, 0), None),
+            running_agent("apples", 0, (0, 0), None),
+            running_agent("pears", 0, (0, 0), None),
         ];
         let render = |status: &SessionPhase| -> Result<BufferBlock> {
             Ok(StatusView {

@@ -1,6 +1,4 @@
 //! Labels shared by live and saved child rows.
-use forge_exchange::{ExchangeState, agent::AgentSelection};
-use forge_provider_api::ServiceTier;
 
 use crate::heading::{HeadingDisplay, HeadingMeasurements};
 use forge_buffer::width::LayoutWidth;
@@ -13,21 +11,13 @@ pub fn observed_heading_text(name: &str, model: Option<&str>, state: &str) -> St
     }
 }
 
-/// Format a child's resolved speed icon before its model.
-pub fn agent_model_label(selection: &AgentSelection) -> String {
-    AgentModel::Live(selection).label()
-}
-
-/// Format a live or saved assignment with the child's display number and model.
-pub fn agent_reference_label(name: &str, model: Option<AgentModel<'_>>, resumed: bool) -> String {
+/// Format a live or saved assignment without interpreting numeric task suffixes.
+pub fn agent_reference_label(name: &str, model: Option<&str>, resumed: bool) -> String {
     let action = if resumed { "Resumed" } else { "Spawned" };
-    let mut label = match numbered_name(name) {
-        Some((profile, number)) => format!("◇ {action} {profile} #{number}"),
-        None => format!("◇ {action} {name}"),
-    };
+    let mut label = format!("◇ {action} {name}");
     if let Some(model) = model {
         label.push_str(" · ");
-        label.push_str(&model.label());
+        label.push_str(model);
     }
     label
 }
@@ -70,10 +60,12 @@ pub fn summary_label(
             && closed == 0
             && incomplete == 0
         {
-            label.push_str(&format!(" · {completed}/{settled_total} completed"));
+            label.push_str(&format!(" · ✓ {completed}/{settled_total}"));
         } else {
+            if completed > 0 {
+                label.push_str(&format!(" · ✓ {completed}"));
+            }
             for (count, status) in [
-                (completed, "completed"),
                 (failed.unwrap_or_default(), "failed"),
                 (cancelled.unwrap_or_default(), "cancelled"),
                 (interrupted.unwrap_or_default(), "interrupted"),
@@ -93,9 +85,8 @@ pub fn summary_label(
     if let Some(elapsed) = totals.agent_elapsed_ms {
         sections.push(crate::duration::duration_label(elapsed));
     }
-    if let Some(files) = totals.agent_file_changed_count.filter(|count| *count > 0) {
-        let noun = if files == 1 { "file" } else { "files" };
-        sections.push(format!("{files} {noun} changed"));
+    if let Some(files) = totals.agent_file_changed_count.and_then(crate::heading::agent_file_label) {
+        sections.push(files);
     }
     if let (Some(total), Some(successful)) =
         (totals.agent_tool_count, totals.agent_tool_success_count)
@@ -132,18 +123,16 @@ pub fn summary_label(
 pub struct AgentResultRow {
     marker: &'static str,
     elapsed: Option<String>,
-    number: String,
     name: String,
     model: Option<String>,
     metrics: [Option<String>; 6],
 }
 
 impl AgentResultRow {
-    /// Native paths can end in a number that belongs to the name.
+    /// Build the result columns for a native child using its task name.
     pub fn observed(
-        number: usize,
         name: &str,
-        model: Option<String>,
+        profile_model: Option<String>,
         status: &str,
         totals: &forge_exchange::agent::AgentTotals,
         display: HeadingDisplay,
@@ -166,9 +155,8 @@ impl AgentResultRow {
                 _ => "◐",
             },
             elapsed: totals.agent_elapsed_ms.map(crate::duration::duration_label),
-            number: format!("#{number}"),
             name: name.to_owned(),
-            model,
+            model: profile_model,
             metrics: result_metrics(
                 &HeadingMeasurements {
                     elapsed_ms: totals.agent_elapsed_ms,
@@ -182,7 +170,7 @@ impl AgentResultRow {
                 },
                 display,
                 totals.agent_file_changed_count,
-                Some(status.to_owned()),
+                (status != "completed").then(|| status.to_owned()),
             ),
         }
     }
@@ -193,13 +181,11 @@ pub fn aligned_agent_results(
     rows: &[AgentResultRow],
     width: LayoutWidth<'_>,
 ) -> crate::error::Result<Vec<String>> {
-    let mut columns = [0usize; 10];
-    let mut metric_present = [false; 6];
+    let mut columns = [0usize; 9];
     let model_present = rows.iter().any(|row| row.model.is_some());
     for row in rows {
         for (index, value) in [
             row.elapsed.as_deref(),
-            Some(row.number.as_str()),
             Some(row.name.as_str()),
             row.model.as_deref(),
         ]
@@ -212,34 +198,36 @@ pub fn aligned_agent_results(
         }
         for (index, metric) in row.metrics.iter().enumerate() {
             if let Some(metric) = metric {
-                metric_present[index] = true;
-                columns[index + 4] = columns[index + 4].max(width.cells(metric, 0)?);
+                columns[index + 3] = columns[index + 3].max(width.cells(metric, 0)?);
             }
         }
     }
     rows.iter()
         .map(|row| -> crate::error::Result<String> {
             let elapsed = align_field(row.elapsed.as_deref(), columns[0], true, width)?;
-            let number = align_field(Some(&row.number), columns[1], true, width)?;
-            let name = align_field(Some(&row.name), columns[2], false, width)?;
-            let mut label = format!("{} {elapsed} · {number} {name}", row.marker);
+            let name = align_field(Some(&row.name), columns[1], false, width)?;
+            let mut label = format!("{} {name}", row.marker);
             if model_present {
                 label.push_str(" · ");
                 label.push_str(&align_field(
                     row.model.as_deref(),
-                    columns[3],
+                    columns[2],
                     false,
                     width,
                 )?);
             }
+            if row.elapsed.is_some() {
+                label.push_str(" · ");
+                label.push_str(&elapsed);
+            }
             for (index, metric) in row.metrics.iter().enumerate() {
-                if !metric_present[index] {
+                if metric.is_none() {
                     continue;
                 }
                 label.push_str(" · ");
                 label.push_str(&align_field(
                     metric.as_deref(),
-                    columns[index + 4],
+                    columns[index + 3],
                     matches!(index, 0 | 1 | 4),
                     width,
                 )?);
@@ -265,62 +253,6 @@ fn align_field(
     } else {
         format!("{value}{}", " ".repeat(padding))
     })
-}
-
-pub enum AgentModel<'a> {
-    Live(&'a AgentSelection),
-    Saved { model: &'a str, tier: ServiceTier },
-}
-
-impl AgentModel<'_> {
-    /// Format the selected model with its speed icon.
-    fn label(self) -> String {
-        let (model, tier) = match self {
-            Self::Live(selection) => (selection.model.as_str(), selection.service_tier),
-            Self::Saved { model, tier } => (model, tier),
-        };
-        let speed = match tier {
-            ServiceTier::Standard => "",
-            ServiceTier::Fast => "󱐌 ",
-            ServiceTier::Ultrafast => "󱐋 ",
-        };
-        format!("{speed}{model}")
-    }
-}
-
-/// Facts recorded for a child result, independent of the parent's display preferences.
-pub struct AgentResult<'a> {
-    pub state: ExchangeState,
-    pub name: &'a str,
-    pub number: usize,
-    pub model: Option<AgentModel<'a>>,
-    pub changed_files: Option<u64>,
-    pub error: Option<&'a str>,
-}
-
-impl AgentResult<'_> {
-    /// Build the outcome, identity and metric columns for one result.
-    pub fn row(
-        self,
-        measurements: &HeadingMeasurements,
-        display: HeadingDisplay,
-    ) -> AgentResultRow {
-        let model = self.model.map(AgentModel::label);
-        let elapsed = measurements.elapsed_ms.map(crate::duration::duration_label);
-        let (name, number) = numbered_name(self.name).unwrap_or((self.name, self.number));
-        let detail = self.error
-            .filter(|error| !error.trim().is_empty())
-            .map(|error| format!("— {}", error.replace(['\n', '\r'], " ")));
-        let metrics = result_metrics(measurements, display, self.changed_files, detail);
-        AgentResultRow {
-            marker: agent_result_marker(self.state),
-            elapsed,
-            number: format!("#{number}"),
-            name: name.to_owned(),
-            model,
-            metrics,
-        }
-    }
 }
 
 fn result_metrics(
@@ -357,19 +289,4 @@ fn result_metrics(
         files,
         detail,
     ]
-}
-
-/// Split the generated ordinal while preserving hyphens within profile names.
-fn numbered_name(name: &str) -> Option<(&str, usize)> {
-    let (prefix, suffix) = name.rsplit_once('-')?;
-    let number = suffix.parse().ok()?;
-    (!prefix.is_empty() && number > 0).then_some((prefix, number))
-}
-
-fn agent_result_marker(state: ExchangeState) -> &'static str {
-    match state {
-        ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing => "◐",
-        ExchangeState::Complete => "✓",
-        ExchangeState::Cancelled | ExchangeState::Interrupted | ExchangeState::Failed => "✗",
-    }
 }

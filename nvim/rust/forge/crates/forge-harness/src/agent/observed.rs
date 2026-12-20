@@ -306,13 +306,19 @@ impl ObservedAgent {
         .unwrap_or(self.key().agent_id().as_str())
     }
 
+    /// Get the task label without the native root path prefix.
+    pub(crate) fn task_label(&self) -> &str {
+        task_label(self.label())
+    }
+
     /// Prefer the child's most recent resolved turn over its launch metadata.
     pub(crate) fn model_label(&self) -> Option<String> {
         let (_, _, model) = self.measurements.totals(&self.exchanges);
-        self.model_label_for(model.as_deref())
+        self.model_label_for(model.as_deref(), " ")
     }
 
-    fn model_label_for(&self, resolved: Option<&str>) -> Option<String> {
+    /// Format the model and any observed reasoning effort for that model.
+    pub(crate) fn model_label_for(&self, resolved: Option<&str>, separator: &str) -> Option<String> {
         let description = self.description();
         let model = resolved.or(description.model.as_deref());
         let effort = description.reasoning_effort.as_deref().filter(|_| {
@@ -327,7 +333,7 @@ impl ObservedAgent {
             .map(str::trim)
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join(" ");
+            .join(separator);
         (!label.is_empty()).then_some(label)
     }
 
@@ -512,7 +518,7 @@ impl ObservedAgent {
         (
             totals,
             has_plan_edits,
-            self.model_label_for(model.as_deref()),
+            self.model_label_for(model.as_deref(), " · "),
         )
     }
     /// Get the first positive native association time.
@@ -843,6 +849,12 @@ impl TryFrom<StoredObservedAgent> for ObservedAgent {
     fn try_from(value: StoredObservedAgent) -> Result<Self, Self::Error> {
         Self::from_parts(value.head, value.exchanges)
     }
+}
+
+/// Strip the native root path prefix from a task label.
+pub(crate) fn task_label(label: &str) -> &str {
+    let label = label.trim();
+    label.strip_prefix("/root/").unwrap_or(label)
 }
 
 /// Separate the native execution outcome from the child's conversation metadata.
