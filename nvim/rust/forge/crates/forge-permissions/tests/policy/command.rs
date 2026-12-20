@@ -1,35 +1,30 @@
 use forge_permissions::command::*;
-use forge_permissions::matcher::PermissionTarget;
-use forge_provider_api::access::DirectoryOperation;
 use forge_shell::shell::CommandShell;
 
-/// Check input and output paths independently while preserving the submitted command.
+/// Find file writers in pipelines, sequences, and Windows launchers without flagging reads.
 #[test]
-fn shell_file_targets_follow_invocations() {
-    let read = |path: &str| PermissionTarget::Read { path: path.into() };
-    let write = |path: &str| PermissionTarget::Write { path: path.into() };
-    let unresolved = PermissionTarget::UnknownFile {
-        operation: DirectoryOperation::Write,
-    };
-    for (command, expected) in [
-        ("Get-Content ledger", read("ledger")),
-        ("Get-FileHash ledger", read("ledger")),
-        ("rg -g '*.rs' needle ../src", read("../src")),
-        ("'text' | Set-Content -Encoding utf8 report", write("report")),
-        ("Add-Content -LiteralPath report -Value './data.txt'", write("report")),
-        (r#"pwsh -Command "'x' | Out-File notes.md""#, write("notes.md")),
-        ("render ../draft.svg", write("../draft.svg")),
-        ("rm ledger", write("ledger")),
-        ("Set-Content -Path $destination -Value blue", unresolved),
+fn shell_file_writers_are_found_inside_pipelines_and_launchers() {
+    for (command, writer) in [
+        (
+            "'text' | Set-Content -Encoding utf8 'D:/plan/docs/overview.md'",
+            "Set-Content",
+        ),
+        ("Get-Date; add-content log.txt 'entry'", "Add-Content"),
+        (
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "'x' | Out-File notes.md""#,
+            "Out-File",
+        ),
     ] {
-        let original = PermissionTarget::Command {
-            command: command.into(),
-            shell: Some(CommandShell::PowerShell),
-        };
-        let mut targets = vec![original.clone()];
-        include_file_targets(&mut targets);
-        assert_eq!(targets, [original, expected], "{command}");
+        assert_eq!(
+            shell_file_writer(command, CommandShell::PowerShell),
+            Some(writer),
+            "{command}"
+        );
     }
+    assert_eq!(
+        shell_file_writer("Get-Content -Raw src/main.rs", CommandShell::PowerShell),
+        None
+    );
 }
 
 #[test]

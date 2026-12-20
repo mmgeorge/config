@@ -1925,21 +1925,6 @@ fn approval_view(
             .map(|(index, target)| {
                 let mut item = approval_item(target, index);
                 item.command_list = command_context(&evaluation.pending_command_list, target);
-                if matches!(target, PermissionTarget::UnknownFile { .. }) {
-                    for source in &request.target_list {
-                        if let PermissionTarget::Command { command, shell } = source {
-                            let shell = shell.unwrap_or_default();
-                            let display = crate::permissions::command::display_command(command, shell);
-                            item.detail = "Harness could not resolve the file path. Review the command before granting access.".into();
-                            item.command_list.push(ApprovalCommand {
-                                highlight_list: shell::highlights(&display.source, shell),
-                                source: display.source,
-                                shell,
-                                focus_range_list: Vec::new(),
-                            });
-                        }
-                    }
-                }
                 item
             })
             .collect(),
@@ -1958,9 +1943,6 @@ fn command_precheck(
     use forge_shell::resolution::ResolutionFailure;
     match resolution {
         Ok(()) => Ok(None),
-        Err(ResolutionFailure::Analysis(failure)) if failure.is_dynamic_command() => Ok(Some(
-            "The shell computes the command name at runtime. Review the full command.".into(),
-        )),
         Err(ResolutionFailure::Analysis(failure)) => {
             Err(crate::permissions::matcher::CommandAnalysisError { shell, failure })
         }

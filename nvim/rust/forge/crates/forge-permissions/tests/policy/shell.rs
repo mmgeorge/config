@@ -83,32 +83,6 @@ fn reject_matrix(shell: CommandShell, fixture_list: &[&str]) {
     );
 }
 
-/// Dynamic names require review even when every recognized command is allowed.
-#[test]
-fn dynamic_names_require_review_without_overriding_denials() {
-    let policy = policy(&[
-        ("*", PermissionDecision::Allow),
-        ("erase *", PermissionDecision::Deny),
-    ]);
-    for (shell, source) in [
-        (CommandShell::PowerShell, "& $command value"),
-        (CommandShell::PowerShell, "probe one,two; & $command value"),
-        (CommandShell::PowerShell, "probe one, two; & $command value"),
-        (CommandShell::Bash, "${command} argument"),
-        (CommandShell::Zsh, "\"$command\" argument"),
-        (CommandShell::Bash, "$(printf probe) argument"),
-        (CommandShell::Nushell, "^$command value"),
-    ] {
-        let result = policy.evaluate(&command_request(source, shell)).unwrap();
-        assert_eq!(result.decision, PermissionDecision::Ask, "{source}");
-    }
-    let request = command_request("& $command value | erase ledger", CommandShell::PowerShell);
-    assert_eq!(
-        policy.evaluate(&request).unwrap().decision,
-        PermissionDecision::Deny
-    );
-}
-
 #[test]
 fn powershell_unresolved_execution_never_inherits_an_allow_rule() {
     reject_matrix(
@@ -119,6 +93,7 @@ fn powershell_unresolved_execution_never_inherits_an_allow_rule() {
             "CHECK 'unfinished",
             "ForEach-Object { CHECK value",
             "CHECK (value]",
+            "& $command value",
             ". ./script.ps1",
             "Invoke-Expression $code",
             "iex 'probe'",
@@ -134,13 +109,14 @@ fn powershell_unresolved_execution_never_inherits_an_allow_rule() {
             "do { probe } while (",
             "pwsh -EncodedCommand cAByAG8AYgBlAA==",
             "fish -c 'probe'",
+            "probe one,two; & $command value",
             "probe one,two; Invoke-Expression $code",
-            "& $command value | pwsh -Command 'Invoke-Expression $code'",
             "probe one,two; probe 'unfinished",
             "probe one,two > file",
             "probe one,",
             "probe one,,two",
             "probe one,two; if ($true) { probe value",
+            "probe one, two; & $command value",
             "probe one, $(Invoke-Expression $code), two",
             "probe one, (custom-wrapper { probe hidden }), two",
             "probe one, two > file",
@@ -186,6 +162,9 @@ const POSIX_REJECT: &[&str] = &[
     "CHECK 'unfinished",
     "if true; then CHECK value",
     "(CHECK value",
+    "${command} argument",
+    "\"$command\" argument",
+    "$(printf probe) argument",
     "eval 'probe'",
     "source ./script",
     ". ./script",
@@ -219,6 +198,7 @@ fn nushell_unresolved_execution_never_inherits_an_allow_rule() {
             "CHECK 'unfinished",
             "each {|entry| CHECK $entry",
             "if true { CHECK value",
+            "^$command value",
             "do $closure",
             "each { probe } $closure",
             "do --env { probe }",

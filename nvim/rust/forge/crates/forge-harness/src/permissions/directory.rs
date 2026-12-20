@@ -300,51 +300,6 @@ mod test {
         SettingsStore::open(root)
     }
 
-    /// A saved command grant still requires permission for each file.
-    #[test]
-    fn shell_paths_obey_workspace_and_file_rules() -> Result<()> {
-        use PermissionDecision::{Allow, Ask, Deny};
-
-        let root = tempfile::tempdir()?;
-        let workspace = root.path().join("project");
-        std::fs::create_dir(&workspace)?;
-        let policy = DirectoryPolicy {
-            workspace: workspace.clone(),
-            access: AccessPolicy {
-                read_access: DirectoryScope::Full,
-                write_access: WriteScope::Workspace,
-                ..Default::default()
-            },
-            amendment: None,
-            root_write_scope: None,
-            session_id: "fixture".into(),
-            settings_root: None,
-        };
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(
-                r#"{"permission":{"bash":{"*":"allow","Add-Content *":"deny"},"edit":{"locked.txt":"deny"}}}"#,
-            )?,
-            &workspace,
-        );
-        for (command, expected) in [
-            ("Set-Content -LiteralPath chart.txt -Value blue", Allow),
-            ("Set-Content locked.txt blue", Deny),
-            ("Add-Content chart.txt blue", Deny),
-            ("Get-FileHash ../archive.bin", Allow),
-            ("Get-Content ../archive.bin | Out-File ../chart.txt", Ask),
-            ("render ../chart.txt", Ask),
-            ("Set-Content $destination blue", Ask),
-        ] {
-            let mut request = permission(PermissionTarget::Command {
-                command: command.into(),
-                shell: Some(forge_shell::shell::CommandShell::PowerShell),
-            });
-            crate::permissions::command::include_file_targets(&mut request.target_list);
-            assert_eq!(policy.evaluate(&compiled, &mut request)?.decision, expected, "{command}");
-        }
-        Ok(())
-    }
-
     /// Preserve temporary planning read roots when saved session settings narrow reads to Workspace.
     #[test]
     fn invocation_roots_survive_settings_reload_without_exposing_workspace_writes() -> Result<()> {

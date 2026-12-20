@@ -70,15 +70,6 @@ pub enum CommandAnalysisFailure {
     Tokenization(CommandTokenError),
 }
 
-impl CommandAnalysisFailure {
-    const DYNAMIC_NAME: &str = "dynamic command name";
-
-    /// Identify a command whose executable name is computed at runtime.
-    pub fn is_dynamic_command(&self) -> bool {
-        matches!(self, Self::Unsupported(reason) if reason == Self::DYNAMIC_NAME)
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 /// Carries a syntax capture in zero-based, end-exclusive source byte coordinates.
 pub struct CommandHighlight {
@@ -234,10 +225,6 @@ pub(super) fn parse(command: &str, shell: CommandShell) -> CommandNormalization 
                 Ok(Some(invocation)) => result.invocation_list.push(invocation),
                 Ok(None) => {
                     validated_structure = true;
-                }
-                Err(failure) if failure.is_dynamic_command() => {
-                    // Keep checking the remaining commands for denials and invalid syntax.
-                    result.failure = Some(failure);
                 }
                 Err(failure) => {
                     result.failure = Some(failure);
@@ -458,17 +445,13 @@ fn invocation(
         || contains(name, "command_substitution")
         || contains(name, "simple_expansion")
         || contains(name, "expansion")
+        || contains(name, "command_name_expr")
         || contains(name, "arithmetic_expansion")
         || contains(name, "val_interpolated")
         || contains(name, "expr_parenthesized")
     {
         return Err(CommandAnalysisFailure::Unsupported(
-            CommandAnalysisFailure::DYNAMIC_NAME.into(),
-        ));
-    }
-    if contains(name, "command_name_expr") {
-        return Err(CommandAnalysisFailure::Unsupported(
-            "command name expression".into(),
+            "dynamic command name".into(),
         ));
     }
     let name_text = text(name, source).trim();
@@ -485,7 +468,7 @@ fn invocation(
     let executable = name_token.join(" ").trim_start_matches('^').to_owned();
     if executable.is_empty() || executable.starts_with('$') {
         return Err(CommandAnalysisFailure::Unsupported(
-            CommandAnalysisFailure::DYNAMIC_NAME.into(),
+            "dynamic command name".into(),
         ));
     }
     let folded = executable.to_ascii_lowercase();
