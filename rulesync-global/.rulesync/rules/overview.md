@@ -30,6 +30,8 @@ globs:
 
 - **Do not invent requirements or over-defend:** Build only for actual requirements using the simplest design with an emphasis on performance. Never add speculative crash recovery, per-event durability barriers, defensive deep clones, replay checks, or fallback state machines without asking first.
 - **Adapt to the existing contract:** Trace how the closest existing implementation uses shared code and match its event order, invariants, and user-visible behavior. Translate differences inside the new implementation instead of adding caller-specific flags, events, or states to shared types. Ask before changing a shared contract, and model genuinely different lifecycles as separate types.
+- **Keep data types pure:** Do not piggyback runtime execution state (evaluators, caches, clients, locks, callbacks) or single-caller fields onto pure data or spec types (`Query`, `Config`, `Request`). Keep execution state at the caller or in a separate wrapper type, avoid stacking `bool` flag parameters onto one function, and do not mutate shared inputs as a side effect.
+- **Fail loudly:** Propagate or report errors rather than silently swallowing failures or returning fabricated defaults (`""`, `0`, empty lists, `Ok(())`) to make a call site compile or pass.
 - **Fix at the source:** Resolve defects at the owning abstraction instead of monkey-patching or masking symptoms. Remove duplicated logic and update affected call sites without unrelated refactors. Call out major design flaws and ask before starting a large refactor.
 - **Code structure:** Use a top-down reading layout (public entry points and callers above private helpers). Keep functions under 25 lines when practical, with one responsibility and flat control flow (early returns, no `else` after return, no single-line pass-through wrappers).
 - **Semantic naming:** Name new types, functions, and variables by role, ownership, and scope (singular roles for collections like `TaskStore`, abbreviating only `url`, `id`, and `config`). Leave existing names unchanged unless renaming a type, in which case update matching variables too.
@@ -37,6 +39,7 @@ globs:
 - **Inline comments:** Prefer clear names over comments. Put a short imperative phase label above distinct inline steps that stay in one function. Add other inline comments only when correctness depends on non-obvious context (invariants, ordering rules, platform quirks, or measured tradeoffs), placed directly above the statement and naming the failure prevented.
 - **No arbitrary size caps:** Get explicit approval before adding any memory, line, or count limit that rejects or truncates valid content, or before picking a limit for a fixed internal queue.
 - **File conventions:** Preserve repository indentation (otherwise two spaces), preserve existing file encoding and prefer LF, and use Python only when instructed (never for basic editing).
+- **Parallelize larger work:** For broad research, large designs, or multi-file changes, load the `multi-agent` skill to fan out independent work across subagents while keeping small tasks local.
 
 # Validation
 
