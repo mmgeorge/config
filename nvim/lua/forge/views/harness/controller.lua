@@ -1046,9 +1046,13 @@ local function on_event(event, payload)
         schedule_render()
       end
       local scope = payload.data and payload.data.scope
-      if scope and type(scope.exchange_id) == "string" and state.session and (state.session.name or "") == ""
-        and not state.rename_request then
-        M.rename_session("", scope.exchange_id)
+      if scope and type(scope.exchange_id) == "string" and state.session then
+        local inherited = state.pending_fork_rename
+        state.pending_fork_rename = nil
+        local name = state.session.name or ""
+        if not state.rename_request and (name == "" or name == inherited) then
+          M.rename_session("", scope.exchange_id)
+        end
       end
     elseif payload.kind == "turn_status" then
       state.turn_status = type(payload.text) == "string" and payload.text:gsub("%s+", " ") or nil

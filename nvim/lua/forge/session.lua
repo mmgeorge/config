@@ -168,6 +168,7 @@ M.empty_diff_rows = {}
 ---@field plan_review table?
 ---@field command_set ForgeViewCommandSet?
 ---@field goal table?
+---@field pending_fork_rename? string Inherited name eligible for replacement on this view's first turn.
 ---@field rename_request? {opening_exchange_id?: string} Last rename owns replies and suppresses duplicate first-turn requests.
 ---@field rename_status string?
 ---@field mode_restart_requested boolean?

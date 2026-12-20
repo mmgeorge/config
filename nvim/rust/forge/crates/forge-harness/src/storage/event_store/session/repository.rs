@@ -564,7 +564,7 @@ impl SqliteStore {
                         expected_name.is_none_or(|expected| expected == row.name),
                         "Session name changed during generation"
                     );
-                    session::rename(transaction, id, name, opening_exchange_id, now_ms)?;
+                    session::rename(transaction, id, name, expected_name, opening_exchange_id, now_ms)?;
                     row.name = name.to_owned();
                     row.updated_at_ms = row.updated_at_ms.max(now_ms);
                     project(transaction, row, Some(client_id.to_owned()))
@@ -740,14 +740,6 @@ impl SqliteStore {
         configuration::pending_intent(&self.connection, id)
     }
 
-    /// Read only the names needed to choose a name for a new fork.
-    pub(crate) fn event_fork_names(
-        &self,
-        workspace: &str,
-    ) -> Result<std::collections::HashSet<String>> {
-        let workspace = canonical_workspace(workspace);
-        metadata::fork_names(&self.connection, &workspace).map_err(crate::HarnessError::from)
-    }
 
     /// Read the source and pin its checkpoint while the child is still provisional.
     pub(crate) fn prepare_session_fork(

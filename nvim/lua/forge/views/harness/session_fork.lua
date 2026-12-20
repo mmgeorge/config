@@ -92,7 +92,12 @@ function M.open(id, options)
     if not state then
       session_open.release_attachment(result, requested)
       startup.finish("closed_before_ready")
-    elseif options.opened then options.opened(state, result) end
+    else
+      if vim.trim(options.name or "") == "" then
+        state.pending_fork_rename = result.session.name
+      end
+      if options.opened then options.opened(state, result) end
+    end
   end)
 end
 

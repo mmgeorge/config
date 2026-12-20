@@ -149,11 +149,11 @@ fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
         row::get::<(), Settings>(&connection, "source")?.context("session should be active")?;
     assert_eq!(row.provider_thread_id.as_deref(), Some("native"));
     assert_eq!(row.updated_at_ms, 6);
-    row::rename(&connection, "source", "Renamed", None, 7)?;
+    row::rename(&connection, "source", "Renamed", None, None, 7)?;
     assert!(row::mark_deleted(&connection, "source", 8)?);
     assert!(!row::mark_deleted(&connection, "source", 9)?);
     assert!(row::get::<(), Settings>(&connection, "source")?.is_none());
-    assert!(row::rename(&connection, "source", "Stale name", None, 10).is_err());
+    assert!(row::rename(&connection, "source", "Stale name", None, None, 10).is_err());
     Ok(())
 }
 
@@ -673,6 +673,28 @@ fn database() -> Result<Connection> {
         _ => Authorization::Allow,
     }))?;
     Ok(connection)
+}
+
+#[test]
+fn opening_rename_requires_the_inherited_name_and_first_local_exchange() -> Result<()> {
+    use forge_harness_storage::session::row::rename;
+
+    let connection = database()?;
+    connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('child', '.', 'Parent', 5, 'source', 'mock', '{}', 0, 2, 2);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (2, 'child', 1, 3, 0, '.');",
+    )?;
+    let save = |expected, opening| {
+        rename(&connection, "child", "Topic", Some(expected), Some(opening), 4)
+    };
+    assert!(save("Parent", "1").is_err());
+    assert!(save("Other", "2").is_err());
+    save("Parent", "2")?;
+    assert!(save("Parent", "2").is_err());
+    Ok(())
 }
 
 #[test]

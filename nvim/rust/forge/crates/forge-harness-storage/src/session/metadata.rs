@@ -136,13 +136,3 @@ pub fn bind_initial(
     Ok(())
 }
 
-pub fn fork_names(
-    connection: &Connection,
-    workspace: &str,
-) -> Result<std::collections::HashSet<String>> {
-    let mut statement = connection
-        .prepare_cached("SELECT name FROM session WHERE workspace_path = ?1 AND deleted = 0")?;
-    Ok(statement
-        .query_map([workspace], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}

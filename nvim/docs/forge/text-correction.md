@@ -59,7 +59,9 @@ A continuation stays lowercase unless the preceding text ends a sentence.
 Blank lines, empty comment lines, and intervening code still separate comment
 paragraphs. Markdown and prompt line-break behavior is unchanged.
 
-In eligible prose, Forge changes `/` to `?` only when an ASCII letter is immediately to its left and a space is immediately to its right. Typing `Ready/` leaves the slash in place until you type a space. Typing the slash before an existing space converts it immediately. Newlines and tabs do not trigger this rule, and Forge leaves paths, code, and spacing unchanged.
+In eligible prose, Forge changes `/` to `?` only when an ASCII letter is immediately to its left and a space is immediately to its right. Forge skips tokens that start with a dot or already contain a slash, such as `.foo/` and `foo/test/`.
+
+Typing `Ready/` leaves the slash in place until you type a space. Press Backspace immediately after that space to restore `Ready/`. Retyping the space keeps the slash. Typing a slash before an existing space converts it immediately. Newlines and tabs do not trigger this rule.
 
 ## Eligible text
 

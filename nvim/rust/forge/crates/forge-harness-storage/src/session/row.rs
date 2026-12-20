@@ -209,12 +209,13 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Save an automatic name only for the still-current opening of an unnamed session.
+/// Only the current opening can name a blank session or replace a fork's expected name.
 /// An explicit rename releases the opening's claim even when the text stays the same.
 pub fn rename(
     connection: &Connection,
     id: &str,
     name: &str,
+    expected_name: Option<&str>,
     opening_exchange_id: Option<&str>,
     now_ms: i64,
 ) -> Result<()> {
@@ -225,7 +226,8 @@ pub fn rename(
         "UPDATE session SET name = ?2, updated_at_ms = max(updated_at_ms, ?3),
             settings = CASE WHEN ?4 IS NULL THEN json_remove(settings, '$.automatic_name_exchange_id')
                             ELSE json_set(settings, '$.automatic_name_exchange_id', ?4) END
-         WHERE id = ?1 AND deleted = 0 AND (?4 IS NULL OR (name = '' AND ?4 = (
+         WHERE id = ?1 AND deleted = 0 AND (?4 IS NULL OR (
+             (name = '' OR (session_type = 5 AND name = ?6)) AND ?4 = (
              SELECT id FROM exchange WHERE session_id = ?1
                AND history_disposition = ?5 AND retracted_at_ms IS NULL
              ORDER BY opened_at_ms, id LIMIT 1
@@ -236,6 +238,7 @@ pub fn rename(
             now_ms,
             opening,
             crate::state_code::StateCode(forge_exchange::HistoryDisposition::Current),
+            expected_name,
         ],
     )?;
     ensure!(

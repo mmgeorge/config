@@ -1,4 +1,4 @@
-use super::{HarnessBroker, resolve_fork_name};
+use super::HarnessBroker;
 use crate::provider::{
     PromptMode, ProviderCapability, ProviderForkRequest, ProviderInput, ProviderRequest,
 };
@@ -143,15 +143,6 @@ impl HarnessBroker {
                 },
             ),
         };
-        let names = if params
-            .name
-            .as_deref()
-            .is_some_and(|name| !name.trim().is_empty())
-        {
-            Default::default()
-        } else {
-            store.event_fork_names(&source.workspace)?
-        };
         let mut child = source.clone();
         child.id = target_id.to_string();
         child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
@@ -162,7 +153,9 @@ impl HarnessBroker {
                 session_name: source.name.clone(),
             });
         }
-        child.name = resolve_fork_name(params.name.as_deref(), &source.name, &names);
+        if let Some(name) = params.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            child.name = name.to_owned();
+        }
         if purpose == SessionPurpose::InlineDiscussion {
             child.aside = None;
             child.access.write_access = crate::session::WriteScope::Off;

@@ -1954,6 +1954,28 @@ local function expect_session_tab(name)
   eq(tabs:find("ai:" .. name, 1, true) ~= nil, true, { fail_reason = tabs })
 end
 
+T["session_name_replaces_inherited_fork_name_once"] = function()
+  local state, _, start, pending = naming_session()
+  state.session.name = "RepoOverview"
+  state.pending_fork_rename = state.session.name
+  start("12")
+  eq(state.pending_fork_rename, nil)
+  eq(state.session.name, "RepoOverview")
+  eq(#pending, 1)
+  eq(pending[1].spec.params.opening_exchange_id, "12")
+  pending[1]:reply({ text = "ForkDivider" })
+  expect_session_tab("ForkDivider")
+  start("13")
+  eq(#pending, 1)
+end
+
+T["session_name_leaves_named_sessions_without_pending_fork_alone"] = function()
+  local state, _, start, pending = naming_session()
+  state.session.name = "RepoOverview"
+  start("12")
+  eq(#pending, 0)
+end
+
 T["session_name_uses_utility_for_opening_then_full_conversation"] = function()
   local state, controller, start, pending = naming_session()
   start("12")

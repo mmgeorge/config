@@ -36,6 +36,7 @@ function M.rename(state, name, opening_exchange_id, refresh)
     notifications.error("No active Harness session to rename", "ForgeHarness")
     return
   end
+  state.pending_fork_rename = nil
   local request = { opening_exchange_id = opening_exchange_id }
   state.rename_request = request
   local generation, epoch = client.host_get_generation(), state.runtime_epoch

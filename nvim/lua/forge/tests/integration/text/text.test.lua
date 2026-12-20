@@ -420,6 +420,19 @@ T["slash_waits_for_a_space"] = function()
   end)
 end
 
+T["backspace_preserves_a_rejected_slash_on_retyping_space"] = function()
+  local fixture = text_fixture.open()
+  fixture.hold = true
+  text_fixture.run(function()
+    fixture.type("iOpen dirname/ ")
+    fixture.wait("Open dirname? ")
+    fixture.type("<BS>")
+    fixture.wait("Open dirname/")
+    fixture.type(" other/ <BS> Ready/ <Esc>")
+    eq(buffer.text(0), "Open dirname/ other/ Ready? ")
+  end)
+end
+
 T["space_after_slash_completes_the_word"] = function()
   local fixture = text_fixture.open()
   fixture.hold = true
@@ -447,6 +460,8 @@ T["space_after_slash_requires_an_adjacent_letter_in_prose"] = function()
       { "", "/ " },
       { "`oak", "`oak/ " },
       { "notes/oak", "notes/oak/ " },
+      { "Open .foo", "Open .foo/ " },
+      { "Open foo/test", "Open foo/test/ " },
       { "https://example.org/oak", "https://example.org/oak/ " },
     }) do
       buffer.set(0, { case[1] })

@@ -9428,26 +9428,6 @@ struct ProviderErrorEvent {
     text: String,
 }
 
-fn resolve_fork_name(
-    name: Option<&str>,
-    source_name: &str,
-    existing_name_set: &HashSet<String>,
-) -> String {
-    name.map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let base_name = if source_name.is_empty() {
-                "fork".to_owned()
-            } else {
-                format!("{source_name}-fork")
-            };
-            (0_u64..)
-                .map(|ordinal| format!("{base_name}-{ordinal}"))
-                .find(|candidate| !existing_name_set.contains(candidate))
-                .expect("fork ordinal space is unbounded")
-        })
-}
 
 fn default_model() -> String {
     "default".into()

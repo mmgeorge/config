@@ -5,9 +5,11 @@ local service = require("forge.text.service")
 local owners = {}
 local input_namespace=vim.api.nvim_create_namespace("ForgeTextInput")
 local finish_slash_key = vim.keycode("<Cmd>lua require('forge.text.input').finish_slash()<CR>")
+local reject_slash_key = vim.keycode("<Cmd>lua require('forge.text.input').reject_slash()<CR>")
 local sequence=0
 
 local function invalidate(state)
+  state.slash = nil
   state.generation=state.generation+1
   transaction.clear(state)
 end
@@ -38,11 +40,34 @@ local function fallback(mapping)
   return value
 end
 
+local function at_slash(state, rejected)
+  local slash = state.slash
+  if not slash or slash.rejected ~= rejected
+    or slash.tick ~= vim.api.nvim_buf_get_changedtick(state.buffer) then return false end
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  return cursor[1] == slash.row + 1 and cursor[2] == slash.column + (rejected and 0 or 1)
+end
+
+function M.reject_slash()
+  local state = owners[vim.api.nvim_get_current_buf()]
+  if not state or not at_slash(state, false) then return end
+  local slash = state.slash
+  local row, column = slash.row, slash.column
+  invalidate(state)
+  state.boundary = nil
+  vim.api.nvim_buf_set_text(state.buffer, row, column - 1, row, column + 1, { "/" })
+  vim.api.nvim_win_set_cursor(0, { row + 1, column })
+  state.own_tick = vim.api.nvim_buf_get_changedtick(state.buffer)
+  state.slash = { row = row, column = column, tick = state.own_tick, rejected = true }
+end
+
 local function boundary(state, character)
   if not state.active or vim.fn.reg_executing()~="" or vim.fn.reg_recording()~="" or vim.o.paste or vim.fn.pumvisible()==1 then return end
   local cursor=vim.api.nvim_win_get_cursor(0)
   local row, column = cursor[1] - 1, cursor[2]
+  local preserve = character == " " and at_slash(state, true)
   invalidate(state)
+  if preserve then state.boundary = nil return end
   state.boundary={row=row,column=column,started=vim.uv.hrtime()}
   if character ~= "/" and character ~= " " then return end
   local line = vim.api.nvim_get_current_line()
@@ -51,6 +76,8 @@ local function boundary(state, character)
   if slash < 1 or not line:sub(slash, slash):match("[A-Za-z]") then return end
   if (inserting_slash and line:sub(column + 1, column + 1) ~= " ")
     or (not inserting_slash and line:sub(column, column) ~= "/") then return end
+  local token = line:sub(1, slash):match("%S+$")
+  if token:sub(1, 1) == "." or token:find("/", 1, true) then return end
   if not context.allowed(state.index, state.owner, { row = row, column = slash - 1 },
     { row = row, column = column }, not inserting_slash and slash or nil) then return end
   if inserting_slash then
@@ -78,6 +105,7 @@ function M.finish_slash()
   if guard and not guard({ row = row, column = column - 1 }, { row = row, column = column + 1 }) then return end
   vim.cmd.undojoin()
   vim.api.nvim_buf_set_text(state.buffer, row, column - 1, row, column, { "?" })
+  state.slash = { row = row, column = column, tick = vim.api.nvim_buf_get_changedtick(state.buffer), rejected = false }
 end
 
 local function changed(state)
@@ -155,6 +183,7 @@ function M.attach(buffer,owner)
       vim.schedule(function() transaction.reject(state) end)
       return ""
     end
+    if at_slash(state, false) then return reject_slash_key end
     invalidate(state)
     state.boundary=nil
     state.last_occurrence=nil
@@ -170,6 +199,7 @@ function M.attach(buffer,owner)
     invalidate(state) state.boundary=nil state.suppressed=nil state.last_occurrence=nil
   end})
   vim.api.nvim_create_autocmd("CursorMovedI",{group=group,buffer=buffer,callback=function()
+    if state.slash and not at_slash(state, state.slash.rejected) then state.slash = nil end
     if state.occurrence and not state.applying and not transaction.current(state,state.occurrence) then invalidate(state) end
   end})
   vim.api.nvim_create_autocmd({"BufUnload","BufWipeout"},{group=group,buffer=buffer,once=true,callback=function() M.detach(buffer) end})
