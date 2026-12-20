@@ -160,6 +160,11 @@ pub fn resolve_argument(path: &RepositoryPath) -> Result<OsString> {
 /// This is a path precondition, not an atomic filesystem transaction. Writers must recheck it
 /// under mutation admission immediately before operating on the path.
 pub fn validate_path(root: &Path, path: &RepositoryPath) -> Result<PathBuf> {
+    worktree_path(root, path)?.context("repository path crosses a non-directory parent")
+}
+
+/// Git sees descendants of a file or symlink as absent, even for links to directories.
+pub(crate) fn worktree_path(root: &Path, path: &RepositoryPath) -> Result<Option<PathBuf>> {
     let root = dunce::canonicalize(root).context("resolve worktree root")?;
     let relative = PathBuf::from(resolve_argument(path)?);
     let destination = root.join(&relative);
@@ -172,6 +177,7 @@ pub fn validate_path(root: &Path, path: &RepositoryPath) -> Result<PathBuf> {
         );
         parent.push(component);
         match std::fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.is_symlink() || !metadata.is_dir() => return Ok(None),
             Ok(_) => {
                 let resolved =
                     dunce::canonicalize(&parent).context("resolve repository path parent")?;
@@ -188,5 +194,5 @@ pub fn validate_path(root: &Path, path: &RepositoryPath) -> Result<PathBuf> {
             Err(error) => return Err(error).context("inspect repository path parent"),
         }
     }
-    Ok(destination)
+    Ok(Some(destination))
 }

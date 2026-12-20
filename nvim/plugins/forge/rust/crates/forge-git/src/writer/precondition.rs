@@ -221,6 +221,7 @@ impl WritePrecondition {
             GitWriteAction::Batch { action } => action.as_slice(),
             action => std::slice::from_ref(action),
         };
+        validate_ancestors(local, repository, actions, check)?;
         let policy: HashMap<_, _> = actions
             .iter()
             .flat_map(|action| {
@@ -392,6 +393,30 @@ impl WritePrecondition {
             self.head == read_head(&repository.local_repository()?)?,
             "HEAD changed before chunk execution"
         );
+        // Discard removes an untracked replacement before restoring its
+        // tracked descendants. Revalidate the complete selection first.
+        let mut selection = std::borrow::Cow::Borrowed(path);
+        let replacements: HashSet<_> = path
+            .iter()
+            .filter(|target| {
+                self.path
+                    .get(*target)
+                    .is_some_and(|p| p.worktree_policy == WorktreePolicy::Content)
+                    && !self.tracked(target)
+            })
+            .map(RepositoryPath::raw)
+            .collect();
+        if !replacements.is_empty() {
+            selection.to_mut().extend(
+                self.path
+                    .keys()
+                    .filter(|target| {
+                        ancestors(target.raw()).any(|parent| replacements.contains(parent))
+                    })
+                    .cloned(),
+            );
+        }
+        let path = selection.as_ref();
         let inspected: Vec<_> = path
             .iter()
             .filter(|path| {
@@ -473,6 +498,61 @@ fn append_index(
     output.push(0);
 }
 
+fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter_map(|(i, byte)| (*byte == b'/').then_some(&path[..i]))
+}
+
+// Reset and restore can silently remove an ancestor of a selected child.
+// A different operation in the same batch cannot authorize that removal.
+fn validate_ancestors(
+    local: &gix::Repository,
+    repository: &RepositoryState,
+    actions: &[GitWriteAction],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for operation in actions {
+        let (path, discard) = match operation {
+            GitWriteAction::Stage { path } | GitWriteAction::StageAll { path } => (path, false),
+            GitWriteAction::Unstage { path } | GitWriteAction::UnstageAll { path } => (path, false),
+            GitWriteAction::Discard { path, .. } => (path, true),
+            _ => continue,
+        };
+        let index = local.index_or_empty()?;
+        let targets: HashSet<_> = path.iter().map(RepositoryPath::raw).collect();
+        let mut checked = HashSet::new();
+        for target in path {
+            check()?;
+            for parent in ancestors(target.raw()) {
+                if targets.contains(parent) || !checked.insert(parent) {
+                    continue;
+                }
+                ensure!(
+                    index.entry_range(parent.into()).is_none(),
+                    "write selection omits an indexed ancestor"
+                );
+                if discard {
+                    let root = repository
+                        .identity
+                        .worktree_root
+                        .as_ref()
+                        .context("missing worktree root")?;
+                    let ancestor = RepositoryPath::new(parent.to_vec())?;
+                    ensure!(
+                        matches!(
+                            read_worktree_stamp(root, &ancestor)?,
+                            WorktreeStamp::Missing | WorktreeStamp::Directory(_)
+                        ),
+                        "discard selection omits a replacement ancestor"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns the selected paths that still have content or an index entry for `git add` to match.
 /// Whole-file staging captures no precondition, so another writer may stage a deletion between
 /// preparation and execution. A path absent from both the worktree and the index already has its
@@ -487,17 +567,25 @@ pub(super) fn stageable_paths(
         .worktree_root
         .as_ref()
         .context("missing worktree root")?;
+    let selected: HashSet<_> = path.iter().map(RepositoryPath::raw).collect();
     let mut missing = Vec::new();
+    let mut stageable = Vec::with_capacity(path.len());
     for target in path {
         check()?;
+        // Git refuses pathspecs beyond a symlink. The validated ancestor
+        // already stages removal of its complete indexed subtree.
+        if ancestors(target.raw()).any(|prefix| selected.contains(prefix)) {
+            continue;
+        }
+        stageable.push(target);
         if read_worktree_stamp(root, target)? == WorktreeStamp::Missing {
             missing.push(target.clone());
         }
     }
     let indexed = bulk_index(repository, &missing, check)?;
     let missing: HashSet<_> = missing.into_iter().collect();
-    Ok(path
-        .iter()
+    Ok(stageable
+        .into_iter()
         .filter(|target| !missing.contains(target) || indexed.contains_key(*target))
         .cloned()
         .collect())
@@ -509,6 +597,39 @@ fn select_read_paths(command: &mut std::process::Command, paths: &[RepositoryPat
         command.arg("--");
         for path in paths {
             command.arg(resolve_argument(path)?);
+        }
+    }
+    Ok(())
+}
+
+// A literal pathspec also selects descendants. Only collapse a subtree when
+// every affected entry is selected and the worktree now has a leaf there.
+fn validate_subtree(
+    repository: &RepositoryState,
+    selected: &HashSet<&[u8]>,
+    entry: &[u8],
+    verified: &mut HashSet<RepositoryPath>,
+) -> Result<()> {
+    for prefix in ancestors(entry).filter(|prefix| selected.contains(prefix)) {
+        ensure!(
+            selected.contains(entry),
+            "write selection omits a directory descendant"
+        );
+        let parent = RepositoryPath::new(prefix.to_vec())?;
+        if !verified.contains(&parent) {
+            let root = repository
+                .identity
+                .worktree_root
+                .as_ref()
+                .context("missing worktree root")?;
+            ensure!(
+                matches!(
+                    read_worktree_stamp(root, &parent)?,
+                    WorktreeStamp::File(_) | WorktreeStamp::Symlink { .. }
+                ),
+                "write target denotes a directory rather than one path"
+            );
+            verified.insert(parent);
         }
     }
     Ok(())
@@ -539,6 +660,7 @@ fn bulk_index(
         "cannot inspect selected index: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut verified = HashSet::new();
     let mut captured: HashMap<RepositoryPath, Vec<u8>> = HashMap::new();
     for record in output
         .stdout
@@ -552,12 +674,7 @@ fn bulk_index(
             .context("invalid index record")?
             + 1;
         let indexed = &record[offset..];
-        for (position, byte) in indexed.iter().enumerate() {
-            ensure!(
-                *byte != b'/' || !selected.contains(&indexed[..position]),
-                "write target denotes a directory rather than one path"
-            );
-        }
+        validate_subtree(repository, &selected, indexed, &mut verified)?;
         if selected.contains(indexed) {
             let entry = captured
                 .entry(RepositoryPath::new(indexed.to_vec())?)
@@ -607,8 +724,14 @@ fn bulk_head(
             .position(|byte| *byte == b'\t')
             .context("invalid HEAD tree record")?
             + 1;
-        if selected.contains(&record[offset..]) {
-            captured.insert(RepositoryPath::new(record[offset..].to_vec())?);
+        let entry = &record[offset..];
+        if selected.contains(entry) {
+            captured.insert(RepositoryPath::new(entry.to_vec())?);
+        } else {
+            ensure!(
+                !ancestors(entry).any(|parent| selected.contains(parent)),
+                "write selection omits a HEAD descendant"
+            );
         }
     }
     Ok(captured)

@@ -12,7 +12,6 @@ use crate::error::{Context, Result, ensure};
 use crate::{
     RepositoryIdentity, RepositoryPath,
     reader::{StatusEnumeration, StatusReader},
-    validate_path,
 };
 
 use super::{ObservationTiming, PathRecord};
@@ -105,8 +104,8 @@ pub(crate) struct CollectedObservation {
     pub timing: ObservationTiming,
 }
 
-struct PathStamp {
-    worktree: WorktreeStamp,
+pub(crate) struct PathStamp {
+    pub(crate) worktree: WorktreeStamp,
     origin: Option<WorktreeStamp>,
 }
 
@@ -292,7 +291,20 @@ fn collect_with(
     })
 }
 
-fn read_path_stamps<'a>(
+// Git treats a non-directory ancestor (including a directory symlink) as a
+// deleted subtree. Never read the replacement's target to observe those paths.
+fn directory_at(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.is_symlink() => Ok(Some(
+            dunce::canonicalize(path).context("resolve repository path parent")?,
+        )),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("inspect repository path parent"),
+    }
+}
+
+pub(crate) fn read_path_stamps<'a>(
     root: &Path,
     path: impl Iterator<Item = &'a PathRecord>,
     check: &mut dyn FnMut() -> Result<()>,
@@ -317,23 +329,12 @@ fn read_path_stamps<'a>(
                 }
                 let resolved = if let Some(base) = &directories[&previous] {
                     let absolute = base.join(name);
-                    match fs::symlink_metadata(&absolute) {
-                        Ok(_) => {
-                            let resolved = dunce::canonicalize(absolute)
-                                .context("resolve repository path parent")?;
-                            ensure!(
-                                resolved.starts_with(&root),
-                                "repository path parent escapes worktree"
-                            );
-                            ensure!(
-                                resolved.is_dir(),
-                                "repository path parent is not a directory"
-                            );
-                            Some(resolved)
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(error).context("inspect repository path parent"),
-                    }
+                    let resolved = directory_at(&absolute)?;
+                    ensure!(
+                        resolved.as_ref().is_none_or(|dir| dir.starts_with(&root)),
+                        "repository path parent escapes worktree"
+                    );
+                    resolved
                 } else {
                     None
                 };
@@ -359,11 +360,13 @@ fn read_path_stamps<'a>(
     // Detect a parent that was replaced after a sibling populated the cache.
     for (relative, expected) in &directories {
         check()?;
-        let current = match dunce::canonicalize(root.join(relative)) {
-            Ok(directory) => Some(directory),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("verify repository path parent"),
-        };
+        if relative
+            .parent()
+            .is_some_and(|parent| directories[parent].is_none())
+        {
+            continue;
+        }
+        let current = directory_at(&root.join(relative))?;
         if current != *expected {
             return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
         }
@@ -496,8 +499,10 @@ fn read_index_file(
 }
 
 pub fn read_worktree_stamp(root: &Path, path: &RepositoryPath) -> Result<WorktreeStamp> {
-    let path = validate_path(root, path)?;
-    worktree_stamp_at(&path)
+    match crate::identity::worktree_path(root, path)? {
+        Some(path) => worktree_stamp_at(&path),
+        None => Ok(WorktreeStamp::Missing),
+    }
 }
 
 /// Inspect the leaf of a path whose parent has already been resolved inside the worktree.

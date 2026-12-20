@@ -175,40 +175,10 @@ pub fn signature(
         .filter(|name| !name.is_empty())
         .map(crate::snapshot::directory_entry_path)
         .collect::<Result<Vec<_>>>()?;
-    let mut observation = Vec::with_capacity(paths.len());
-    // Status paths share deep directory prefixes. Resolve each distinct parent inside the
-    // worktree once for this metadata-only pass. Content acquisition checks the path again.
-    let mut parents = BTreeMap::new();
-    let canonical_root = dunce::canonicalize(root)?;
-    for path in &paths {
-        check()?;
-        let relative = std::path::PathBuf::from(crate::resolve_argument(&path.path)?);
-        let parent = relative
-            .parent()
-            .ok_or_else(|| crate::error::rejected!("checkpoint path has no parent"))?;
-        let directory = if let Some(directory) = parents.get(parent) {
-            directory
-        } else {
-            let checked = crate::validate_path(&canonical_root, &path.path)?;
-            let checked = checked
-                .parent()
-                .expect("validated path is under the worktree");
-            let resolved = match dunce::canonicalize(checked) {
-                Ok(directory) => directory,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => checked.to_owned(),
-                Err(error) => return Err(error.into()),
-            };
-            ensure!(
-                resolved.starts_with(&canonical_root),
-                "checkpoint path parent escapes worktree"
-            );
-            parents.entry(parent.to_owned()).or_insert(resolved)
-        };
-        let name = relative
-            .file_name()
-            .ok_or_else(|| crate::error::rejected!("checkpoint path has no filename"))?;
-        observation.push(crate::snapshot::worktree_stamp_at(&directory.join(name))?);
-    }
+    let observation = crate::snapshot::read_path_stamps(root, paths.iter(), check)?
+        .into_iter()
+        .map(|stamp| stamp.worktree)
+        .collect();
     let mut attributes = Vec::new();
     for name in listed
         .iter()
@@ -310,8 +280,16 @@ pub fn inventory(
     };
     let empty = std::array::from_fn(|_| gix::attrs::State::Unspecified);
     let mut excluded = BTreeSet::new();
-    #[allow(unused_mut)]
     let mut missing = BTreeSet::new();
+    for (entry, stamp) in signature.paths.iter().zip(&signature.observation) {
+        if matches!(stamp, crate::snapshot::WorktreeStamp::Missing) {
+            let key = path_key(entry.path.raw());
+            candidate.remove(&key);
+            if base.contains_key(&key) {
+                missing.insert(key);
+            }
+        }
+    }
     let auto_crlf = repository
         .config_snapshot()
         .string("core.autocrlf")
@@ -326,6 +304,7 @@ pub fn inventory(
             .or_else(|| additional.get(path))
             .unwrap_or(&empty);
         let Some(mut rule) = checkout_rule(&repository, state) else {
+            missing.remove(path);
             excluded.insert(path.clone());
             candidate.remove(path);
             base.remove(path);
@@ -377,9 +356,9 @@ pub fn inventory(
                 missing.insert((*original).clone());
             }
         }
-        for path in &missing {
-            candidate.remove(path);
-        }
+    }
+    for path in &missing {
+        candidate.remove(path);
     }
     Ok(CheckpointInventory {
         staged,

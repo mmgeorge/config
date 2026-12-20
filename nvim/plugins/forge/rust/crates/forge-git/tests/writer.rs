@@ -502,3 +502,128 @@ async fn scoped_discard_validates_excluded_source_bytes_before_writing() {
     );
     service.acknowledge(outcome.operation).unwrap();
 }
+
+#[tokio::test]
+async fn directory_replacement_round_trips_through_selected_and_section_writes() {
+    for link in [false, true] {
+        let (directory, _store, repository, service) = fixture().await;
+        let root = directory.path();
+        set_config(root, "core", "symlinks", "true");
+        std::fs::create_dir(root.join("old")).unwrap();
+        std::fs::write(root.join("old/file"), "original").unwrap();
+        stage_and_commit(root, &["old/file"], "directory");
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        let replace = || {
+            if link {
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_dir("new", root.join("old")).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("new", root.join("old")).unwrap();
+            } else {
+                std::fs::write(root.join("old"), "replacement").unwrap();
+            }
+        };
+        replace();
+        let paths = vec![path("old"), path("old/file")];
+        assert!(
+            service
+                .prepare(
+                    Arc::clone(&repository),
+                    GitWriteAction::Stage {
+                        path: vec![path("old")],
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .prepare(
+                    Arc::clone(&repository),
+                    GitWriteAction::Discard {
+                        path: vec![path("old/file")],
+                        source: DiscardSource::Index,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let mut all = paths.clone();
+        all.push(path("new/file"));
+        for action in [
+            GitWriteAction::Stage {
+                path: paths.clone(),
+            },
+            GitWriteAction::Unstage {
+                path: paths.clone(),
+            },
+            GitWriteAction::StageAll { path: all.clone() },
+            GitWriteAction::UnstageAll { path: all },
+            GitWriteAction::Discard {
+                path: paths.iter().rev().cloned().collect(),
+                source: DiscardSource::Index,
+            },
+        ] {
+            let stage = matches!(
+                action,
+                GitWriteAction::Stage { .. } | GitWriteAction::StageAll { .. }
+            );
+            let outcome = run(&service, &repository, action).await;
+            assert!(
+                outcome
+                    .target
+                    .iter()
+                    .all(|t| t.completion == TargetCompletion::Completed),
+                "{:?}",
+                outcome.target
+            );
+            if stage {
+                for name in ["old", "old/file"] {
+                    assert!(
+                        service
+                            .prepare(
+                                Arc::clone(&repository),
+                                GitWriteAction::Unstage {
+                                    path: vec![path(name)],
+                                }
+                            )
+                            .await
+                            .is_err()
+                    );
+                }
+            }
+            assert_eq!(
+                git(root, &["ls-files", "old"]),
+                if stage {
+                    b"old\n".as_slice()
+                } else {
+                    b"old/file\n"
+                }
+            );
+            assert_eq!(std::fs::read(root.join("new/file")).unwrap(), b"original");
+        }
+        assert_eq!(std::fs::read(root.join("old/file")).unwrap(), b"original");
+        std::fs::rename(root.join("old"), root.join("saved")).unwrap();
+        replace();
+        git(root, &["add", "--", "old"]);
+        let outcome = run(
+            &service,
+            &repository,
+            GitWriteAction::Discard {
+                path: paths,
+                source: DiscardSource::Head,
+            },
+        )
+        .await;
+        assert!(
+            outcome
+                .target
+                .iter()
+                .all(|t| t.completion == TargetCompletion::Completed),
+            "{:?}",
+            outcome.target
+        );
+        assert_eq!(std::fs::read(root.join("old/file")).unwrap(), b"original");
+        assert_eq!(git(root, &["ls-files", "old"]), b"old/file\n");
+    }
+}

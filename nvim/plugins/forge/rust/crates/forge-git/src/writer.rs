@@ -896,7 +896,11 @@ impl GitWriteAction {
                     continue;
                 }
                 Self::Discard { path, source } => {
-                    for path in path {
+                    // Remove captured replacement leaves before restoring children,
+                    // regardless of the order in which the view selected them.
+                    let mut ordered: Vec<_> = path.iter().collect();
+                    ordered.sort_by_key(|target| precondition.tracked(target));
+                    for path in ordered {
                         let command = match source {
                             DiscardSource::Index => PathCommand::DiscardIndex,
                             DiscardSource::Head => PathCommand::DiscardHead,
@@ -1537,6 +1541,18 @@ fn run_path_group(
                         .context("discard root missing")?,
                     path,
                 )?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileTypeExt;
+                    if std::fs::symlink_metadata(&destination)?
+                        .file_type()
+                        .is_symlink_dir()
+                    {
+                        std::fs::remove_dir(destination)
+                            .context("delete captured directory link")?;
+                        continue;
+                    }
+                }
                 std::fs::remove_file(destination).context("delete captured untracked file")?;
             }
             return Ok(completed_without_command());

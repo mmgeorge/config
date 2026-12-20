@@ -573,3 +573,25 @@ async fn raw_path_and_symlink_checkpoint_does_not_follow_external_content() {
         b"/outside/never-read"
     );
 }
+
+#[tokio::test]
+async fn directory_replacement_does_not_capture_through_a_link() -> Result<()> {
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    fs::create_dir(root.join("old"))?;
+    fs::write(root.join("old/file"), "original")?;
+    forge_git::test_support::stage_and_commit(root, &["old/file"], "directory");
+    fs::rename(root.join("old"), root.join("new"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir("new", root.join("old"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("new", root.join("old"))?;
+    let record = workspace.capture(1).await;
+    assert_eq!(record.read(&workspace.store, "old/file")?, None);
+    assert_eq!(record.read(&workspace.store, "old")?, Some(b"new".to_vec()));
+    assert_eq!(
+        record.read(&workspace.store, "new/file")?,
+        Some(b"original".to_vec())
+    );
+    Ok(())
+}
