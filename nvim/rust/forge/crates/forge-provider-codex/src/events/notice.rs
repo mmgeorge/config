@@ -75,6 +75,8 @@ pub(super) fn ignored(method: &str) -> bool {
             | "thread/archived"
             | "thread/closed"
             | "thread/deleted"
+            | "thread/goal/cleared"
+            | "thread/goal/updated"
             | "thread/name/updated"
             | "thread/prediction/updated"
             | "thread/readState/changed"

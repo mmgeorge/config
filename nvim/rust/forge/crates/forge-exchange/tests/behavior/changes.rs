@@ -1,10 +1,17 @@
 use forge_exchange::{
     ConversationSection, ExchangeChangeResult, ExchangeOutcome,
-    change::{ProviderChangeIndex, ProviderDiffBuilder},
+    change::{ProviderChangeIndex, ProviderDiffBuilder, workspace_line_counts},
 };
-use forge_exchange::{HostFileChange, test_support::running_exchange, turn::test_support::address};
+use forge_exchange::{
+    HostFileChange,
+    test_support::running_exchange,
+    turn::test_support::{ObserveEvent as _, address, item_event},
+};
 use forge_provider_api::control::ToolCallId;
-use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
+use forge_provider_api::{
+    InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ProviderChangeKind,
+    ProviderChangeSet, ProviderFileChange, ToolCompletion, ToolDescriptor, ToolOutcome, TurnAddress,
+};
 use std::collections::BTreeSet;
 
 #[test]
@@ -45,6 +52,7 @@ fn workspace_totals_keep_reported_plan_edits_and_both_sides_of_a_move()
         &BTreeSet::from([draft.clone(), "src/old.rs".into(), "src/new.rs".into()])
     );
     assert_eq!(ProviderChangeIndex::workspace_file_count(&exchange), 2);
+    assert_eq!(workspace_line_counts(&exchange), Some((1, 1)));
     let stats = ProviderChangeIndex::workspace_stats(ConversationSection::whole(&exchange));
     assert_eq!(
         (stats.file_count, stats.additions, stats.deletions),
@@ -54,6 +62,83 @@ fn workspace_totals_keep_reported_plan_edits_and_both_sides_of_a_move()
     assert!(patch.contains(&draft));
     assert!(patch.contains("+first draft"));
     Ok(())
+}
+
+#[test]
+fn workspace_line_counts_keep_repeated_operations_and_deduplicate_host_edits()
+-> forge_exchange::error::Result<()> {
+    let mut exchange = running_exchange("orchard");
+    let turn = address(&exchange, "survey");
+    exchange.start_turn(turn.clone(), 1)?;
+    let initial = orchard_edit("@@ -1 +1,2 @@\n-apple\n+pear\n+plum");
+    observe_orchard_edit(&mut exchange, &turn, "thin", initial.clone())?;
+    exchange.record_host_file_change(&HostFileChange {
+        reservation: None,
+        scope: turn.scope.clone(),
+        call_id: ToolCallId::new("prune")?,
+        native_item_id: Some(ItemId::new("thin")?),
+        changes: initial,
+    })?;
+    observe_orchard_edit(
+        &mut exchange,
+        &turn,
+        "harvest",
+        orchard_edit("@@ -1,2 +1 @@\n pear\n-plum"),
+    )?;
+    assert_eq!(workspace_line_counts(&exchange), Some((2, 2)));
+    Ok(())
+}
+
+#[test]
+fn workspace_line_counts_omit_missing_and_truncated_diffs() -> forge_exchange::error::Result<()> {
+    for report in [ProviderChangeSet::default(), orchard_edit("@@ -1 +1 @@\n-pear")] {
+        let mut exchange = running_exchange("orchard");
+        let turn = address(&exchange, "survey");
+        exchange.start_turn(turn.clone(), 1)?;
+        assert_eq!(workspace_line_counts(&exchange), Some((0, 0)));
+        observe_orchard_edit(
+            &mut exchange,
+            &turn,
+            "thin",
+            orchard_edit("@@ -1 +1 @@\n-apple\n+pear"),
+        )?;
+        observe_orchard_edit(&mut exchange, &turn, "harvest", report)?;
+        assert_eq!(workspace_line_counts(&exchange), None);
+    }
+    Ok(())
+}
+
+fn observe_orchard_edit(
+    exchange: &mut forge_exchange::Exchange,
+    turn: &TurnAddress,
+    id: &str,
+    changes: ProviderChangeSet,
+) -> forge_exchange::error::Result<()> {
+    let descriptor = ToolDescriptor {
+        title: "Prune orchard list".into(),
+        name: "prune".into(),
+        arguments: InspectableArguments::empty(),
+        semantics: Default::default(),
+    };
+    let start = ItemEvent::Started(ItemStart::FileChange(descriptor));
+    exchange.observe_event(&item_event(turn, id, start), 2)?;
+    let complete = ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
+        outcome: ToolOutcome::Succeeded,
+        descriptor: None,
+        output: None,
+        changes,
+    }));
+    exchange.observe_event(&item_event(turn, id, complete), 3)?;
+    Ok(())
+}
+
+fn orchard_edit(diff: &str) -> ProviderChangeSet {
+    ProviderChangeSet::from(vec![ProviderFileChange {
+        path: "orchard.txt".into(),
+        move_path: None,
+        kind: ProviderChangeKind::Update,
+        diff: diff.into(),
+    }])
 }
 
 /// An interrupted exchange keeps its baseline and explains the absent closing checkpoint.

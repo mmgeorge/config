@@ -135,6 +135,7 @@ impl AgentResultRow {
         profile_model: Option<String>,
         status: &str,
         totals: &forge_exchange::agent::AgentTotals,
+        line_counts: Option<(u64, u64)>,
         display: HeadingDisplay,
     ) -> Self {
         let tools = crate::heading::ToolTally {
@@ -148,6 +149,10 @@ impl AgentResultRow {
             reasoning: None,
             output: totals.agent_token_output_count,
         };
+        let mut files = totals.agent_file_changed_count.and_then(crate::heading::agent_file_label);
+        if let (Some(label), Some((added, deleted))) = (&mut files, line_counts) {
+            label.push_str(&format!(" +{added} -{deleted}"));
+        }
         Self {
             marker: match status {
                 "completed" => "✓",
@@ -169,7 +174,7 @@ impl AgentResultRow {
                     context_after: None,
                 },
                 display,
-                totals.agent_file_changed_count,
+                files,
                 (status != "completed").then(|| status.to_owned()),
             ),
         }
@@ -258,15 +263,13 @@ fn align_field(
 fn result_metrics(
     measurements: &HeadingMeasurements,
     display: HeadingDisplay,
-    changed_files: Option<u64>,
+    files: Option<String>,
     detail: Option<String>,
 ) -> [Option<String>; 6] {
     let speed = crate::heading::response_speed(
         measurements.output_tokens,
         measurements.estimated_model_active_ms,
     );
-    let files = changed_files
-        .and_then(crate::heading::agent_file_label);
     [
         crate::heading::tool_count_label(measurements.tools, None),
         (measurements.tools.total > 0)

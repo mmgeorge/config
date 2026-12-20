@@ -501,7 +501,7 @@ CREATE TABLE agent (
   state TEXT NOT NULL CHECK (state IN ('active','completed','failed','cancelled','interrupted','closed','incomplete')),
   started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, failure_json TEXT,
   tool_count INTEGER, tool_success_count INTEGER, tool_denial_count INTEGER, tool_duration_ms INTEGER,
-  input_tokens INTEGER, cached_input_tokens INTEGER, output_tokens INTEGER, file_changed_count INTEGER,
+  input_tokens INTEGER, cached_input_tokens INTEGER, output_tokens INTEGER, file_changed_count INTEGER, file_added_line_count INTEGER, file_deleted_line_count INTEGER,
   PRIMARY KEY (exchange_id, id),
   UNIQUE (exchange_id, invocation_key, native_id),
   FOREIGN KEY (exchange_id, origin_turn_id) REFERENCES turn(exchange_id, id) DEFERRABLE INITIALLY DEFERRED,

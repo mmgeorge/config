@@ -4091,6 +4091,7 @@ pub(crate) mod tests {
         let child_summary = ChildSummary {
             key: "child-0".into(),
             name: "research".into(),
+            line_counts: None,
             profile: None,
             model: None,
             state: ObservedAgentState::Finished(AgentOutcome::Completed),
@@ -4196,6 +4197,7 @@ pub(crate) mod tests {
         let running = crate::agent::summary::ChildSummary {
             key: "child-0".into(),
             name: "Worker".into(),
+            line_counts: None,
             profile: None,
             model: Some("model-a".into()),
             state: crate::agent::ObservedAgentState::Active(

@@ -26,7 +26,8 @@ pub(crate) fn observed_summaries(
         "SELECT id, coalesce(nickname, definition, native_id), model_id, reasoning_effort,
                 state, started_at_ms, finished_at_ms, failure_json, tool_count, tool_success_count,
                 tool_denial_count, tool_duration_ms, input_tokens, cached_input_tokens, output_tokens,
-                file_changed_count, definition FROM agent WHERE exchange_id = ?1 ORDER BY started_at_ms, id")?;
+                file_changed_count, definition, file_added_line_count, file_deleted_line_count
+         FROM agent WHERE exchange_id = ?1 ORDER BY started_at_ms, id")?;
     let mut rows = statement.query([exchange])?;
     let mut children = Vec::new();
     while let Some(row) = rows.next()? {
@@ -52,6 +53,7 @@ pub(crate) fn observed_summaries(
             },
             started: row.get(5)?,
             finished: row.get(6)?,
+            line_counts: row.get::<_, Option<u64>>(17)?.zip(row.get(18)?),
             totals: forge_exchange::agent::AgentTotals {
                 agent_tool_count: row.get(8)?,
                 agent_tool_success_count: row.get(9)?,

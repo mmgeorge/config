@@ -164,11 +164,12 @@ fn agent_result_rows_show_task_settings_and_files() -> Result<()> {
         Some("scout · model-a · medium".into()),
         "completed",
         &totals,
+        Some((8, 0)),
         HeadingDisplay::from_settings(Some(false), None),
     );
     let width = WidthProfile::default();
     let labels = aligned_agent_results(&[row], forge_buffer::width::LayoutWidth::from(&width))?;
-    assert_eq!(labels, ["✓ harvest-7 · scout · model-a · medium · 2s · 1 file"]);
+    assert_eq!(labels, ["✓ harvest-7 · scout · model-a · medium · 2s · 1 file +8 -0"]);
     Ok(())
 }
 
@@ -185,7 +186,7 @@ fn agent_result_rows_align_task_duration_and_tool_columns() -> Result<()> {
             agent_file_changed_count: Some(files),
             ..Default::default()
         };
-        AgentResultRow::observed(name, None, "completed", &totals, display)
+        AgentResultRow::observed(name, None, "completed", &totals, None, display)
     };
     let rows = [
         row("orchard-1", 670_000, 58, 61, 27_000, 9),

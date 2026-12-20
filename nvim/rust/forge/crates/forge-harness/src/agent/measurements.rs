@@ -10,6 +10,14 @@ use std::{
 #[derive(Debug, Default)]
 pub(super) struct Measurements(Mutex<Cursor>);
 
+/// Display facts for one child across all its observed turns.
+pub(super) struct ChildMeasurements {
+    pub totals: AgentTotals,
+    pub line_counts: Option<(u64, u64)>,
+    pub has_plan_edits: bool,
+    pub model: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Cursor {
     index: Arc<Index>,
@@ -41,6 +49,7 @@ struct Contribution {
     finished: Option<i64>,
     model: Option<String>,
     paths: Arc<BTreeSet<String>>,
+    line_counts: Option<(u64, u64)>,
     has_plan_edits: bool,
 }
 
@@ -57,6 +66,8 @@ struct Sums {
     input: Sum,
     cached_input: Sum,
     output: Sum,
+    additions: Sum,
+    deletions: Sum,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,7 +120,7 @@ impl Measurements {
     pub(super) fn totals(
         &self,
         exchanges: &[Exchange],
-    ) -> (AgentTotals, bool, Option<String>) {
+    ) -> ChildMeasurements {
         let mut cursor = self
             .0
             .lock()
@@ -133,15 +144,13 @@ impl Measurements {
             }
             Arc::make_mut(&mut cursor.index).replace(position, observed);
         }
-        (
-            cursor.index.totals(),
-            cursor.index.authoring_turns != 0,
-            cursor
-                .index
-                .models
-                .last_key_value()
-                .map(|(_, model)| model.clone()),
-        )
+        let index = &cursor.index;
+        ChildMeasurements {
+            totals: index.totals(),
+            line_counts: index.line_counts(),
+            has_plan_edits: index.authoring_turns != 0,
+            model: index.models.last_key_value().map(|(_, model)| model.clone()),
+        }
     }
 }
 
@@ -176,6 +185,10 @@ impl Contribution {
                 .find_map(|turn| turn.resolved_model())
                 .map(|model| model.model_id.to_string()),
             paths,
+            line_counts: match previous_paths {
+                Some(previous) => previous.line_counts,
+                None => change::workspace_line_counts(exchange),
+            },
             has_plan_edits,
         }
     }
@@ -211,6 +224,9 @@ impl Index {
 
     fn update(&mut self, contribution: &Contribution, add: bool, paths_changed: bool) {
         self.totals.update(&contribution.totals, add);
+        let (additions, deletions) = contribution.line_counts.unzip();
+        self.totals.additions.update(additions, add);
+        self.totals.deletions.update(deletions, add);
         update_counter(
             &mut self.unfinished,
             contribution.started.is_none() || contribution.finished.is_none(),
@@ -228,6 +244,13 @@ impl Index {
                 update_multiset(&mut self.paths, path.clone(), add);
             }
         }
+    }
+
+    fn line_counts(&self) -> Option<(u64, u64)> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        self.totals.additions.value().zip(self.totals.deletions.value())
     }
 
     fn totals(&self) -> AgentTotals {
@@ -334,7 +357,7 @@ mod tests {
     // Exercise replacement of the cached indexes directly, including unknown and overlapping facts.
     #[test]
     fn replacing_a_turn_recovers_unknown_totals_and_releases_its_paths() {
-        let contribution = |started, finished, tokens, paths: &[&str]| Contribution {
+        let contribution = |started, finished, tokens, paths: &[&str], line_counts| Contribution {
             totals: AgentTotals {
                 agent_token_input_count: tokens,
                 ..Default::default()
@@ -343,18 +366,21 @@ mod tests {
             finished,
             model: None,
             paths: Arc::new(paths.iter().map(|path| (*path).to_owned()).collect()),
+            line_counts,
             has_plan_edits: false,
         };
         let mut index = Index::default();
         index.replace(
             0,
-            contribution(10, Some(20), Some(5), &["gallery", "catalog"]),
+            contribution(10, Some(20), Some(5), &["gallery", "catalog"], Some((3, 1))),
         );
-        index.replace(1, contribution(16, None, None, &["catalog", "schedule"]));
+        index.replace(1, contribution(16, None, None, &["catalog", "schedule"], None));
+        assert_eq!(index.line_counts(), None);
         assert_eq!(index.totals().agent_token_input_count, None);
         assert_eq!(index.totals().agent_elapsed_ms, None);
         assert_eq!(index.totals().agent_file_changed_count, Some(3));
-        index.replace(1, contribution(16, Some(40), Some(7), &["catalog"]));
+        index.replace(1, contribution(16, Some(40), Some(7), &["catalog"], Some((0, 4))));
+        assert_eq!(index.line_counts(), Some((3, 5)));
         assert_eq!(index.totals().agent_token_input_count, Some(12));
         assert_eq!(index.totals().agent_elapsed_ms, Some(30));
         assert_eq!(index.totals().agent_file_changed_count, Some(2));

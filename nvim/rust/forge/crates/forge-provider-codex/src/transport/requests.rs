@@ -135,6 +135,7 @@ impl<'a> OpenThread<'a> {
                 agents: (resources.native_agents && model.supports_v2 && !resources.agents.is_empty())
                     .then_some(&resources.agents),
                 thread_unload_delay_secs: 0,
+                suppress_unstable_features_warning: true,
                 tools: ToolPolicy::new(resources.native_agents && model.supports_v2),
                 resources,
                 model_reasoning_effort: model.reasoning.as_deref(),
@@ -151,6 +152,7 @@ struct ThreadConfig<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     agents: Option<&'a std::collections::BTreeMap<String, crate::resources::RoleFile>>,
     thread_unload_delay_secs: u32,
+    suppress_unstable_features_warning: bool,
     #[serde(flatten)]
     tools: ToolPolicy,
     #[serde(flatten)]

@@ -697,6 +697,43 @@ fn saved_agents_expand_typed_outcomes() -> Result<()> {
     Ok(())
 }
 
+/// Saved agent rows display their stored line counts when both values are available.
+#[test]
+fn saved_agents_show_only_complete_line_counts() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "tool_call",
+            column_name: "file_changes_json" | "file_added_line_count" | "file_deleted_line_count",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let width = WidthProfile::default();
+    let expanded = HashSet::from([FoldId("1:agents".into())]);
+    for (counts, expected) in [
+        ((Some(8), Some(0)), "2 files +8 -0"),
+        ((Some(8), None), "2 files"),
+        ((None, None), "2 files"),
+    ] {
+        store.connection.execute(
+            "UPDATE agent SET file_changed_count = 2, file_added_line_count = ?1,
+                              file_deleted_line_count = ?2 WHERE id = 'fixture-child'",
+            rusqlite::params![counts.0, counts.1],
+        )?;
+        let entry = store
+            .indexed_transcript_expansion_with_usage("session", "1", &width, &expanded, SHOWN)?
+            .context("missing saved exchange")?;
+        let agent = entry
+            .entry
+            .block
+            .iter()
+            .find(|row| row.id.0 == "1:agents:fixture-child")
+            .context("missing saved agent")?;
+        assert!(agent.text.wire_rows()[0].ends_with(expected), "{:?}", agent.text);
+    }
+    Ok(())
+}
+
 /// Addressing a nested call must recover its ancestors without rereading their bodies.
 /// Only the storage fixture can deny those reads while opening the tool.
 #[test]

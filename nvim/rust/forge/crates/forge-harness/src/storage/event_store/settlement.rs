@@ -839,12 +839,14 @@ fn write_observed_children(
             ObservedAgentState::NotObserved => "incomplete",
         };
         let totals = &summary.totals;
+        let (additions, deletions) = summary.line_counts.unzip();
         tx.execute(
             "INSERT INTO agent(exchange_id,id,parent_id,origin_turn_id,invocation_key,native_id,
                native_thread_id,identity_json,ancillary_json,nickname,definition,task,model_id,reasoning_effort,
                state,started_at_ms,finished_at_ms,failure_json,tool_count,tool_success_count,tool_denial_count,
-               tool_duration_ms,input_tokens,cached_input_tokens,output_tokens,file_changed_count)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
+               tool_duration_ms,input_tokens,cached_input_tokens,output_tokens,file_changed_count,
+               file_added_line_count,file_deleted_line_count)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
              ON CONFLICT(exchange_id,id) DO UPDATE SET
                 native_thread_id=excluded.native_thread_id,identity_json=excluded.identity_json,
                 ancillary_json=excluded.ancillary_json,nickname=excluded.nickname,definition=excluded.definition,
@@ -853,7 +855,9 @@ fn write_observed_children(
                 tool_count=excluded.tool_count,tool_success_count=excluded.tool_success_count,
                 tool_denial_count=excluded.tool_denial_count,tool_duration_ms=excluded.tool_duration_ms,
                 input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,
-                output_tokens=excluded.output_tokens,file_changed_count=excluded.file_changed_count",
+                output_tokens=excluded.output_tokens,file_changed_count=excluded.file_changed_count,
+                file_added_line_count=excluded.file_added_line_count,
+                file_deleted_line_count=excluded.file_deleted_line_count",
             params![
                 exchange_row_id,
                 summary.key,
@@ -883,6 +887,8 @@ fn write_observed_children(
                 totals.agent_token_cached_input_count,
                 totals.agent_token_output_count,
                 totals.agent_file_changed_count,
+                additions,
+                deletions,
             ],
         )?;
 

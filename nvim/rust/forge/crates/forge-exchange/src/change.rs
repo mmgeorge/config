@@ -2,8 +2,9 @@
 pub mod replay;
 
 use crate::{ConversationSection, Exchange, turn::ToolCall};
+use forge_diff::patch::UnifiedPatch;
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Name of the state directory that holds every session's plan authoring trees.
 pub const AUTHORING_ROOT: &str = "plan-workspaces";
@@ -95,6 +96,33 @@ impl ProviderChangeIndex {
     }
 }
 
+/// Count cumulative workspace lines in successful, attributed edit operations.
+///
+/// Return zero for no reported workspace edits, or no counts if an attributed
+/// operation lacks a usable text diff. A committed host edit takes precedence
+/// over its correlated native item.
+pub fn workspace_line_counts(exchange: &Exchange) -> Option<(u64, u64)> {
+    let host_items: HashSet<_> = exchange
+        .host_file_changes
+        .iter()
+        .filter_map(|effect| {
+            effect
+                .native_item_id
+                .as_ref()
+                .map(|id| (&effect.scope, id.as_str()))
+        })
+        .collect();
+    let native_changes = exchange.tools().filter_map(|(turn, tool)| {
+        (successful_file_change(tool)
+            && !host_items.contains(&(&turn.provider().scope, tool.id.as_str())))
+            .then_some(&tool.change)
+    });
+    let host_changes = exchange.host_file_changes.iter().map(|effect| &effect.changes);
+    native_changes
+        .chain(host_changes)
+        .try_fold((0, 0), add_workspace_lines)
+}
+
 /// Whether the exchange owns a successful reported or committed host plan edit.
 pub fn has_authoring_changes(exchange: &Exchange) -> bool {
     reported_changes(exchange).any(authoring_change)
@@ -117,6 +145,53 @@ fn change_paths(change: &ProviderFileChange) -> impl Iterator<Item = String> + '
     std::iter::once(change.path.as_str())
         .chain(change.move_path.as_deref())
         .map(normalize_path)
+}
+
+fn add_workspace_lines(totals: (u64, u64), changes: &ProviderChangeSet) -> Option<(u64, u64)> {
+    if changes.is_empty() {
+        return None;
+    }
+    changes
+        .files()
+        .iter()
+        .filter(|change| workspace_paths(change_paths(change)).next().is_some())
+        .try_fold(totals, |(additions, deletions), change| {
+            let (added, deleted) = operation_line_counts(change)?;
+            Some((
+                additions.checked_add(added)?,
+                deletions.checked_add(deleted)?,
+            ))
+        })
+}
+
+fn operation_line_counts(change: &ProviderFileChange) -> Option<(u64, u64)> {
+    let diff = change.diff.as_str();
+    if diff.is_empty() {
+        return None;
+    }
+    let framed;
+    let source = if diff.starts_with("@@ ") {
+        framed = format!("--- a/file\n+++ b/file\n{diff}");
+        framed.as_str()
+    } else if diff.starts_with("diff --git ") || diff.starts_with("--- ") {
+        diff
+    } else {
+        let lines = u64::try_from(diff.lines().count()).ok()?;
+        return match change.kind {
+            ProviderChangeKind::Add => Some((lines, 0)),
+            ProviderChangeKind::Delete => Some((0, lines)),
+            ProviderChangeKind::Update | ProviderChangeKind::Move => None,
+        };
+    };
+    let patch = UnifiedPatch::parse(source).ok()?;
+    let [file] = patch.file.as_slice() else {
+        return None;
+    };
+    if file.binary {
+        return None;
+    }
+    let (added, deleted) = file.line_counts();
+    Some((u64::try_from(added).ok()?, u64::try_from(deleted).ok()?))
 }
 
 #[derive(Default)]

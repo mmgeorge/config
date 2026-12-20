@@ -128,8 +128,13 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-Forge opens `state/v117/` with history schema 122. Older sessions, transcripts,
-plans and checkpoints remain in their original directories. This host cannot
+Forge opens `state/v117/` with history schema 123. On the first writable
+startup, Forge upgrades schema 122 in place and preserves existing sessions.
+If another host still holds this directory, close that host and retry.
+Earlier builds cannot open the upgraded database.
+
+Sessions, transcripts, plans and checkpoints from earlier state directories
+remain in those directories. This host cannot
 list, preview, resume or fork them. Older hosts can finish their work there.
 `:ForgeHistoryClear` skips versions with active owners. Preferences and
 permissions remain outside the versioned history directory.
@@ -1851,6 +1856,11 @@ settings alongside its task name. Open a task row to inspect the child.
 During a live exchange, **Thought** also links to the child. The child row shows
 its model and thinking level when reported. A missing child transcript can limit
 the view to the invocation and its result.
+
+When line counts are available, the **Agents** fold displays them alongside
+the file count, as in `2 files +8 -3`. Additions and deletions accumulate over
+successive reported edits. When either count is unavailable, the row displays
+the file count alone.
 
 The live status area groups running sibling agents by profile, model, and
 reasoning effort. A group with one agent fits on one line with its task name,

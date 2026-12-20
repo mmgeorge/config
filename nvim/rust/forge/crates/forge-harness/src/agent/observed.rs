@@ -313,7 +313,7 @@ impl ObservedAgent {
 
     /// Prefer the child's most recent resolved turn over its launch metadata.
     pub(crate) fn model_label(&self) -> Option<String> {
-        let (_, _, model) = self.measurements.totals(&self.exchanges);
+        let model = self.measurements.totals(&self.exchanges).model;
         self.model_label_for(model.as_deref(), " ")
     }
 
@@ -510,17 +510,13 @@ impl ObservedAgent {
         true
     }
 
-    /// Obtain the incrementally maintained child totals, plan-edit flag and model label.
-    pub(crate) fn summary_measurements(
-        &self,
-    ) -> (forge_exchange::agent::AgentTotals, bool, Option<String>) {
-        let (totals, has_plan_edits, model) = self.measurements.totals(&self.exchanges);
-        (
-            totals,
-            has_plan_edits,
-            self.model_label_for(model.as_deref(), " · "),
-        )
+    /// Get the cached child measurements with the model and effort formatted for display.
+    pub(super) fn summary_measurements(&self) -> super::measurements::ChildMeasurements {
+        let mut summary = self.measurements.totals(&self.exchanges);
+        summary.model = self.model_label_for(summary.model.as_deref(), " · ");
+        summary
     }
+
     /// Get the first positive native association time.
     pub fn created_at_ms(&self) -> i64 {
         self.head.created_at_ms
@@ -1182,5 +1178,8 @@ mod tests {
             .expect("in-turn change recorded");
         assert_eq!(agent.exchanges().len(), 1);
         assert_eq!(agent.exchanges()[0].host_file_changes, vec![in_turn_change]);
+        let summary = crate::agent::summary::ChildSummary::observed(&agent);
+        assert_eq!(summary.totals.agent_file_changed_count, Some(1));
+        assert_eq!(summary.line_counts, Some((1, 1)));
     }
 }

@@ -6,6 +6,11 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::{
+    Context,
+    state::{self, IdleVersion, StateLease},
+};
+
 /// Distinguish state ownership, SQLite, and schema failures.
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
@@ -30,10 +35,11 @@ pub fn in_memory() -> Result<Connection, DatabaseError> {
     Ok(connection)
 }
 
+
 /// Keep the state version alive until SQLite closes.
 pub struct HistoryConnection {
     connection: Connection,
-    _lease: super::state::StateLease,
+    _lease: StateLease,
 }
 
 impl HistoryConnection {
@@ -55,14 +61,7 @@ impl HistoryConnection {
         root: &Path,
         attach: fn(&Connection, &Path) -> crate::Result<()>,
     ) -> Result<Self, DatabaseError> {
-        let path = super::state::database(root);
-        let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
-        let directory = super::state::directory(root);
-        let _bootstrap = super::state::bootstrap_lock(&directory, "harness")
-            .map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(&path, OpenFlags::default())?;
-        super::schema::initialize_current(&mut connection)
-            .map_err(DatabaseError::Initialization)?;
+        let (connection, lease) = open_writable(root)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
@@ -72,7 +71,7 @@ impl HistoryConnection {
 
     /// Read current history without admitting schema writes.
     pub fn read_only(root: &Path) -> Result<Self, DatabaseError> {
-        let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
+        let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
         let connection = connection_open(
             &super::state::database(root),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -84,6 +83,37 @@ impl HistoryConnection {
             _lease: lease,
         })
     }
+}
+
+fn open_writable(root: &Path) -> Result<(Connection, StateLease), DatabaseError> {
+    {
+        let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
+        let _bootstrap = state::bootstrap_lock(lease.directory(), "harness")
+            .map_err(DatabaseError::Initialization)?;
+        let mut connection = connection_open(&state::database(root), OpenFlags::default())?;
+        let error = match super::schema::initialize_current(&mut connection) {
+            Ok(()) => return Ok((connection, lease)),
+            Err(error) => error,
+        };
+        if !super::schema::needs_migration(&connection).map_err(DatabaseError::Initialization)? {
+            return Err(DatabaseError::Initialization(error));
+        }
+    }
+    migrate_history(root).map_err(DatabaseError::Initialization)
+}
+
+fn migrate_history(root: &Path) -> crate::Result<(Connection, StateLease)> {
+    let mut exclusive = IdleVersion::try_open(root, state::VERSION)?
+        .context("cannot migrate Harness history while another Forge host holds the state lease")?;
+    crate::ensure!(
+        exclusive.hold_admission()?,
+        "cannot migrate Harness history while another Forge host is opening state"
+    );
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+    let mut connection = connection_open(&state::database(root), flags)?;
+    super::schema::migrate(&mut connection)?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    Ok((connection, exclusive.into_state_lease()?))
 }
 
 impl Deref for HistoryConnection {

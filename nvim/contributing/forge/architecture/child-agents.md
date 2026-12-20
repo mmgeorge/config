@@ -12,6 +12,10 @@ The [timeline](timeline.md#exchange-content) mirrors live children into a flat `
 
 A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
 
+Harness counts distinct workspace paths and cumulative line additions and deletions from successful edits it can attribute to each child. Repeated edits contribute their own line counts. The parent exchange's [checkpoint comparison](checkpoints.md) measures the net workspace change and may include activity outside those observations.
+
+Harness writes the child's line counts with its summary at parent settlement. Expanding a saved Agents fold loads those counts from the summary row. Older summary rows leave the counts unset, and the fold displays the file count alone when line counts are unavailable.
+
 ## Child attribution
 
 Providers own delegation. An adapter can skip conflicting child metadata while preserving the original route and reporting the specific conflict. An observation alone cannot authorize a callback. Reject a request with an explicit unknown child identity at its own callback boundary. Transport failures and missing completion evidence for admitted work still require separate recovery.

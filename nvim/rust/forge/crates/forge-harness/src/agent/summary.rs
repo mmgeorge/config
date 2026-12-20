@@ -18,13 +18,16 @@ pub struct ChildSummary {
     pub started: i64,
     pub finished: Option<i64>,
     pub totals: AgentTotals,
+    /// Cumulative workspace additions and deletions when both are known.
+    #[serde(default)]
+    pub line_counts: Option<(u64, u64)>,
     #[serde(default)]
     pub has_plan_edits: bool,
 }
 
 impl ChildSummary {
     pub fn observed(agent: &ObservedAgent) -> Self {
-        let (totals, has_plan_edits, model) = agent.summary_measurements();
+        let measurements = agent.summary_measurements();
         let state = match (agent.availability(), agent.state()) {
             (_, state @ ObservedAgentState::Finished(_)) => state,
             (ObservedAgentAvailability::Unavailable, _) => ObservedAgentState::NotObserved,
@@ -34,13 +37,14 @@ impl ChildSummary {
             key: agent.history_key(),
             name: agent.task_label().to_owned(),
             profile: agent.description().definition.clone(),
-            model,
+            model: measurements.model,
             state,
             started: agent.created_at_ms(),
             finished: matches!(state, ObservedAgentState::Finished(_))
                 .then(|| agent.observation_boundary_ms()),
-            totals,
-            has_plan_edits,
+            totals: measurements.totals,
+            line_counts: measurements.line_counts,
+            has_plan_edits: measurements.has_plan_edits,
         }
     }
 
@@ -54,6 +58,7 @@ impl ChildSummary {
             metadata,
             status,
             &self.totals,
+            self.line_counts,
             display,
         )
     }
