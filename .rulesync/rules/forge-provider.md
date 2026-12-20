@@ -20,7 +20,7 @@ Before designing or editing, trace the operation from the Harness caller through
 2. Enumerate every selectable entry in `nvim/rust/forge/crates/forge-providers/src/registry.rs`, following each to `forge-provider-<name>/definition/src/lib.rs` (declared support), `src/registration.rs` (factory), and its native implementation (negotiated support). Keep the ordered catalog in `forge-test` in sync when adding an adapter. Antigravity uses ACP in `forge-provider-antigravity`, shared execution lives in `forge-provider-runtime`, and `forge-provider-mock` cannot prove native support.
 3. For each provider, identify the native operation, preconditions, and verification test from the installed SDK, protocol schema, negotiated capabilities, and wire fixtures. A CLI command or incoming event alone does not prove the adapter can issue a request.
 
-When a provider cannot implement the requested behavior, **tell the user as soon as the gap is clear**: name the provider, the missing or conditional operation, the evidence, and the user-visible effect. Distinguish unsupported behavior from unverified support, continue the supported work, and ask before altering agreed behavior or adding a workaround with different effects.
+When a provider cannot implement the requested behavior, **tell the user as soon as the gap is clear**: name the provider, the missing or conditional operation, the evidence, and the user-visible effect. Continue the supported work, and ask before altering agreed behavior or adding a workaround with different effects.
 
 ## Implement and verify
 

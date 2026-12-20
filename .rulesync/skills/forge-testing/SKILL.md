@@ -5,101 +5,59 @@ description: Guides Forge Lua and Rust test selection, fixture design and regres
 
 # Forge tests
 
+Follow the global `testing` and `protocols` skills alongside `.rulesync/rules/forge-tests.md`. This skill covers Forge-specific suite selection, Rust and Lua fixture recipes, and the exception bar for private Rust unit tests.
+
 ## Choose Lua or Rust
 
-Name the failure a user would notice. Find existing coverage and ask which component could still break if the other side returned exactly the expected result.
+Name the failure a user would notice, check existing coverage, and ask which component could still break if the other side returned the expected result.
 
 | Scenario | Rust owns | Lua owns |
 | --- | --- | --- |
 | Stop and resubmit | The host acknowledges Stop and isolates late provider events from the next turn. | Composer mappings preserve keypress order and the status split updates without taking focus. |
-| Refresh a review | The host builds the correct diff and persists comments. | Applying a delayed refresh preserves newer edits, folds and cursor position. |
-| Jump to a definition | The host authorizes access and resolves the proposal target. | Neovim opens the file at the correct byte column and jump back restores the review. |
-| Deliver a response | The host emits the expected payload. | The Lua client routes interleaved replies to the right callbacks and releases pending requests on disconnect. |
+| Refresh a review | The host builds the correct diff and persists comments. | Applying a delayed refresh preserves newer edits, folds, and cursor position. |
+| Jump to a definition | The host authorizes access and resolves the proposal target. | Neovim opens the file at the right byte column and jump back restores the review. |
+| Deliver a response | The host sends the expected response data. | The Lua client routes interleaved replies to the right callbacks and releases pending requests on disconnect. |
 
-Choose one side unless each has a distinct failure to catch. If the assertion only needs the host result, cover it in Rust. When both sides depend on a payload, have Rust verify the committed recording and Lua replay it through the real consumer. See `nvim/contributing/forge/editor-tests.md`.
-
-## Forge Lua tests are integration only
-
-Do not add Lua unit tests or move a single-function check into an integration file. Keep a regression only if it exercises how real components work together. Skip isolated formatting, state tables, helper permutations, forwarding and assertions that repeat a mock reply.
-
-Use `mini-test` and `neovim-lua-dev`. Each case already gets a fresh Neovim. Exercise mappings and inspect the screen in that process. Never launch another Neovim inside a test. Add a case to the owning area under `nvim/lua/forge/tests/integration/`. Start at the relevant state with `tests/support/mock_client.lua` or a recording. Drive a real mapping, buffer, view or client boundary. Assert the observable outcome. For example, deliver two preview replies out of order and verify the highlighted session's transcript stays visible. Mock the process when testing the client itself.
-
-Run editor regressions with `lua-test`. Mock the host, even when the feature crosses the process boundary. Use real Git only to verify Git behavior.
-
-### Reserve new live-host cases for provider smoke tests
-
-The existing Status worktree cases marked `-- requires-forge-host` also run in the host partition. Keep those exceptions limited to the marked cases.
-
-Keep exactly one `smoke_<provider>` case per selectable provider in `nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua`. Run a single composer submission through the real Forge executable and native adapter to an offline scripted peer. Check that its reply appears in the transcript. Keep feature assertions, recovery scenarios and provider permutations out of this smoke.
-
-Only add a live-host case when adding a selectable provider. Update the expected smoke list in `.forge/checks/lua-adapter.test.nu` with the registry change. Never tag an ordinary regression with `-- requires-forge-host`. Run `lua-host-test` after `rust-build`.
-
-## Rust tests
-
-Follow the `testing` skill (10–25 lines per formatted test, smallest public boundary, no low-value getter/forwarding/field-mapping tests) and `protocols` for transport boundaries. Write an integration test in the owning crate's `tests/` directory by default, even when exercising a single public function. Keep one observable regression per case, and only keep multi-step sequences together when their ordering is the point (such as proving a handoff arrives only once).
-
-For resource selection and permission decisions, start with `forge_harness::Harness::in_memory()`. Inject skills, bundle files, agent profile documents, check definitions or permission rules through the builder and call `build()?`. Put these integration cases in `forge-harness/tests/behavior/`. Check what the selected provider sees or which action a policy permits. Avoid creating directories, configuration files, databases and repository seeds for these cases. Exercise filesystem discovery, path identity and persisted state separately when those are the behavior at risk.
-
-For a service workflow, import `forge_test::prelude::*` and start with `let mut test = Test::new().await?`. Use `test.provider().respond("Done").await?`, then `let exchange = test.chat("Review").await?`. When you need to act before settlement, split that into `let prompt = test.submit("Review").await?` and `test.settled(&prompt).await?`. Assert the saved outcome and finish with `test.shutdown().await`. See [working examples](references/recipes.md).
-
-Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPromptStep` actions for the next provider invocation. Use `step::run_check("first")`, `step::barrier("waiting")` and `step::response("Done")` for ordinary actions. Use `respond` for a single reply. Queue behavior before submitting. Use the typed provider controls in `forge-test`. Use `step::tool` with real tool arguments only when no dedicated helper fits. Check names and arbitrary tool arguments are validated at runtime.
-
-Use the `testing` skill for fixture design and `protocols` for transport boundaries. Prefer a high-level operation such as `test.fork_to("claude").await?`. For a specific editor command, use `test.client.rpc(Some(&test.session), SessionCommand::pause("pause")).await?` with `forge_harness::protocol::SessionCommand`. Read session state through `client.state(session).await?` and its `ActiveState` fields. Use `send_rpc` for interleaving and `rpc_response` when the response envelope matters. Inspect `Response::error()` for a rejected operation. Add missing typed operations to the owning protocol module. Keep method strings, JSON construction, and frame decoding out of scenarios. Do not move synthetic replies into JSON files or test Serde round trips.
+Choose one side unless each catches a distinct failure. If the assertion only needs the host result, cover it in Rust. When both sides depend on wire data, verify the committed recording in Rust and replay it through the real Lua consumer. See `nvim/contributing/forge/editor-tests.md`.
 
 ## Choose the Rust suite
 
-Extend an existing integration suite when possible. Group related cases under `<crate>/tests/<suite>/main.rs`.
+Write integration tests in the owning crate's `tests/` directory by default and extend an existing suite under `<crate>/tests/<suite>/main.rs` when possible.
 
 | Behavior | Location and boundary |
 | --- | --- |
+| Resource selection, skills, profiles, checks, permissions | `forge-harness/tests/behavior/` with `forge_harness::Harness::in_memory()` |
 | Session, Stop, check delivery, agent coordination | `forge-harness-service/tests/service/` with `forge-test` |
-| Provider wire classification or ordering | Adapter's own `tests/` and native peer. Follow `.rulesync/rules/forge-provider.md` for provider semantics. |
-| Saved protocol payload, logs or Git template only | Owning crate's `tests/` with `forge-test-support` |
-| Private implementation invariant | Apply every exception criterion below before keeping a test under `src/`. |
+| Provider wire classification or ordering | Adapter's own `tests/` with a native scripted peer (see `.rulesync/rules/forge-provider.md`) |
+| Saved protocol data, logs, or Git template only | Owning crate's `tests/` with `forge-test-support` |
+| Private implementation invariant | Under `src/` only when every exception criterion below holds |
 
-## Decide what deserves coverage
+### Private Rust unit-test exception bar
 
-Use the behavior under test to choose among three outcomes.
+Treat any Rust test under `src/` as a unit test, including a separate test-only file or directory. Keep or add one only when **all** of the following hold:
 
-| Decision | Examples |
-| --- | --- |
-| Keep a focused unit test | A complex algorithm mishandles a boundary, a data structure loses entries during rebalancing, or a binary decoder accepts a truncated frame. |
-| Write an integration test | A late provider event affects a successor, an interrupted check loses its result, or reopening a session replays input twice. Exercise the real components together with a controlled external peer. |
-| Delete or skip | A constructor copies fields, a getter returns a value, a wrapper forwards arguments, a literal maps to an obvious enum, or an assertion restates setup. Even unique coverage of this kind needs no replacement. |
+1. It guards a nontrivial private invariant with a concrete failure mode (an algorithm boundary, data structure rebalancing, truncated binary decoding, transaction atomicity, or a forbidden SQL read on a live path).
+2. An integration test through the public API, a scripted peer, an injected failure, or a paused clock cannot detect that failure. Harder setup, private-field access, or a shorter test is not enough.
+3. It asserts an independently known result without mirroring the implementation, inspecting incidental lock state, or adding production test hooks.
+4. A brief comment explains what would break and why public observations miss it.
 
-## Require a specific reason for each Rust unit test
+Keep parsers, algorithms, and data structures with usable public APIs in `tests/`. Cover races, cancellation, retries, provider events, permissions, and recovery through integration tests with controlled mocks.
 
-Treat any Rust case under `src/` as a unit test, including a separate test-only file or directory. Keep or add one only when **all** of the following hold.
+## Forge Rust fixtures
 
-1. It protects a nontrivial private invariant with a concrete failure mode. Examples include an algorithm’s boundary condition, a data structure losing entries, a decoder accepting truncated bytes, transaction atomicity or a forbidden SQL read on a live path.
-2. An integration test using the public API, a scripted peer, an injected failure or a paused clock cannot detect that failure. A difficult setup, access to private fields or a shorter unit test is insufficient justification.
-3. It asserts an independently known result. Avoid mirroring the implementation, inspecting incidental lock state, or adding production test hooks.
-4. A brief comment explains what would break and why public observations miss it. For example, a correct transcript alone cannot reveal an extra SQL read during streaming.
+See [working examples](references/recipes.md) for full scenarios.
 
-A parser, algorithm or data structure with a usable public interface still belongs in `tests/`. Exercise races, cancellation, retries, provider events, permissions and recovery through integration tests with controlled mocks. Use a held interrupt to prove Stop acknowledges before collection. Reserve private concurrency tests for an invariant that remains invisible through those controls.
+- **In-memory policy and resource tests:** Start with `forge_harness::Harness::in_memory()`, inject skills, bundle files, agent profiles, check definitions, or permission rules through the builder, and call `build()?`. Assert what the selected provider sees or which action a policy permits without creating directories, config files, databases, or fixture repositories. Test filesystem discovery, path identity, and persisted state separately when those are at risk.
+- **Service workflows:** Import `forge_test::prelude::*` and start with `let mut test = Test::new().await?`. Queue behavior before submitting: use `test.provider().respond("Done").await?` for a single reply, or `test.provider().turn([...]).await?` with `step::run_check("first")`, `step::barrier("waiting")`, `step::response("Done")`, `step::ask`, `step::reply`, and `step::revise`. Run `let exchange = test.chat("Review").await?`, or split into `test.submit("Review").await?` and `test.settled(&prompt).await?` when acting before settlement. Finish with `test.shutdown().await`.
+- **Typed RPC and tool calls:** Prefer high-level helpers such as `test.fork_to("claude").await?`. For specific editor commands, call `test.client.rpc(Some(&test.session), SessionCommand::pause("pause")).await?` and read `client.state(session).await?` (`ActiveState`). Use `send_rpc` for interleaving, `rpc_response` for response envelopes, and `Response::error()` for rejected operations. Pass typed arguments to `step::tool` or `call_tool`, use `query_tool::<T>` for structured replies, and inspect `ToolReply::is_failure()` and `ToolReply::text` for raw model-visible output or refusals. Add missing typed operations to the owning protocol module instead of constructing JSON or method strings in tests.
+- **Transitions and typed state:** Trigger state changes through the owning RPC or `step::*` helper rather than mutating snapshot fields directly (seed saved records only when testing restoration). Read persisted state from service replies or typed `SqliteStore` queries on `test.store` (`load_exchange`, `load_plan`, `list_agent_task`). Keep raw SQL and column names out of workflow tests, and never add a production method just to expose a table, counter, or internal flag. Use `forge_test::storage` fault fixtures for deterministic write failures, and use the single-connection in-memory history schema for storage-layer no-read assertions.
+- **Ordering and Stop races:** Arm barriers and holds before launching work, keeping dispatch, provider acceptance, editor acknowledgement, and durable commit as separate observations. Prove Stop acknowledges while collection is still blocked. Use a paused Tokio clock for deadlines and never sleep to force a race.
 
-When reviewing old tests, delete obvious construction checks, simple getters, pass-throughs and duplicates. For a duplicate, identify the surviving case and the same failure it detects. Replace a private workflow test only when it catches a meaningful behavioral failure. Preserve distinct failure paths and platform-specific coverage. Avoid adding a public API solely to move a test.
+## Forge Lua fixtures
 
-## Audit requests and observations
+Use `mini-test` and `neovim-lua-dev` alongside `.rulesync/rules/forge-tests.md`.
 
-Follow `protocols` to replace `serde_json::Value` with production request, response, or event types. Pass typed arguments directly to `step::tool` or `call_tool`, and use `query_tool::<T>` when the tool returns a structured reply. For raw model-visible text or refusals, inspect `ToolReply::is_failure()` and `ToolReply::text` from `call_tool`. Keep arbitrary schemas only in tests exercising generic schema handling.
+- **RPC mocking:** In Lua production modules, bind one `local rpc = require("forge.rpc")` and call named operations such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or isolation hook, install `mock_client.new()` from `tests/support/mock_client.lua`, and register replies with `host:respond`, `host:handle`, `host:defer`, and `host:take`. Never override `client.request` or replace `package.loaded["forge.client"]` (which leaves captured references pointing at a real host). For client transport tests, keep the real client and mock the process instead.
+- **Provider smoke sync:** When adding a selectable provider, add its single `smoke_<provider>` case in `nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua` and update the expected smoke list in `.forge/checks/lua-adapter.test.nu` in the same change.
 
-In Lua production modules, use one `local rpc = require("forge.rpc")` and a named operation such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or an isolation hook. Install `mock_client.new()` from `tests/support/mock_client.lua` in the case. Register each RPC with `host:respond`, `host:handle` or `host:defer`. Use `host:take` for delayed responses. Never override `client.request` in a test. Keep the real client for transport tests and mock the process instead. Replacing `package.loaded["forge.client"]` can leave captured references connected to a real host.
-
-## Exercise the transition
-
-When migrating a fixture, check who owns the transition. For example, send an answer through the question RPC and inspect the returned snapshot. Assigning `snapshot.questions[0].resolution` skips revision validation, persistence and delivery. Use `step::ask`, `step::reply` and `step::revise` for the provider side. Reuse production command types in these helpers. A fixture may describe an existing saved record when the test exercises restoration.
-
-## Read typed state
-
-Use the service response or `test.store` for saved state. Reuse a typed `SqliteStore` read such as `load_exchange`, `load_plan` or `list_agent_task`. If the application lacks a meaningful entity query, implement it on the owning store with a typed return value and reuse it. Keep SQL, connection handles, column names and serialized row formats out of workflow tests. Never add a production method just to expose a table, a test counter or an internal flag.
-
-Use scoped fault fixtures in `forge_test::storage` for deterministic write failures. Keep deliberate corruption or recovery setup behind a named operation. Only storage-specific tests that verify schema, transactions or actual read boundaries should directly use SQLite. Use the production in-memory history schema when a single connection suffices. A reader on a second connection cannot enforce a no-read assertion on the writer.
-
-## Control ordering
-
-Arm holds before launch. A dispatch, provider acceptance, editor acknowledgement and durable commit are distinct observations. Keep the exact turn when injecting late events. Preserve unrelated replies and notifications through the shared client. Use a paused Tokio clock for deadlines.
-
-Reject trivial getter tests, mock self-checks and duplicate assertions with no distinct failure mode. Never manufacture real contention, run check commands, sleep for races, mutate internal locks, register global fixture paths or introduce production test hooks. A Stop test must observe acknowledgement while collection is still blocked.
-
-Follow the Rust and nextest skills for language and runner details. Inside Harness use configured checks. Outside Harness follow `nvim/contributing/forge/building-and-testing.md`.
+Follow the `rust` and `nextest` skills for language and runner details. Inside Harness use configured checks, and outside Harness follow `nvim/contributing/forge/building-and-testing.md`.

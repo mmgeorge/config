@@ -9,7 +9,7 @@ These paths start at the root of the checkout. Service examples live in [the ser
 | Native frames | [Claude peer](../../../../nvim/rust/forge/crates/forge-provider-claude/tests/provider/peer.rs) drives the real Claude adapter. Keep raw frames there. |
 | Failed check | [checks.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/checks.rs) uses `test.checks.started("first").await?` to select a command before sending its exit code. Check the same exchange after each continuation. |
 | Steering | [coordination/steering.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/coordination/steering.rs) varies consumption relative to acknowledgement. |
-| Child isolation | [coordination/races.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/coordination/races.rs) keeps distinct held turns and uses each request's own permission callback. |
+| Child isolation | [coordination/dispatch.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/coordination/dispatch.rs) keeps distinct held turns and uses each request's own permission callback. |
 | Stop and crash recovery | [owners/stop.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/owners/stop.rs) checks the Stop acknowledgement before interrupt collection. See `editor_exit_that_outlives_the_host_reopens_cancelled` for a replacement runtime reading the same state. |
 | Recording | [control/lsp.rs](../../../../nvim/rust/forge/crates/forge-tools/tests/control/lsp.rs) compares the Rust payload with the committed Lua recording using `forge_test_support::protocol::assert_matches_recording`. |
 
