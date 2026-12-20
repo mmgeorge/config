@@ -12,12 +12,14 @@ use forge_provider_api::{
     session::{HostToolEndpoint, ResourceLease, SessionBinding, SessionMode, SessionRequest},
 };
 use tokio::sync::{Mutex, OnceCell, mpsc};
+use tracing::Instrument;
 
 use crate::tools::control_server::ControlServer;
 use crate::tools::control_session::{BindingControl, ControlSession};
 
 use super::{
-    ProviderInput, ProviderRequest, approval::PermissionCoordinator, operation::OperationControl,
+    ProviderInput, ProviderRequest, approval::PermissionCoordinator,
+    operation::{OperationControl, trace},
 };
 
 mod fork_open;
@@ -1578,12 +1580,9 @@ impl ProviderBridge {
             forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
         );
         let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-        self.register_binding_operation(&context, binding).await?;
-        match self
-            .binding_collection
-            .adapter()
-            .thread_close(context, binding)
-            .await
+        let span = self.register_binding_operation(&context, binding).await?;
+        let close = self.binding_collection.adapter().thread_close(context, binding);
+        match trace(ProviderOperation::ThreadClose, close).instrument(span).await
         {
             Ok(()) => Err(primary),
             Err(cleanup) => Err(ProviderError::Combined {
@@ -1599,6 +1598,14 @@ impl ProviderBridge {
             self.binding_source_status(binding, owner, None),
             Ok(NativeBindingStatus::Active)
         ) {
+            tracing::trace!(
+                event_name = "adapter.notification",
+                direction = "outgoing",
+                provider = self.descriptor().kind.as_str(),
+                session_id = owner.session_id().as_str(),
+                binding_id = binding.as_str(),
+                method = "thread_rename",
+            );
             self.binding_collection
                 .adapter()
                 .thread_rename(binding, name);
@@ -1646,11 +1653,10 @@ impl ProviderBridge {
         {
             return Err(closed());
         }
-        let mut report = self
-            .binding_collection
-            .adapter()
-            .capabilities(binding.map(|bound| &bound.binding.id))
-            .await?;
+        let binding_id = binding.map(|bound| &bound.binding.id);
+        let span = self.operation_span(None, Some(owner), binding_id, "capabilities");
+        let read = self.binding_collection.adapter().capabilities(binding_id);
+        let mut report = trace(ProviderOperation::Inspect, read).instrument(span).await?;
 
         // A delayed adapter read must never retarget a replacement session.
         self.ensure_admission(ProviderOperation::Inspect)?;
@@ -1745,11 +1751,9 @@ impl ProviderBridge {
     ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
-        self.register_query_operation(&context, &query).await?;
-        self.binding_collection
-            .adapter()
-            .agent_definition_list(context, query)
-            .await
+        let span = self.register_query_operation(&context, &query).await?;
+        let read = self.binding_collection.adapter().agent_definition_list(context, query);
+        trace(ProviderOperation::Inspect, read).instrument(span).await
     }
 
     /// Capture applied resources for settings confirmation and notice publication.
@@ -2111,11 +2115,9 @@ impl ProviderBridge {
             None => operation.context(),
         };
         context.check_admission(ProviderOperation::ModelList)?;
-        self.register_query_operation(&context, &query).await?;
-        self.binding_collection
-            .adapter()
-            .model_list(context, query)
-            .await
+        let span = self.register_query_operation(&context, &query).await?;
+        let read = self.binding_collection.adapter().model_list(context, query);
+        trace(ProviderOperation::ModelList, read).instrument(span).await
     }
 
     /// Read account and session usage only from the current native binding.
@@ -2138,11 +2140,11 @@ impl ProviderBridge {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
         }
         let context = OperationControl::fresh(operation)?.context();
-        self.register_binding_operation(&context, &binding).await?;
+        let span = self.register_binding_operation(&context, &binding).await?;
         let native = self.binding_collection.adapter().clone();
         let reading = tokio::spawn(async move {
             let _observation = observation;
-            native.usage_read(context, &binding).await
+            trace(operation, native.usage_read(context, &binding)).instrument(span).await
         })
         .await
         .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
@@ -2175,14 +2177,13 @@ impl ProviderBridge {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
         }
         let context = OperationControl::fresh(operation)?.context();
-        self.register_binding_operation(&context, &binding).await?;
+        let span = self.register_binding_operation(&context, &binding).await?;
         let native = self.binding_collection.adapter().clone();
         let target = target.cloned();
         let reading = tokio::spawn(async move {
             let _observation = observation;
-            native
-                .usage_breakdown(context, &binding, target.as_ref(), include_token_credits)
-                .await
+            let read = native.usage_breakdown(context, &binding, target.as_ref(), include_token_credits);
+            trace(operation, read).instrument(span).await
         })
         .await
         .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
@@ -2200,11 +2201,9 @@ impl ProviderBridge {
     ) -> Result<Vec<super::SkillDefinition>, ProviderError> {
         self.ensure_admission(ProviderOperation::SkillList)?;
         let operation = OperationControl::fresh(ProviderOperation::SkillList)?.context();
-        self.register_query_operation(&operation, &context).await?;
-        self.binding_collection
-            .adapter()
-            .skill_list(operation, context)
-            .await
+        let span = self.register_query_operation(&operation, &context).await?;
+        let read = self.binding_collection.adapter().skill_list(operation, context);
+        trace(ProviderOperation::SkillList, read).instrument(span).await
     }
 
     /// Assign override keys only to rows returned by this provider.
@@ -2246,12 +2245,9 @@ impl ProviderBridge {
             );
         };
         let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
-        self.register_query_operation(&context, &query).await?;
-        let mut sources = self
-            .binding_collection
-            .adapter()
-            .instruction_list(context, binding)
-            .await?;
+        let span = self.register_query_operation(&context, &query).await?;
+        let read = self.binding_collection.adapter().instruction_list(context, binding);
+        let mut sources = trace(ProviderOperation::Inspect, read).instrument(span).await?;
         let workspace = Path::new(&request.workspace);
         let preference = crate::storage::preferences::WorkspaceExclusion::CopilotInstruction;
         let paths = match selection {
@@ -2295,11 +2291,11 @@ impl ProviderBridge {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
         }
         let context = OperationControl::fresh(operation)?.context();
-        self.register_binding_operation(&context, &binding).await?;
+        let span = self.register_binding_operation(&context, &binding).await?;
         let native = self.binding_collection.adapter().clone();
         let reading = tokio::spawn(async move {
             let _observation = observation;
-            native.context_breakdown(context, &binding).await
+            trace(operation, native.context_breakdown(context, &binding)).instrument(span).await
         })
         .await
         .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
@@ -2318,12 +2314,9 @@ impl ProviderBridge {
     ) -> Result<Vec<super::McpDefinition>, ProviderError> {
         self.ensure_admission(ProviderOperation::McpList)?;
         let context = OperationControl::fresh(ProviderOperation::McpList)?.context();
-        self.register_query_operation(&context, query.context())
-            .await?;
-        self.binding_collection
-            .adapter()
-            .mcp_list(context, query)
-            .await
+        let span = self.register_query_operation(&context, query.context()).await?;
+        let read = self.binding_collection.adapter().mcp_list(context, query);
+        trace(ProviderOperation::McpList, read).instrument(span).await
     }
 
     /// Register an operation against the exact retained generation before native request dispatch.
@@ -2331,7 +2324,7 @@ impl ProviderBridge {
         &self,
         context: &forge_provider_api::OperationContext,
         binding: &BindingId,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<tracing::Span, ProviderError> {
         let sessions = self.sessions.lock().await;
         let owner = sessions
             .iter()
@@ -2352,7 +2345,9 @@ impl ProviderBridge {
                 thread_id: owner.thread_id(),
             },
             Some(binding.clone()),
-        )
+        )?;
+        drop(sessions);
+        Ok(self.operation_span(Some(context), Some(&owner), Some(binding), "binding"))
     }
 
     /// Register discovery only when its explicit query targets an existing binding.
@@ -2360,13 +2355,32 @@ impl ProviderBridge {
         &self,
         context: &forge_provider_api::OperationContext,
         query: &forge_provider_api::QueryContext,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<tracing::Span, ProviderError> {
         match query {
             forge_provider_api::QueryContext::Binding(binding) => {
                 self.register_binding_operation(context, binding).await
             }
-            forge_provider_api::QueryContext::Workspace(_) => Ok(()),
+            forge_provider_api::QueryContext::Workspace(_) => {
+                Ok(self.operation_span(Some(context), None, None, "workspace"))
+            }
         }
+    }
+
+    fn operation_span(
+        &self,
+        context: Option<&forge_provider_api::OperationContext>,
+        owner: Option<&ThreadOwner>,
+        binding: Option<&BindingId>,
+        method: &'static str,
+    ) -> tracing::Span {
+        tracing::trace_span!(
+            "adapter",
+            provider = self.descriptor().kind.as_str(),
+            operation_id = context.map(|context| context.id().as_str()),
+            session_id = owner.map(|owner| owner.session_id().as_str()),
+            binding_id = binding.map(BindingId::as_str),
+            method,
+        )
     }
 
     /// Retain a read operation without delaying immediate native admission revocation.
@@ -2418,11 +2432,9 @@ impl ProviderBridge {
         }
         let read = TodoRead(OperationControl::fresh(operation)?);
         let context = read.0.context();
-        self.register_binding_operation(&context, binding).await?;
-        self.binding_collection
-            .adapter()
-            .get_todos(context, binding)
-            .await
+        let span = self.register_binding_operation(&context, binding).await?;
+        let read = self.binding_collection.adapter().get_todos(context, binding);
+        trace(operation, read).instrument(span).await
     }
 
     /// Read terminals from an existing exact binding without opening a missing session.
@@ -2455,11 +2467,13 @@ impl ProviderBridge {
             .observe_binding(ProviderOperation::TerminalList, &owner)
             .await?;
         let context = OperationControl::fresh(ProviderOperation::TerminalList)?.context();
-        self.register_binding_operation(&context, &binding).await?;
+        let span = self.register_binding_operation(&context, &binding).await?;
         let native = self.binding_collection.adapter().clone();
         tokio::spawn(async move {
             let _permit = permit;
-            native.terminal_list(context, &binding).await
+            trace(ProviderOperation::TerminalList, native.terminal_list(context, &binding))
+                .instrument(span)
+                .await
         })
         .await
         .map_err(|error| {
@@ -2489,14 +2503,13 @@ impl ProviderBridge {
             .observe_binding(ProviderOperation::TerminalTerminate, &owner)
             .await?;
         let context = OperationControl::fresh(ProviderOperation::TerminalTerminate)?.context();
-        self.register_binding_operation(&context, &binding).await?;
+        let span = self.register_binding_operation(&context, &binding).await?;
         let native = self.binding_collection.adapter().clone();
         let terminal = terminal.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            native
-                .terminal_terminate(context, &binding, &terminal)
-                .await
+            let stop = native.terminal_terminate(context, &binding, &terminal);
+            trace(ProviderOperation::TerminalTerminate, stop).instrument(span).await
         })
         .await
         .map_err(|error| {
@@ -2957,9 +2970,9 @@ impl ProviderBridge {
         let result = if let (super::host_invocation::NativeInputAdmission::Requested, Some(bound)) =
             (native_input, host.initialized.get())
         {
-            self.register_binding_operation(&collection.context(), &bound.binding.id)
+            let span = self.register_binding_operation(&collection.context(), &bound.binding.id)
                 .await?;
-            match self
+            let interrupt = self
                 .binding_collection
                 .adapter()
                 .turn_interrupt(
@@ -2969,8 +2982,8 @@ impl ProviderBridge {
                         scope: scope.clone(),
                         input: forge_provider_api::operations::InterruptInput::Retain,
                     },
-                )
-                .await
+                );
+            match trace(ProviderOperation::TurnInterrupt, interrupt).instrument(span).await
             {
                 Ok(settlement)
                     if settlement.operation_id == *collection.context().id()
@@ -3096,11 +3109,13 @@ impl ProviderBridge {
                 return Ok(false);
             };
             let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-            if self
+            let span = self.operation_span(Some(&context), Some(owner), None, "terminate_opening");
+            let thread = owner.thread_id();
+            let terminate = self
                 .binding_collection
                 .adapter()
-                .thread_terminate_opening(context, &owner.thread_id(), &opening)
-                .await?
+                .thread_terminate_opening(context, &thread, &opening);
+            if trace(ProviderOperation::ThreadClose, terminate).instrument(span).await?
             {
                 host.open_operation.release_stopped(&opening);
                 return Ok(true);
@@ -3175,9 +3190,11 @@ impl ProviderBridge {
         if let Some(scope) = &host.process_scope {
             scope.close_admission();
         }
+        let span = self.operation_span(Some(&context), Some(owner), Some(&bound.binding.id), "terminate");
+        let terminate = self.binding_collection.adapter().thread_terminate(context, &bound.binding.id);
         let (native, processes) = tokio::join!(
             biased;
-            self.binding_collection.adapter().thread_terminate(context, &bound.binding.id),
+            trace(ProviderOperation::ThreadClose, terminate).instrument(span),
             async { host.process_scope.as_ref().map(|scope| scope.stop()) },
         );
         combined(
@@ -3329,19 +3346,10 @@ impl ProviderBridge {
             return combined(errors);
         }
         let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
-        let shutdown = self
-            .binding_collection
-            .adapter()
-            .shutdown(context.clone())
+        let span = self.operation_span(Some(&context), None, None, "shutdown");
+        let shutdown = trace(ProviderOperation::Shutdown, self.binding_collection.adapter().shutdown(context))
+            .instrument(span)
             .await;
-        tracing::info!(
-            event_name = "adapter.response",
-            operation = ?ProviderOperation::Shutdown,
-            operation_id = context.id().as_str(),
-            provider = self.descriptor().kind.as_str(),
-            direction = "incoming",
-            succeeded = shutdown.is_ok(),
-        );
         match shutdown {
             Ok(()) => {
                 if let Some(instance) = &self.instance {

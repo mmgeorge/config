@@ -1,5 +1,5 @@
 //! Decode retained diagnostics into the public session inspection projection.
-use crate::policy::diagnostic_field;
+use crate::policy::{DIAGNOSTIC_TEXT, diagnostic_field};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -123,7 +123,7 @@ impl<'de, const OUTER: bool> Visitor<'de> for Metadata<OUTER> {
                     };
                     *target = Some(Box::new(nested));
                 }
-            } else if diagnostic_field(&name) {
+            } else if diagnostic_field(&name) || DIAGNOSTIC_TEXT.contains(&name.as_str()) {
                 let value = map.next_value()?;
                 if !matches!(value, Scalar::Unsupported(_)) {
                     self.fields.push(Diagnostic { name, value });

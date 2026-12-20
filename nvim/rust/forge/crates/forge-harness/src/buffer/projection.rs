@@ -3580,7 +3580,8 @@ pub(super) fn refresh_agent_summary_blocks(
     super::layout::materialize(&mut heading)?;
     super::message::prepare(&mut heading, width)?;
     if heading != *previous_heading {
-        updates.insert(0, heading);
+        // Apply the last child before its fold can reference newly wrapped rows.
+        updates.push(heading);
     }
     Ok(Some(updates))
 }
@@ -4181,8 +4182,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn refresh_agent_summary_blocks_preserves_expand_marker_and_child_indent()
-    -> crate::error::Result<()> {
+    fn refresh_agent_summary_blocks_preserves_fold_when_child_wraps() -> crate::error::Result<()> {
         let parent = crate::storage::test::running_exchange("parent");
         let running = crate::agent::summary::ChildSummary {
             key: "child-0".into(),
@@ -4202,7 +4202,10 @@ pub(crate) mod tests {
             exchange: parent.into(),
             agent_summaries: vec![running.clone()],
         };
-        let width = WidthProfile::default();
+        let width = WidthProfile {
+            columns: 44,
+            ..Default::default()
+        };
         let display = HeadingDisplay::from_settings(Some(true), Some(true));
         let projected = super::project_with_options(
             super::ProjectionSource::Entry(&entry),
@@ -4241,7 +4244,7 @@ pub(crate) mod tests {
         assert_eq!(expected_marker.text, "▸");
         let expected_child_indent = initial_child.metadata.layout.as_ref().map(|l| l.indent);
 
-        let document = forge_buffer::document::BufferDocument::new(
+        let mut document = forge_buffer::document::BufferDocument::new(
             forge_buffer::identity::DocumentId("test".into()),
             projected.entry.block,
         )?;
@@ -4250,6 +4253,12 @@ pub(crate) mod tests {
                 forge_provider_api::agent::AgentOutcome::Completed,
             ),
             finished: Some(1_010),
+            totals: forge_exchange::agent::AgentTotals {
+                agent_tool_count: Some(5),
+                agent_tool_success_count: Some(5),
+                agent_elapsed_ms: Some(1_000),
+                ..Default::default()
+            },
             ..running
         };
         let updates = super::refresh_agent_summary_blocks(
@@ -4260,14 +4269,17 @@ pub(crate) mod tests {
             display,
         )?
         .expect("in-place summary refresh");
-        let refreshed_heading = updates
-            .iter()
-            .find(|block| block.id.0 == "parent:agents")
+        for block in updates {
+            document.replace_block(block)?;
+        }
+        let refreshed_heading = document
+            .block(&initial_heading.id)
             .expect("refreshed heading");
-        let refreshed_child = updates
-            .iter()
-            .find(|block| block.id.0 == "parent:agents:child-0")
-            .expect("refreshed child");
+        let refreshed_child = document.block(&initial_child.id).expect("refreshed child");
+        assert!(refreshed_child.text.row_count() > initial_child.text.row_count());
+        let end = &refreshed_heading.metadata.fold[0].end;
+        assert_eq!(end.block, refreshed_child.id);
+        assert_eq!(end.position.row, refreshed_child.text.row_count());
         assert_eq!(
             refreshed_heading
                 .metadata

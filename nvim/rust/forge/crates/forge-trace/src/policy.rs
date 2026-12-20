@@ -1,10 +1,13 @@
 use serde_json::Value;
 
-/// Keep redacted diagnostic text local while public inspection remains metadata-only.
+/// Preserve complete Forge diagnostics separately from bounded metadata.
+pub(super) const DIAGNOSTIC_TEXT: &[&str] = &["message", "error", "cause", "storage"];
+
+/// Redact credentials before writing diagnostic text to either log.
 pub(super) fn diagnostic_payload(payload: &Value) -> Value {
     let mut result = metadata_payload(payload);
     if let (Some(source), Some(target)) = (payload.as_object(), result.as_object_mut()) {
-        for key in ["message", "error"] {
+        for &key in DIAGNOSTIC_TEXT {
             if let Some(text) = source.get(key).and_then(Value::as_str) {
                 target.insert(key.into(), Value::String(redact_text(text)));
             }
@@ -74,6 +77,9 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "method"
             | "direction"
             | "command_id"
+            | "setting"
+            | "item_id"
+            | "step"
             | "sequence"
             | "update_step"
             | "work_id"

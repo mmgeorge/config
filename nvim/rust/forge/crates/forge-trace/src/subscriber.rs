@@ -13,7 +13,7 @@ use tracing_subscriber::{
 
 use super::{
     LogLevel,
-    policy::diagnostic_field,
+    policy::{DIAGNOSTIC_TEXT, diagnostic_field},
     writer::{Admission, TraceWriter},
 };
 
@@ -237,7 +237,7 @@ impl DiagnosticFields {
     fn accepts(&self, key: &str) -> bool {
         diagnostic_field(key)
             || (!matches!(self.source, FieldSource::Dependency)
-                && matches!(key, "message" | "error" | "event_name"))
+                && (key == "event_name" || DIAGNOSTIC_TEXT.contains(&key)))
     }
 }
 
@@ -285,12 +285,14 @@ impl Visit for DiagnosticFields {
     /// Format only allowlisted display fields, not arbitrary provider arguments.
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         // Paired instrument(ret, err) events identify the outcome by field name.
-        // Never format the underlying provider reply or error.
+        // Keep the displayed error but never format a successful provider reply.
         if matches!(self.source, FieldSource::Result) && matches!(field.name(), "return" | "error")
         {
             self.values
                 .insert("succeeded".into(), (field.name() == "return").into());
-            return;
+            if field.name() == "return" {
+                return;
+            }
         }
         if self.accepts(field.name())
             || field.name() == "payload" && matches!(self.source, FieldSource::Metadata)

@@ -20,7 +20,9 @@ The report lists multiplexing, independent termination and live fork adoption in
 
 ## Transport ownership
 
-When an adapter loses observation, it attaches the failing operation or event stage and retains the typed source. The [observation formatter](../../../rust/forge/crates/forge-provider-api/src/lifecycle.rs) carries normalized provider explanations into the session notification. Native decoder errors can contain private payloads, so adapters describe the violated field or invariant separately. The session log exposes the provider, stage and failure category for correlation. Recovery still uses the structured classification.
+When an adapter loses observation, it attaches the failing operation or event stage and retains the typed source. The [observation formatter](../../../rust/forge/crates/forge-provider-api/src/lifecycle.rs) carries normalized provider explanations into the session notification. Recovery uses the structured classification.
+
+At Trace level, Harness records requested setting names before execution, pairs provider requests and responses by operation ID, and identifies incoming events by binding and sequence. Session log inspection includes the same diagnostic text as the writer, which redacts recognized credentials. The bridge records display errors and selected event fields because native messages and tool output can include large or private bodies.
 
 Codex speaks to an app-server, Copilot uses SDK sessions, Claude Code streams JSON through its CLI, and Antigravity uses ACP. The adapter owns the conversation on that transport. A caller that supplies an external peer retains responsibility for the peer's lifetime.
 

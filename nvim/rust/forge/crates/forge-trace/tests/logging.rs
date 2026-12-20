@@ -146,6 +146,7 @@ fn emit_request_events() {
     tracing::info!(target: "forge::ipc", event_name = "info", elapsed_ms = 1.5);
     tracing::warn!(target: "forge::test", event_name = "warn", token = "private token");
     tracing::error!(target: "forge::test", event_name = "error",
+        cause = "upstream closed", message = "transfer interrupted",
         error = "connection failed: Authorization=Bearer private-credential; github_pat_privatevalue");
 }
 
@@ -176,7 +177,9 @@ fn assert_redacted_failure(record: &str) {
 
     let inspected: forge_trace::InspectionRecord = serde_json::from_str(record).unwrap();
     let public = serde_json::to_string(&inspected).unwrap();
-    assert!(!public.contains("connection failed"));
+    assert!(public.contains(&payload.error));
+    assert!(public.contains("upstream closed"));
+    assert!(public.contains("transfer interrupted"));
     assert!(!public.contains("span_path"));
 }
 
@@ -215,6 +218,33 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
             assert_redacted_failure(record);
         }
     }
+}
+
+/// Preserve the complete failure across inspection while excluding the successful reply.
+#[test]
+fn provider_results_expose_redacted_errors_without_reply_bodies() {
+    let directory = tempdir().unwrap();
+    let trace = open(directory.path()).unwrap();
+    trace.configure(LogLevel::Trace).unwrap();
+    let detail = "missing sector ".repeat(40);
+    tracing::dispatcher::with_default(&trace.dispatch(), || {
+        tracing::trace!(target: "forge::result", session_id = "session",
+            event_name = "reply", return = ?"private response");
+        tracing::trace!(target: "forge::result", session_id = "session",
+            event_name = "reply", error = %format!("{detail}token=private-value"));
+    });
+    let contents = session_log(&trace);
+    assert!(!contents.contains("private"));
+    let records = contents
+        .lines()
+        .map(|line| {
+            let record: forge_trace::InspectionRecord = serde_json::from_str(line).unwrap();
+            serde_json::to_value(record).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["payload"]["succeeded"], true);
+    assert_eq!(records[1]["payload"]["succeeded"], false);
+    assert_eq!(records[1]["payload"]["error"], format!("{detail}[REDACTED]"));
 }
 
 /// Keep concurrent coarse events instead of treating ordinary producer contention as lost diagnostics.

@@ -102,7 +102,7 @@ fn log() -> ControlToolDefinition {
     ];
     ControlToolDefinition {
         name: LOG,
-        description: "Read retained diagnostic metadata newest-first, including rotated logs. Omit session_id for \
+        description: "Read retained diagnostics including messages, errors and causes newest-first across rotated logs. Omit session_id for \
                 current. Combine time, event and exchange filters. Each page contains up to limit matching \
                 entries (default 1000), without byte-budget \
                 splitting. Logs exclude raw prompts, credentials, private reasoning and provider transport \

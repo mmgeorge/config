@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 use crate::tools::{ControlToolExecutor, ControlToolInvocation, ControlTurnContext};
 
-use super::{CompletionSlot, ProviderCompletion};
+use super::{CompletionSlot, ProviderCompletion, ScopeOwner};
 
 /// Retain host callback authority and effects for exactly one normalized invocation.
 pub(crate) struct HostInvocation {
@@ -710,8 +710,39 @@ impl ProviderTools for HostInvocation {
 }
 
 impl HostInvocation {
-    /// Execute one admitted call, sharing its decision and result with duplicate deliveries.
+    /// Correlate provider callbacks with replies without logging arguments or reply text.
+    #[tracing::instrument(level = "trace", skip_all, fields(
+        session_id = self.scope.owner().session_id().as_str(),
+        provider = self.provider_id.as_str(),
+        binding_id = self.binding.as_str(),
+        exchange_id = scope.exchange_id.as_str(),
+        turn_id = child.map_or(scope, |child| &child.scope).turn_id.as_str(),
+        tool_id = call.id.as_str(),
+        item_id = call.item_id.as_ref().map(|item| item.as_str()),
+        method = call.name.as_str(),
+    ))]
     async fn dispatch_tool(
+        &self,
+        scope: &InvocationScope,
+        call: ToolCall,
+        transport: HostCallTransport,
+        child: Option<&forge_provider_api::TurnAddress>,
+    ) -> Result<ToolReply, ProviderError> {
+        tracing::trace!(event_name = "adapter.tool.request", direction = "incoming");
+        let started = std::time::Instant::now();
+        let result = self.dispatch_call(scope, call, transport, child).await;
+        tracing::trace!(
+            event_name = "adapter.tool.response",
+            direction = "outgoing",
+            duration_ms = started.elapsed().as_millis() as u64,
+            succeeded = result.as_ref().is_ok_and(|reply| !reply.is_failure()),
+            error = result.as_ref().err().map(tracing::field::display),
+        );
+        result
+    }
+
+    /// Execute one admitted call, sharing its decision and result with duplicate deliveries.
+    async fn dispatch_call(
         &self,
         scope: &InvocationScope,
         call: ToolCall,

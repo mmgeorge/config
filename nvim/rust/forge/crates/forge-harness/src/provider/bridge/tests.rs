@@ -1149,6 +1149,41 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     Ok(())
 }
 
+#[tokio::test]
+async fn session_trace_correlates_failed_operations_without_request_bodies() -> crate::error::Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = BridgeFixtureProvider::new(false);
+    let failure = ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected);
+    *native.open_persistent_failure.lock().unwrap() = Some(ProviderError::from_failure(
+        failure,
+        Some("archive offline".into()),
+    ));
+    let bridge = bridge(root.path(), native).await?;
+    let trace = crate::trace::open(root.path())?;
+    trace.configure(forge_trace::LogLevel::Trace)?;
+    let _guard = tracing::dispatcher::set_default(&trace.dispatch());
+    let mut request = provider_request(root.path());
+    request.input = super::super::ProviderInput::from_user_text("private catalog contents");
+    let path = trace.session_status(&request.harness_session_id).path;
+    let error = bridge.thread_open(request).await.expect_err("archive offline");
+    assert_eq!(error.primary_failure(), Some(&failure));
+    trace.flush()?;
+    let log = std::fs::read_to_string(path)?;
+    assert!(!log.contains("private catalog contents"));
+    let records = log.lines().map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let find = |event: &str| records.iter().find(|record| record["event"] == event).unwrap();
+    let request = &find("adapter.request")["payload"];
+    let response = &find("adapter.response")["payload"];
+    assert_eq!(request["operation"], "ThreadOpen");
+    assert!(request["operation_id"].is_string());
+    assert_eq!(request["operation_id"], response["operation_id"]);
+    assert_eq!(response["succeeded"], false);
+    assert!(response["error"].as_str().unwrap().contains("archive offline"));
+    bridge.shutdown().await?;
+    Ok(())
+}
+
 /// Release an unchanged writer rejection before the next explicit resume.
 #[tokio::test]
 async fn provider_error_message_active_writer_conflict_releases_resume() -> crate::error::Result<()>

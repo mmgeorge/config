@@ -330,8 +330,47 @@ impl ProviderPermissionContext {
             })
     }
 
-    /// Answer one request, recording any refusal Harness makes before the coordinator sees it.
+    /// Trace the permission decision without retaining the command or file targets.
+    #[tracing::instrument(level = "trace", skip_all, fields(
+        session_id = self.state.lock().ok().and_then(|state| {
+            state.owner.as_ref().map(|owner| owner.session_id().to_string())
+        }),
+        provider = request.provider.as_str(),
+        exchange_id = scope.exchange_id.as_str(),
+        turn_id = child.map_or(scope, |child| &child.scope).turn_id.as_str(),
+        request_id = request.id.as_str(),
+        item_id = match &request.subject {
+            forge_provider_api::permissions::PermissionSubject::Tool(id) => Some(id.as_str()),
+            forge_provider_api::permissions::PermissionSubject::Unattached => None,
+        },
+    ))]
     async fn authorize_request(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+        request: PermissionRequest,
+        origin: PermissionOrigin,
+        child: Option<&forge_provider_api::TurnAddress>,
+    ) -> PermissionResponse {
+        tracing::trace!(event_name = "adapter.permission.request", direction = "incoming");
+        let started = std::time::Instant::now();
+        let response = self.decide_request(scope, request, origin, child).await;
+        let (outcome, error) = match &response {
+            PermissionResponse::Allow => ("allowed", None),
+            PermissionResponse::Deny { reason } => ("denied", reason.as_deref()),
+            PermissionResponse::Cancelled => ("cancelled", None),
+        };
+        tracing::trace!(
+            event_name = "adapter.permission.response",
+            direction = "outgoing",
+            duration_ms = started.elapsed().as_millis() as u64,
+            outcome,
+            error,
+        );
+        response
+    }
+
+    /// Answer one request, recording any refusal Harness makes before the coordinator sees it.
+    async fn decide_request(
         &self,
         scope: &forge_provider_api::InvocationScope,
         request: PermissionRequest,

@@ -273,6 +273,13 @@ struct Page<T> {
 struct LogEntry {
     timestamp_ms: i64,
     event: String,
+    payload: LogDiagnostic,
+}
+
+#[derive(Deserialize)]
+struct LogDiagnostic {
+    error: String,
+    text: Option<String>,
 }
 
 async fn inspect<T: serde::de::DeserializeOwned>(
@@ -310,6 +317,7 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     struct TraceData<'a> {
         exchange_id: &'a str,
         text: &'a str,
+        error: &'a str,
     }
     let record = |timestamp_ms, event: &str| {
         serde_json::to_string(&TraceRecord {
@@ -319,6 +327,7 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
             payload: TraceData {
                 exchange_id: turn.scope.exchange_id.as_str(),
                 text: "private body",
+                error: "station offline",
             },
         })
     };
@@ -351,6 +360,8 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     let first = inspect::<LogEntry>(&turn, "harness_session_log", &filter).await?;
     assert_eq!(first.items[0].timestamp_ms, to);
     assert_eq!(first.items[0].event, "fixture.stopped");
+    assert_eq!(first.items[0].payload.error, "station offline");
+    assert!(first.items[0].payload.text.is_none());
     filter.cursor = Some(first.next_cursor.context("missing continuation")?);
     for invalid in [
         LogFilter {
@@ -378,6 +389,7 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     writeln!(current, "{newest}")?;
     let next = inspect::<LogEntry>(&turn, "harness_session_log", filter).await?;
     assert_eq!(next.items[0].timestamp_ms, from);
+    assert_eq!(next.items[0].payload.error, "station offline");
     assert!(next.next_cursor.is_none());
     let _ = release.send(());
     drop(turn);

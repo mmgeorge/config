@@ -122,13 +122,83 @@ pub struct DocumentEvent {
 }
 
 /// Distinguishes correlated responses from unsolicited session events.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum Message {
     Response(Response),
     Event(SessionEvent),
     RequestEvent(RequestEvent),
     DocumentEvent(DocumentEvent),
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        // Serde's untagged enum buffer discards the JSON slices needed by RawValue.
+        let frame = MessageFields::deserialize(input)?;
+        match (frame.id, frame.session_id, frame.request_id, frame.document) {
+            (Some(id), None, None, None) if frame.event.is_none() && frame.payload.is_none() => {
+                let outcome = match (frame.result, frame.error) {
+                    (Some(result), None) => Ok(result),
+                    (None, Some(error)) => Err(error),
+                    _ => return Err(de::Error::custom("expected exactly one response outcome")),
+                };
+                Ok(Self::Response(Response {
+                    id,
+                    outcome: Arc::new(outcome),
+                }))
+            }
+            route if frame.result.is_none() && frame.error.is_none() => {
+                let event = frame.event.ok_or_else(|| de::Error::missing_field("event"))?;
+                let payload = frame
+                    .payload
+                    .ok_or_else(|| de::Error::missing_field("payload"))?;
+                match route {
+                    (None, Some(session_id), None, None) => Ok(Self::Event(SessionEvent {
+                        session_id,
+                        event,
+                        payload,
+                    })),
+                    (None, None, Some(request_id), None) => Ok(Self::RequestEvent(RequestEvent {
+                        request_id,
+                        event,
+                        payload,
+                    })),
+                    (None, None, None, Some(document)) => Ok(Self::DocumentEvent(DocumentEvent {
+                        document,
+                        event,
+                        payload,
+                    })),
+                    _ => Err(de::Error::custom("expected exactly one event owner")),
+                }
+            }
+            _ => Err(de::Error::custom("invalid message fields")),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MessageFields {
+    #[serde(deserialize_with = "present")]
+    id: Option<u64>,
+    #[serde(deserialize_with = "present")]
+    result: Option<Box<RawValue>>,
+    #[serde(deserialize_with = "present")]
+    error: Option<ProtocolError>,
+    #[serde(deserialize_with = "present")]
+    session_id: Option<String>,
+    #[serde(deserialize_with = "present")]
+    request_id: Option<u64>,
+    #[serde(deserialize_with = "present")]
+    document: Option<String>,
+    #[serde(deserialize_with = "present")]
+    event: Option<String>,
+    #[serde(deserialize_with = "present")]
+    payload: Option<Box<RawValue>>,
+}
+
+// A JSON null is a valid result or payload, distinct from a missing field.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
 }
 
 impl Serialize for Message {

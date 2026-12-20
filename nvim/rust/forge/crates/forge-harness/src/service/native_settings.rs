@@ -63,6 +63,20 @@ pub(super) async fn apply(
 ) -> Result<()> {
     let command = decode_command(request)?;
     let id = command.id.clone();
+    if tracing::enabled!(tracing::Level::TRACE) {
+        let settings = request.params.get("config").unwrap_or(&request.params);
+        if let Some(fields) = settings.as_object() {
+            for setting in fields.keys().filter(|key| *key != "operation_id") {
+                tracing::trace!(
+                    event_name = "session.configure",
+                    session_id = controller.observer.session_id(),
+                    request_id = request.id,
+                    command_id = id.as_str(),
+                    setting = setting.as_str(),
+                );
+            }
+        }
+    }
     let result = controller.execute_command(command, messages).await;
     let response =
         ConfigurationReceipt::response(request, id, ConfigurationAction::Configure, result)?;

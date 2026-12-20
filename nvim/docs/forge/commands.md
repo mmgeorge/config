@@ -166,8 +166,16 @@ files. [Debugging Forge](../../contributing/forge/debugging.md#protocol-trace) c
 
 When a provider observation fails, the notification includes the adapter's
 diagnostic and available operation details. Look for `adapter.observation_failure`
-in the session log to identify the provider and stage. Raw transport payloads
-stay out of the notification.
+in the session log to identify the provider and stage. Session log inspection
+includes error messages and causes with recognized credentials redacted.
+
+Use `/log trace` before reproducing a failure. Look for `session.configure`
+to see which settings the request named. Match `adapter.request` with
+`adapter.response` by operation ID. Follow `adapter.observation` by binding ID
+and event sequence to see provider warnings and failures. Match incoming
+`adapter.tool.request` and `adapter.permission.request` events with their
+responses by tool ID and request ID respectively. Forge omits request and
+response bodies. Restore your previous log level after reproducing the issue.
 
 Codex can also report a warning while the turn continues. A missing reasoning
 fragment, invalid usage report or unavailable child reply can leave a gap in
