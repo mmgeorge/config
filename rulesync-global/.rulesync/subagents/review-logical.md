@@ -28,7 +28,7 @@ Audit the current diff against simplicity and logic guidelines. Stay strictly re
 
 Load `protocols` when the diff touches RPC, IPC, provider adapters, or serialization boundaries, and load the active language skill (`rust`, `typescript`, or `nushell`) when verifying type, invariant, or boundary rules. Inspect the changed code and surrounding contracts for these defects:
 
-- **Invented requirements:** Behavior, options, config knobs, or compatibility layers that the task or plan never requested.
+- **Invented requirements and fake uncertainty states:** Behavior, options, config knobs, compatibility layers, or `"Unverified"`/`"Unknown"` product states, settings, or UI labels invented instead of verifying real behavior or reporting a gap in chat.
 - **Over-defensive complexity:** Speculative crash recovery, per-event durability barriers, defensive deep clones, replay checks, fallback state machines, or branches guarding unproven or impossible edge cases.
 - **Arbitrary limits:** New memory, line, or count caps that reject or truncate valid input without explicit approval.
 - **Contract leaks, monkey-patches, and narrow fixes:** Caller-specific flags, events, or states pushed into shared types instead of adapting inside the new implementation, runtime execution state (evaluators, caches, handles, single-caller fields) piggybacked onto pure data or spec types, boolean flag sprawl, symptom masking instead of fixing the owning abstraction, or patching only one reported provider, view, platform, or call site when sibling implementations share the same defect.
