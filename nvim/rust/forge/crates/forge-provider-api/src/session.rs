@@ -125,7 +125,7 @@ pub struct SessionForkRequest {
 /// Request one history copy with the complete policy for a possible live target.
 #[derive(Clone)]
 pub struct ForkOpenRequest {
-    /// Choose the settled source or exact checkpoint.
+    /// Choose the latest native history or an exact checkpoint.
     pub source: ForkSource,
     /// Define the new durable conversation and retain its callback authority.
     pub target: SessionRequest,
@@ -161,10 +161,10 @@ impl ForkOpenRequest {
     }
 }
 
-/// Select a positively stable source boundary before creating fork history.
+/// Select the latest native history or a verified historical boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForkSource {
-    /// Read the exact settled live generation.
+    /// Copy the latest native history of this binding, including available in-progress history.
     Binding(BindingId),
     /// Read a positively resolved checkpoint from this exact live generation.
     BindingCheckpoint {

@@ -142,8 +142,8 @@ pub trait Provider: Send + Sync + 'static {
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError>;
 
-    /// Create separate durable target history from a settled source or immutable checkpoint.
-    /// Establish the stable source before target mutation; leave the source unchanged and do not
+    /// Create separate durable target history from the latest native history or a checkpoint.
+    /// Leave the source unchanged, including any active execution, and do not
     /// open the target's live binding. Retain disposition under the context ID. An ambiguous target
     /// creation does not authorize a fresh fork; unsupported sources reject before target creation.
     async fn thread_fork(
@@ -152,11 +152,16 @@ pub trait Provider: Send + Sync + 'static {
         request: SessionForkRequest,
     ) -> Result<ProviderForkResult, ProviderError> {
         context.check_admission(ProviderOperation::ThreadFork)?;
-        let _ = request;
-        Err(UnsupportedCapability(ProviderFeature::NativeFork).into())
+        let feature = match request.source {
+            ForkSource::Binding(_) => ProviderFeature::LiveFork,
+            ForkSource::BindingCheckpoint { .. } | ForkSource::Checkpoint { .. } => {
+                ProviderFeature::NativeFork
+            }
+        };
+        Err(UnsupportedCapability(feature).into())
     }
 
-    /// Copy stable history once and optionally transfer the resulting configured binding.
+    /// Copy native history once and optionally transfer the resulting configured binding.
     ///
     /// History-only adapters release any native target writer before returning. Live
     /// adoption requires the complete target policy, independently scoped callbacks

@@ -32,7 +32,7 @@ pub(crate) struct ForkPreparation {
     pub provider_request: Option<ProviderForkRequest>,
 }
 
-/// Build a checkpoint copy against the immediate source conversation.
+/// Build a native copy against the immediate source conversation.
 fn provider_fork_request(
     source_session_id: &str,
     child: &HarnessSession,
@@ -61,7 +61,7 @@ fn provider_fork_request(
             control_context: Some(context),
         },
         target: crate::provider::ThreadOwner::root(&child.id),
-        checkpoint_id: Some(point.checkpoint_id.clone()),
+        checkpoint_id: point.checkpoint_id.clone(),
         attempt_id: Uuid::new_v4().to_string(),
     })
 }
@@ -83,7 +83,7 @@ impl HarnessBroker {
         }
     }
 
-    /// Select a completed native boundary without creating the target session.
+    /// Select the native fork source without creating the target session.
     pub(crate) fn prepare_event_fork(
         store: &mut crate::storage::SqliteStore,
         configured_provider: &str,
@@ -103,17 +103,20 @@ impl HarnessBroker {
                 None,
             ),
         };
+        let selected_turn = Self::selected_fork_turn(params)?;
+        let live_fork = capability.live_fork
+            && selected_turn.is_none()
+            && matches!(&target, ForkTarget::Conversation);
         let native_fork =
             source.native_fork || (source.id == default_source && capability.native_fork);
         crate::error::ensure!(
-            native_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
+            native_fork || live_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
             "native fork is unavailable for this provider session"
         );
         crate::error::ensure!(
             source.provider == configured_provider,
             "source session uses a different configured provider"
         );
-        let selected_turn = Self::selected_fork_turn(params)?;
         let (purpose, target_id, creation) = match target {
             ForkTarget::Conversation => (
                 SessionPurpose::Conversation,
@@ -179,15 +182,20 @@ impl HarnessBroker {
             &source.id,
             &child,
             &creation,
-            selected_turn.map(|(exchange, turn)| {
-                (
-                    exchange,
-                    turn,
-                    capability.conversation_rewind_stops_at_compaction,
-                )
-            }),
+            if live_fork {
+                Some(forge_harness_storage::fork::Boundary::Live)
+            } else {
+                selected_turn.map(|(exchange_id, turn_id)| {
+                    forge_harness_storage::fork::Boundary::FinishedExchange {
+                        exchange_id,
+                        turn_id,
+                        stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
+                    }
+                })
+            },
             checkpoint.as_ref().filter(|checkpoint| {
-                !capability.conversation_rewind_stops_at_compaction
+                !live_fork
+                    && !capability.conversation_rewind_stops_at_compaction
                     && purpose == SessionPurpose::Conversation
                     && selected_turn.is_none_or(|(exchange, turn)| {
                         exchange == checkpoint.exchange_id.to_string()
@@ -219,7 +227,7 @@ impl HarnessBroker {
                     self.session.provider_session_id.as_deref()
                         == Some(checkpoint.native.provider_session_id.as_str())
                         && self.session.provider_checkpoint_id.as_deref()
-                            == Some(checkpoint.native.checkpoint_id.as_str())
+                            == checkpoint.native.checkpoint_id.as_deref()
                 })
                 .cloned();
             (self.session.clone(), checkpoint)

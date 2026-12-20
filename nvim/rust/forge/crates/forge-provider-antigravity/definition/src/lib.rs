@@ -190,6 +190,7 @@ fn capability() -> ProviderCapability {
             ],
             ..Default::default()
         },
+        live_fork: true,
         native_steer: true,
         model_selection: true,
         effort_selection: true,

@@ -322,6 +322,7 @@ pub struct ProviderForkRequest {
     pub source: ProviderRequest,
     /// Identify the owner that will open the copied conversation.
     pub target: ThreadOwner,
+    /// Native checkpoint to copy through, or the source binding's latest history when absent.
     pub checkpoint_id: Option<String>,
     /// Distinguishes native attempts for one target. The bridge retains the first request and
     /// outcome under each operation identity, so a later attempt needs an identity of its own.

@@ -1,72 +1,40 @@
 use super::AcpProvider;
-use forge_provider_api::retained_operation::Interruption;
+use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderOperation, ProviderPhase,
+    FailureDisposition, ForkSource, OperationContext, ProviderError, ProviderFailureKind,
+    ProviderForkResult, ProviderOperation, ProviderPhase, SessionForkRequest,
 };
+use forge_provider_runtime::error::failure;
 
 impl AcpProvider {
-    /// Revoke only a fork's live source before publishing uncertain native target disposition.
-    fn interrupt_fork(
-        self,
-        source: forge_provider_api::ForkSource,
-        interruption: forge_provider_api::OperationInterruption,
-    ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
-    {
-        let provider = self.clone();
-        let binding = match source {
-            forge_provider_api::ForkSource::Binding(binding) => Some(binding),
-            forge_provider_api::ForkSource::Checkpoint { .. }
-            | forge_provider_api::ForkSource::BindingCheckpoint { .. } => None,
-        };
-        let disposition = if binding.is_some() {
-            FailureDisposition::Invalidated
-        } else {
-            FailureDisposition::Unchanged
-        };
-        let observation = interruption.failure(
-            ProviderOperation::ThreadFork,
-            ProviderPhase::Observation,
-            disposition,
-        );
-        let cause = observation.clone();
-        if let Some(binding) = &binding
-            && let Ok(session) = self.binding(binding, ProviderOperation::ThreadFork)
-        {
-            session.close_prompt_admission();
-        }
-        Interruption::new(observation, async move {
-            if let Some(binding) = binding {
-                let session = provider.binding(&binding, ProviderOperation::ThreadFork)?;
-                session.invalidate(cause).await;
-                provider.close_session(&binding).await
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    /// Create separate durable history only from an exact settled native source.
+    /// Copy the current native history while leaving its source invocation active.
     async fn fork_session(
         &self,
         context: OperationContext,
-        _request: forge_provider_api::session::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadFork)?;
-        Err(forge_provider_api::capability::UnsupportedCapability(
-            forge_provider_api::capability::ProviderFeature::NativeFork,
-        )
-        .into())
+        request: SessionForkRequest,
+    ) -> Result<ProviderForkResult, ProviderError> {
+        let operation = ProviderOperation::ThreadFork;
+        context.check_admission(operation)?;
+        let ForkSource::Binding(binding) = request.source else {
+            return Err(UnsupportedCapability(ProviderFeature::NativeFork).into());
+        };
+        let session = self.binding(&binding, operation)?;
+        session.state.ensure_admission(operation)?;
+        session.sink.check()?;
+        if request.target.thread_id == session.owner {
+            return Err(failure(operation, ProviderFailureKind::WrongInvocation));
+        }
+        session.conversation.fork(&request.target.workspace).await
     }
 }
 
 pub(super) async fn thread_fork(
     adapter: &AcpProvider,
     context: OperationContext,
-    request: forge_provider_api::SessionForkRequest,
-) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
+    request: SessionForkRequest,
+) -> Result<ProviderForkResult, ProviderError> {
     let provider = adapter.clone();
-    let cleanup_provider = adapter.clone();
-    let source = request.source.clone();
     let payload = request.clone();
     let worker_context = context.clone();
     adapter
@@ -77,7 +45,11 @@ pub(super) async fn thread_fork(
             ProviderOperation::ThreadFork,
             payload,
             async move { provider.fork_session(worker_context, request).await },
-            move |interruption| cleanup_provider.interrupt_fork(source, interruption),
+            without_cleanup(
+                ProviderOperation::ThreadFork,
+                ProviderPhase::Observation,
+                FailureDisposition::Unchanged,
+            ),
         )
         .await
 }

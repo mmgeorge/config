@@ -6,6 +6,13 @@ local notifications = require("forge.infra.notifications")
 local perf = require("forge.infra.perf")
 local picker = require("forge.views.picker")
 
+---Check whether Harness can fork without a selected checkpoint.
+---@param capability? { live_fork?: boolean, native_fork?: boolean }
+---@return boolean
+function M.supported(capability)
+  return capability ~= nil and (capability.live_fork == true or capability.native_fork == true)
+end
+
 ---@class ForgeSessionForkBoundary
 ---@field id string
 ---@field turn_id string

@@ -6478,6 +6478,7 @@ impl HarnessBroker {
         };
         let mut capability = self.capability.clone();
         capability.native_fork = supports(CapabilityId::NativeFork);
+        capability.live_fork = supports(CapabilityId::LiveFork);
         capability.native_compact = supports(CapabilityId::NativeCompact);
         capability.native_steer = supports(CapabilityId::NativeSteer);
         capability.native_turn_rollback = supports(CapabilityId::NativeTurnRollback);
@@ -7483,7 +7484,7 @@ impl HarnessBroker {
                     turn_id: turn.id().parse().ok()?,
                     native: forge_harness_storage::fork::NativeBoundary {
                         provider_session_id,
-                        checkpoint_id,
+                        checkpoint_id: Some(checkpoint_id),
                     },
                 })
             });

@@ -14,6 +14,81 @@ use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
 #[tokio::test]
+async fn wire_live_fork_releases_only_the_child() {
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, opened) = provider_fixture("live_fork", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("orchard-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Survey the orchard", receipt.clone());
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
+    accepted_while_running(&receipt, &mut prompt).await;
+
+    let result = provider
+        .thread_fork(operation_context(), live_fork_request(&fixture, &opened))
+        .await
+        .unwrap();
+    assert_eq!(result.provider_session_id.as_str(), "orchard-copy");
+    let requests = fixture.peer.requests();
+    let fork_and_close: Vec<_> = requests
+        .iter()
+        .filter(|request| matches!(request.method.as_str(), "session/fork" | "session/close"))
+        .map(|request| (request.method.as_str(), request.params.session_id.as_str()))
+        .collect();
+    assert_eq!(
+        fork_and_close,
+        [("session/fork", "fixture"), ("session/close", "orchard-copy")]
+    );
+}
+
+#[tokio::test]
+async fn wire_live_fork_requires_negotiated_support() {
+    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, opened) = provider_fixture("held", "").await;
+    let error = provider
+        .thread_fork(operation_context(), live_fork_request(&fixture, &opened))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ProviderError::Unsupported(UnsupportedCapability(ProviderFeature::LiveFork))
+    ));
+    assert!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .all(|request| request.method != "session/fork")
+    );
+}
+
+fn live_fork_request(
+    fixture: &WireFixture,
+    opened: &forge_provider_api::OpenedSession,
+) -> forge_provider_api::SessionForkRequest {
+    use forge_provider_api::{
+        ForkSource, ForkTarget, SessionConfiguration, SessionForkRequest, testing::root_thread,
+    };
+
+    SessionForkRequest {
+        source: ForkSource::Binding(opened.binding.id.clone()),
+        target: ForkTarget {
+            thread_id: root_thread("orchard-child"),
+            workspace: fixture.directory.path().to_string_lossy().into_owned(),
+            configuration: SessionConfiguration {
+                model: Default::default(),
+                access: Default::default(),
+                approval: forge_provider_api::approval::ApprovalMode::Ask,
+                resources: Default::default(),
+            },
+            system_instructions: BASE_INSTRUCTIONS.into(),
+        },
+    }
+}
+
+#[tokio::test]
 async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
     use forge_provider_api::turn::TurnOutcome;
     use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity, TurnEvent};

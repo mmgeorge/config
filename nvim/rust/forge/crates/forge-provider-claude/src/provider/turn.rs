@@ -133,6 +133,6 @@ pub(super) async fn record_ledger_turn(
         follows,
         unanswered,
     });
-    end.checkpoint
-        .clone_into(&mut session.fork_point.lock_unpoisoned());
+    *session.fork_point.lock_unpoisoned() =
+        end.checkpoint.clone().map(super::HistoryTip::Latest);
 }

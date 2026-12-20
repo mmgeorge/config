@@ -1,4 +1,4 @@
-//! Session ownership, empty fork boundaries, and rollback through the public service.
+//! Session ownership, fork boundaries, and rollback through the public service.
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
@@ -43,28 +43,61 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
 }
 
 #[tokio::test]
-async fn forks_before_the_first_completed_turn_leave_no_child() -> Result<()> {
+async fn an_empty_source_leaves_no_saved_fork() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let session = test.session.as_str();
-    let hold = test.client.hold_turn(session).await?;
-    let failure = test
-        .client
-        .rpc(Some(session), ForkSession::default())
-        .await
-        .unwrap_err();
     assert!(
-        format!("{failure:#}").contains("completed native checkpoint"),
-        "{failure:#}"
+        test.client
+            .rpc(Some(session), ForkSession::default())
+            .await
+            .is_err()
     );
     assert_eq!(test.store.list_session(None)?.len(), 1);
+    test.shutdown().await
+}
 
-    test.client.release(session, &hold).await?;
-    settled(&test.store, session, 1).await?;
-    let fork = test
-        .client
-        .rpc(Some(session), ForkSession::default())
-        .await?;
-    assert!(fork.snapshot.session.provider_session_id.is_some());
+#[tokio::test]
+async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let source = test.session.as_str();
+    let hold = test.client.hold_turn(source).await?;
+    for aside in [false, true] {
+        let request = ForkSession {
+            aside,
+            ..ForkSession::default()
+        };
+        let child = test
+            .client
+            .rpc(Some(source), request)
+            .await?
+            .snapshot
+            .session;
+        assert!(child.provider_session_id.is_some());
+        assert_eq!(
+            child.aside.map(|origin| origin.session_id).as_deref(),
+            aside.then_some(source)
+        );
+        test.client
+            .provider(&child.id)
+            .respond("The pear is ripe")
+            .await?;
+        test.client
+            .submit(&child.id, "orchard", "Check the pear")
+            .await?;
+        assert_eq!(
+            settled(&test.store, &child.id, 1).await?[0].state(),
+            ExchangeState::Complete
+        );
+    }
+    assert_eq!(
+        test.store.list_exchange(source)?[0].state(),
+        ExchangeState::Running
+    );
+    test.client.release(source, &hold).await?;
+    assert_eq!(
+        settled(&test.store, source, 1).await?[0].state(),
+        ExchangeState::Complete
+    );
     test.shutdown().await
 }
 

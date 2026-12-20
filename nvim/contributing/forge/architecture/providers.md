@@ -16,7 +16,9 @@ The [capability manifest](../../../rust/forge/crates/forge-provider-api/src/capa
 
 The [menu projection](../../../rust/forge/crates/forge-harness/src/provider/capability_menu.rs) combines the provider report with Forge-owned workflows and their effective settings. The read-only Capabilities tab and the standalone picker share that projection. A registration report does not establish which operations a particular session negotiated. Support for an operation also leaves per-role restrictions and user settings in force.
 
-The report lists multiplexing, independent termination and live fork adoption individually. The four native adapters use dedicated allocation. A live fork can transfer its target binding and reader with the copied history. The native history-only path releases its temporary writer before the child resumes. Codex V2 fork restores dynamic tools from history and provides no override for the target's tool list.
+The report distinguishes a fork of the provider's latest available state from a fork at a specified checkpoint. Live fork support allows the source turn to continue while the provider copies its conversation. The adapter translates the selected source into the provider's native request.
+
+The report also lists multiplexing, independent termination and live fork adoption individually. The four native adapters use dedicated allocation. An adapter that supports adoption can transfer the target binding and reader with the copied history. The native history-only path releases its temporary writer before the child resumes. Codex V2 fork restores dynamic tools from history and provides no override for the target's tool list.
 
 ## Transport ownership
 

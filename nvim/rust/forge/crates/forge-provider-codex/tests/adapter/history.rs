@@ -12,7 +12,7 @@ struct ReadThread {
 #[serde(rename_all = "camelCase")]
 struct ForkThread {
     thread_id: String,
-    last_turn_id: String,
+    last_turn_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -188,7 +188,7 @@ async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
         );
         let copied: ForkThread = copied.parameters();
         assert_eq!(copied.thread_id, history.as_str());
-        assert_eq!(copied.last_turn_id, checkpoint.as_str());
+        assert_eq!(copied.last_turn_id.as_deref(), Some(checkpoint.as_str()));
         let released = answer_native_request(
             &mut socket,
             "thread/unsubscribe",
@@ -209,6 +209,44 @@ async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
         "inherited-fork-target"
     );
     provider.shutdown(context()).await.unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_fork_copies_before_the_source_turn_completes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "survey").await;
+    let fork = forge_provider_api::SessionForkRequest {
+        source: forge_provider_api::ForkSource::Binding(session.binding.id.clone()),
+        target: forge_provider_api::ForkTarget {
+            thread_id: forge_provider_api::testing::root_thread("survey-branch"),
+            workspace: session.workspace.clone(),
+            configuration: session.configuration.clone(),
+            system_instructions: String::new(),
+        },
+    };
+    let wire = async {
+        answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
+        let frame = answer_native_request(&mut socket, "thread/fork", opened("survey-copy")).await;
+        let copied: ForkThread = frame.parameters();
+        let history = session.binding.provider_session_id.as_ref().unwrap();
+        assert_eq!(copied.thread_id, history.as_str());
+        assert!(copied.last_turn_id.is_none());
+        answer_native_request(
+            &mut socket,
+            "thread/unsubscribe",
+            Reply::Result(Subscription {
+                status: "unsubscribed",
+            }),
+        )
+        .await;
+        answer_native_request(&mut socket, "thread/loaded/list", empty_page()).await;
+    };
+    let (forked, ()) = tokio::join!(provider.thread_fork(context(), fork), wire);
+    assert_eq!(forked?.provider_session_id.as_str(), "survey-copy");
+    finish(&mut socket, &mut events, "survey", "completed").await;
+    provider.shutdown(context()).await?;
     Ok(())
 }
 

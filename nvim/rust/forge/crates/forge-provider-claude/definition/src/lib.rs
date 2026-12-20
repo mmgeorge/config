@@ -187,6 +187,7 @@ fn capability() -> ProviderCapability {
             ..Default::default()
         },
         native_fork: true,
+        live_fork: true,
         native_compact: true,
         compaction: CompactionCapability {
             lifecycle: true,

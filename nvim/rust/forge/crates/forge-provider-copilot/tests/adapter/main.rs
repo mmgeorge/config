@@ -649,6 +649,30 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn live_fork_copies_before_the_source_turn_completes() -> Result<()> {
+    let (provider, mut opened, root, peer) = opened_fixture(HelperBehavior::StalledTurn).await;
+    start_stalled_turn(&provider, &mut opened).await;
+    let fork = SessionForkRequest {
+        source: ForkSource::Binding(opened.binding.id.clone()),
+        target: inherited_target(root.path()),
+    };
+    provider.thread_fork(context("fork-survey"), fork).await?;
+    let requests = peer.requests();
+    let copied = requests
+        .iter()
+        .find(|row| row.method == "sessions.fork")
+        .expect("the live fork reached the native session before settlement");
+    let history = opened.binding.provider_session_id.as_ref().unwrap();
+    assert_eq!(copied.session_id(), history.as_str());
+    assert!(copied.params::<Fork>().to_event_id.is_none());
+    provider
+        .thread_terminate(context("terminate"), &opened.binding.id)
+        .await?;
+    provider.shutdown(context("shutdown")).await?;
+    Ok(())
+}
+
 fn assert_fork_requests(
     requests: &[test_peer::Request],
     read: &str,
@@ -1391,7 +1415,7 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
                 test_peer::response(request, fork_history_page(request))
             }
             "sessions.fork"
-                if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
+                if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint | HelperBehavior::StalledTurn) =>
             {
                 test_peer::response(request, test_peer::fork("forked-copilot-history"))
             }

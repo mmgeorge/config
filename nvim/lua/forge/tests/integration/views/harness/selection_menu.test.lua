@@ -94,6 +94,7 @@ end
 
 T["editor explain sends the selection to an aside without taking the main draft"] = function()
   local state = setup()
+  state.capability = { live_fork = true, native_fork = false }
   local session = require("forge.session")
   session.register_harness("source", state)
   session.activate_session("source", "mock")

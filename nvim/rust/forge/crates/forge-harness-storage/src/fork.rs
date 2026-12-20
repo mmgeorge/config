@@ -1,4 +1,4 @@
-//! Select completed root turns before a native fork and commit only successful children.
+//! Select visible history before a native fork and commit only successful children.
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{
@@ -14,6 +14,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 /// Select the source boundary the child will inherit.
 pub enum Boundary<'target> {
+    /// Copy the current native conversation, pinning only finished history for display.
+    Live,
     /// Copy the most recent usable local or inherited checkpoint.
     Latest { stops_at_compaction: bool },
     /// Open a fresh discussion with no copied context.
@@ -44,7 +46,8 @@ pub struct ResidentCheckpoint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeBoundary {
     pub provider_session_id: String,
-    pub checkpoint_id: String,
+    /// Absent when the provider chooses the current position.
+    pub checkpoint_id: Option<String>,
 }
 
 /// Hold the chosen lineage and a fully configured target before persisting it.
@@ -110,6 +113,22 @@ pub fn prepare<Task: DeserializeOwned, Settings: SessionConfiguration + Deserial
 
     // Pin inherited turns against the immediate source's copy of that checkpoint.
     let (pin, native, rendered_boundary) = match boundary {
+        Boundary::Live => {
+            let turn = latest_finished_turn(connection, source_id, TurnHistory::Completed)?;
+            let pin = turn.as_ref().map(|turn| turn.id).or(source.source_turn_id);
+            ensure!(
+                pin.is_some()
+                    || matches!(source.parent, SessionParent::Fork(_) | SessionParent::Aside(_))
+                    || crate::continuation::source_has_open_exchange(connection, source_id)?,
+                "cannot fork an empty conversation"
+            );
+            let native = NativeBoundary {
+                provider_session_id: source.provider_thread_id.clone()
+                    .context("fork source has no native conversation")?,
+                checkpoint_id: None,
+            };
+            (pin, Some(native), turn.and_then(|turn| turn.rendered_boundary))
+        }
         Boundary::Fresh => (None, None, None),
         Boundary::Resident(checkpoint) => {
             ensure!(
@@ -267,7 +286,7 @@ pub fn commit<Task: Serialize, Settings: SessionConfiguration>(
     let native_checkpoint = prepared
         .native
         .as_ref()
-        .map(|native| native.checkpoint_id.as_str());
+        .and_then(|native| native.checkpoint_id.as_deref());
     let source_current = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND deleted = 0 AND workspace_path = ?2
             AND (?3 IS NULL OR (provider = ?4 AND provider_thread_id = ?3))
@@ -391,9 +410,10 @@ fn select<Task, Settings>(
             .provider_thread_id
             .clone()
             .context("fork source has no native conversation")?,
-        checkpoint_id: turn
-            .provider_boundary_id
-            .context("selected turn has no usable native checkpoint")?,
+        checkpoint_id: Some(
+            turn.provider_boundary_id
+                .context("selected turn has no usable native checkpoint")?,
+        ),
     })
 }
 

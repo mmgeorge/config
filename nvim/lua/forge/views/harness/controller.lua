@@ -1727,7 +1727,10 @@ function M.fork_session(name, options)
     notifications.error("No active Harness session to fork", "ForgeHarness")
     return
   end
-  if not (state.capability and state.capability.native_fork == true) then
+  local capability = state.capability or {}
+  local supported = capability.native_fork == true
+    or (not (options and options.turn_id) and session_fork.supported(capability))
+  if not supported then
     restore_draft()
     notifications.warn("The current provider does not support session fork", "ForgeHarness")
     return
@@ -3882,7 +3885,7 @@ function M.command_set(pane)
       return
     end
     if not admit_composer_input(state) then return end
-    if not (state.capability and state.capability.native_fork) then
+    if not session_fork.supported(state.capability) then
       notifications.warn("The current provider does not support session fork", "ForgeHarness")
       return
     end

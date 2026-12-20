@@ -346,8 +346,12 @@ function CommandSource:get_completions(context, callback)
         end
         if command.capability
           and command.capability ~= "skill_catalog" and command.capability ~= "mcp_catalog"
+          and command.capability ~= "fork"
           and capability[command.capability] ~= true
         then
+          goto continue
+        end
+        if command.capability == "fork" and not require("forge.views.harness.session_fork").supported(capability) then
           goto continue
         end
         if command.label == "/ultrafast" and not vim.tbl_contains(speed_list, "ultrafast") then

@@ -125,9 +125,15 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
         ),
         CapabilityId::NativeFork => provider_row(
             "History",
-            "Fork provider conversation",
+            "Fork at a checkpoint",
             Provider,
-            "Start a separate conversation from a point in provider history. Later prompts in the new branch leave the original conversation unchanged.",
+            "Start a separate conversation from a selected checkpoint in provider history.",
+        ),
+        CapabilityId::LiveFork => provider_row(
+            "History",
+            "Fork latest provider history",
+            Provider,
+            "Start a separate conversation from the provider's latest available context while the source can keep working.",
         ),
         CapabilityId::ProviderMultiplexing => provider_row(
             "Conversation",

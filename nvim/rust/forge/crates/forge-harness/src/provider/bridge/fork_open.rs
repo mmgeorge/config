@@ -1,8 +1,6 @@
 use super::*;
 use forge_provider_api::capability::CapabilityId;
-use forge_provider_api::{
-    CheckpointId, ForkOpenRequest, ForkOutcome, ForkSource, OperationId, ProviderForkResult,
-};
+use forge_provider_api::{ForkOpenRequest, ForkOutcome, OperationId, ProviderForkResult};
 use tokio::sync::watch;
 
 /// Keep one disposition and original native cancellation authority for a fork attempt.
@@ -41,7 +39,7 @@ impl ForkRoutes {
 }
 
 impl ProviderBridge {
-    /// Copy a pinned checkpoint. Adopt the returned binding only when the adapter supports it.
+    /// Copy the requested native history and adopt the child binding when supported.
     pub(crate) async fn thread_fork_open(
         self: &Arc<Self>,
         request: super::super::ProviderForkRequest,
@@ -79,7 +77,7 @@ impl ProviderBridge {
             self.ensure_admission(ProviderOperation::ThreadFork)?;
             if let Some(route) = attempts.get(&id) {
                 route.clone()
-            } else if supports_adoption && request.checkpoint_id.is_some() {
+            } else if supports_adoption {
                 let (complete, outcome) = watch::channel(None);
                 let live = Arc::new(LiveFork {
                     owner: request.target.clone(),
@@ -139,6 +137,9 @@ impl ProviderBridge {
         let _owner = self.owner_shared(&owner).await;
         let context = operation.context();
         context.check_admission(ProviderOperation::ThreadFork)?;
+        let source = self
+            .fork_source(&request.source, request.checkpoint_id)
+            .await?;
         let host = self.session(owner.clone()).await;
         let _resources = self.resource_admission.read().await;
         let _preparation = host.preparation.lock().await;
@@ -151,28 +152,7 @@ impl ProviderBridge {
             ));
         }
         let mut target = request.source;
-        let checkpoint = CheckpointId::new(
-            request
-                .checkpoint_id
-                .expect("live fork requires a pinned turn"),
-        )
-        .map_err(|error| {
-            failure_with_source(
-                ProviderOperation::ThreadFork,
-                ProviderFailureKind::Rejected,
-                error,
-            )
-        })?;
-        let provider_session_id = target.provider_session_id.take().ok_or_else(|| {
-            failure(
-                ProviderOperation::ThreadFork,
-                ProviderFailureKind::SessionMissing,
-            )
-        })?;
-        let source = ForkSource::Checkpoint {
-            provider_session_id,
-            checkpoint,
-        };
+        target.provider_session_id = None;
         let inherited_scope = std::mem::replace(
             &mut target.harness_session_id,
             owner.session_id().as_str().to_owned(),

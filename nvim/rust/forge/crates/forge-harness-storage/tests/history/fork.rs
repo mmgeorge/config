@@ -727,8 +727,8 @@ fn historical_fork_requires_the_final_completed_turn_of_a_finished_exchange() ->
         prepared
             .native
             .context("expected native checkpoint")?
-            .checkpoint_id,
-        "later-checkpoint"
+            .checkpoint_id.as_deref(),
+        Some("later-checkpoint")
     );
     let child_exchanges: i64 = transaction.query_row(
         "SELECT count(*) FROM exchange WHERE session_id = 'child'",
@@ -736,6 +736,19 @@ fn historical_fork_requires_the_final_completed_turn_of_a_finished_exchange() ->
         |row| row.get(0),
     )?;
     assert_eq!(child_exchanges, 0);
+    Ok(())
+}
+
+#[test]
+fn live_fork_pins_finished_history_without_restricting_the_native_copy() -> Result<()> {
+    let mut connection = database()?;
+    let transaction = connection.transaction()?;
+    seed_running_successor(&transaction)?;
+    let prepared = prepare(&transaction, "source", child("child"), Boundary::Live)?;
+    assert_eq!(prepared.child.source_turn_id, Some(1));
+    let native = prepared.native.context("live fork lost its source")?;
+    assert_eq!(native.provider_session_id, "native-source");
+    assert_eq!(native.checkpoint_id, None);
     Ok(())
 }
 
@@ -760,7 +773,7 @@ fn latest_fork_uses_the_last_completed_turn_while_a_later_turn_runs() -> Result<
     assert_eq!(prepared.child.source_turn_id, Some(1));
     let native = prepared.native.context("child lost its native boundary")?;
     assert_eq!(native.provider_session_id, "native-source");
-    assert_eq!(native.checkpoint_id, "previous-checkpoint");
+    assert_eq!(native.checkpoint_id.as_deref(), Some("previous-checkpoint"));
 
     // A compaction after the last completed turn makes its checkpoint unreachable.
     transaction.execute_batch(
@@ -893,7 +906,7 @@ fn completed_native_fork_inserts_one_session_with_its_immediate_parent() -> Resu
         .as_ref()
         .context("nested fork cannot lose its inherited pin")?;
     assert_eq!(native.provider_session_id, "native-first");
-    assert_eq!(native.checkpoint_id, "previous-checkpoint");
+    assert_eq!(native.checkpoint_id.as_deref(), Some("previous-checkpoint"));
     commit(&transaction, second, Some("native-second"))?;
     let saved = row::get::<(), Settings>(&transaction, "second")?.context("missing nested fork")?;
     assert_eq!(saved.parent, SessionParent::Fork("first".to_owned()));

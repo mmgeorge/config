@@ -90,46 +90,6 @@ impl ClaudeProvider {
         })
     }
 
-    /// Revoke only a fork's live source before publishing uncertain native target disposition.
-    pub(super) fn interrupt_fork(
-        self,
-        source: forge_provider_api::ForkSource,
-        interruption: forge_provider_api::OperationInterruption,
-    ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
-    {
-        let provider = self.clone();
-        let binding = match source {
-            forge_provider_api::ForkSource::Binding(binding) => Some(binding),
-            forge_provider_api::ForkSource::Checkpoint { .. }
-            | forge_provider_api::ForkSource::BindingCheckpoint { .. } => None,
-        };
-        let disposition = if binding.is_some() {
-            FailureDisposition::Invalidated
-        } else {
-            FailureDisposition::Unchanged
-        };
-        let observation = interruption.failure(
-            ProviderOperation::ThreadFork,
-            ProviderPhase::Observation,
-            disposition,
-        );
-        let cause = observation.clone();
-        if let Some(binding) = &binding
-            && let Ok(session) = self.binding(binding, ProviderOperation::ThreadFork)
-        {
-            session.state.close_admission();
-        }
-        Interruption::new(observation, async move {
-            if let Some(binding) = binding {
-                let session = provider.binding(&binding, ProviderOperation::ThreadFork)?;
-                session.invalidate(cause).await;
-                provider.close_session(&binding).await
-            } else {
-                Ok(())
-            }
-        })
-    }
-
     /// Retain exact invocation collection after cancellation observation ends without closing its binding.
     fn interrupt_cancel(
         self,
@@ -302,9 +262,10 @@ pub(super) async fn withdraw_unanswered_request(
                 ledger.truncate(kept + 1);
                 ledger[kept].rewind_note = Some(note);
                 ledger[kept].unanswered = false;
-                ledger[kept]
+                *session.fork_point.lock_unpoisoned() = ledger[kept]
                     .checkpoint
-                    .clone_into(&mut session.fork_point.lock_unpoisoned());
+                    .clone()
+                    .map(super::HistoryTip::Rewound);
                 return Ok(());
             }
             Err(error) => {

@@ -1,4 +1,4 @@
-//! Copy stable native history and collect temporary fork writers.
+//! Copy native history and collect temporary fork writers.
 
 use super::CodexProvider;
 use super::close::release_native_thread_writer;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 impl CodexProvider {
-    /// Copy one stable native source and retain its target disposition in the typed operation store.
+    /// Copy native history and retain the target's disposition in the typed operation store.
     pub(super) async fn fork_history(
         &self,
         request: forge_provider_api::SessionForkRequest,
@@ -59,26 +59,27 @@ impl CodexProvider {
                     ProviderFailureKind::HistoryConflict,
                 ));
             }
-            collect_settled_execution(session).await?;
-            if session.active.lock().await.is_some() {
-                return Err(failure(
-                    ProviderOperation::ThreadFork,
-                    ProviderFailureKind::ExecutionActive,
-                ));
-            }
-            if let Some(checkpoint) = &checkpoint
-                && !session
+            if let Some(checkpoint) = &checkpoint {
+                collect_settled_execution(session).await?;
+                if session.active.lock().await.is_some() {
+                    return Err(failure(
+                        ProviderOperation::ThreadFork,
+                        ProviderFailureKind::ExecutionActive,
+                    ));
+                }
+                if !session
                     .contains_history_checkpoint(
                         &thread_id,
                         checkpoint,
                         ProviderOperation::ThreadFork,
                     )
                     .await?
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadFork,
-                    ProviderFailureKind::Rejected,
-                ));
+                {
+                    return Err(failure(
+                        ProviderOperation::ThreadFork,
+                        ProviderFailureKind::Rejected,
+                    ));
+                }
             }
         }
         let rpc = match &session {

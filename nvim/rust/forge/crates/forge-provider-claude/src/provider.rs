@@ -120,14 +120,23 @@ struct ClaudeBinding {
         )>,
     >,
     ledger: Mutex<Vec<LedgerTurn>>,
-    /// The last entry of the history this binding keeps, while this process knows it.
-    ///
-    /// It is the newest turn's checkpoint, or the checkpoint a rewind kept. A rewind leaves the
-    /// discarded turns in the CLI transcript beside the kept history, and a `--fork-session`
-    /// without a position copied the discarded branch, so a fork copies up to this entry. A turn
-    /// that reports no checkpoint and a compaction append entries the adapter cannot name, so they
-    /// clear it, and a fork then takes the CLI's own choice.
-    fork_point: std::sync::Mutex<Option<String>>,
+    /// Latest known checkpoint in the history this binding keeps.
+    fork_point: std::sync::Mutex<Option<HistoryTip>>,
+}
+
+/// Whether the CLI can choose the source leaf for a fork.
+enum HistoryTip {
+    Latest(String),
+    /// A rewind can leave discarded entries in the native transcript.
+    Rewound(String),
+}
+
+impl HistoryTip {
+    fn checkpoint(&self) -> &str {
+        match self {
+            Self::Latest(checkpoint) | Self::Rewound(checkpoint) => checkpoint,
+        }
+    }
 }
 
 impl ClaudeBinding {
@@ -257,7 +266,11 @@ impl ClaudeBinding {
             return Ok(false);
         };
         self.require_idle(operation).await?;
-        let live_checkpoint = self.fork_point.lock_unpoisoned().clone();
+        let live_checkpoint = self
+            .fork_point
+            .lock_unpoisoned()
+            .as_ref()
+            .map(|tip| tip.checkpoint().to_owned());
         let checkpoint = checkpoint.clone();
         let found = tokio::task::spawn_blocking(move || {
             journal.contains_checkpoint(checkpoint.as_str(), live_checkpoint.as_deref())

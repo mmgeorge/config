@@ -81,7 +81,11 @@ pub struct ProviderCapability {
     #[serde(default)]
     /// Enables OS isolation controls only for providers on the sandbox allowlist.
     pub os_sandbox: bool,
+    /// Fork through a recorded provider checkpoint.
     pub native_fork: bool,
+    /// Copy the latest native history while the source may be executing.
+    #[serde(default)]
+    pub live_fork: bool,
     /// Supports an explicit provider compaction request.
     pub native_compact: bool,
     #[serde(default)]

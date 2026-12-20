@@ -1,4 +1,4 @@
-//! Prepare and fork a native conversation at an owned checkpoint.
+//! Copy native history from the live session or an owned checkpoint.
 
 use super::ClaudeProvider;
 use super::configure::{effort_level, mcp_servers, validate_configuration};
@@ -8,6 +8,7 @@ use crate::process::SessionStart;
 use crate::recovery::RepairJournal;
 use crate::session::ClaudeSessionState;
 use crate::transport::conversation::{ClaudeConversation, ConversationOptions};
+use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
@@ -22,8 +23,6 @@ impl ClaudeProvider {
         request: forge_provider_api::SessionForkRequest,
     ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let source = request.source.clone();
         let payload = request.clone();
         let worker_context = context.clone();
         self.operations
@@ -33,7 +32,11 @@ impl ClaudeProvider {
                 ProviderOperation::ThreadFork,
                 payload,
                 async move { provider.fork_session(worker_context, request).await },
-                move |interruption| cleanup_provider.interrupt_fork(source, interruption),
+                without_cleanup(
+                    ProviderOperation::ThreadFork,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -82,7 +85,7 @@ impl ClaudeProvider {
         }
     }
 
-    /// Copy settled history into a separately owned session id.
+    /// Copy native history into a separately owned session id.
     async fn fork_session(
         &self,
         context: OperationContext,
@@ -169,13 +172,19 @@ impl ClaudeProvider {
                         ProviderFailureKind::WrongInvocation,
                     ));
                 }
-                session.require_idle(ProviderOperation::ThreadFork).await?;
                 let _operation = session.operation.lock().await;
                 session.sink.check()?;
                 context.check_admission(ProviderOperation::ThreadFork)?;
-                session.require_idle(ProviderOperation::ThreadFork).await?;
-                withdraw_unanswered_request(&session, ProviderOperation::ThreadFork).await?;
-                let fork_point = session.fork_point.lock_unpoisoned().clone();
+                session
+                    .state
+                    .ensure_admission(ProviderOperation::ThreadFork)?;
+                if !session.has_active_prompt() && !session.state.has_active_work().await {
+                    withdraw_unanswered_request(&session, ProviderOperation::ThreadFork).await?;
+                }
+                let fork_point = match session.fork_point.lock_unpoisoned().as_ref() {
+                    Some(super::HistoryTip::Rewound(checkpoint)) => Some(checkpoint.clone()),
+                    Some(super::HistoryTip::Latest(_)) | None => None,
+                };
                 session
                     .conversation
                     .fork(&target_id, fork_point, options, &cleanup)

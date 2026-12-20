@@ -92,7 +92,7 @@ local function show()
   local destination, transcript = target()
   if not destination then return end
   local state = transcript and session.selected_harness() or session.harness_by_id[destination]
-  local aside = state and state.capability and state.capability.native_fork
+  local aside = state and require("forge.views.harness.session_fork").supported(state.capability)
   local label = aside and quote .. explain or quote
   local width = vim.fn.strdisplaywidth(label)
   if width + 2 > vim.o.columns then return end

@@ -1493,7 +1493,14 @@ impl Provider for EventFixtureProvider {
                 async move {
                     match handler {
                         Some(handler) => handler(work_request).await,
-                        None => Err(UnsupportedCapability(ProviderFeature::NativeFork).into()),
+                        None => {
+                            let feature = match work_request.source {
+                                ForkSource::Binding(_) => ProviderFeature::LiveFork,
+                                ForkSource::BindingCheckpoint { .. }
+                                | ForkSource::Checkpoint { .. } => ProviderFeature::NativeFork,
+                            };
+                            Err(UnsupportedCapability(feature).into())
+                        }
                     }
                 },
                 without_cleanup(

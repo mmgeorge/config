@@ -59,8 +59,10 @@ pub enum CapabilityId {
     Cleanup,
     /// Invocation-scoped host control tools.
     Tools,
-    /// Separate native retained-history fork.
+    /// Separate native history through a recorded checkpoint.
     NativeFork,
+    /// Copy the latest native history while the source may be executing.
+    LiveFork,
     /// Multiple isolated conversation bindings use one native instance.
     ProviderMultiplexing,
     /// Force collection of one binding without damaging sibling ownership.
@@ -333,6 +335,7 @@ impl CapabilityManifest {
             (CapabilityId::Cleanup, true, Immediate),
             (CapabilityId::Tools, true, Immediate),
             (CapabilityId::NativeFork, flags.native_fork, Immediate),
+            (CapabilityId::LiveFork, flags.live_fork, Immediate),
             (CapabilityId::NativeCompact, flags.native_compact, Immediate),
             (CapabilityId::NativeSteer, flags.native_steer, Immediate),
             (
@@ -709,6 +712,8 @@ pub enum ProviderFeature {
     ResourceSelection,
     /// Separate durable native history fork.
     NativeFork,
+    /// Copy the latest native history while the source may be executing.
+    LiveFork,
     /// Forking from an immutable provider checkpoint.
     CheckpointFork,
     /// Read the binding's current todo list.

@@ -64,7 +64,8 @@
 //!   require editing a native workspace file fail before agent startup.
 //! - Enterprise terminal policy can limit permission callbacks. File diffs
 //!   can arrive as unstructured text. Forge disables the native scheduler.
-//! - The adapter cannot fork or rewind native history, request compaction,
+//! - The adapter can fork the current history when the agent advertises session
+//!   forks. It cannot fork at a checkpoint, rewind native history, request compaction,
 //!   or list or terminate background terminals. `events/` can still report
 //!   compaction when the agent supplies evidence of it.
 

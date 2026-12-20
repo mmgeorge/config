@@ -68,6 +68,11 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
         assert_eq!(report.provider, entry.id);
         assert_eq!(report.source, CapabilitySource::Registration);
         if entry.selectable {
+            assert!(report.supports(CapabilityId::LiveFork));
+            assert_eq!(
+                report.supports(CapabilityId::NativeFork),
+                entry.id.as_str() != "antigravity"
+            );
             let isolation = report
                 .capability
                 .iter()

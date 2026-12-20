@@ -1,4 +1,4 @@
-//! Create a native branch at a verified history boundary.
+//! Copy native history from the live session or a verified boundary.
 
 use super::{CopilotProvider, RetainedFork};
 use crate::handle::ForkCut;
@@ -125,9 +125,11 @@ impl CopilotProvider {
                     ProviderFailureKind::BindingInvalidated,
                 ));
             }
-            state
-                .require_native_idle(ProviderOperation::ThreadFork)
-                .await?;
+            if checkpoint.is_some() {
+                state
+                    .require_native_idle(ProviderOperation::ThreadFork)
+                    .await?;
+            }
             let session = state.session.read().await.clone();
             if session.id() != session_id.as_str() {
                 return Err(failure(

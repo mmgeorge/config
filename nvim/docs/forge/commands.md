@@ -1990,17 +1990,15 @@ files containing NUL in their first 8 KiB are excluded from comparison and file
 restoration. The binary check runs during the existing read, without a separate
 file scan.
 
-`/fork [name]` opens a child whose timeline shows the source's completed exchanges
-through the turn it forked at, followed by the child's own. Its provider continues
-from the source conversation through the selected checkpoint. The child starts
-with its own task, question, and agent state. `/fork` and `/btw` require native
-fork support, which Antigravity lacks.
+`/fork [name]` opens a child with its own task, question, and agent state.
+With live fork support, the provider copies its latest available conversation
+state. The source can keep running, even during its first turn. Codex,
+GitHub Copilot, Claude Code, and Antigravity can provide live forks.
+Antigravity requires an ACP server that advertises fork support.
 
-Forge selects the last finished checkpoint while a later turn can keep
-running. If a fork has no turns of its own, a new fork inherits its pinned
-checkpoint and keeps the selected fork as its parent. An empty chat has no
-checkpoint to copy. Use `/new` instead. Claude can refuse a checkpoint that
-compaction has made unreachable.
+When a session supports only checkpoint forks, Forge uses its latest usable
+completed checkpoint. That path requires a completed checkpoint in the source
+or its inherited history.
 
 The new tab accepts typing while Forge asks the provider to copy history.
 Forge saves the child once the copy succeeds. A failed copy leaves no
@@ -2016,9 +2014,8 @@ Moving the selection scrolls to and highlights that exchange. Press Enter to ope
 a child whose provider conversation continues from the exchange's final turn.
 It works while the source is running and while it has running child agents.
 If that turn has no usable checkpoint, Forge explains why instead of falling back
-to an earlier turn. Codex, GitHub
-Copilot, and Claude Code support this command. Claude cannot fork through a
-checkpoint made unreachable by compaction. Antigravity does not support native forks.
+to an earlier turn. Codex, GitHub Copilot, and Claude Code support checkpoint
+forks. Claude cannot fork through a checkpoint made unreachable by compaction.
 
 `/btw <question>` opens an aside: a fork in a new tab whose agent is told that you are
 asking about the session you came from. The question is sent to the aside at once, and
@@ -2034,8 +2031,7 @@ only where it agrees with what you asked in the origin, and the message cannot w
 origin's permissions. An
 aside is an ordinary session in every other respect: continue the conversation, give
 it unrelated work, or resume it later from `/sessions`. A fork of an aside remains an
-aside of the same origin. Like `/fork`, `/btw` forks at the origin's last completed
-turn, so its question runs at once even while the origin is running.
+aside of the same origin. `/btw` uses the same fork selection as `/fork`.
 
 | Command | Arguments | Behavior |
 | --- | --- | --- |

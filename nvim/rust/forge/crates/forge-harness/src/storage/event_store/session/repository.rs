@@ -755,7 +755,7 @@ impl SqliteStore {
         source_id: &str,
         child: &HarnessSession,
         creation: &ForkCreation,
-        selected_turn: Option<(&str, &str, bool)>,
+        selected: Option<fork::Boundary<'_>>,
         resident: Option<&forge_harness_storage::fork::ResidentCheckpoint>,
     ) -> Result<fork::PreparedSessionFork> {
         self.read_snapshot(|| {
@@ -764,7 +764,7 @@ impl SqliteStore {
                 source_id,
                 child,
                 creation,
-                selected_turn,
+                selected,
                 resident,
             )
             .map(fork::PreparedSessionFork)
@@ -863,7 +863,7 @@ fn select_fork(
     source_id: &str,
     child: &HarnessSession,
     creation: &ForkCreation,
-    selected_turn: Option<(&str, &str, bool)>,
+    selected: Option<fork::Boundary<'_>>,
     resident: Option<&forge_harness_storage::fork::ResidentCheckpoint>,
 ) -> Result<forge_harness_storage::fork::Preparation<Task, SessionSettings>> {
     let default_boundary = match creation {
@@ -889,14 +889,7 @@ fn select_fork(
     };
     let boundary = match resident {
         Some(resident) => fork::Boundary::Resident(resident),
-        None => selected_turn.map_or(
-            default_boundary,
-            |(exchange_id, turn_id, stops_at_compaction)| fork::Boundary::FinishedExchange {
-                exchange_id,
-                turn_id,
-                stops_at_compaction,
-            },
-        ),
+        None => selected.unwrap_or(default_boundary),
     };
     let mut child = SessionRow::from_session(child, None);
     child.workspace_path = canonical_workspace(&child.workspace_path);

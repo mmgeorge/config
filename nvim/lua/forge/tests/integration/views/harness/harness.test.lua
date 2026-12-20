@@ -4460,7 +4460,7 @@ end
 T["aside_shortcut_preserves_the_draft_as_the_question"] = function()
   local broker = session_broker()
   local state = broker.open()
-  state.capability.native_fork = true
+  state.capability = { live_fork = true, native_fork = false }
   buffer.set(state.composer_buf, { "What changed?", "Include the tests." })
   keymap.invoke("<leader>b", { window = state.transcript_win })
   eq(vim.api.nvim_get_current_win(), state.composer_win)
@@ -5771,6 +5771,19 @@ T["agent inspection shows reported built-ins without saved edits or guessed enab
   picker.close(false)
   view = inspect(true, {})
   eq(buffer.find_row(view.buf, "The provider reported no agents") ~= nil, true)
+end
+
+T["live-only fork completion offers fork and aside without historical fork"] = function()
+  local state = require("forge.session").harness
+  state.capability = { live_fork = true, native_fork = false }
+  local source = require("forge.views.harness.completion.command_source").new()
+  local labels = {}
+  source:get_completions({ line = "/", cursor = { 1, 1 } }, function(reply)
+    for _, item in ipairs(reply.items) do
+      labels[item.label] = true
+    end
+  end)
+  eq({ labels["/fork"], labels["/btw"], labels["/fork-at"] or false }, { true, true, false })
 end
 
 T["agent completion excludes manual assignment and hidden configuration"] = function()

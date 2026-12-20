@@ -1691,6 +1691,21 @@ impl ProviderBridge {
         }
     }
 
+    /// Check the open conversation without asking the adapter to inspect it again.
+    pub(crate) async fn supports_live_fork(&self, owner: &ThreadOwner) -> bool {
+        use forge_provider_api::capability::CapabilityId;
+
+        let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
+            return false;
+        };
+        host.initialized.get().is_some()
+            && host.observation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .capabilities()
+                .is_some_and(|manifest| manifest.supports(CapabilityId::LiveFork))
+    }
+
     /// Read negotiated owner state, using registry baseline before a binding exists.
     pub async fn capabilities(
         &self,
@@ -3773,37 +3788,9 @@ impl ProviderBridge {
         let system_instructions = request
             .source
             .open_instructions(descriptor.capability.integration.context_channel);
-        let checkpoint = request
-            .checkpoint_id
-            .map(forge_provider_api::CheckpointId::new)
-            .transpose()
-            .map_err(|error| {
-                failure_with_source(
-                    ProviderOperation::ThreadFork,
-                    ProviderFailureKind::Rejected,
-                    error,
-                )
-            })?;
-        let source = match checkpoint {
-            Some(checkpoint) => {
-                let provider_session_id = request.source.provider_session_id.ok_or_else(|| {
-                    failure(
-                        ProviderOperation::ThreadFork,
-                        ProviderFailureKind::SessionMissing,
-                    )
-                })?;
-                forge_provider_api::ForkSource::Checkpoint {
-                    provider_session_id,
-                    checkpoint,
-                }
-            }
-            None => {
-                // Session forks also support stored source conversations whose binding is not open yet.
-                // The caller already holds bridge admission; do not recursively acquire its read lock.
-                let binding = self.binding_under_admission(&request.source).await?;
-                forge_provider_api::ForkSource::Binding(binding.id)
-            }
-        };
+        let source = self
+            .fork_source(&request.source, request.checkpoint_id)
+            .await?;
         let target = forge_provider_api::ForkTarget {
             thread_id: owner.thread_id(),
             workspace: request.source.workspace,
@@ -3816,6 +3803,51 @@ impl ProviderBridge {
             system_instructions,
         };
         Ok(forge_provider_api::SessionForkRequest { source, target })
+    }
+
+    /// Resolve the fork source while the caller holds provider admission.
+    async fn fork_source(
+        &self,
+        request: &ProviderRequest,
+        checkpoint_id: Option<String>,
+    ) -> Result<forge_provider_api::ForkSource, ProviderError> {
+        use forge_provider_api::{CheckpointId, ForkSource};
+
+        let Some(checkpoint_id) = checkpoint_id else {
+            let owner = request.owner().map_err(|error| {
+                failure_with_source(
+                    ProviderOperation::ThreadFork,
+                    ProviderFailureKind::Rejected,
+                    error,
+                )
+            })?;
+            let (binding, _permit) = self
+                .observe_binding(ProviderOperation::ThreadFork, &owner)
+                .await?;
+            if self.binding_collection.ambiguous(&binding) {
+                return Err(ProviderError::Observation(
+                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                ));
+            }
+            return Ok(ForkSource::Binding(binding));
+        };
+        let checkpoint = CheckpointId::new(checkpoint_id).map_err(|error| {
+            failure_with_source(
+                ProviderOperation::ThreadFork,
+                ProviderFailureKind::Rejected,
+                error,
+            )
+        })?;
+        let provider_session_id = request.provider_session_id.clone().ok_or_else(|| {
+            failure(
+                ProviderOperation::ThreadFork,
+                ProviderFailureKind::SessionMissing,
+            )
+        })?;
+        Ok(ForkSource::Checkpoint {
+            provider_session_id,
+            checkpoint,
+        })
     }
 
     /// Allocate only host delivery state; native initialization remains explicit.

@@ -136,7 +136,8 @@ impl ClaudeProvider {
             }
             None => ledger.clear(),
         }
-        *session.fork_point.lock_unpoisoned() = Some(after.as_str().to_owned());
+        *session.fork_point.lock_unpoisoned() =
+            Some(super::HistoryTip::Rewound(after.as_str().to_owned()));
         Ok(())
     }
 }

@@ -504,6 +504,36 @@ async fn fork_binding(
         .provider_session_id
 }
 
+#[tokio::test]
+async fn live_fork_copies_before_the_source_turn_completes() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut notes = noting_peer();
+        Box::new(move |frame| {
+            if frame.should_query != Some(false)
+                && let Some(id) = user_uuid(frame)
+            {
+                return Some(first_reply(&[id]));
+            }
+            notes(frame)
+        })
+    });
+    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    let binding = opened.binding.id.clone();
+    start_prompt(&provider, &binding, "Count the herons").await;
+    until_message(&mut opened.events).await;
+    fork_binding(&provider, &binding, directory.path()).await;
+    let launches = launcher.record.lock().unwrap().launches.clone();
+    let fork = launches.last().unwrap();
+    assert!(fork.iter().any(|argument| argument == "--fork-session"));
+    assert_eq!(argument_value(fork, "--resume-session-at"), None);
+    provider
+        .thread_terminate(operation_context(), &binding)
+        .await
+        .unwrap();
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A fork made after a rewind copies the history the rewind kept, and the fork's first turn
 /// follows that history directly.
 ///

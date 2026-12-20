@@ -203,6 +203,8 @@ pub(crate) fn handshake(mode: &str) -> impl Serialize {
         resume: Empty,
         close: Empty,
         #[serde(skip_serializing_if = "Option::is_none")]
+        fork: Option<Empty>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         subagents: Option<Empty>,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<Empty>,
@@ -220,6 +222,7 @@ pub(crate) fn handshake(mode: &str) -> impl Serialize {
             session_capabilities: Sessions {
                 resume: Empty {},
                 close: Empty {},
+                fork: (mode == "live_fork").then_some(Empty {}),
                 subagents: (mode == "children").then_some(Empty {}),
                 title: (mode == "title").then_some(Empty {}),
             },
@@ -390,6 +393,13 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
             }
             "session/close" if mode == "close_unanswered" => return outgoing,
             "session/new" => reply(id, opened_session("fixture")),
+            "session/fork" if mode == "live_fork" => {
+                assert!(held_prompt.is_some(), "the source prompt must still be running");
+                reply(
+                    id,
+                    agent_client_protocol::v1::schema::ForkSessionResponse::new("orchard-copy"),
+                )
+            }
             "session/resume" | "session/load" => {
                 reply(id, opened_session(&request.params.session_id))
             }
@@ -463,7 +473,7 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                     }
                     terminal(id, "end_turn")
                 }
-                "held" | "held_cancel" | "held_no_start" => {
+                "held" | "held_cancel" | "held_no_start" | "live_fork" => {
                     if mode != "held_no_start" {
                         outgoing.push(chunk(None, "answer"));
                     }

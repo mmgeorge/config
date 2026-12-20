@@ -113,12 +113,6 @@ impl MockProvider {
                 let source = self.binding(binding, ProviderOperation::ThreadFork).await?;
                 let _admission = source.admission.lock().await;
                 ensure_open(&source, ProviderOperation::ThreadFork)?;
-                if source.active.lock().await.is_some() {
-                    return Err(failure(
-                        ProviderOperation::ThreadFork,
-                        ProviderFailureKind::ExecutionActive,
-                    ));
-                }
                 self.control
                     .histories
                     .lock()

@@ -350,6 +350,61 @@ impl AcpConversation {
             })
     }
 
+    /// Copy the negotiated live history and release the child for independent resume.
+    pub(super) async fn fork(
+        &self,
+        workspace: &str,
+    ) -> Result<forge_provider_api::ProviderForkResult> {
+        use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+        use forge_provider_api::{ProviderForkResult, ProviderSessionId};
+
+        let operation = ProviderOperation::ThreadFork;
+        if self
+            .initialized
+            .agent_capabilities
+            .session_capabilities
+            .fork
+            .is_none()
+        {
+            return Err(UnsupportedCapability(ProviderFeature::LiveFork).into());
+        }
+        let response: acp::ForkSessionResponse = self
+            .transport
+            .request_decoded(
+                "session/fork",
+                wire::OpenSession {
+                    cwd: workspace,
+                    mcp_servers: Vec::new(),
+                    session_id: Some(&self.id),
+                    meta: None,
+                },
+            )
+            .await
+            .map_err(|error| crate::error::acp(error, operation))?
+            .map_err(|error| {
+                forge_provider_runtime::error::failure(operation, ProviderFailureKind::Protocol)
+                    .with_source(error)
+            })?;
+        let id = ProviderSessionId::try_from(response.session_id.0.as_ref()).map_err(|error| {
+            forge_provider_runtime::error::failure(operation, ProviderFailureKind::Protocol)
+                .with_source(error)
+        })?;
+        if id.as_str() == self.id {
+            return Err(forge_provider_runtime::error::failure(
+                operation,
+                ProviderFailureKind::Protocol,
+            ));
+        }
+        self.transport
+            .request(
+                "session/close",
+                acp::CloseSessionRequest::new(response.session_id),
+            )
+            .await
+            .map_err(|error| crate::error::acp(error, operation))?;
+        Ok(ProviderForkResult::unprofiled(id))
+    }
+
     /// Get native response evidence retained independently of receipt persistence.
     pub(super) fn prompt_end(
         &self,
@@ -521,7 +576,7 @@ impl AcpConversation {
 
     /// Refine the host descriptor using negotiated native capabilities.
     pub async fn capabilities(&self, mut capability: ProviderCapability) -> ProviderCapability {
-        capability.native_fork &=
+        capability.live_fork &=
             matches!(self.instructions, InstructionDelivery::NativeAppend { .. })
                 && self
                     .initialized

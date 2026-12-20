@@ -238,7 +238,7 @@ pub(super) async fn run_prompt(
             reject(&session, &request).await;
             return Err(reject_before_dispatch(&request.receipt, ProviderError::Cancelled).await);
         }
-        let _operation = session.operation.lock().await;
+        let admission = session.operation.lock().await;
         session.sink.check()?;
         if let Err(error) =
             withdraw_unanswered_request(&session, ProviderOperation::TurnStart).await
@@ -354,6 +354,8 @@ pub(super) async fn run_prompt(
                 Err(cleanup) => with_cleanup(error, vec![cleanup]),
             });
         }
+        // Let a fork read the native transcript while the accepted turn continues.
+        drop(admission);
         if let Some(sender) = accepted.take() {
             let _ = sender.send(Ok(InputAcceptance {
                 submission_id: request.submission_id.clone(),
@@ -364,6 +366,7 @@ pub(super) async fn run_prompt(
             biased;
             end = &mut turn_end => end,
             _ = cancellation.cancelled() => {
+                let _operation = session.operation.lock().await;
                 session.state.mark_interrupting(&request.scope).await;
                 if let Some(journal) = session.repair.as_ref() {
                     let _steering = session.steering.write().await;
@@ -406,6 +409,7 @@ pub(super) async fn run_prompt(
                 ));
             }
         };
+        let _operation = session.operation.lock().await;
         let _steering_boundary = session.steering.write().await;
         let repaired = if let Some(journal) = session.repair.as_ref()
             && let Some(mut intent) = journal.load().map_err(|error| crate::recovery::failure(ProviderOperation::TurnInterrupt, error))?
