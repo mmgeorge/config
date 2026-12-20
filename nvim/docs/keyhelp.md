@@ -1,0 +1,35 @@
+# Keyhelp
+
+Press `?` in Normal mode to open Keyhelp at the bottom right. This global
+mapping replaces backward search. Insert mode still accepts a literal question
+mark. Keyhelp reads the active buffer's mappings and shows local actions in
+preference to global ones. Other plugins can bind their own buffer-local `?`.
+
+Each group of five keys corresponds to one hand on one keyboard row. Dim keys
+have no mapping on this layer. A plus sign marks a prefix.
+
+| Key | In Keyhelp |
+| --- | --- |
+| Tab / Shift+Tab | Cycle Base, Leader, Ctrl and Meta |
+| F2 | Toggle shifted keys on the current layer, including Leader |
+| Letter or punctuation | Inspect a binding or follow a prefix |
+| Backspace | Go back one prefix |
+| Page Down / Page Up | Cycle additional shortcuts in the footer |
+| Escape or `?` | Close |
+
+Pause after Leader in Normal or Visual mode, or `o` in Normal mode, to see
+the next keys after 200 ms. The preview leaves focus in the source window.
+Continue typing to run the command or press Escape to cancel. An existing
+buffer-local mapping on the trigger itself takes priority.
+
+The [local lazy.nvim spec](../lua/plugins/keyhelp.lua) selects `apt3` with the Angle modification.
+Other built-ins are `qwerty`, `colemak`, and `dvorak`. For a custom layout,
+set `opts.layout` to three strings of ten distinct keys in physical QWERTY order.
+This changes the display order only.
+
+```lua
+opts = {
+  layout = { "wgdfbqluoy", "rsthkjneai", "cmpvxz;,./" },
+  delay = 200,
+},
+```

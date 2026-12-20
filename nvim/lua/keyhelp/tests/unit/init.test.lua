@@ -5,6 +5,16 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["local plugin configures the global mapping on startup"] = function()
+  local spec = require("plugins.keyhelp")[1]
+  eq(spec.main, "keyhelp")
+  eq(spec.event, "VimEnter")
+  assert(vim.uv.fs_stat(vim.fs.joinpath(spec.dir, "lua", spec.main, "init.lua")))
+  require(spec.main).setup(spec.opts)
+  eq(keymap.get("?").buffer, 0)
+  eq(keymap.get("?").desc, "Keyhelp")
+end
+
 T["layout validates positions and shifted punctuation"] = function()
   local mappings = require("keyhelp.mappings")
   for _, layout in ipairs({ "qwerty", "apt3", "colemak", "dvorak" }) do
