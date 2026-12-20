@@ -395,6 +395,34 @@ impl<'profile> TranscriptRenderer<'profile> {
         Ok(block)
     }
 
+    /// Mark the boundary between inherited history and the fork's own messages.
+    pub fn fork_divider(&self, id: BlockId, parent: &str, age: &str) -> Result<BufferBlock> {
+        let width = self.profile;
+        let parent = parent.replace(['\t', '\r', '\n'], " ");
+        let suffix = format!(" · {age}");
+        let fixed = width.cells("─ Forked from  ─", 0)?;
+        let with_age = fixed + width.cells(&suffix, 0)?;
+        let label = if width.columns() > with_age {
+            let name = width.inset(with_age).clip_plain(&parent, "…")?;
+            format!("Forked from {name}{suffix}")
+        } else {
+            width.clip_plain(&format!("Forked from {parent}"), "…")?
+        };
+        let spare = width.columns() - width.cells(&label, 0)?;
+        let rule = width.cells("─", 0)?.max(1);
+        let line = if spare >= 2 * rule + 2 {
+            let count = (spare - 2) / rule;
+            let left = "─".repeat(count / 2);
+            let right = "─".repeat(count - count / 2);
+            format!("{left} {label} {right}")
+        } else {
+            label
+        };
+        let mut block = self.literal(id, &line, 0)?;
+        append_decoration(&mut block, 0, 0, line.len(), "Comment");
+        Ok(block)
+    }
+
     /// Render the visible heading of a notice, with wrapped rows aligned under its label.
     pub fn notice_heading(&self, id: BlockId, label: &str) -> Result<BufferBlock> {
         let mut block = self.literal(id, &format!("◇ {label}"), 2)?;

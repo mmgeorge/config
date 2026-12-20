@@ -550,8 +550,8 @@ impl SqliteStore {
         if let Some(notice) = fork_notice {
             rows.push((
                 notice.display_order(),
-                display::fork_notice(session_id, &notice, width)?,
-                false,
+                display::fork_notice(session_id, &notice, width, false)?,
+                true,
             ));
         }
         rows.extend(
@@ -566,9 +566,9 @@ impl SqliteStore {
         );
         rows.sort_unstable_by_key(|(position, ..)| *position);
         let mut entries = Vec::with_capacity(rows.len());
-        for (position, mut entry, exchange) in rows {
+        for (position, mut entry, needs_separator) in rows {
             entry.order = Some(position);
-            if exchange && (!entries.is_empty() || next_before.is_some()) {
+            if needs_separator && (!entries.is_empty() || next_before.is_some()) {
                 prepend_exchange_separator(width, &mut entry)?;
             }
             entries.push(entry);

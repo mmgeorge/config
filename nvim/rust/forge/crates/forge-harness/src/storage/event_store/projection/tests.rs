@@ -290,6 +290,28 @@ fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()>
             .iter()
             .all(|block| block.metadata.prompt_input_id.is_none())
     );
+    let document = DocumentId("fork".into());
+    for columns in [80, 12, 101] {
+        let width = WidthProfile { columns, ..Default::default() };
+        fork.dispatch(crate::buffer::session::PresentationRequest::Resize {
+            document: document.clone(),
+            view: ViewId("fork-view".into()),
+            width: width.clone(),
+        })?;
+        let snapshot = fork.snapshot(&document)?;
+        let divider = snapshot.block.last().context("missing resized fork notice")?;
+        assert_eq!(divider.id.0, "fork-notice:fork");
+        assert_eq!(divider.text.row_count(), 1);
+        let line = divider.text.row(0).context("missing divider row")?;
+        assert!(width.cells(line, 0)? <= columns);
+        if columns >= 80 {
+            assert!(line.contains("Forked from Conversation"));
+            assert_eq!(width.cells(line, 0)?, columns);
+            let left = line.chars().take_while(|&c| c == '─').count();
+            let right = line.chars().rev().take_while(|&c| c == '─').count();
+            assert!(left.abs_diff(right) <= 1);
+        }
+    }
     Ok(())
 }
 
@@ -1205,12 +1227,32 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
     let preview = store.indexed_preview_window("nested", &WidthProfile::default(), SHOWN, 1)?;
     let entry = &preview.entries[0];
     assert_eq!(entry.entry.id, "fork-notice:nested");
-    assert!(
-        entry.entry.block[0]
-            .text
-            .rows()
-            .any(|row| row.contains("Renamed garden"))
-    );
+    let divider = entry.entry.block.last().context("missing divider")?;
+    assert_eq!(divider.text.row_count(), 1);
+    let line = divider.text.row(0).context("missing row")?;
+    assert!(line.starts_with('─') && line.ends_with('─'));
+    assert!(line.contains("Forked from Renamed garden · "));
+    assert_eq!(divider.metadata.decoration[0].capture, "Comment");
+    store.connection.execute(
+        "UPDATE session SET name = ? WHERE id = 'fork-full'",
+        ["界".repeat(60)],
+    )?;
+    for columns in [8, 48] {
+        let width = WidthProfile {
+            columns,
+            ..WidthProfile::default()
+        };
+        let narrow = store.indexed_preview_window("nested", &width, SHOWN, 1)?;
+        let blocks = &narrow.entries[0].entry.block;
+        let divider = blocks.last().context("missing divider")?;
+        assert_eq!(divider.text.row_count(), 1);
+        let line = divider.text.row(0).context("missing row")?;
+        assert!(width.cells(line, 0)? <= columns);
+        assert!(line.contains('…'));
+        if columns == 48 {
+            assert!(line.contains("… · "));
+        }
+    }
     assert!(matches!(
         entry.action.get(&TargetId("fork-source:fork-full".into())),
         Some(TranscriptAction::Session { session_id }) if session_id == "fork-full"

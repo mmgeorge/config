@@ -152,6 +152,7 @@ pub struct ProjectedEntry {
     pub(crate) saved_exchange: Option<(String, bool)>,
     /// Identify a saved Agents fold without loading child rows to issue its expansion target.
     pub(crate) agent_summary_version: Option<String>,
+    pub(crate) fork: Option<forge_harness_storage::fork_lineage::ForkNotice>,
     pub(crate) workspace_error: Option<String>,
     pub entry: TranscriptEntry,
     pub prompt: Vec<BlockId>,
@@ -184,6 +185,7 @@ impl ProjectedEntry {
             order,
             saved_exchange: Some((source, true)),
             agent_summary_version: None,
+            fork: None,
             workspace_error: None,
             entry,
             prompt: Vec::new(),
@@ -507,6 +509,7 @@ impl ProjectedEntry {
         Ok(Self {
             order: None,
             agent_summary_version: None,
+            fork: None,
             saved_exchange: None,
             workspace_error: None,
             entry: TranscriptEntry {
@@ -1023,6 +1026,7 @@ pub(super) fn settle_file_change_group(
 
 /// Heading facts retained by the currently displayed entry.
 pub(super) struct ActivityHeadings {
+    pub(super) fork: Option<forge_harness_storage::fork_lineage::ForkNotice>,
     pub(super) exchange: HashMap<String, ExchangeHeading>,
     pub(super) tool_group: HashMap<String, ToolGroupSummary>,
 }
@@ -1241,6 +1245,7 @@ pub(super) fn project_with_options(
     }
     Ok(ProjectedEntry {
         agent_summary_version: None,
+        fork: None,
         saved_exchange: None,
         order: if let ProjectionSource::Entry(source) = entry {
             source.display_order()

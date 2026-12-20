@@ -158,11 +158,39 @@ fn display(
             let mut text = fields.message.or(fields.summary)
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| heading.to_owned());
+            if method == "warning" && is_resume_model_warning(&text)
+                && fields.details.as_deref().is_none_or(|details| details.trim().is_empty())
+            {
+                return Notice::Ignored;
+            }
             if let Some(details) = fields.details.filter(|text| !text.trim().is_empty()) {
                 text.push('\n');
                 text.push_str(&details);
             }
             Notice::Display(Warning, category, text)
         }
+    }
+}
+
+fn is_resume_model_warning(text: &str) -> bool {
+    let Some((recorded, rest)) = text.trim()
+        .strip_prefix("This session was recorded with model `")
+        .and_then(|s| s.split_once("` but is resuming with `"))
+    else {
+        return false;
+    };
+    let Some((_, suggestion)) = rest.split_once("`. Consider switching back to `") else {
+        return false;
+    };
+    suggestion.strip_suffix("` as it may affect Codex performance.") == Some(recorded)
+}
+
+#[test]
+fn only_resume_model_advice_is_ignored() {
+    let warning = "This session was recorded with model `old` but is resuming with `new`. Consider switching back to `old` as it may affect Codex performance.";
+    for (message, ignored) in [(warning, true), ("Model unavailable", false)] {
+        let fields = DisplayFields { message: Some(message.to_owned()), ..Default::default() };
+        let (category, heading) = display_heading("warning").unwrap();
+        assert_eq!(matches!(display("warning", category, heading, fields), Notice::Ignored), ignored);
     }
 }

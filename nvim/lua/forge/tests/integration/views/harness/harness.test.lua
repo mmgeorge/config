@@ -5246,7 +5246,7 @@ T["enter on a saved fork notice opens the source session"] = function()
   local parent = tabs.create("orchard")
   local navigation = require("forge.views.harness.saved_navigation")
   local saved = require("forge.views.harness.saved_transcript")
-  local row = "◇ Forked from Orchard · 1 minute ago"
+  local row = "──── Forked from Orchard · 1 minute ago ────"
   local result = { session = { id = "harvest", name = "Orchard", provider = "mock", workspace = vim.fn.getcwd() },
     target = {}, show_transcript_guides = false, show_exchange_timestamps = false, show_sticky_prompt = false,
     block = { { id = "fork-notice:harvest", text = { row }, metadata = { target = {
@@ -5258,7 +5258,7 @@ T["enter on a saved fork notice opens the source session"] = function()
   MiniTest.finally(function() pcall(saved.release, view) end)
   navigation.open_tab(view, vim.api.nvim_get_current_tabpage())
   local window = assert(view.destination).window
-  for _, column in ipairs({ 0, assert(row:find("Orchard", 1, true)) - 1, #row - 1 }) do
+  for _, column in ipairs({ 0, assert(row:find("Orchard", 1, true)) - 1, #row - #"─" }) do
     vim.api.nvim_set_current_win(window)
     vim.api.nvim_win_set_cursor(window, { 1, column })
     keymap.invoke("<CR>")

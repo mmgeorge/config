@@ -2814,7 +2814,12 @@ impl SessionPresentation {
                     order.1 = forge_exchange::timeline::order::DisplayKind::InheritedExchange;
                 }
             }
-            let marker = crate::storage::fork_notice(&self.session_id, notice, &prefix.width)?;
+            let marker = crate::storage::fork_notice(
+                &self.session_id,
+                notice,
+                &prefix.width,
+                !prefix.page.entries.is_empty(),
+            )?;
             prefix.page.entries.push(marker);
         }
         self.fork_prefix = Some(prefix);
@@ -4013,6 +4018,7 @@ fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {
         syntax: projected.syntax.keys().cloned().collect(),
         tool: projected.tool.keys().cloned().collect(),
         activity: super::projection::ActivityHeadings {
+            fork: projected.fork.take(),
             tool_group: std::mem::take(&mut projected.tool_groups),
             exchange: std::mem::take(&mut projected.exchange_headings),
         },
@@ -4714,7 +4720,17 @@ fn exclude_live_exchanges(timeline: &TimelineStream, page: &mut DocumentPage) {
 }
 
 /// Rewrap only the authored blocks already materialized in the indexed document.
-fn reflow_indexed_markdown(open: &mut OpenSession, width: &WidthProfile) -> Result<()> {
+fn reflow_indexed_content(open: &mut OpenSession, width: &WidthProfile) -> Result<()> {
+    // Rebuild from the original parent name, even after a narrower view clipped it.
+    for (id, entry) in &open.view.entry {
+        if let Some(notice) = &entry.activity.fork {
+            let session = id.strip_prefix("fork-notice:").context("invalid fork entry")?;
+            let divider = crate::storage::fork_notice(session, notice, width, false)?;
+            open.view.transcript.tool_layout(divider.entry.block.into_iter()
+                .map(|block| TranscriptChange::Block { block: Box::new(block) })
+                .collect())?;
+        }
+    }
     let Some(history) = open.scoped_saved_history() else {
         return Ok(());
     };
@@ -4756,7 +4772,7 @@ fn reflow(
         .unwrap_or(&open.view.last_width)
         .clone();
     if width != open.view.last_width {
-        reflow_indexed_markdown(open, &width)?;
+        reflow_indexed_content(open, &width)?;
     }
     let observed = open.observed_scope.as_ref();
     // Keep the observation heading and frozen clock for an incomplete run.

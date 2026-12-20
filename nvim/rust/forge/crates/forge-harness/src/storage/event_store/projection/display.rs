@@ -418,16 +418,17 @@ pub(crate) fn fork_notice(
     session_id: &str,
     notice: &fork_lineage::ForkNotice,
     width: &WidthProfile,
+    leading_separator: bool,
 ) -> Result<ProjectedEntry> {
     let renderer = TranscriptRenderer::new(width)?;
     let age = forge_buffer::presentation_time::relative_ms(
         notice.created_at_ms,
         crate::provider::retry::now_ms(),
     );
-    let label = format!("Forked from {} · {age}", notice.parent_name);
     let id = BlockId(format!("fork-notice:{session_id}"));
-    let heading = renderer.notice_heading(id, &label)?;
+    let heading = renderer.fork_divider(id, &notice.parent_name, &age)?;
     let mut entry = ProjectedEntry::retained_block(heading, width, false)?;
+    entry.fork = Some(notice.clone());
     entry.order = Some(notice.display_order());
     retained_row_action_at(
         &mut entry,
@@ -436,6 +437,9 @@ pub(crate) fn fork_notice(
             session_id: notice.parent_id.clone(),
         },
     );
+    if leading_separator {
+        super::prepend_exchange_separator(width, &mut entry)?;
+    }
     Ok(entry)
 }
 
