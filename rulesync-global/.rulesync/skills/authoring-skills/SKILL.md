@@ -55,15 +55,15 @@ Follow these steps in sequential order:
 
 | Reference File | Purpose |
 | --- | --- |
-| **`references/structure-and-frontmatter.md`** | Directory structure, frontmatter schemas, description triggers, progressive disclosure hierarchy, and tool dependencies. |
-| **`references/writing-and-content.md`** | Instructional phrasing, specification levels, sequential workflows, verification checkpoints, templates, and domain terminology. |
-| **`references/evaluation-and-iteration.md`** | Baseline evaluations, multi-phase validation, execution tracing, and iterative refinement across models. |
-| **`references/executable-scripts.md`** | Bundled scripts, execution vs reading semantics, explicit parameter justification, and plan-validate-execute workflows. |
-| **`references/checklist-and-anti-patterns.md`** | Pre-deployment checklist and non-functional anti-patterns to remove. |
+| [references/structure-and-frontmatter.md](references/structure-and-frontmatter.md) | Directory structure, frontmatter schemas, description triggers, progressive disclosure hierarchy, and tool dependencies. |
+| [references/writing-and-content.md](references/writing-and-content.md) | Instructional phrasing, specification levels, sequential workflows, verification checkpoints, templates, and domain terminology. |
+| [references/evaluation-and-iteration.md](references/evaluation-and-iteration.md) | Baseline evaluations, multi-phase validation, execution tracing, and iterative refinement across models. |
+| [references/executable-scripts.md](references/executable-scripts.md) | Bundled scripts, execution vs reading semantics, explicit parameter justification, and plan-validate-execute workflows. |
+| [references/checklist-and-anti-patterns.md](references/checklist-and-anti-patterns.md) | Pre-deployment checklist and non-functional anti-patterns to remove. |
 
 Templates:
-- `assets/SKILL.template.md` (structural skill template)
-- `assets/evaluation.example.json` (evaluation schema template)
+- [assets/SKILL.template.md](assets/SKILL.template.md) (structural skill template)
+- [assets/evaluation.example.json](assets/evaluation.example.json) (evaluation schema template)
 
 ## Synchronizing Skills
 

@@ -88,6 +88,6 @@ Read [`references/azure-and-apps.md`](references/azure-and-apps.md) before uploa
 
 | Read this… | …when you are |
 | --- | --- |
-| **`references/inspection.md`** | Inspecting schema, metadata, statistics, rows, filters, or subsets. |
-| **`references/portal-items.md`** | Publishing or managing ArcGIS Parquet Feature Layer items and resources. |
-| **`references/azure-and-apps.md`** | Transferring Parquet through Azure or creating ArcGIS Play documents. |
+| [references/inspection.md](references/inspection.md) | Inspecting schema, metadata, statistics, rows, filters, or subsets. |
+| [references/portal-items.md](references/portal-items.md) | Publishing or managing ArcGIS Parquet Feature Layer items and resources. |
+| [references/azure-and-apps.md](references/azure-and-apps.md) | Transferring Parquet through Azure or creating ArcGIS Play documents. |

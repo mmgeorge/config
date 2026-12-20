@@ -1,10 +1,10 @@
 ---
 name: technical-writing
 description: >-
-  Write and revise architecture docs, proposals and RFCs, tutorials and
-  runbooks, specifications, READMEs, API docs, docstrings, and rustdoc. Use
-  when creating or editing standalone documentation files or interface
-  docstrings.
+  Write and revise standalone technical documents: architecture docs, design
+  docs, proposals and RFCs, tutorials and runbooks, specifications, READMEs,
+  and API or CLI reference pages. Use when creating or editing standalone
+  documentation files.
 ---
 # Technical Writing
 
@@ -52,4 +52,4 @@ Replace vague self-praise (*"clean separation"*, *"seamless"*, *"robust"*) and u
 | Propose or evaluate a design change or strategy         | [Proposal](templates/proposal.md)           |
 | Follow a procedure or task to reach one result          | [Tutorial](templates/tutorial.md)           |
 | Define a format, protocol, or interoperability contract | [Specification](templates/specification.md) |
-| Document an API, CLI, config, docstring, or endpoint    | [API](templates/api.md)                     |
+| Document a standalone API, CLI, config schema, or endpoint reference | [API](templates/api.md) |

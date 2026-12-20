@@ -81,7 +81,7 @@ Read [`references/webmaps-and-play.md`](references/webmaps-and-play.md) before o
 
 | Read this… | …when you are |
 | --- | --- |
-| **`references/configuration.md`** | Managing Portal aliases, authentication, persisted selections, or local state. |
-| **`references/items-and-resources.md`** | Searching items, inspecting metadata/data, sharing, deleting, or managing resources. |
-| **`references/feature-services-and-jobs.md`** | Copying, cloning, exporting, optimizing, or monitoring Feature Layers. |
-| **`references/webmaps-and-play.md`** | Inspecting Web Maps, opening Map Viewer, or creating ArcGIS Play documents. |
+| [references/configuration.md](references/configuration.md) | Managing Portal aliases, authentication, persisted selections, or local state. |
+| [references/items-and-resources.md](references/items-and-resources.md) | Searching items, inspecting metadata/data, sharing, deleting, or managing resources. |
+| [references/feature-services-and-jobs.md](references/feature-services-and-jobs.md) | Copying, cloning, exporting, optimizing, or monitoring Feature Layers. |
+| [references/webmaps-and-play.md](references/webmaps-and-play.md) | Inspecting Web Maps, opening Map Viewer, or creating ArcGIS Play documents. |

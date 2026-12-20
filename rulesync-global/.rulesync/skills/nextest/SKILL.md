@@ -6,8 +6,8 @@ description: >-
   retries, test groups, setup and wrapper scripts, JUnit, archives, and
   partitioned CI runs. Use when running `cargo nextest`, editing nextest
   configuration or user configuration, bounding test runtime, diagnosing slow,
-  flaky, or leaky tests, or wiring nextest into CI. Not for Rust test design or
-  placement, which the rust skill covers.
+  flaky, or leaky tests, or wiring nextest into CI. Not for test design or
+  placement, which the testing and rust skills cover.
 ---
 
 # nextest

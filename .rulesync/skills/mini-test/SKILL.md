@@ -23,7 +23,7 @@ The authoritative sources are `:h mini.test` (`doc/mini-test.txt`) and `TESTING.
 
 ## Keep a case focused
 
-Aim for **10–25 lines per formatted test case**, including setup and assertions. Above 25 lines, review whether the case proves a single behavior and starts close to the state that matters. Keep the action and expected result visible together. Split independent outcomes, remove incidental checks and move repeated setup into helpers named for the operation. A longer case is appropriate when splitting it would hide a causal sequence. Never compress formatting or hide the whole test inside a helper to hit the target. Use fixture hooks for repeated editor setup and drive only the relevant interaction in each case. Keep the visible result and cursor or selection assertion with that action.
+Follow the `testing` skill (10–25 lines per formatted test, one behavior per case, visible action and assertion). Use fixture hooks for repeated editor setup, drive only the relevant interaction in each case, and keep the visible result and cursor or selection assertion with that action.
 
 ## Project setup
 

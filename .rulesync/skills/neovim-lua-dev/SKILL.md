@@ -73,12 +73,12 @@ nvim --server "$NVIM" --remote-expr 'execute("MyCommand")'
 
 | Reference File | Purpose |
 | --- | --- |
-| **`references/architecture.md`** | Module stratification, dependency layers, require patterns, and circular dependency resolution. |
-| **`references/configuration.md`** | Configuration schemas, keymap tables, command integration, and lazy.nvim specifications. |
-| **`references/rendering-and-highlights.md`** | Viewport decoration providers, large buffer rendering, syntax highlighting, and folding mechanics. |
-| **`references/async-and-git.md`** | Asynchronous Git/CLI execution, diff parsing, hunk staging, and Tree-sitter integration. |
-| **`references/trouble-and-snacks.md`** | Trouble.nvim v3 custom sources and Snacks.nvim diff rendering integration. |
-| **`references/common-bugs.md`** | Defect catalog covering fold collapse, cursor jump regressions, modal cursor leakage, and partial buffer rendering. |
-| **`references/live-nvim-rpc.md`** | `$NVIM` socket communication, RPC expressions, state queries, and safety rules. |
+| [references/architecture.md](references/architecture.md) | Module stratification, dependency layers, require patterns, and circular dependency resolution. |
+| [references/configuration.md](references/configuration.md) | Configuration schemas, keymap tables, command integration, and lazy.nvim specifications. |
+| [references/rendering-and-highlights.md](references/rendering-and-highlights.md) | Viewport decoration providers, large buffer rendering, syntax highlighting, and folding mechanics. |
+| [references/async-and-git.md](references/async-and-git.md) | Asynchronous Git/CLI execution, diff parsing, hunk staging, and Tree-sitter integration. |
+| [references/trouble-and-snacks.md](references/trouble-and-snacks.md) | Trouble.nvim v3 custom sources and Snacks.nvim diff rendering integration. |
+| [references/common-bugs.md](references/common-bugs.md) | Defect catalog covering fold collapse, cursor jump regressions, modal cursor leakage, and partial buffer rendering. |
+| [references/live-nvim-rpc.md](references/live-nvim-rpc.md) | `$NVIM` socket communication, RPC expressions, state queries, and safety rules. |
 
 Use the **`tui-test`** skill when driving terminal interactions or validating cursor positions, screen text, or cell styles.

@@ -28,7 +28,7 @@ Use the local WebGIS SDK checkout as the API source of truth. For ArcGIS Play, u
 
 ## Always-apply rules
 
-- **Search local source before the web.** Start under `/Users/matt9222/Developer/webgis/main/packages/core-packages/core`. Do not use external documentation or code search until the local source, JSDoc, and tests prove insufficient.
+- **Search local source before the web.** On macOS, start under `/Users/matt9222/Developer/webgis/main/packages/core-packages/core` (or the local WebGIS SDK checkout on other machines). Do not use external documentation or code search until the local source, JSDoc, and tests prove insufficient.
 - **Validate in the actual runtime.** The source checkout describes the intended API. Play diagnostics prove Play behavior. Repository tests and builds prove behavior for non-Play apps.
 - **Keep content discovery separate from app authoring.** The `portal` skill resolves items and inspects services. The `parquet` skill owns dataset inspection, publishing, replacement, and resource management.
 - **Use explicit Portal ownership.** When a Portal item does not belong to the default Portal, construct `Portal` and `PortalItem` explicitly. Avoid changing global `config.portalUrl` unless the entire app intentionally uses that Portal.
@@ -53,6 +53,6 @@ Use `--public` instead of `--me` only when the user wants public content. For a 
 
 | Read this… | …when you are |
 | --- | --- |
-| **`references/local-source-research.md`** | Resolving a Maps SDK API, import, constructor, lifecycle, event, or type from local source. |
-| **`references/layer-recipes.md`** | Building a FeatureLayer service app or ParquetLayer Portal-item app. |
-| **`references/arcgis-play.md`** | Connecting to, inspecting, editing, running, authenticating, or saving an ArcGIS Play document. |
+| [references/local-source-research.md](references/local-source-research.md) | Resolving a Maps SDK API, import, constructor, lifecycle, event, or type from local source. |
+| [references/layer-recipes.md](references/layer-recipes.md) | Building a FeatureLayer service app or ParquetLayer Portal-item app. |
+| [references/arcgis-play.md](references/arcgis-play.md) | Connecting to, inspecting, editing, running, authenticating, or saving an ArcGIS Play document. |

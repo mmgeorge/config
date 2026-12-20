@@ -26,7 +26,7 @@ Audit the current diff to verify the code is clear, idiomatic, and readable unde
 
 ## What to check
 
-Inspect the changed files (loading the matching language skill such as `rust`, `typescript`, or `nushell` when checking language-specific idioms):
+Inspect the changed files and check any repository or path-specific rules covering them. Load the active language skill (`rust`, `typescript`, or `nushell`) when checking language-specific idioms or item ordering, and load `technical-writing` when standalone documentation changed:
 
 - **Idiomatic, readable code:** Prefer standard language idioms, direct data flow, and expressive types over clever, convoluted, or non-idiomatic constructs.
 

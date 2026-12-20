@@ -18,7 +18,7 @@ Rulesync generates only the target-feature combinations enabled by its effective
 
 1. Identify the invocation's working directory and selected `rulesync.jsonc`, including any explicit `--config` argument. Inspect `rulesync.local.jsonc` overrides and CLI target or feature overrides before inferring effective settings.
 2. Read the selected configuration and identify the intended provider and feature. For object-form `targets`, check that provider's own feature list. For array-form `targets`, check both the provider list and the shared `features` list. Consult [Configuration](./configuration.md) for supported forms and precedence.
-3. Confirm input and output scope through `--input-root`, `global`, `--global`, and `outputRoots`. Distinguish repository output from user-level output. In this dotfiles repository, inspect `rulesync-global/rulesync.jsonc` for global defaults and `.rulesync/rulesync.jsonc` for local generation, verifying the actual selected path rather than assuming either configuration controls every invocation.
+3. Confirm input and output scope through `--input-root`, `global`, `--global`, and `outputRoots`. Distinguish repository output from user-level output. In this dotfiles repository, inspect `rulesync-global/rulesync.jsonc` for global defaults and the repository-root `rulesync.jsonc` for local generation, verifying the actual selected path rather than assuming either configuration controls every invocation.
 4. Edit the owning source asset and its target-feature configuration together when necessary. Preserve other target selections. Do not enable every feature or edit generated provider files to repair an omitted feature.
 5. Run a dry run with the same configuration, input root, and scope as the intended generation. Inspect skipped-feature warnings, then generate and verify the specific destination file and setting. A successful exit or “All files are up to date” only describes the selected, supported output.
 
@@ -83,4 +83,3 @@ rulesync generate
 - [Installation](./installation.md) and [Quick Start](./quick-start.md)
 - [Configuration](./configuration.md), [Global Mode](./global-mode.md), [Separate Input Root](./separate-input-root.md), [Simulated Features](./simulated-features.md), and [Declarative Sources](./declarative-sources.md)
 - [Supported Tools](./supported-tools.md), [CLI Commands](./cli-commands.md), [File Formats](./file-formats.md), and [MCP Server](./mcp-server.md)
-- [Programmatic API](./programmatic-api.md)

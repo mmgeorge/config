@@ -96,7 +96,7 @@ Do not use a fixed sleep when a wait can describe the state.
 
 ## Keep tests stable
 
-Aim for **10–25 lines per formatted test function**, including setup and assertions. Above 25 lines, review whether the case proves a single behavior and starts close to the state that matters. Keep the action and expected result visible together. Split independent outcomes, remove incidental checks and move repeated setup into helpers named for the operation. A longer case is appropriate when splitting it would hide a causal sequence. Never compress formatting or hide the whole test inside a helper to hit the target.
+Follow the `testing` skill (10–25 lines per formatted test, one behavior per case, clear setup and assertions).
 
 - Give parallel tests unique sessions.
 - Use `open` for shell commands and `run` for an app.

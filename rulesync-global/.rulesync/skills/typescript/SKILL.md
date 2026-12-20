@@ -41,20 +41,8 @@ const provider: ExtentProvider = {
 
 ## Code Comments
 
-- **Doc comments (`/** */`):** Document every function and every exported type, interface, class, and constant using the `technical-writing` API profile. Open function and method docs with `Get`, `Create`, or an imperative verb (never `Return`/`Returns`), omit `{type}` tags, and place comments above all decorators.
-- **Inline comments (`//`):** Add only when correctness depends on non-obvious context (invariants, `await`/event ordering, browser or API quirks, non-obvious optimizations), placed above the statement and naming the invariant and failure prevented.
-- **Phase labels:** Keep each function focused on one responsibility. When distinct steps stay inline, put a short imperative comment above each step that names its purpose, regardless of function length. Let named calls label steps they already explain.
-
-```ts
-// Capture the revision before awaiting, or a concurrent save can publish a newer one first.
-const revision = this.revision;
-await this.store.write(draft, revision);
-```
+- **Doc comments (`/** */`):** Document every function and every exported type, interface, class, and constant, omitting `{type}` tags and placing `/** */` above all decorators.
 
 ## Testing
 
-Aim for **10–25 lines per formatted test**, including setup and assertions. Above 25 lines, review whether the case proves a single behavior and starts close to the state that matters. Keep the action and expected result visible together. Split independent outcomes, remove incidental checks and move repeated setup into helpers named for the operation. A longer case is appropriate when splitting it would hide a causal sequence. Never compress formatting or hide the whole test inside a helper to hit the target.
-
-- **Integration first:** Favor integration or screenshot tests covering lifecycles, persistence, concurrency, and UI or API boundaries, mocking external services or requests.
-- **Avoid unit tests**, using them **only** for parsers, codecs, and algorithms.
-- **Keep tests simple**: avoid loops that create many tests dynamically. Keep tests readable and scannable.
+Follow the `testing` skill (10–25 lines per formatted test, smallest public boundary, real failure paths). Prefer integration or screenshot tests over unit tests (reserve unit tests for parsers, codecs, and algorithms) and avoid loops that generate tests dynamically.

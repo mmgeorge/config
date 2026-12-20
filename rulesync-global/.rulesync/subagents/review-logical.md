@@ -26,7 +26,7 @@ Audit the current diff against simplicity and logic guidelines. Stay strictly re
 
 ## What to check
 
-Inspect the changed code and surrounding contracts for these defects:
+Load `protocols` when the diff touches RPC, IPC, provider adapters, or serialization boundaries, and load the active language skill (`rust`, `typescript`, or `nushell`) when verifying type, invariant, or boundary rules. Inspect the changed code and surrounding contracts for these defects:
 
 - **Invented requirements:** Behavior, options, config knobs, or compatibility layers that the task or plan never requested.
 - **Over-defensive complexity:** Speculative crash recovery, per-event durability barriers, defensive deep clones, replay checks, fallback state machines, or branches guarding unproven or impossible edge cases.
