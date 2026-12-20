@@ -15,7 +15,6 @@ claudecode:
 codexcli:
   model: astra
   model_reasoning_effort: high
-  service_tier: default
 copilotcli:
   model: astra
   reasoningEffort: high

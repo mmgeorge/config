@@ -14,7 +14,6 @@ claudecode:
 codexcli:
   model: gpt-6.2-sol
   model_reasoning_effort: medium
-  service_tier: default
 copilotcli:
   model: gpt-6.2-sol
   reasoningEffort: medium

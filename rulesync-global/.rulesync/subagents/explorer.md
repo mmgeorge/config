@@ -14,7 +14,6 @@ claudecode:
 codexcli:
   model: gpt-6-luna
   model_reasoning_effort: medium
-  service_tier: fast
   nickname_candidates:
     - Code Explorer
     - Source Scout

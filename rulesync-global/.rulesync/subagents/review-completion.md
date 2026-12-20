@@ -13,7 +13,6 @@ claudecode:
 codexcli:
   model: gpt-6-luna
   model_reasoning_effort: medium
-  service_tier: default
 copilotcli:
   model: gpt-6-luna
   reasoningEffort: medium
