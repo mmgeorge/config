@@ -30,6 +30,8 @@ In structural context mode, an edit to a standalone comment, attribute or decora
 
 Only visible edits request context. Forward rows share the same unchanged source coordinates as enclosing context, so a declaration requested by both an attribute edit and a body edit appears once. Forward rows do not establish a new enclosing scope or trigger another search.
 
+The streaming cursor records the first source line still available for context. A line that closes a parameter list and opens a function body can appear after the first edit or before the next, but only once across pages. Each filtered hunk keeps its own context selection so a hidden hunk cannot reuse another hunk’s rows.
+
 ## Compact rows
 
 Source views start with structural matching enabled. A reader can select line matching in Status and BranchDiff. Either matcher can supply inline replacements. When a timeline entry has only a patch, the engine pairs lines within each replacement run and retains removed fragments for the presenter. The presenter combines those pairs while counting the original additions and deletions.

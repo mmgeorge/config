@@ -3473,6 +3473,51 @@ async fn field_changes_keep_their_typescript_alias_context() {
 }
 
 #[tokio::test]
+async fn signature_and_body_edits_share_one_context_boundary_across_pages() {
+    let body = "        advance();\n".repeat(18);
+    let old = format!(
+        "impl Clock {{\n    fn tick(\n        &self,\n        step: u32,\n    ) {{\n{body}        notify();\n    }}\n}}\n"
+    );
+    let new = old.replace("        step:", "        offset: u32,\n        step:")
+        .replace("        notify();", "        record();\n        notify();");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+    let make_cursor = || DisplayCursor::new(diff.clone(), 3)
+        .with_syntax_context(Some(&before), Some(&after));
+    let rows = drain(&mut make_cursor(), 1);
+    assert_eq!(rows, drain(&mut make_cursor(), 128));
+    assert!(rows.iter().any(|row| row.group_index == 1));
+    for text in ["impl Clock {", "    fn tick(", "    ) {", "        record();", "    }", "}"] {
+        assert_eq!(rows.iter().filter(|row| row.text.as_str() == text).count(), 1, "{text}");
+    }
+    let lines: Vec<_> = rows.iter().filter_map(|row| row.new_coordinate().map(|c| c.line)).collect();
+    assert!(lines.windows(2).all(|pair| pair[0] < pair[1]), "{lines:?}");
+}
+
+#[tokio::test]
+async fn hidden_later_edit_does_not_claim_the_visible_edits_closing_brace() {
+    use forge_diff_view::{
+        source_filter::SourceFilters, source_projection::SourceDiffProjection, view::DiffViewOptions,
+    };
+    let body = "    step();\n".repeat(18);
+    let old = format!("fn walk() {{\n    start();\n{body}    finish();\n}}\nconst UNUSED: i32 = 0;\n");
+    let new = format!("fn walk() {{\n    log();\n    start();\n{body}}}\n");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .into_reconfigured(DiffViewOptions {
+            filters: Some(SourceFilters { deletes: true, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+    while view.more() {
+        view.demand(ChunkLimits { rows: 1, ..Default::default() }).unwrap();
+    }
+    let frame = source_frame(&view);
+    let rows: Vec<_> = frame.iter().filter_map(|block| block.text.row(0)).collect();
+    assert!(rows.contains(&"    log();") && rows.contains(&"}"), "{rows:?}");
+    assert_eq!(rows.iter().filter(|row| row.contains("@@")).count(), 1, "{rows:?}");
+}
+
+#[tokio::test]
 async fn semantic_windows_merge_and_shared_boundaries_render_once_in_typescript_and_rust() {
     for (language, header, binding) in [
         (
