@@ -48,7 +48,7 @@ pub struct DiffViewOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_context: bool,
     /// Use complete syntax units for cross-line comparisons in inline source views.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "structural_default", skip_serializing_if = "structural_enabled")]
     pub tree_sitter_diff: bool,
     /// Neutral display for references to a renamed declaration in the same file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -69,7 +69,7 @@ impl DiffViewOptions {
         Self {
             filters: None,
             compact_context: false,
-            tree_sitter_diff: false,
+            tree_sitter_diff: structural_default(),
             hide_rename_references: false,
             hide_delimiter_changes: false,
             disable_extractions: false,
@@ -86,6 +86,14 @@ impl Default for DiffViewOptions {
     fn default() -> Self {
         Self::new(DiffCapabilities::Source, DiffVisibility::All)
     }
+}
+
+fn structural_default() -> bool {
+    true
+}
+
+fn structural_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 /// Shared Normal-mode actions, mapped by the editor to ov and ox.

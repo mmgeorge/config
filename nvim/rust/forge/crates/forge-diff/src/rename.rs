@@ -284,7 +284,8 @@ fn emphasize(
         remaining,
         &mut Vec::new(),
         &mut row.spans,
-        Some((source, removals)),
+        Some(source),
+        Some(removals),
     )
     .is_err()
     {

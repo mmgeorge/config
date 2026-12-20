@@ -1756,7 +1756,7 @@ function M.open_timeline_entry()
   if vim.api.nvim_get_current_buf() ~= state.transcript_buf then return end
   if not state.presentation then return end
   local workspace = state.session and state.session.workspace
-  if require("forge.views.harness.source_actions").open_diff_line(state.presentation.transcript, workspace) then return end
+  if require("forge.shared.diff_jump").open_diff_line(state.presentation.transcript, workspace) then return end
   state.presentation.activate(function(action, captured)
     if state.presentation.open_output(action, captured, workspace) then return end
     if action.kind == "historical_questions" then

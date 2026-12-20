@@ -6,7 +6,7 @@ local M = {}
 ---@field revision integer
 ---@field view string
 ---@field sequence integer
----@field kind "cursor"|"notify"|"open_file"|"open_source"|"open_commit"|"browser"
+---@field kind "cursor"|"notify"|"open_file"|"open_commit"|"browser"
 ---@field url? string
 ---@field block? string
 ---@field position? {row: integer, column: integer}
@@ -20,7 +20,6 @@ local M = {}
 ---@field layout? "current"|"split"|"vsplit"|"tab"
 ---@field workspace? string
 ---@field oid? string
----@field source_revision? string
 
 ---@param session table
 ---@param view ForgeInputView
@@ -60,26 +59,6 @@ function M.apply(session, view, effect)
       vim.api.nvim_win_set_cursor(view.window, { start_row + 1, column })
       if effect.viewport then require("forge.buffer_view").restore_viewport(session, effect.viewport) end
       view.cursor = vim.api.nvim_win_get_cursor(view.window)
-    elseif effect.kind == "open_source" then
-      assert(type(effect.workspace) == "string" and #effect.workspace <= 32768
-        and vim.fs.abspath(effect.workspace) == vim.fs.normalize(effect.workspace), "invalid source workspace")
-      assert(type(effect.path) == "string" and #effect.path <= 65536, "invalid encoded source path")
-      assert(type(effect.source_revision) == "string" and #effect.source_revision <= 256, "invalid source revision")
-      local row, column = effect.row or 0, effect.column or 0
-      assert(type(row) == "number" and row >= 0 and row == math.floor(row)
-        and type(column) == "number" and column >= 0 and column == math.floor(column), "invalid source position")
-      local path = vim.base64.decode(effect.path)
-      assert(#path > 0 and not path:find("%z"), "invalid source path")
-      view.effect[effect.id] = true
-      require("forge.source_document").open({ workspace = effect.workspace, path = path,
-        revision = effect.source_revision, line = row + 1, column = column, window = view.window, layout = effect.layout,
-        is_current = function()
-          return view.active and view.sequence == effect.sequence and session.revision == effect.revision
-            and session.status == "Applied" and vim.api.nvim_win_is_valid(view.window)
-            and vim.api.nvim_win_get_buf(view.window) == session.buffer
-            and (not view.cursor or vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor))
-        end,
-        on_error = session.notice or function(message) vim.notify(message, vim.log.levels.ERROR) end })
     elseif effect.kind == "open_commit" then
       assert(type(effect.workspace) == "string" and #effect.workspace <= 32768
         and vim.fs.abspath(effect.workspace) == vim.fs.normalize(effect.workspace), "invalid commit workspace")
@@ -99,23 +78,8 @@ function M.apply(session, view, effect)
       local row, column = effect.row or 0, effect.column or 0
       assert(type(row) == "number" and row >= 0 and row == math.floor(row)
         and type(column) == "number" and column >= 0 and column == math.floor(column), "invalid source position")
-      local command = ({ current = "edit", split = "split", vsplit = "vsplit", tab = "tabedit" })[effect.layout or "current"]
-      assert(command, "invalid file opening layout")
       view.effect[effect.id] = true
-      local destination
-      vim.api.nvim_win_call(view.window, function()
-        vim.api.nvim_cmd({ cmd = command, args = { effect.path } }, {})
-        destination = vim.api.nvim_get_current_win()
-        local target = vim.api.nvim_get_current_buf()
-        row = math.min(row, vim.api.nvim_buf_line_count(target) - 1)
-        local text = vim.api.nvim_buf_get_lines(target, row, row + 1, true)[1]
-        column = math.min(column, #text)
-        while column > 0 and text:byte(column + 1) and text:byte(column + 1) >= 128 and text:byte(column + 1) < 192 do
-          column = column - 1
-        end
-        vim.api.nvim_win_set_cursor(0, { row + 1, column })
-      end)
-      if command == "tabedit" then vim.api.nvim_set_current_win(destination) end
+      require("forge.infra.jump").open_file(effect.path, row + 1, column, effect.layout or "current", view.window)
     elseif effect.kind == "browser" then
       assert(type(effect.url) == "string" and #effect.url <= 65536 and not effect.url:find("%c")
         and (effect.url:match("^https://[^/]+") or effect.url:match("^http://[^/]+")), "invalid browser URL")

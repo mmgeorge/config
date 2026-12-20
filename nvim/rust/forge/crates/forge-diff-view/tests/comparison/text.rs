@@ -53,7 +53,7 @@ async fn equivalent_inputs_share_projection() {
     let comparison = compare(&services, &input.before, &input.after, input.language).await;
     let source = comparison.diff.document(PAIR).unwrap().source();
     // Captured suggestions always include three lines of context on each side.
-    let options = DiffViewOptions { compact_context: true, tree_sitter_diff: true, ..Default::default() };
+    let options = DiffViewOptions { compact_context: true, ..Default::default() };
     let mut view = comparison.view().with_inline_replacements().into_reconfigured(options).unwrap();
     let ordinary = rows(&frame(&mut view, one_row()), 0);
     assert!(ordinary.iter().any(|row| row.text == "color = green"));
@@ -81,7 +81,7 @@ async fn equivalent_inputs_share_projection() {
         "--- a/color.txt\n+++ b/color.txt\n",
         "@@ -1,3 +1,3 @@\n before\n-color = blue\n+color = green\n after\n",
     );
-    let mut saved = SavedDiffProjection::new(
+    let saved = SavedDiffProjection::new(
         SavedDiffSource {
             text: Arc::new(patch.into()),
             file: vec![SavedFileSource {
@@ -92,14 +92,18 @@ async fn equivalent_inputs_share_projection() {
             diagnostic: None,
         },
         SavedPatchPresentation::Hunks,
-    ).unwrap().into_reconfigured(options, Default::default()).unwrap();
+    ).unwrap();
     let key = saved.key_for_path("color.txt").unwrap().to_owned();
-    let analysis = saved.analyze_file(
-        &key, &services.engine, &services.syntax, WorkPriority::Foreground,
-    ).await.unwrap().unwrap();
-    saved.install(&key, analysis.projection, analysis.diagnostic).unwrap();
-    saved.demand(&key, Default::default()).unwrap();
-    assert_eq!(rows(&saved.render("saved").unwrap().block, 0), ordinary);
+    let lines = DiffViewOptions { tree_sitter_diff: false, ..options };
+    for saved_options in [options, lines] {
+        let mut saved = saved.reconfigure(saved_options, Default::default()).unwrap();
+        let analysis = saved.analyze_file(
+            &key, &services.engine, &services.syntax, WorkPriority::Foreground,
+        ).await.unwrap().unwrap();
+        saved.install(&key, analysis.projection, analysis.diagnostic).unwrap();
+        saved.demand(&key, Default::default()).unwrap();
+        assert_eq!(rows(&saved.render("saved").unwrap().block, 0), ordinary);
+    }
 }
 
 /// Is only the night operator's assignment edited?

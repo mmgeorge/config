@@ -374,6 +374,35 @@ T["timeline_gap_keys_wait_for_the_published_remaining_count"] = function()
   eq(vim.api.nvim_win_get_cursor(window), { 1, 0 })
 end
 
+T["timeline_edit_keys_open_the_live_file_and_return_to_the_diff_row"] = function()
+  local owner, window, _, take, reply = timeline_scene()
+  local root = temp.directory("timeline-orchard")
+  local path = root .. "/orchard.txt"
+  vim.fn.writefile({ "Inventory", "ripe peaches", "Total" }, path)
+  local transcript = owner.transcript.buffer
+  reply(take("open"), { transcript = { document = owner.document, revision = 0, block = {
+    { id = "orchard-edit", text = { "     ripe pears" }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      source_lines = { { row = 0, path = "orchard.txt", line = 2, bytes = #"ripe pears" } },
+    } },
+  } } })
+  wait_until(function() return owner.ready end, "transcript did not open")
+  local state = require("forge.session").harness
+  state.session = { id = "history", workspace = root }
+  state.transcript_win, state.transcript_buf, state.presentation = window, transcript, owner
+  require("forge.views.harness.controller").attach_transcript(transcript)
+  vim.api.nvim_set_current_win(window)
+  for _, key in ipairs({ "<CR>", "." }) do
+    vim.api.nvim_win_set_cursor(window, { 1, 7 })
+    keymap.feed(key)
+    eq(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), path)
+    eq(vim.api.nvim_win_get_cursor(0), { 2, 2 })
+    keymap.feed(",")
+    eq(vim.api.nvim_get_current_win(), window)
+    eq(vim.api.nvim_win_get_cursor(window), { 1, 7 })
+  end
+end
+
 T["navigation_during_transcript_refresh_survives_publication"] = function()
   local owner, window, input, take, reply = timeline_scene()
   local function snapshot(revision)

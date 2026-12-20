@@ -2028,6 +2028,8 @@ end
 
 local function open_revision_status()
   local root = revision_source()
+  vim.fn.writefile({ "first", "NEW a.txt" }, root .. "/a.txt")
+  vim.fn.writefile({ "first", "NEW b.txt" }, root .. "/b.txt")
   local fixture = dofile(vim.fn.getcwd() .. "/nvim/lua/forge/tests/support/status_fixture.lua")
   local status = require("forge.status")
   ---@param target_list {id: string, start_row: integer, end_row: integer}[]
@@ -2073,15 +2075,9 @@ local function open_revision_status()
       callback(nil)
     elseif params.operation == "open_target" then
       local target = params.input.location.target
-      if target == "a-deleted" or target == "c-deleted" then
-        local path = target == "a-deleted" and "a.txt" or "c.txt"
-        callback({
-          id = "open-source-" .. target, kind = "open_source", document = params.input.document,
-          revision = params.input.revision, view = params.input.view, sequence = params.input.sequence,
-          workspace = root, path = vim.base64.encode(path), source_revision = "abc1234", row = 1, column = 4,
-        })
-      elseif target == "a-added" or target == "b-deleted" then
-        local path = target == "a-added" and "a.txt" or "b.txt"
+      local name = target:match("^([abc])%-")
+      if name then
+        local path = name .. ".txt"
         callback({
           id = "open-file-" .. target, kind = "open_file", document = params.input.document,
           revision = params.input.revision, view = params.input.view, sequence = params.input.sequence,
@@ -2101,7 +2097,7 @@ local function open_revision_status()
   wait_until(function()
     return status_state.replica and buffer.find_row(status_state.replica.buffer, "Unstaged changes (2)") ~= nil
   end, "status did not render")
-  return status_state.replica.buffer
+  return status_state.replica.buffer, root
 end
 
 local function open_changed_line(status_buf, path, prefix)
@@ -2135,21 +2131,21 @@ T["revision names preserve paths with spaces and URI delimiters"] = function()
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(0)), vim.api.nvim_get_current_buf())
 end
 
-T["file_revision"] = function()
-  local captured_notifications = notify.capture()
-  local status_buf = open_revision_status()
-  open_changed_line(status_buf, "a.txt", "old")
-  wait_until(function()
-    return vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://")
-  end, "open on unstaged deleted line did not open a revision buffer",
-    { context = function() return table.concat(captured_notifications:messages(), "\n") end })
+T["explicit revision reuses its read-only buffer and clears the winbar on return"] = function()
+  local root = revision_source()
+  local origin = vim.api.nvim_get_current_buf()
+  local function open()
+    require("forge.source_document").open({ workspace = root, path = "a.txt", revision = "HEAD", line = 2, column = 4 })
+  end
+  open()
+  wait_until(function() return vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://") end, "revision did not open")
   local index_buf = assert_revision_buffer("FileRevision://a.txt@abc1234", "old a.txt")
   eq(vim.api.nvim_win_get_cursor(0), { 2, 4 })
   assert(
     vim.wo.winbar:find("a.txt @ abc1234", 1, true) ~= nil,
     "revision winbar header missing: " .. vim.wo.winbar
   )
-  vim.api.nvim_win_set_buf(0, status_buf)
+  vim.api.nvim_win_set_buf(0, origin)
   assert(
     vim.wo.winbar:find("read-only revision", 1, true) == nil,
     "winbar header must clear when leaving the revision buffer, got: " .. vim.wo.winbar
@@ -2157,13 +2153,13 @@ T["file_revision"] = function()
   assert(vim.api.nvim_buf_is_valid(index_buf), "revision buffer must stay alive when hidden")
   assert(vim.api.nvim_buf_is_loaded(index_buf), "revision buffer must stay loaded when hidden")
   assert(vim.bo[index_buf].buflisted, "revision buffer must stay listed when hidden")
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "old a.txt"), 0 })
-  keymap.invoke("<CR>", { buffer = status_buf })
+  open()
   wait_until(function() return vim.api.nvim_get_current_buf() == index_buf end, "revision buffer was not reused")
 end
 
-T["staged_deletion_opens_head_revision"] = function()
+T["missing staged deletion warns and stays in Status"] = function()
   local status_buf = open_revision_status()
+  local notices = notify.capture({ notifications = true })
   vim.api.nvim_win_set_buf(0, status_buf)
   if not buffer.find_row(status_buf, "c.txt +1 -1") then
     vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "Staged changes (1)"), 0 })
@@ -2171,10 +2167,9 @@ T["staged_deletion_opens_head_revision"] = function()
   end
   wait_until(function() return buffer.find_row(status_buf, "c.txt +1 -1") ~= nil end, "staged section did not expand")
   open_changed_line(status_buf, "c.txt", "old")
-  wait_until(function()
-    return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("c.txt@", 1, true) ~= nil
-  end, "open on staged deleted line did not open the HEAD revision")
-  assert_revision_buffer("FileRevision://c.txt@abc1234", "old c.txt")
+  wait_until(function() return #notices > 0 end, "missing file was not reported")
+  assert(notices[1].message:find("c.txt", 1, true))
+  eq(vim.api.nvim_get_current_buf(), status_buf)
 end
 
 T["added_line_opens_worktree_and_respects_window_overrides"] = function()
@@ -2190,6 +2185,28 @@ T["added_line_opens_worktree_and_respects_window_overrides"] = function()
       and not vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://")
   end, "open on added line did not edit the working-tree file")
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, true })
+end
+
+T["Enter and dot open the closest worktree line and comma returns to the diff"] = function()
+  local status_buf, root = open_revision_status()
+  local path = vim.fs.joinpath(root, "a.txt")
+  vim.fn.writefile({ "Revised schedule" }, path)
+  local window = vim.api.nvim_get_current_win()
+  open_changed_line(status_buf, "a.txt", "NEW")
+  local function at_source()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(path)
+  end
+  local row = row_containing(status_buf, "NEW a.txt")
+  for _, key in ipairs({ "<CR>", "." }) do
+    if key == "." then keymap.invoke(key, { buffer = status_buf }) end
+    wait_until(at_source, "diff row did not open the working file")
+    eq(vim.api.nvim_win_get_cursor(0), { 1, 0 })
+    vim.cmd("normal! m'$")
+    keymap.invoke(",")
+    eq(vim.api.nvim_get_current_win(), window)
+    eq(vim.api.nvim_get_current_buf(), status_buf)
+    eq(vim.api.nvim_win_get_cursor(0), { row, 0 })
+  end
 end
 
 T["deletion_without_a_base_opens_worktree"] = function()
@@ -2417,7 +2434,7 @@ T["diff_controls"] = function()
   wait_until(function() return not nodes.closed(state.replica, parent_heading) end,
     "prepared declaration body did not open")
   local text = table.concat(vim.api.nvim_buf_get_lines(state.replica.buffer, 0, -1, true), "\n")
-  assert(text:find("before()", 1, true) and text:find("after()", 1, true), text)
+  assert(text:find("pub fn visible() { beforeafter(); }", 1, true), text)
   local source_block
   for id, entry in pairs(state.replica.source_entry) do
     if state.replica.body_owner[id] == parent_file and entry.text and entry.text[1] and entry.text[1]:find("after()", 1, true) then source_block = id break end

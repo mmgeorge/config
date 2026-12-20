@@ -270,7 +270,7 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
         "/data/\n/.forge.json\n",
     )?;
     let path = root.path().join("notes.txt");
-    std::fs::write(&path, "original\n")?;
+    std::fs::write(&path, "Shelf label: Cedar\n")?;
     forge_git::test_support::stage_and_commit(root.path(), &["notes.txt"], "Original");
     let state = TestState::from(root);
     let mut test = Test::new().state(state.clone()).await?;
@@ -286,7 +286,7 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
             commentary("Editing notes"),
             write_file(&path, "intermediate\nsecond line\n"),
             barrier("first-edit"),
-            write_file(&path, "reported\n"),
+            write_file(&path, "Shelf label: Birch\n"),
             barrier("last-edit"),
             response("Finished"),
         ])
@@ -352,8 +352,19 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
         expanded.contains("notes.txt") && expanded.contains(checkpoint),
         "{expanded}"
     );
+    transcript.expand(&frame, 2, |node| node.kind == NodeKind::File).await?;
+    let edits = transcript.snapshot().await?;
+    let rows = edits.block.iter().flat_map(|block| &block.metadata.source_lines)
+        .filter(|target| target.path == "notes.txt")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "{}", text(&edits));
+    assert_eq!(rows[0].line, 1);
+    assert!(text(&edits).contains("Shelf label: Birch"));
+    assert!(edits.block.iter().flat_map(|block| &block.metadata.gutter)
+        .flat_map(|mark| &mark.chunk)
+        .any(|chunk| chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Cedar"));
     transcript
-        .expand(&frame, 2, |node| node.id.0.ends_with(":results:changes"))
+        .expand(&edits, 3, |node| node.id.0.ends_with(":results:changes"))
         .await?;
     let both = text(&transcript.snapshot().await?);
     assert!(both.matches("notes.txt").count() >= 2, "{both}");

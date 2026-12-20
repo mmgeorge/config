@@ -9,6 +9,7 @@ use forge_buffer::{
     text::BufferText,
 };
 use forge_diff::cache::AnalysisHandle;
+use forge_diff_view::navigation::FileNavigation;
 use forge_git::{RepositoryPath, revision::pinned};
 use forge_syntax::{
     source::{Representation, SourceVersion},
@@ -76,6 +77,7 @@ pub(super) struct LocalMergeBase {
 pub(crate) struct RetainedFile {
     /// Limit comment anchors if neither exact alignment matches the published sides.
     remote_lines: Option<Arc<[Vec<usize>; 2]>>,
+    navigation: Option<FileNavigation>,
     pub commit: Option<String>,
     pub identity: ReviewComparisonIdentity,
     pub summary: ReviewFileAnalysis,
@@ -552,6 +554,9 @@ impl ReviewService {
                     syntax_diagnostic: None,
                     more: false,
                 };
+                let navigation = owner.workspace.as_ref().map(|_| {
+                    FileNavigation::from_paths(path.clone(), path.clone())
+                });
                 analyze_with_patch(
                     &diff,
                     &syntax,
@@ -563,6 +568,7 @@ impl ReviewService {
                     ],
                     None,
                     Some(source.clone()),
+                    navigation,
                     &mut timing,
                 )
                 .await
@@ -653,9 +659,10 @@ pub(super) async fn analyze_file(
     summary: ReviewFileAnalysis,
     [old_bytes, new_bytes]: [Vec<u8>; 2],
     commit: Option<String>,
+    navigation: Option<FileNavigation>,
     timing: &mut ReviewDiffTiming,
 ) -> Result<RetainedFile> {
-    analyze_with_patch(diff, syntax, identity, summary, [old_bytes, new_bytes], commit, None, timing).await
+    analyze_with_patch(diff, syntax, identity, summary, [old_bytes, new_bytes], commit, None, navigation, timing).await
 }
 
 /// Accept a published layout only when every hunk and every intervening
@@ -688,6 +695,7 @@ async fn analyze_with_patch(
     [old_bytes, new_bytes]: [Vec<u8>; 2],
     commit: Option<String>,
     remote: Option<Arc<super::ReviewFileSource>>,
+    navigation: Option<FileNavigation>,
     timing: &mut ReviewDiffTiming,
 ) -> Result<RetainedFile> {
     let diff_started = Instant::now();
@@ -770,6 +778,7 @@ async fn analyze_with_patch(
     timing.diff_us += diff_started.elapsed().as_micros() as u64;
     let mut result = RetainedFile {
         remote_lines,
+        navigation,
         commit,
         identity,
         summary,
@@ -915,12 +924,15 @@ fn project_rows(file: &mut RetainedFile, start: usize) -> Result<()> {
         }
         let action = match element {
             SourceDiffElement::Hunk(_) => None,
-            SourceDiffElement::Row(display) => file
-                .commit
-                .is_none()
-                .then(|| inline_anchor(&revision, &path, display, file.remote_lines.as_deref()))
-                .flatten()
-                .map(|anchor| super::thread_projection::ReviewTarget::InlineComment { anchor }),
+            SourceDiffElement::Row(display) => {
+                if let Some(navigation) = &file.navigation {
+                    navigation.attach(block, std::slice::from_ref(display));
+                }
+                file.commit.is_none()
+                    .then(|| inline_anchor(&revision, &path, display, file.remote_lines.as_deref()))
+                    .flatten()
+                    .map(|anchor| super::thread_projection::ReviewTarget::InlineComment { anchor })
+            }
             SourceDiffElement::Declaration(signature) => Some(match &file.commit {
                 Some(commit) => super::thread_projection::ReviewTarget::CommitSource {
                     commit: commit.clone(),

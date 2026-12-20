@@ -582,23 +582,32 @@ impl DiffPresenter {
     }
 }
 
-/// Normalizes a saved patch once, preserving all supplied context and original coordinates.
+/// Combine matched patch rows while preserving context, source coordinates, and raw counts.
 pub fn patch_rows(hunk: &PatchHunk<'_>) -> (DisplayHunk, Vec<DisplayRow>) {
     let emphasis = hunk.comparisons();
+    let mut group = DisplayHunk::context(hunk.old_lines.clone(), hunk.new_lines.clone());
     let rows = hunk
         .row
         .iter()
         .zip(emphasis)
-        .map(|(row, comparison)| DisplayRow {
-            group_index: 0,
-            text: row.text.trim_end_matches('\r').into(),
-            source: forge_diff::DisplaySource::Diff(row.coordinates()),
-            raw_id: None,
-            comparison,
+        .filter_map(|(row, comparison)| {
+            match row.kind() {
+                RowKind::Added => group.counts.0 += 1,
+                RowKind::Removed => group.counts.1 += 1,
+                RowKind::Context => (),
+            }
+            if row.kind() == RowKind::Removed && comparison.inline.is_some() {
+                return None;
+            }
+            Some(DisplayRow {
+                group_index: 0,
+                text: row.text.trim_end_matches('\r').into(),
+                source: forge_diff::DisplaySource::Diff(row.coordinates()),
+                raw_id: None,
+                comparison,
+            })
         })
-        .collect::<Vec<_>>();
-    let mut group = DisplayHunk::context(hunk.old_lines.clone(), hunk.new_lines.clone());
-    group.counts = counts(&rows);
+        .collect();
     (group, rows)
 }
 

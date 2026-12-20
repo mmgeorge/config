@@ -32,6 +32,8 @@ Only visible edits request context. Forward rows share the same unchanged source
 
 ## Compact rows
 
+Source views start with structural matching enabled. A reader can select line matching in Status and BranchDiff. Either matcher can supply inline replacements. When a timeline entry has only a patch, the engine pairs lines within each replacement run and retains removed fragments for the presenter. The presenter combines those pairs while counting the original additions and deletions.
+
 The display groups nearby changes and keeps enough surrounding structure to show their owners. In a combined replacement the revised text forms the row. Removed fragments appear at their corresponding positions with strikethrough. Added spans carry separate emphasis. The row retains both source coordinates even when the two sides belong to different raw edits.
 
 Splitting a replacement exposes the old and new text separately. Backgrounds mark changed tokens. A removed wrapper can retain strikethrough when syntax confirms that its enclosed text survived. Whole deleted rows use deletion styling without inferred token marks.
@@ -41,6 +43,8 @@ Splitting a replacement exposes the old and new text separately. Backgrounds mar
 The presenter supplies headings, gutters, styling, folds and action targets to [Status](status.md), reviews and the [timeline](timeline.md). Source ranges use UTF-8 byte offsets into the owning snapshot. Rows and inline removals can retain a shared slice after matching finishes. The presenter maps those ranges to display positions after inserting decorations.
 
 ### Editor selection
+
+For navigation, the host supplies a file path and a source position. Saved and review rows include their source byte length so the editor can subtract display padding. The shared editor jump opens the working file at the closest available position and records the view to return to. Navigation does not require the working text to match a captured version. Write actions still validate the original edit targets.
 
 The editor resolves a selection through row metadata. A combined modification can address both original edits, while each split row addresses its own side. An expanded heading can group several raw hunks. Only their original identities authorize actions. Context controls have no edit target.
 

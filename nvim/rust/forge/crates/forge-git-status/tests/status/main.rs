@@ -103,7 +103,7 @@ const INLINE: &str = "class Service {\n  dispatch(current: Order, waiting: Item[
 const EXTRACTED: &str = "class Service {\n  dispatch(current: Order, waiting: Item[]) {\n    const handoffs = this.prepareHandoffs(current, waiting)\n    return handoffs\n  }\n  private prepareHandoffs(order: Order, waiting: Item[]) {\n    const result = []\n    for (const shipment of waiting) {\n      const slot = order.slots.find(entry => entry.id === shipment.id)\n      if (!slot) throw new Error('missing slot')\n      result.push(shipment.id)\n    }\n    return result\n  }\n}\n";
 
 #[tokio::test]
-async fn opening_inline_removals_uses_the_index_and_keeps_the_worktree_target() {
+async fn inline_removals_open_the_worktree_at_the_original_position() {
     use forge_git::test_support::stage_and_commit;
     let (directory, service, _, _) = fixture().await;
     let path = directory.path().join("order.ts");
@@ -159,9 +159,9 @@ async fn opening_inline_removals_uses_the_index_and_keeps_the_worktree_target() 
             .unwrap();
         assert_eq!(
             (removed.kind, removed.row, removed.column),
-            ("open_source", old, column)
+            ("open_file", old, column)
         );
-        assert!(removed.source_revision.is_some());
+        assert_eq!(std::fs::canonicalize(&removed.path).unwrap(), std::fs::canonicalize(&path).unwrap());
         let current = service
             .open_target(captured(&snapshot, location, sequence + 1, "open"))
             .await
@@ -720,7 +720,7 @@ async fn whole_stage_replaces_loaded_staged_hunks_without_recovery() {
 }
 
 #[tokio::test]
-async fn absent_worktree_file_opens_the_staged_addition_from_the_index() {
+async fn absent_worktree_file_keeps_its_path_for_the_editor_to_report() {
     let (directory, service, _, _) = fixture().await;
     fs::write(directory.path().join("added.txt"), "staged contents\n").unwrap();
     stage(directory.path(), &["added.txt"]);
@@ -734,8 +734,8 @@ async fn absent_worktree_file_opens_the_staged_addition_from_the_index() {
         .open_target(captured(&snapshot, StatusLocation::File { id }, 1, "open"))
         .await
         .unwrap();
-    assert_eq!(opened.kind, "open_source");
-    assert!(opened.source_revision.is_some());
+    assert_eq!(opened.kind, "open_file");
+    assert!(opened.path.ends_with("/added.txt"));
 }
 
 /// Publish only the selected path when moving it into a populated section.
@@ -1974,7 +1974,7 @@ async fn visual_selection_leaves_other_group_members_in_place() {
 }
 
 #[tokio::test]
-async fn branch_inline_jump_uses_base_for_removals_and_saved_file_for_current_text() {
+async fn branch_inline_jump_opens_the_worktree_for_both_sides() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let path = root.join("lantern.ts");
@@ -2000,14 +2000,14 @@ async fn branch_inline_jump_uses_base_for_removals_and_saved_file_for_current_te
     *position = mark.position;
     let deleted = service.open_target(captured(&snapshot, location.clone(), 2, "open_removed")).await.unwrap();
     let current = service.open_target(captured(&snapshot, location, 3, "open")).await.unwrap();
-    let blob = gix::objs::compute_hash(base.kind(), gix::objs::Kind::Blob, original.as_bytes()).unwrap();
-    assert_eq!(deleted.source_revision, Some(format!("object:{blob}")));
+    assert_eq!(deleted.kind, "open_file");
+    assert_eq!(deleted.path, current.path);
     assert_eq!(current.kind, "open_file");
     assert_eq!(std::fs::canonicalize(&current.path).unwrap(), std::fs::canonicalize(path).unwrap());
 }
 
 #[tokio::test]
-async fn branch_diff_opens_matching_checkout_only_on_the_new_side() {
+async fn branch_diff_opens_both_sides_in_a_changed_checkout() {
     use forge_git::revision::comparison::ComparisonRequest;
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
@@ -2022,11 +2022,12 @@ async fn branch_diff_opens_matching_checkout_only_on_the_new_side() {
     let record = file(&snapshot, "sample.txt", None);
     service.demand(input(&snapshot, "sample.txt", 1, "demand")).await.unwrap();
     let loaded = body(&service, &snapshot, record).await;
-    for (sequence, text, kind, line) in [(2, "added", "open_file", 1), (3, "old", "open_source", 0), (4, "added", "open_file", 1)] {
+    for (sequence, text, line) in [(2, "added", 1), (3, "old", 0), (4, "added", 1)] {
         if sequence == 4 { fs::write(&path, "different checkout\n").unwrap(); }
         let block = loaded.block.iter().find(|block| block.text.row(0) == Some(text)).unwrap();
         let target = service.open_target(captured(&snapshot, body_location(record, &loaded, block, 0), sequence, "open")).await.unwrap();
-        assert_eq!((target.kind, target.row), (kind, line));
+        assert_eq!((target.kind, target.row), ("open_file", line));
+        assert_eq!(std::fs::canonicalize(target.path).unwrap(), std::fs::canonicalize(&path).unwrap());
     }
 }
 
@@ -2144,7 +2145,6 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
             .await
             .unwrap();
         assert_eq!(target.kind, "open_file");
-        assert_eq!(target.source_revision, None);
         assert_eq!(target.row, if included == "first" { 0 } else { 2 });
         let changed_rows: Vec<_> = loaded
             .block

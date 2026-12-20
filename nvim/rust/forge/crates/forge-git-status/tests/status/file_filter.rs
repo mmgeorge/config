@@ -43,7 +43,7 @@ async fn structural_filters_follow_view_toggles_before_demand() {
             .await
             .unwrap();
         snapshot = service.snapshot(&id).await.unwrap();
-        let structural = sequence == 1;
+        let structural = sequence == 2;
         assert_eq!(snapshot.diff_view.tree_sitter_diff, structural);
         for mask in 1..8 {
             let filters = SourceFilters {

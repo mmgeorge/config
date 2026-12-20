@@ -519,7 +519,8 @@ fn compare_fragments(
         remaining,
         &mut Vec::new(),
         &mut spans,
-        Some((source, &mut removed)),
+        Some(source),
+        Some(&mut removed),
     )
     .ok()?;
     super::token::quoted_phrase(source, original, trimmed, &mut removed, &mut spans);

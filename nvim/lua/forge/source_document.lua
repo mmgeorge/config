@@ -403,7 +403,7 @@ function M.open(options)
         handler = {
           open = (options.harness_input or options.before_after) and function()
             if state.active and not state.pending then
-              require("forge.views.harness.source_actions").open_diff_line(state.replica, options.source_workspace)
+              require("forge.shared.diff_jump").open_diff_line(state.replica, options.source_workspace)
             end
           end or nil,
           close = function() M.close(state) end,

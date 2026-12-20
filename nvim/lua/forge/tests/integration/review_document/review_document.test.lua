@@ -7,6 +7,7 @@ local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local github_image = dofile("nvim/lua/forge/tests/support/github_image.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
+local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -108,7 +109,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
 end
 
 --- Opens a PR from a fixture and leaves its normal buffer mappings active.
-local function open_review(presentation, configure, repository)
+local function open_review(presentation, configure, repository, directory)
   stub(require("forge.text.service"), "initialize", function() end)
   local markdown = require("forge.description_markdown")
   stub(markdown, "attach", function(options) return { options = options, active = true, anchor = function() end } end)
@@ -140,7 +141,7 @@ local function open_review(presentation, configure, repository)
   configure(host, github.review_document_input_apply)
   local errors = {}
   state = require("forge.review_document").open({
-    directory = vim.fn.getcwd(), repository = repository,
+    directory = directory or vim.fn.getcwd(), repository = repository,
     target = not repository and { number = 7 } or nil, number = 7,
     on_error = function(message) errors[#errors + 1] = message end,
   })
@@ -872,6 +873,29 @@ T["PR description appends on the current line"] = function()
   local before = buffer.line(0, row)
   keymap.feed("A appended<Esc>")
   eq(buffer.line(0, row), before .. " appended")
+end
+
+T["PR code rows open the working file and comma returns to the review"] = function()
+  local root = temp.directory("review-jump")
+  local path = vim.fs.joinpath(root, "garden.txt")
+  vim.fn.writefile({ "Updated herbs" }, path)
+  local initial = mock_client.recording("review-semantic.json").initial
+  table.insert(initial.snapshot.block, { id = "garden-diff", text = { "Herb beds" }, metadata = {
+    target = {}, decoration = {}, editable_region = {},
+    source_lines = { { row = 0, path = "garden.txt", line = 4, bytes = 9 } },
+  } })
+  local state = open_review(function() return initial end, function() end, nil, root)
+  local row = assert(buffer.find_row(state.replica.buffer, "Herb beds"))
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  for _, key in ipairs({ "<CR>", "." }) do
+    keymap.feed(key)
+    eq(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), vim.fs.normalize(path))
+    eq(vim.api.nvim_win_get_cursor(0), { 1, 0 })
+    keymap.feed(",")
+    eq(vim.api.nvim_get_current_win(), window)
+    eq(vim.api.nvim_win_get_cursor(window), { row, 0 })
+  end
 end
 
 T["PR reviewer confirmation names the removed user and requested team"] = function()

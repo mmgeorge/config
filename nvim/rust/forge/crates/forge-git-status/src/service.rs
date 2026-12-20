@@ -10,7 +10,6 @@ use std::{
 };
 
 use crate::error::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::{
     admission::DocumentAdmissionStore,
     block::TextRange,
@@ -84,10 +83,6 @@ pub struct StatusOpenTarget {
     pub path: String,
     pub row: usize,
     pub column: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_revision: Option<String>,
 }
 
 /// Reports bounded phase durations for one successful status document open.
@@ -1811,75 +1806,20 @@ impl StatusService {
             .worktree_root
             .as_ref()
             .context("source target requires a worktree")?;
-        let captured = document.comparison.is_some();
-        let path = (!captured || file.review.is_some())
-            .then(|| forge_git::validate_path(root, &file.record.path))
-            .transpose()?;
-        let old = coordinate.side == forge_syntax::source::SourceSide::Old;
-        let mut checkout = None;
-        let (kind, path, workspace, source_revision) = if let Some(path) = path
-            && !old
-            && path.try_exists()?
-            && (file.review.is_none() || !std::fs::symlink_metadata(&path)?.is_symlink())
-        {
-            (
-                "open_file",
-                path.to_str()
-                    .context("source path is not UTF-8")?
-                    .replace('\\', "/"),
-                None,
-                None,
-            )
-        } else {
-            let record = file
-                .review
-                .as_ref()
-                .map_or(&file.record, |review| review.original_record());
-            let forge_git::snapshot::PathState::Tracked {
-                head,
-                index,
-                relocation,
-            } = &record.state
-            else {
-                crate::error::bail!("source target has no captured Git blob");
-            };
-            let from_base = (captured || file.review.is_some() || file.section == StatusSection::Staged)
-                && (old || index.mode == 0);
-            let (object, source_path) = if from_base {
-                (
-                    head,
-                    relocation
-                        .as_ref()
-                        .map_or(&record.path, |move_| &move_.origin),
-                )
-            } else {
-                (index, &record.path)
-            };
+        let path = forge_git::validate_path(root, &file.record.path)?;
+        if file.review.is_some() || document.comparison.is_some() {
             ensure!(
-                object.mode != 0 && !object.object.is_null(),
-                "captured source blob is unavailable"
+                !std::fs::symlink_metadata(&path)?.is_symlink(),
+                "cannot open a review target through a symbolic link"
             );
-            if captured && !old && !from_base && matches!(object.mode, 0o100644 | 0o100755) {
-                checkout = Some((root.clone(), source_path.clone(), object.object));
-            }
-            (
-                "open_source",
-                STANDARD.encode(source_path.raw()),
-                Some(
-                    root.to_str()
-                        .context("source workspace is not UTF-8")?
-                        .replace('\\', "/"),
-                ),
-                Some(format!("object:{}", object.object)),
-            )
-        };
+        }
+        let path = path.to_str().context("source path is not UTF-8")?.replace('\\', "/");
         let row = if file.review.is_some() && matches!(&input.location, StatusLocation::Body { .. })
         {
             file.projected
                 .as_ref()
-                .map(|projected| projected.review_line(file.section, coordinate))
-                .unwrap_or(Some(coordinate.line))
-                .context("the reviewed row has no source location")?
+                .and_then(|projected| projected.review_line(file.section, coordinate))
+                .unwrap_or(coordinate.line)
         } else {
             coordinate.line
         };
@@ -1888,40 +1828,14 @@ impl StatusService {
         } else {
             input.position().column
         };
-        let mut target = StatusOpenTarget {
+        Ok(StatusOpenTarget {
             input,
             id: document.next_id("open")?,
-            kind,
+            kind: "open_file",
             path,
             row,
             column,
-            workspace,
-            source_revision,
-        };
-        drop(document);
-        if let Some((root, path, object)) = checkout
-            && let Some(path) = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
-                let path = forge_git::validate_path(&root, &path)?;
-                let metadata = match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_file() => metadata,
-                    Ok(_) => return Ok(None),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                };
-                let mut file = std::fs::File::open(&path)?;
-                let hash = gix::objs::compute_stream_hash(
-                    object.kind(), gix::objs::Kind::Blob, &mut file, metadata.len(),
-                    &mut gix::progress::Discard, &AtomicBool::new(false),
-                ).map_err(|error| crate::StatusError::external("compare checkout with reviewed blob", error))?;
-                Ok((hash == object).then_some(path))
-            }).await??
-        {
-            target.kind = "open_file";
-            target.path = path.to_str().context("source path is not UTF-8")?.replace('\\', "/");
-            target.source_revision = None;
-            target.workspace = None;
-        }
-        Ok(target)
+        })
     }
 
     pub fn close(&self, id: &DocumentId) -> bool {

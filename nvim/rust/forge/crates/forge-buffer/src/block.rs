@@ -119,18 +119,6 @@ pub struct SourceLine {
     pub line: usize,
     /// UTF-8 bytes after removing layout padding and patch prefixes.
     pub bytes: usize,
-    /// Require one of these adjacent lines to match for an ambiguous target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<Vec<SourceNeighbor>>,
-}
-
-/// Preserve one distinctive neighbor for navigation in a changed file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceNeighbor {
-    /// One-based destination line.
-    pub line: usize,
-    /// Original text excluding the line terminator.
-    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,12 +692,7 @@ impl BlockMetadata {
                 .as_ref()
                 .map_or(0, |anchor| anchor.owner.capacity())
             + self.source_lines.capacity() * size_of::<SourceLine>()
-            + self.source_lines.iter().map(|line| {
-                line.path.capacity() + line.context.as_ref().map_or(0, |context| {
-                    context.capacity() * size_of::<SourceNeighbor>()
-                        + context.iter().map(|neighbor| neighbor.text.capacity()).sum::<usize>()
-                })
-            }).sum::<usize>()
+            + self.source_lines.iter().map(|line| line.path.capacity()).sum::<usize>()
             + self.node.as_ref().map_or(0, |node| {
                 node.id.0.capacity() + node.parent.as_ref().map_or(0, |parent| parent.0.capacity())
             })
@@ -844,9 +827,6 @@ impl BufferBlock {
                 || line.path.is_empty()
                 || self.text.row(line.row).is_none_or(|text| {
                     line.bytes > text.len() || !text.is_char_boundary(text.len() - line.bytes)
-                })
-                || line.context.iter().flatten().any(|neighbor| {
-                    neighbor.line == 0 || neighbor.line.abs_diff(line.line) != 1
                 })
             {
                 return Err(ContractError("invalid source line navigation target"));

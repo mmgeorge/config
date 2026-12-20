@@ -143,31 +143,6 @@ async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
 }
 
 #[tokio::test]
-async fn repeated_lines_need_distinctive_neighbors_on_their_own_side() -> Result<()> {
-    let (service, _, _) = saved_documents();
-    let snapshot = service
-        .open_saved_diff(
-            DocumentId("ambiguous-jump".into()),
-            "Patch".into(),
-            forge_diff::saved_source::SavedDiffSource {
-                text: Arc::new("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,3 @@\n-deleted\n+repeat\n+repeat\n+unique\n".into()),
-                file: Vec::new(),
-                diagnostic: None,
-            },
-        )
-        .await?
-        .snapshot;
-    let targets = snapshot.block.iter().flat_map(|block| &block.metadata.source_lines).collect::<Vec<_>>();
-    assert_eq!(targets.len(), 4);
-    assert_eq!(targets[1].context, Some(Vec::new()));
-    assert_eq!(targets[2].context, Some(vec![forge_buffer::block::SourceNeighbor {
-        line: 3, text: "unique".into(),
-    }]));
-    assert_eq!(targets[3].context, None);
-    Ok(())
-}
-
-#[tokio::test]
 async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
     use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
     use forge_syntax::source::{Representation};

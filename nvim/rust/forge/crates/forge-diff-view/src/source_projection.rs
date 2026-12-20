@@ -336,13 +336,9 @@ impl SourceDiffProjection {
         build_default_full: bool,
     ) -> Self {
         Self {
-            full: build_default_full.then(|| {
-                SourcePage::new(SourceViewCursor::full(
-                    diff.clone(),
-                    old_syntax.as_ref(),
-                    new_syntax.as_ref(),
-                ))
-            }),
+            // Syntax context depends on which method moves survive inline matching.
+            full: (build_default_full && old_syntax.is_none() && new_syntax.is_none())
+                .then(|| SourcePage::new(SourceViewCursor::full(diff.clone(), None, None))),
             diff,
             inline_replacements: false,
             expanded_calls: Default::default(),
@@ -366,12 +362,25 @@ impl SourceDiffProjection {
     }
 
     fn ensure_full(&mut self) -> &mut SourcePage {
-        let diff = self.diff.clone();
-        let old_syntax = self.old_syntax.as_ref();
-        let new_syntax = self.new_syntax.as_ref();
-        self.full.get_or_insert_with(|| {
-            SourcePage::new(SourceViewCursor::full(diff, old_syntax, new_syntax))
-        })
+        if self.full.is_none() {
+            let cursor = SourceViewCursor::full(self.diff.clone(), None, None);
+            self.full = Some(self.full_page(cursor));
+        }
+        self.full.as_mut().expect("prepared full page")
+    }
+
+    fn full_page(&self, mut cursor: SourceViewCursor) -> SourcePage {
+        if self.inline_replacements
+            && self.options.tree_sitter_diff
+            && self.options.visibility == DiffVisibility::All
+        {
+            cursor = cursor.without_method_moves(self.old_syntax.as_ref(), self.new_syntax.as_ref());
+        }
+        SourcePage::new(cursor.with_context(
+            [self.old_syntax.clone(), self.new_syntax.clone()],
+            self.options.compact_context,
+            self.selection.clone(),
+        ))
     }
 
     /// Combine changes when actions can address both sides at once.
@@ -483,7 +492,7 @@ impl SourceDiffProjection {
             }
         }
         if self.full.is_none() {
-            let mut cursor = if needs_comparison {
+            let cursor = if needs_comparison {
                 SourceViewCursor::new(
                     self.diff.clone(),
                     self.comparison.clone().expect("prepared comparison"),
@@ -494,18 +503,7 @@ impl SourceDiffProjection {
             } else {
                 SourceViewCursor::full(self.diff.clone(), None, None)
             };
-            if self.inline_replacements
-                && options.tree_sitter_diff
-                && options.visibility == DiffVisibility::All
-            {
-                cursor =
-                    cursor.without_method_moves(self.old_syntax.as_ref(), self.new_syntax.as_ref());
-            }
-            self.full = Some(SourcePage::new(cursor.with_context(
-                [self.old_syntax.clone(), self.new_syntax.clone()],
-                options.compact_context,
-                self.selection.clone(),
-            )));
+            self.full = Some(self.full_page(cursor));
         }
         if options.visibility == DiffVisibility::Public
             && (previous_visibility == DiffVisibility::All || prepared_semantic)

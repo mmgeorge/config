@@ -129,12 +129,7 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
     let new = format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
-        .with_inline_replacements()
-        .reconfigure(DiffViewOptions {
-            tree_sitter_diff: true,
-            ..Default::default()
-        })
-        .unwrap();
+        .with_inline_replacements();
     while view.more() {
         view.demand(ChunkLimits {
             rows: 1,
@@ -161,7 +156,10 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
         old.replace("count = 1", "count = 2")
     );
 
-    let mut lines = view.reconfigure(DiffViewOptions::default()).unwrap();
+    let mut lines = view.reconfigure(DiffViewOptions {
+        tree_sitter_diff: false,
+        ..Default::default()
+    }).unwrap();
     while lines.more() {
         lines.demand(Default::default()).unwrap();
     }
@@ -331,7 +329,10 @@ async fn extraction_is_optional_reversible_and_page_independent() {
             disable_extractions: true,
             ..options
         },
-        DiffViewOptions::default(),
+        DiffViewOptions {
+            tree_sitter_diff: false,
+            ..Default::default()
+        },
     ] {
         let mut off = view.reconfigure(options).unwrap();
         while off.more() {

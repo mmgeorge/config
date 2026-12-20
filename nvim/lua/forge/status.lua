@@ -1289,7 +1289,7 @@ function M.action(state, action, visual)
     local function open()
       request(state, { operation = "open_target", input = captured }, function(effect, request_failure)
         if request_failure or not effect then notice(request_failure or "Missing file target") return end
-        if effect.kind == "open_file" or effect.kind == "open_source" then
+        if effect.kind == "open_file" then
           if removed_offset then effect.column = effect.column + removed_offset end
           effect.layout = require("forge.infra.config").options.status_open_target == "buffer" and "current" or "tab"
         end

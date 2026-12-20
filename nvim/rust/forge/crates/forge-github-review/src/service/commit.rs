@@ -204,7 +204,13 @@ impl ReviewService {
                     for record in changes.paths {
                         view.file.push(
                             service
-                                .acquire_commit_file(&repository, &identity, record, &mut timing)
+                                .acquire_commit_file(
+                                    &repository,
+                                    &identity,
+                                    record,
+                                    owner.workspace.is_some(),
+                                    &mut timing,
+                                )
                                 .await?,
                         );
                     }
@@ -250,6 +256,7 @@ impl ReviewService {
         repository: &Arc<forge_git::repository::RepositoryState>,
         identity: &ReviewComparisonIdentity,
         record: forge_git::snapshot::PathRecord,
+        has_workspace: bool,
         timing: &mut ReviewDiffTiming,
     ) -> Result<CommitFile> {
         let store = &self.repositories;
@@ -263,6 +270,12 @@ impl ReviewService {
         };
         let old_path = relocation.map_or_else(|| record.path.clone(), |change| change.origin);
         let path = record.path.display_label();
+        let navigation = std::str::from_utf8(record.path.raw())
+            .ok()
+            .filter(|_| has_workspace)
+            .map(|path| {
+                forge_diff_view::navigation::FileNavigation::from_paths(path.to_owned(), path.to_owned())
+            });
         let commit = &identity.head_commit;
         let parent = &identity.base_commit;
         let status = match record.staged {
@@ -316,6 +329,7 @@ impl ReviewService {
                     new.map_or_else(Vec::new, |blob| blob.bytes),
                 ],
                 Some(commit.clone()),
+                navigation.clone(),
                 timing,
             )
             .await
@@ -349,7 +363,7 @@ impl ReviewService {
                     )?,
                     metadata: BlockMetadata::default(),
                 });
-                fallback.extend(diff_blocks(commit, &path, &raw)?);
+                fallback.extend(diff_blocks(commit, &path, &raw, navigation.as_ref())?);
                 timing.projection_us += started.elapsed().as_micros() as u64;
                 Ok(CommitFile::raw(fallback))
             }
@@ -594,7 +608,12 @@ fn file_block(commit: &str, path: &str, status: &str) -> Result<BufferBlock> {
     })
 }
 
-fn diff_blocks(commit: &str, path: &str, patch: &str) -> Result<Vec<BufferBlock>> {
+fn diff_blocks(
+    commit: &str,
+    path: &str,
+    patch: &str,
+    navigation: Option<&forge_diff_view::navigation::FileNavigation>,
+) -> Result<Vec<BufferBlock>> {
     let normalized = patch.replace("\r\n", "\n").replace('\r', "\n");
     let prefix = format!("commit:{commit}:diff:{path}");
     // GitHub supplies only hunks. The parser needs file headers, but the presenter
@@ -635,13 +654,17 @@ fn diff_blocks(commit: &str, path: &str, patch: &str) -> Result<Vec<BufferBlock>
         let (group, rows) = forge_diff_view::presentation::patch_rows(hunk);
         blocks.push(presenter.hunk(BlockId(format!("{prefix}:hunk:{index}")), group.counts)?);
         for (batch, rows) in rows.chunks(128).enumerate() {
-            blocks.push(presenter.rows(
+            let mut block = presenter.rows(
                 BlockId(format!("{prefix}:hunk:{index}:rows:{batch}")),
                 rows,
                 &group,
                 None,
                 None,
-            )?);
+            )?;
+            if let Some(navigation) = navigation {
+                navigation.attach(&mut block, rows);
+            }
+            blocks.push(block);
         }
     }
     Ok(blocks)

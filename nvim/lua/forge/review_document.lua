@@ -2308,7 +2308,9 @@ function M.open(options)
         toggle_context = function() M.toggle_diff(state, "toggle_context") end,
         refresh = function() M.refresh(state) end,
         open = function()
-          if not field_editor.pick(state) then M.activate(state, "open") end
+          if field_editor.pick(state) then return end
+          if require("forge.shared.diff_jump").open_diff_line(state.replica, state.directory) then return end
+          M.activate(state, "open")
         end,
         browse = function(visual)
           if visual or not browse_reference(state) then M.activate(state, "browse") end

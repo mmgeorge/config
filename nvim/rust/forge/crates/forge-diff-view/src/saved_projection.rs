@@ -231,7 +231,7 @@ impl SavedDiffProjection {
             text: Arc::new(String::new()),
             file,
             options: DiffViewOptions {
-                tree_sitter_diff: true, compact_context: true, hide_rename_references,
+                compact_context: true, hide_rename_references,
                 ..Default::default()
             },
         }
@@ -521,12 +521,8 @@ impl SavedDiffProjection {
         }
         let analysis = source.prepare(&diff, [before.as_ref(), after.as_ref()]).analyze_one(priority)
             .await?;
-        let projection = SourceDiffProjection::new(analysis, before, after, Default::default());
-        let projection = if self.options.tree_sitter_diff {
-            projection.with_inline_replacements()
-        } else {
-            projection
-        };
+        let projection = SourceDiffProjection::new(analysis, before, after, Default::default())
+            .with_inline_replacements();
         Ok(Some(SavedFileAnalysis {
             key: key.into(),
             projection,
@@ -1163,7 +1159,9 @@ impl SavedPatchBody {
             let hunk = self.hunk.last_mut().expect("pending hunk has display rows");
             let row = &hunk.display.rows[hunk.visible_rows];
             let length = row.text.len() + 1;
-            let row_decorations = 1 + row.comparison.spans.len();
+            let row_decorations = 1
+                + row.comparison.spans.len()
+                + row.comparison.inline.as_ref().map_or(0, Vec::len);
             if rows > 0
                 && (bytes + length > limits.text_bytes
                     || decorations + row_decorations > limits.decorations)

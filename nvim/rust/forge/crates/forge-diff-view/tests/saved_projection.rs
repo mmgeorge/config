@@ -53,16 +53,19 @@ fn intraline_saved_runs_preserve_context_and_side_offsets() {
         "+close_gate(1)\n",
     ))
     .unwrap();
-    let (_, rows) = forge_diff_view::presentation::patch_rows(&patch);
+    let (group, rows) = forge_diff_view::presentation::patch_rows(&patch);
     let emphasized = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.comparison.spans.is_empty())
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    assert_eq!(emphasized, [1, 3]);
-    assert_eq!(rows[1].old_coordinate().unwrap().line, 10);
-    assert_eq!(rows[3].new_coordinate().unwrap().line, 19);
+    assert_eq!(group.counts, (2, 4));
+    assert_eq!(emphasized, [2]);
+    assert_eq!(rows[2].old_coordinate().unwrap().line, 10);
+    assert_eq!(rows[2].new_coordinate().unwrap().line, 19);
+    assert_eq!(rows[0].text, "unlock_gate()");
+    assert_eq!(rows[1].text, "close_gate()");
 }
 
 #[test]
@@ -101,14 +104,14 @@ async fn patch_only_edit_loads_and_caches_only_demanded_hunks() {
     assert_eq!(syntax.usage().cached_entries, 2);
     let first = rows(&model);
     assert!(first.contains("@@ +1 -1"));
-    assert!(first.contains("Old title"));
-    assert!(!first.contains("New title"));
+    assert!(first.contains("New title"));
+    assert!(!first.contains("Old title"));
     assert_eq!(first.matches("@@").count(), 1);
     assert!(!first.contains("diff --git"));
     assert!(model.more());
 
     model.section(&target, false, first_page).unwrap();
-    assert!(!rows(&model).contains("Old title"));
+    assert!(!rows(&model).contains("New title"));
     model.section(&target, true, first_page).unwrap();
     model.highlight_demanded_hunks(&syntax).await;
     assert_eq!(syntax.usage().cached_entries, 2);
@@ -133,39 +136,28 @@ async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
     let hunk = frame
         .block
         .iter()
-        .find(|block| block.text.row(0) == Some("    \"title\": \"Old title\""))
+        .find(|block| block.text.row(0) == Some("    \"title\": \"New title\""))
         .unwrap();
-    assert_eq!(hunk.text.row(1), Some("    \"title\": \"New title\""));
-    assert_eq!(hunk.text.row(2), Some("  }"));
-    for (row, index, line, background, emphasis) in [
-        (0, 0, "10", "ForgeModifyBg", "ForgeInlineDeleteBg"),
-        (1, 2, "20", "ForgeModifyBg", "ForgeInlineAddBg"),
+    assert_eq!(hunk.text.row(1), Some("  }"));
+    assert_eq!(hunk.metadata.gutter[0].chunk[0].text.trim(), "10");
+    assert_eq!(hunk.metadata.gutter[0].chunk[2].text.trim(), "20");
+    assert_eq!(hunk.metadata.source_lines[0].line, 20);
+    assert!(hunk.metadata.gutter.iter().any(|gutter| {
+        gutter.position.row == 0 && gutter.chunk.iter().any(|chunk| {
+            chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Old"
+        })
+    }));
+    let text = hunk.text.row(0).unwrap();
+    for (capture, expected) in [
+        ("ForgeInlineAddBg", "New"),
+        ("@property.json", "\"title\""),
+        ("@string.json", "\"New title\""),
     ] {
-        assert_eq!(hunk.metadata.gutter[row].chunk[index].text.trim(), line);
-        assert!(hunk.metadata.decoration.iter().any(|decoration| {
-            decoration.range.start.row == row && decoration.capture == background
-        }));
         assert!(hunk.metadata.visible_decoration.iter().any(|decoration| {
-            decoration.range.start.row == row && decoration.capture == emphasis
-        }));
-        let syntax = |capture, expected| {
-            hunk.metadata.visible_decoration.iter().any(|decoration| {
-                let range = &decoration.range;
-                range.start.row == row
-                    && decoration.capture == capture
-                    && &hunk.text.row(row).unwrap()[range.start.column..range.end.column]
-                        == expected
-            })
-        };
-        assert!(syntax("@property.json", "\"title\""));
-        assert!(syntax(
-            "@string.json",
-            if row == 0 {
-                "\"Old title\""
-            } else {
-                "\"New title\""
-            }
-        ));
+            let range = &decoration.range;
+            range.start.row == 0 && decoration.capture == capture
+                && &text[range.start.column..range.end.column] == expected
+        }), "missing {capture} for {expected}");
     }
 }
 
@@ -189,7 +181,7 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
     };
     assert!(model.expand_gap(&file, &invalid).is_err());
     let formatted = rows(&model);
-    assert!(formatted.contains("@@ +1 -1\n    \"enabled\": true\n    \"enabled\": false"));
+    assert!(formatted.contains("@@ +1 -1\n    \"enabled\": false"));
     model = model
         .reconfigure(
             DiffViewOptions {

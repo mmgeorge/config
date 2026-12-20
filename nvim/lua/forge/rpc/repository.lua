@@ -275,8 +275,6 @@ local M = {}
 ---@field path string
 ---@field row integer
 ---@field column integer
----@field workspace? string
----@field source_revision? string
 
 ---@class ForgeRepoStatusWrite : ForgeRepoWriteReceipt
 ---@field patch? ForgeRepoStatusDelta

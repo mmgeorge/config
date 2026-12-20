@@ -25,12 +25,12 @@ function M.push(window)
   return origin
 end
 
----Link a different window back to its source. Neovim's jumplist is window-local.
+---Link a destination buffer or window back to its source.
 ---@param window integer
 ---@param origin ForgeJumpOrigin
 function M.link(window, origin)
-  if origin.window == window then return end
   local buffer = vim.api.nvim_win_get_buf(window)
+  if origin.window == window and origin.buffer == buffer then return end
   ---@type ForgeJumpHistory?
   local history = vim.w[window].forge_jump_history
   if not history or history.buffer ~= buffer then history = { buffer = buffer, origins = {} } end
@@ -46,6 +46,9 @@ function M.back(window)
   if not history or history.buffer ~= vim.api.nvim_win_get_buf(window) then return false end
   while #history.origins > 0 do
     local origin = table.remove(history.origins)
+    if origin.window == window and vim.api.nvim_buf_is_valid(origin.buffer) then
+      vim.api.nvim_win_set_buf(window, origin.buffer)
+    end
     if vim.api.nvim_win_is_valid(origin.window) and vim.api.nvim_win_get_buf(origin.window) == origin.buffer then
       vim.w[window].forge_jump_history = history
       vim.api.nvim_set_current_win(origin.window)
@@ -63,6 +66,70 @@ end
 ---Use the normal older-jump command without recursively invoking view mappings.
 function M.native_back()
   vim.cmd.normal({ args = { vim.v.count1 .. vim.keycode("<C-o>") }, bang = true })
+end
+
+local function bind_return()
+  local buffer = vim.api.nvim_get_current_buf()
+  local previous = vim.fn.maparg(",", "n", false, true)
+  if previous.desc == "Return to the Forge view" then return end
+  local function restore()
+    if vim.fn.maparg(",", "n", false, true).desc ~= "Return to the Forge view" then return end
+    vim.keymap.del("n", ",", { buffer = buffer })
+    if previous.buffer == 1 then vim.fn.mapset("n", false, previous) end
+  end
+  local hidden = vim.api.nvim_create_autocmd("BufHidden", {
+    buffer = buffer, once = true, callback = restore,
+  })
+  vim.keymap.set("n", ",", function()
+    local window = vim.api.nvim_get_current_win()
+    local other = vim.iter(vim.fn.win_findbuf(buffer)):any(function(candidate)
+      local history = vim.w[candidate].forge_jump_history
+      return candidate ~= window and history and history.buffer == buffer and #history.origins > 0
+    end)
+    if not other then
+      vim.api.nvim_del_autocmd(hidden)
+      restore()
+    end
+    if not M.back(window) then M.native_back() end
+  end, { buffer = buffer, desc = "Return to the Forge view" })
+end
+
+local function place_cursor(line, column)
+  line = math.max(1, math.min(line, vim.api.nvim_buf_line_count(0)))
+  local text = vim.api.nvim_buf_get_lines(0, line - 1, line, true)[1]
+  column = math.max(0, math.min(column, #text))
+  while column > 0 and column < #text and text:byte(column + 1) >= 128 and text:byte(column + 1) < 192 do
+    column = column - 1
+  end
+  vim.api.nvim_win_set_cursor(0, { line, column })
+end
+
+---Open a working file at the closest available line and UTF-8 byte position.
+---@param path string
+---@param line integer One-based line.
+---@param column integer Zero-based byte column.
+---@param layout? "current"|"split"|"vsplit"|"tab"
+---@param window? integer
+function M.open_file(path, line, column, layout, window)
+  if vim.fn.filereadable(path) ~= 1 then
+    require("forge.infra.notifications").warn("Source file is no longer available: " .. path, "Forge")
+    return
+  end
+  window = window or vim.api.nvim_get_current_win()
+  local command = ({ current = "edit", split = "split", vsplit = "vsplit", tab = "tabedit" })[layout or "tab"]
+  assert(command, "invalid file opening layout")
+  local origin = M.push(window)
+  local function open()
+    vim.api.nvim_cmd({ cmd = command, args = { path }, mods = { keepjumps = true },
+      magic = { file = false, bar = false } }, {})
+    local destination = vim.api.nvim_get_current_win()
+    M.link(destination, origin)
+    bind_return()
+    place_cursor(line, column)
+    return destination
+  end
+  if window == vim.api.nvim_get_current_win() then return open() end
+  vim.api.nvim_set_current_win(vim.api.nvim_win_call(window, open))
 end
 
 return M

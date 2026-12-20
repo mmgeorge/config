@@ -772,7 +772,7 @@ Revision arguments use the shared revision completion source. File-specific
 commands complete the file argument before the revision argument.
 
 Opening a file from ForgeStatus with `.`, `o`, or `<CR>` uses the Status window by
-default, including historical source for deleted files. Set
+default. Press `,` to return to the diff. Set
 `status_open_target = "tab"` in `require("forge").setup({ ... })` to open files in
 a new tab. The default is `status_open_target = "buffer"`. Working-tree files
 keep their own line-number settings when opened from Status or Harness.
@@ -1210,13 +1210,15 @@ Inline pairs appear in source order. Unmatched deletions following a paired
 function header stay below that header. For a multiline signature, Forge can
 also pair the final signature rows of the same callable when that pairing does
 not conflict with another line match.
-Enter on that text opens the old source. Enter on the current text opens the
-new source. In a working-tree diff, Enter on an addition, unchanged context,
-or the current text of a modified row opens the local working file. Enter on
-a deleted row or a removed token within a modified row opens the old source
-at its original position. In BranchDiff that old source is the merge
-base. Historical comparisons use the corresponding revision
-on each side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
+
+Press Enter or `.` on a code row in Status, BranchDiff or a local PR review
+to open the working file. This also works on deleted rows and removed tokens.
+Forge uses the recorded position even when the file has changed. If the line
+or column is past the end, Forge jumps to the closest available position.
+If the file is missing, Forge shows a warning and leaves the diff open.
+Press `,` to return to the diff.
+
+Copies made with `v`, `V`, or `W` wrap the selected deletion in
 tildes, for example `~<inline>~`. A normal `yy` copies the new source.
 Visual staging selects both sides
 of the pair. The modifications filter controls the entire row.
@@ -2001,9 +2003,16 @@ edits** means the captured changes agree with the reconstructed result, includin
 content and file modes. Both rows still open their own diffs. Older exchanges
 may have only the checkpoint comparison.
 
-Open a code row to jump to that line in the current file. The line must still
-contain the same text at the same position. Unrelated edits elsewhere are fine.
-Ambiguous rows such as a closing brace also need matching nearby context.
+Timeline uses Tree-sitter when both versions have compatible syntax.
+When only a patch is available, Forge compares the lines in each hunk.
+Both modes show matched replacements on one row with removed text struck through.
+The raw patch keeps its original lines.
+
+Press Enter or `.` on a code row to jump to the recorded position in the
+current file, or the closest position if the file has become shorter.
+Press `,` to return to the timeline. A missing file leaves the cursor in place
+and shows a warning.
+
 File Undo restores the recorded working-tree versions. It does not roll back staging,
 and staging or unstaging unchanged bytes does not count as an edit. A staged-only
 file restored from its Git blob can use Git's line endings instead of its previous

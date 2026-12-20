@@ -257,15 +257,23 @@ pub(crate) fn patch_emphasis(
             .iter()
             .map(|row| row.text.trim_end_matches('\r'))
             .collect::<Vec<_>>();
-        let comparison = compare_replacement(policy, &old, &new);
-        for pair in comparison.pairs {
-            let removed = removed_start + pair.old;
-            let added = added_start + pair.new;
-            result[removed].counterpart = rows[added].new_line();
-            result[added].counterpart = rows[removed].old_line();
-        }
+        let Replacement { pairs, emphasis, mut removal } = compare_replacement(policy, &old, &new);
         let run = &mut result[removed_start..position];
-        match comparison.emphasis {
+        for pair in pairs {
+            let added = removed_count + pair.new;
+            let old_line = rows[removed_start + pair.old].old_line();
+            run[pair.old].counterpart = rows[removed_start + added].new_line();
+            run[added].counterpart = old_line;
+            if matches!(&emphasis, IntralineResult::Emphasis { .. }) {
+                run[pair.old].inline = Some(Vec::new());
+                let mut removed = std::mem::take(&mut removal[pair.new]);
+                for fragment in &mut removed {
+                    fragment.old_line = old_line;
+                }
+                run[added].inline = Some(removed);
+            }
+        }
+        match emphasis {
             IntralineResult::Emphasis { old, new } => {
                 for (target, spans) in run.iter_mut().zip(old.into_iter().chain(new)) {
                     target.spans = spans;
@@ -293,7 +301,7 @@ pub(crate) fn emphasized_pairs(
     new: &[&str],
     pairs: Vec<LinePair>,
 ) -> Replacement {
-    let mut removal = source.map_or_else(Vec::new, |_| vec![Vec::new(); new.len()]);
+    let mut removal = vec![Vec::new(); new.len()];
     let emphasis = emphasize(policy, source, old, new, &pairs, &mut removal);
     Replacement { emphasis, pairs, removal }
 }
@@ -316,7 +324,8 @@ fn emphasize(
             &mut remaining,
             &mut removed[pair.old],
             &mut added[pair.new],
-            source.map(|snapshot| (snapshot, &mut removal[pair.new])),
+            source,
+            Some(&mut removal[pair.new]),
         ) {
             return IntralineResult::LineStyle(reason);
         }
@@ -343,6 +352,7 @@ fn proposed_emphasis(
         &mut remaining,
         &mut Vec::new(),
         &mut proposed,
+        None,
         None,
     )?;
     Ok(proposed)
@@ -374,7 +384,8 @@ pub(crate) fn compare_tokens(
     remaining_spans: &mut usize,
     removed: &mut Vec<Range<usize>>,
     added: &mut Vec<Range<usize>>,
-    mut removal: Option<(&forge_syntax::source::SourceVersion, &mut Vec<InlineRemoval>)>,
+    source: Option<&forge_syntax::source::SourceVersion>,
+    mut removal: Option<&mut Vec<InlineRemoval>>,
 ) -> Result<(), FallbackReason> {
     token_edits(old, new, |mut range, mut revised| {
         if let Some((a, b)) = crate::matching::token::literal::grapheme_edit(&old[range.clone()], &new[revised.clone()]) {
@@ -393,13 +404,16 @@ pub(crate) fn compare_tokens(
             + usize::from(split.as_ref().is_some_and(|(a, _)| !a.is_empty()));
         *remaining_spans = remaining_spans.checked_sub(count).ok_or(FallbackReason::SpanLimit)?;
         if !range.is_empty() {
-            if let Some((source, removal)) = &mut removal {
+            if let Some(removal) = &mut removal {
                 let text = &old[range.clone()];
                 removal.push(InlineRemoval {
                     column: revised.start,
                     old_line: None,
                     old_column: range.start,
-                    text: source.view(text).ok_or(FallbackReason::InvalidLine)?,
+                    text: match source {
+                        Some(source) => source.view(text).ok_or(FallbackReason::InvalidLine)?,
+                        None => text.into(),
+                    },
                 });
             }
             removed.push(range);
