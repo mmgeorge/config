@@ -240,7 +240,7 @@ impl HarnessBroker {
                     result.event = forwarded;
                     return Ok(result);
                 }
-                ForegroundAction::FinishFailure(error) => {
+                ForegroundAction::FinishFailure(error, _) => {
                     crate::error::ensure!(
                         jobs.is_empty() && publications.is_empty(),
                         "foreground failure still has pending effects"

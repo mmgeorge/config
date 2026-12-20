@@ -31,6 +31,7 @@ use super::input_receipts::{InputReceiptFact, InputReceiptWake, InputReceipts};
 use super::journal::CommandJournalError;
 use super::native_command::NativeCommandProgress;
 use super::queue::{CommandAdmission, CommandQueue};
+use super::recovery::{Recovery, RestartCause};
 use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::OwnerServices;
 use super::task_command::TaskCommandProgress;
@@ -1224,6 +1225,7 @@ fn publish_control<'a>(
 }
 
 struct FailedForeground {
+    recovery: Recovery,
     runtime: Option<ActiveTurn>,
     original: crate::error::HarnessError,
     cleanup: Result<(), crate::provider::ProviderError>,
@@ -1231,7 +1233,7 @@ struct FailedForeground {
     unpublished: Vec<crate::broker::publication::SessionUpdate>,
     stop: Option<StopCollection>,
     /// Why a Stop's native interrupt did not settle, worded for the user.
-    stop_failure: Option<String>,
+    stop_failure: Option<(RestartCause, String)>,
     stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
 }
 
@@ -1370,6 +1372,8 @@ enum StopCollection {
 
 /// Select native work to perform while retiring a foreground runtime.
 enum ForegroundRetirement {
+    /// The broker already collected native work and settled the failed invocation.
+    Settled(Recovery),
     Interrupt,
     /// Collect an explicit Stop that the owner already committed.
     Stop {
@@ -1402,9 +1406,10 @@ async fn collect_failed_foreground(
     let owner = crate::provider::ThreadOwner::root(&session);
     let mut stop = None;
     let mut stop_failure = None;
-    let stopped_settlement = match &retirement {
-        ForegroundRetirement::Interrupt => None,
-        ForegroundRetirement::Stop { settlement, .. } => settlement.clone(),
+    let (recovery, stopped_settlement) = match &retirement {
+        ForegroundRetirement::Settled(recovery) => (*recovery, None),
+        ForegroundRetirement::Interrupt => (Recovery::unsettled(&original), None),
+        ForegroundRetirement::Stop { settlement, .. } => (Recovery::Interrupt, settlement.clone()),
     };
     let approvals = std::panic::AssertUnwindSafe(async {
         permissions
@@ -1430,6 +1435,7 @@ async fn collect_failed_foreground(
         });
     let native = std::panic::AssertUnwindSafe(async {
         match retirement {
+            ForegroundRetirement::Settled(_) => Ok(()),
             ForegroundRetirement::Stop {
                 background_interrupt,
                 engine: root_engine,
@@ -1522,26 +1528,26 @@ async fn collect_failed_foreground(
                 // is after any failure that leaves its state unknown: its processes are
                 // ended below and the owner restarts it.
                 stop_failure = Some(match outcome {
-                    "timeout" => format!(
+                    "timeout" => (RestartCause::InterruptTimeout, format!(
                         "Interrupt timeout: the provider did not answer the Stop's interrupt within {} seconds (waiting on step `{}`). Forge restarts the provider. A command the stopped turn started may still be running.",
                         STOP_INTERRUPT_DEADLINE.as_secs(),
                         reached(),
-                    ),
-                    _ => format!(
+                    )),
+                    _ => (RestartCause::InterruptFailed, format!(
                         "The provider failed the Stop's interrupt at step `{}`: {}. Forge restarts the provider. A command the stopped turn started may still be running.",
                         reached(),
                         error.as_deref().unwrap_or("no cause reported"),
-                    ),
+                    )),
                 });
                 stop = Some(StopCollection::Terminated);
-                // The stream release is announced before the termination reaches the bridge,
-                // so its relay does not read the release as a lost observer.
-                if let Some(engine) = root_engine {
-                    engine.begin_forced_stop();
-                }
                 let terminated = tokio::time::timeout(
                     STOP_TERMINATION_DEADLINE,
-                    provider.session_terminate_native(&owner),
+                    OwnerServices::terminate_binding(
+                        &provider,
+                        &owner,
+                        root_engine.as_deref(),
+                        "stop_interrupt_unconfirmed",
+                    ),
                 )
                 .await;
                 terminated.map_err(|_| {
@@ -1586,6 +1592,7 @@ async fn collect_failed_foreground(
         runtime.release_steering();
     }
     FailedForeground {
+        recovery,
         runtime,
         original,
         cleanup,
@@ -1676,6 +1683,7 @@ struct QueuedTurn {
 enum ForegroundProgress {
     Waiting,
     Finished,
+    Failed(crate::error::HarnessError, Recovery),
 }
 
 /// Snapshot foreground steering authority before owner intake awaits unrelated work.
@@ -2081,7 +2089,7 @@ impl ActiveTurn {
                 }
                 return Ok(ForegroundProgress::Finished);
             }
-            ForegroundAction::FinishFailure(error) => {
+            ForegroundAction::FinishFailure(error, recovery) => {
                 crate::error::ensure!(
                     self.jobs.is_empty()
                         && self.publication_job.is_empty()
@@ -2089,7 +2097,7 @@ impl ActiveTurn {
                         && self.staged_effects.is_empty(),
                     "foreground failure still has pending effects"
                 );
-                return Err(error);
+                return Ok(ForegroundProgress::Failed(error, recovery));
             }
         }
         Ok(ForegroundProgress::Waiting)

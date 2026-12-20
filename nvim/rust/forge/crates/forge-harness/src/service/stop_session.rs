@@ -81,14 +81,20 @@ async fn stop(
                 // The first close can be stuck in native collection. Its owner
                 // may already have closed the command inbox.
                 let owner = crate::provider::ThreadOwner::root(session_id);
-                let registry = controller.broker.lock().await.execution_registry();
-                if let Some(engine) = registry.existing_owner(&owner)? {
-                    engine.begin_forced_stop();
-                }
-                controller
-                    .provider_handle()
-                    .session_terminate_native(&owner)
-                    .await?;
+                let (provider, engine) = {
+                    let mut broker = controller.broker.lock().await;
+                    (
+                        broker.provider_handle(),
+                        broker.execution_registry().existing_owner(&owner)?,
+                    )
+                };
+                crate::exchange::OwnerServices::terminate_binding(
+                    &provider,
+                    &owner,
+                    engine.as_deref(),
+                    "session_force_close",
+                )
+                .await?;
             }
             collect(&controller, session_id).await
         } else {

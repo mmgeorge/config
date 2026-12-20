@@ -16,6 +16,7 @@ pub(crate) use input_command::prepare_provisional_input;
 mod input_delivery;
 pub(crate) mod input_target;
 mod observation_recovery;
+pub(crate) mod recovery;
 pub(crate) use forge_exchange::MessageAddress;
 pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, MessageChange, ToolEdit};
 pub(crate) mod provider_lifecycle;

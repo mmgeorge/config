@@ -120,6 +120,8 @@ impl RunningTasks {
 /// Record work whose failure left provider state unknown, while the restart that replaces its
 /// provider generation runs.
 pub(super) enum FailedWork {
+    /// An idle stream closed without invalidating any queued prompt.
+    StreamClosed,
     /// A failed turn's collected runtime, kept so its native handles outlive the old generation.
     Turn(Box<ActiveTurn>),
     /// A stop that could not prove the provider idle, or a collection task that ended without
@@ -128,6 +130,18 @@ pub(super) enum FailedWork {
 }
 
 impl DriverState {
+    /// Retain a late turn's native handles and report whether queued turns just lost admission.
+    pub(super) fn retain_failed_work(&mut self, failed: FailedWork) -> bool {
+        let reject_waiters = !matches!(failed, FailedWork::StreamClosed)
+            && matches!(self.failed_work, None | Some(FailedWork::StreamClosed));
+        let adds_handles = matches!(self.failed_work, Some(FailedWork::Unknown))
+            && matches!(failed, FailedWork::Turn(_));
+        if self.failed_work.is_none() || reject_waiters || adds_handles {
+            self.failed_work = Some(failed);
+        }
+        reject_waiters
+    }
+
     /// Keep queued source work behind verification through discovery, execution and publication.
     pub(super) fn checks_pending(&self) -> bool {
         self.automatic_checks.is_some() || !self.pending_automatic_checks.is_empty()

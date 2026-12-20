@@ -271,8 +271,8 @@ impl HarnessBroker {
                 transaction.question_override = Some(completion);
                 return Ok(ForegroundAction::Wait);
             }
-            ForegroundSignal::CleanupCompleted { original, cleanup } => {
-                return self.complete_foreground_cleanup(dispatch, original, cleanup);
+            ForegroundSignal::CleanupCompleted { original, recovery, cleanup } => {
+                return self.complete_foreground_cleanup(dispatch, original, recovery, cleanup);
             }
             signal => signal,
         };

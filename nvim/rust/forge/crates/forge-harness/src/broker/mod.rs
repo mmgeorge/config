@@ -700,6 +700,7 @@ pub(crate) enum ForegroundSignal {
     PublicationFailed(std::io::Error),
     EffectFailed(crate::error::HarnessError),
     CleanupCompleted {
+        recovery: crate::exchange::recovery::Recovery,
         original: crate::error::HarnessError,
         cleanup: Result<(), ProviderError>,
     },
@@ -875,7 +876,7 @@ pub(crate) enum ForegroundAction {
     WaitForPublicationDrain,
     Effect(ForegroundJob),
     Finish,
-    FinishFailure(crate::error::HarnessError),
+    FinishFailure(crate::error::HarnessError, crate::exchange::recovery::Recovery),
 }
 
 /// Retain effect receipts until a caller has forwarded their session events.
@@ -939,6 +940,7 @@ pub(crate) enum ForegroundJob {
     TaskCompaction(Box<execution::admission::TaskCompactionJob>),
     Compaction(Box<compaction::CompactionJob>),
     CleanupForeground {
+        recovery: crate::exchange::recovery::Recovery,
         engine: Arc<crate::provider::session_execution::SessionExecution>,
         native: tokio::task::JoinSet<Result<ProviderAttempt>>,
         original: crate::error::HarnessError,
@@ -1098,18 +1100,17 @@ impl ForegroundJob {
                 Box::new(job.run().await),
             )),
             Self::CleanupForeground {
+                recovery,
                 engine,
                 mut native,
                 original,
                 scope,
             } => {
-                // Scoped collection keeps the observation stream open until the interrupted
-                // turn's terminal event is drained; closing the engine drops it and records the
-                // turn as a disconnected failure instead of an interruption.
-                let mut cleanup = if HarnessBroker::collects_exchange_scope(&original) {
-                    engine.cancel_exchange(scope.clone()).await
-                } else {
-                    engine.close().await
+                use crate::exchange::recovery::Recovery;
+                let mut cleanup = match recovery {
+                    Recovery::Keep => Ok(()),
+                    Recovery::Interrupt | Recovery::Block => engine.cancel_exchange(scope).await,
+                    Recovery::Replace(_) => engine.close().await,
                 };
                 while let Some(result) = native.join_next().await {
                     if let Err(error) = result
@@ -1121,7 +1122,7 @@ impl ForegroundJob {
                         ));
                     }
                 }
-                Ok(ForegroundSignal::CleanupCompleted { original, cleanup })
+                Ok(ForegroundSignal::CleanupCompleted { original, recovery, cleanup })
             }
             Self::FailureBaseline(job) => {
                 Ok(ForegroundSignal::FailureBaselineCompleted(job.run().await))

@@ -52,24 +52,26 @@ struct CallAddress {
     id: forge_provider_api::control::ToolCallId,
 }
 
-/// Answer a call that the host refused before it produced any effect.
-///
-/// A cancelled turn stays a cancellation. Any other admission failure, such as a task that
-/// changed or stopped during the call, returns its reason to the model as a failed call, so the
-/// provider and the timeline show why instead of a bare failure or a success.
+/// Report a refusal without turning a cancelled tool into a failed native interrupt.
 fn refused_before_execution(
     name: &str,
     error: crate::error::HarnessError,
-) -> Result<ToolReply, ProviderError> {
+) -> ToolReply {
     if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
-        return Err(ProviderError::Cancelled);
+        tracing::trace!(
+            target: "forge::record",
+            event_name = "adapter.tool.cancelled",
+            stage = "before_publication",
+            outcome = "failed_reply",
+        );
+        return ToolReply::failed("Tool call cancelled.");
     }
-    Ok(ToolReply::failed(crate::tools::control_tool_failure_text(
+    ToolReply::failed(crate::tools::control_tool_failure_text(
         name,
         &crate::tools::ToolError::Operation(error.into()),
         None,
         None,
-    )))
+    ))
 }
 
 struct HostCall {
@@ -447,6 +449,9 @@ impl HostInvocation {
             )
             .into());
         }
+        if matches!(state.admission, Admission::Cancelled) {
+            return Err(ProviderError::Cancelled);
+        }
         if !matches!(state.admission, Admission::Open) {
             return Err(rejected());
         }
@@ -619,12 +624,12 @@ impl HostInvocation {
         // A call that fails before producing its batch, such as a question wait retired by
         // cancellation, publishes no host effect. Its absence is certain, so it must not leave
         // the invocation's collection uncertain and fail the owner's observation.
-        if outcome.is_err() {
-            admitted.published = true;
-        }
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(error) => return refused_before_execution(&record.call.name, error),
+            Err(error) => {
+                admitted.published = true;
+                return Ok(refused_before_execution(&record.call.name, error));
+            }
         };
         let mut completion = ProviderCompletion::default();
         let message = match &outcome.result {
@@ -774,7 +779,11 @@ impl HostInvocation {
             Some(HostCallState::Published(publication)) => return publication.result.await,
             Some(HostCallState::Running) | None => {}
         }
-        let mut admitted = self.admit(scope)?;
+        let mut admitted = match self.admit(scope) {
+            Ok(admitted) => admitted,
+            Err(ProviderError::Cancelled) => return Ok(ToolReply::failed("Tool call cancelled.")),
+            Err(error) => return Err(error),
+        };
         // Replay, permission waits, and refusals cannot leave an unpublished effect.
         admitted.published = true;
         let (record, fresh) = {
@@ -817,8 +826,10 @@ impl HostInvocation {
                 {
                     return Ok(denial);
                 }
-                // The exchange owner records and retires questions independently of their native reply.
-                admitted.published = record.call.name == "question_ask";
+                // A dropped inspection cannot abandon a mutation. The owner retires questions
+                // independently of their native reply.
+                admitted.published = crate::tools::is_read_only(&record.call.name)
+                    || record.call.name == "question_ask";
                 self.execute_call(record.call.id.clone(), &record, &mut admitted, child)
                     .await
             }

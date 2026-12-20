@@ -143,8 +143,8 @@ impl ExchangeDriver {
                         Err(error.into())
                     }
                 };
-                match progress {
-                    Ok(ForegroundProgress::Waiting) => {}
+                let (error, retirement) = match progress {
+                    Ok(ForegroundProgress::Waiting) => return WakeEnd::Finished,
                     Ok(ForegroundProgress::Finished) => {
                         let runtime = foreground
                             .take()
@@ -211,37 +211,34 @@ impl ExchangeDriver {
                         // Readiness answers Waiting while foreground work is active, so input
                         // requeued during this turn needs a wake once the turn releases execution.
                         services.input.changed.notify_one();
+                        return WakeEnd::Finished;
                     }
-                    Err(error) => {
-                        let runtime = foreground
-                            .take()
-                            .expect("active runtime produced this failure");
-                        if let Some(command) = command.as_mut() {
-                            if matches!(runtime.handoff, TurnDispatch::NotStarted) {
-                                command.dispatch_refused(
-                                    runtime.id,
-                                    crate::provider::lifecycle_error::display(&error),
-                                );
-                            } else {
-                                command.dispatch_lost(runtime.id);
-                            }
-                        }
-                        {
-                            // Fence replacement immediately, but keep reading owner inputs while
-                            // the retained worker collects native work and already-started effects.
-                            self.execution_stop_begin(services);
-                            let permissions = broker.lock().await.permission_coordinator();
-                            let session = session_id.clone();
-                            failed_foregrounds.spawn(collect_failed_foreground(
-                                Some(runtime),
-                                error,
-                                ForegroundRetirement::Interrupt,
-                                permissions,
-                                session,
-                            ));
-                        }
+                    Ok(ForegroundProgress::Failed(error, recovery)) => {
+                        (error, ForegroundRetirement::Settled(recovery))
+                    }
+                    Err(error) => (error, ForegroundRetirement::Interrupt),
+                };
+                let runtime = foreground.take().expect("active runtime produced this failure");
+                if let Some(command) = command.as_mut() {
+                    if matches!(runtime.handoff, TurnDispatch::NotStarted) {
+                        command.dispatch_refused(
+                            runtime.id,
+                            crate::provider::lifecycle_error::display(&error),
+                        );
+                    } else {
+                        command.dispatch_lost(runtime.id);
                     }
                 }
+                // Keep reading inputs while the worker retires approvals and outstanding effects.
+                self.execution_stop_begin(services);
+                let permissions = broker.lock().await.permission_coordinator();
+                failed_foregrounds.spawn(collect_failed_foreground(
+                    Some(runtime),
+                    error,
+                    retirement,
+                    permissions,
+                    session_id.clone(),
+                ));
             }
         }
         WakeEnd::Finished
@@ -272,6 +269,7 @@ impl ExchangeDriver {
         match wake {
             Some(Ok(collected)) => {
                 let FailedForeground {
+                    recovery,
                     mut runtime,
                     original,
                     cleanup,
@@ -366,6 +364,11 @@ impl ExchangeDriver {
                         );
                     }
                 }
+                // Terminating the binding after an unanswered interrupt always requires a new one.
+                let recovery = stop_failure
+                    .as_ref()
+                    .map_or(recovery, |(cause, _)| Recovery::Replace(*cause))
+                    .settled(cleanup.as_ref().err(), &finalization);
                 let mut error = match cleanup {
                     Ok(()) => original,
                     Err(error) => original.with_secondary(error),
@@ -383,22 +386,12 @@ impl ExchangeDriver {
                 } else {
                     FailedWork::Unknown
                 };
-                if stop == Some(StopCollection::Interrupted) {
-                    // The Stop sent the provider's own interrupt, and nothing is restarted
-                    // whatever the provider answered. Releasing the stopped turn lets
-                    // `restart_advance` reopen execution once the owner is idle.
-                    drop(failed);
-                    services.cancellation.arm();
-                } else if let Some(reason) = stop_failure {
+                if let Some((cause, reason)) = stop_failure {
+                    let code = cause.code();
                     // The provider failed the Stop's interrupt or did not answer it in time.
                     // The user reads that cause, the prompts that waited behind the Stop fail
                     // with it, and the provider restarts as after any failure that leaves its
                     // state unknown.
-                    let code = if reason.starts_with("Interrupt timeout") {
-                        "stop_interrupt_timeout"
-                    } else {
-                        "stop_interrupt_failed"
-                    };
                     tracing::error!(
                         target: "forge::record",
                         event_name = code,
@@ -429,15 +422,18 @@ impl ExchangeDriver {
                     let _ = services
                         .publications
                         .publish(event, state.command_messages.as_ref());
-                    self.restart_after_failure(env, state, step, failed, code);
-                } else {
-                    self.restart_after_failure(env, state, step, failed, "turn_failed");
                 }
+                if stop == Some(StopCollection::Interrupted) && recovery == Recovery::Keep {
+                    services.cancellation.arm();
+                }
+                self.recover_after_failure(env, state, step, failed, recovery);
             }
             // The collection task ended without its result, so the provider state is unknown.
             Some(Err(error)) => {
                 tracing::error!(session_id, step, %error, "foreground collection worker failed");
-                self.restart_after_failure(env, state, step, FailedWork::Unknown, "turn_lost");
+                self.recover_after_failure(
+                    env, state, step, FailedWork::Unknown, Recovery::Replace(RestartCause::ForegroundLost),
+                );
             }
             None => {}
         }

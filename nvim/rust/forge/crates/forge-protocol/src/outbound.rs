@@ -84,6 +84,7 @@ pub struct MessageSender {
     transfer: Arc<tokio::sync::Semaphore>,
     event_sequence: Arc<AtomicU64>,
     response_observer: Option<ResponseObserver>,
+    request_trace: Option<Arc<RequestTrace>>,
 }
 
 pub struct MessageReceiver {
@@ -106,12 +107,25 @@ pub struct EncodedFrame {
 #[derive(Clone, Default)]
 pub enum FrameTrace {
     /// The frame carries a response to a Lua request.
-    Response { request_id: u64 },
+    Response {
+        request_id: u64,
+        request: Option<Arc<RequestTrace>>,
+        error_code: Option<Arc<str>>,
+        part: bool,
+    },
     /// The frame carries a session event to Lua.
     Notification { session_id: String, event: String },
     /// The frame carries another IPC message.
     #[default]
     Other,
+}
+
+/// Request metadata retained only in the local output queue.
+pub struct RequestTrace {
+    pub request_id: u64,
+    pub session_id: Option<String>,
+    pub method: String,
+    pub received: std::time::Instant,
 }
 
 struct LimitedWriter {
@@ -153,6 +167,7 @@ pub fn channel() -> (MessageSender, MessageReceiver) {
             transfer: Arc::new(tokio::sync::Semaphore::new(2)),
             event_sequence: Arc::new(AtomicU64::new(0)),
             response_observer: None,
+            request_trace: None,
         },
         MessageReceiver {
             receiver,
@@ -212,6 +227,13 @@ impl MessageSender {
         )
     }
 
+    /// Carry safe request metadata to the writer without serializing it on the wire.
+    pub fn for_request(&self, request: Arc<RequestTrace>) -> Self {
+        let mut sender = self.clone();
+        sender.request_trace = Some(request);
+        sender
+    }
+
     /// Records a response before transport can fail, without changing event delivery.
     pub fn observe_responses(
         &self,
@@ -224,9 +246,7 @@ impl MessageSender {
 
     /// Use reserved capacity up to the frame ceiling and transfer larger responses losslessly.
     pub async fn send_control_response(&self, response: Response) -> io::Result<()> {
-        let trace = FrameTrace::Response {
-            request_id: response.id,
-        };
+        let trace = self.response_trace(&response, false);
         let mut encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
         encoded.push('\n');
         if encoded.len() <= MAX_FRAME_BYTES {
@@ -240,20 +260,13 @@ impl MessageSender {
 
     /// Try to admit one control response while retaining its request ID for transport tracing.
     pub fn try_send_control_response(&self, response: Response) -> io::Result<()> {
-        let request_id = response.id;
-        self.admit_traced(
-            Message::Response(response),
-            true,
-            false,
-            FrameTrace::Response { request_id },
-        )
+        let trace = self.response_trace(&response, false);
+        self.admit_traced(Message::Response(response), true, false, trace)
     }
 
     /// Wait for control capacity while retaining the response request ID for transport tracing.
     pub async fn send_control_response_wait(&self, response: Response) -> io::Result<()> {
-        let trace = FrameTrace::Response {
-            request_id: response.id,
-        };
+        let trace = self.response_trace(&response, false);
         self.send_control_wait_traced(Message::Response(response), trace)
             .await
     }
@@ -326,9 +339,7 @@ impl MessageSender {
         if let Some(observer) = &self.response_observer {
             observer(&response)?;
         }
-        let trace = FrameTrace::Response {
-            request_id: response.id,
-        };
+        let trace = self.response_trace(&response, false);
         self.admit_traced(Message::Response(response), false, true, trace)
     }
 
@@ -341,29 +352,38 @@ impl MessageSender {
                     observer(&response)?;
                 }
                 let request_id = response.id;
-                let trace = FrameTrace::Response { request_id };
-                self.send_wait_traced(
-                    Message::Response(
-                        Response::failure_with_details(
-                            request_id,
-                            "result_encoding_failed",
-                            format!(
-                                "Forge operation completed, but its result cannot be transferred: {error}"
-                            ),
-                            TransferFailure {
-                                operation_completed: true,
-                            },
-                        )
-                        .map_err(io::Error::other)?,
+                let failure = Response::failure_with_details(
+                    request_id,
+                    "result_encoding_failed",
+                    format!(
+                        "Forge operation completed, but its result cannot be transferred: {error}"
                     ),
-                    trace,
+                    TransferFailure {
+                        operation_completed: true,
+                    },
                 )
-                .await?;
-                return Ok(());
+                .map_err(io::Error::other)?;
+                let trace = self.response_trace(&failure, false);
+                return self
+                    .send_wait_traced(Message::Response(failure), trace)
+                    .await;
             }
         };
         encoded.push('\n');
         self.send_response_encoded(response, encoded).await
+    }
+
+    fn response_trace(&self, response: &Response, part: bool) -> FrameTrace {
+        FrameTrace::Response {
+            request_id: response.id,
+            request: self
+                .request_trace
+                .as_ref()
+                .filter(|request| request.request_id == response.id)
+                .cloned(),
+            error_code: response.error().map(|error| Arc::from(error.code.as_str())),
+            part,
+        }
     }
 
     async fn send_response_encoded(&self, response: Response, encoded: String) -> io::Result<()> {
@@ -371,7 +391,7 @@ impl MessageSender {
             observer(&response)?;
         }
         let request_id = response.id;
-        let trace = FrameTrace::Response { request_id };
+        let trace = self.response_trace(&response, false);
         if encoded.len() <= MAX_FRAME_BYTES {
             self.send_encoded_wait(encoded.into_bytes(), false, trace)
                 .await?;
@@ -380,6 +400,7 @@ impl MessageSender {
         let _permit = self.begin_transfer().await?;
         let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
         let complete = TransferComplete::from(&transfer);
+        let part_trace = self.response_trace(&response, true);
         for part in transfer {
             self.send_wait_traced(
                 Message::RequestEvent(RequestEvent {
@@ -387,7 +408,7 @@ impl MessageSender {
                     event: "result.part".into(),
                     payload: serde_json::value::to_raw_value(&part).map_err(io::Error::other)?,
                 }),
-                trace.clone(),
+                part_trace.clone(),
             )
             .await?;
             tokio::task::yield_now().await;

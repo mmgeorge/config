@@ -182,6 +182,16 @@ and event sequence to see provider warnings and failures. Match incoming
 responses by tool ID and request ID respectively. Forge omits request and
 response bodies. Restore your previous log level after reproducing the issue.
 
+For editor requests, match `ipc.request` and `ipc.response` by request ID in
+the session log. The response time includes the wait for Rust to flush the
+reply to Lua. A multipart reply also has `ipc.response.part` records.
+
+For an interrupted turn, compare `adapter.turn.native_result` with
+`adapter.turn.collection`. The first records how the native turn ended.
+The second records whether the adapter finished cleanup. If Forge needs to
+replace the provider, `provider.recovery.joined` links additional reports
+to the first recovery request.
+
 Codex can also report a warning while the turn continues. A missing reasoning
 fragment, invalid usage report or unavailable child reply can leave a gap in
 the timeline. Forge uses the native turn result to determine completion.

@@ -117,12 +117,12 @@ impl ExchangeDriver {
                 );
                 // A stop that cannot prove the provider idle leaves its native state unknown.
                 if stop_failed {
-                    self.restart_after_failure(
+                    self.recover_after_failure(
                         env,
                         state,
                         step,
                         FailedWork::Unknown,
-                        "stop_failed",
+                        Recovery::Replace(RestartCause::StopFailed),
                     );
                 }
             }
@@ -134,7 +134,9 @@ impl ExchangeDriver {
                         .collection_signals
                         .push_back(crate::broker::ForegroundSignal::CollectionFailed);
                 }
-                self.restart_after_failure(env, state, step, FailedWork::Unknown, "stop_lost");
+                self.recover_after_failure(
+                    env, state, step, FailedWork::Unknown, Recovery::Replace(RestartCause::StopLost),
+                );
             }
             None => {}
         }
@@ -314,12 +316,12 @@ impl ExchangeDriver {
                         collected.work.execution.take();
                         retained_inputs.push(collected.work);
                         if matches!(self.execution_state, ExecutionState::Stopping) {
-                            self.restart_after_failure(
+                            self.recover_after_failure(
                                 env,
                                 state,
                                 step,
                                 FailedWork::Unknown,
-                                "input_stop_failed",
+                                Recovery::Replace(RestartCause::InputStopFailed),
                             );
                         }
                     }
@@ -332,12 +334,12 @@ impl ExchangeDriver {
                         .collection_signals
                         .push_back(crate::broker::ForegroundSignal::CollectionFailed);
                 }
-                self.restart_after_failure(
+                self.recover_after_failure(
                     env,
                     state,
                     step,
                     FailedWork::Unknown,
-                    "input_stop_lost",
+                    Recovery::Replace(RestartCause::InputStopLost),
                 );
             }
             None => {}

@@ -156,6 +156,24 @@ pub(super) async fn handle_native_request(
                                     .await
                                     .as_ref()
                                     .map(|active| active.cleanup_errors.clone());
+                                tracing::trace!(
+                                    target: "forge::record",
+                                    event_name = "adapter.callback.cleanup_failure",
+                                    provider = "codex",
+                                    session_id = scope.thread_id.host_parts().ok()
+                                        .map(|(session, _)| session).as_deref(),
+                                    binding_id = session.binding.id.as_str(),
+                                    thread_id = scope.thread_id.as_str(),
+                                    exchange_id = scope.exchange_id.as_str(),
+                                    turn_id = scope.turn_id.as_str(),
+                                    method,
+                                    stage = if cleanup_errors.is_some() { "turn_collection" }
+                                        else { "binding_close" },
+                                    kind = error.primary_failure()
+                                        .map(|failure| tracing::field::debug(failure.kind())),
+                                    outcome = if error.is_clean_cancellation() { "cancelled" }
+                                        else { "failed" },
+                                );
                                 if let Some(cleanup_errors) = cleanup_errors {
                                     cleanup_errors.lock().await.push(error);
                                 } else {

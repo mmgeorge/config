@@ -1,5 +1,6 @@
 //! Fence a failed foreground owner before exposing its error to the caller.
 use crate::exchange::ExchangeOutcome;
+use crate::exchange::recovery::Recovery;
 use crate::provider::lifecycle_error::display;
 
 use crate::broker::checkpoint_settlement::FinalCheckpointJob;
@@ -7,6 +8,7 @@ use crate::broker::*;
 
 /// Preserve the first failure and any distinct cleanup or presentation failure.
 pub(crate) struct ForegroundFailure {
+    recovery: Recovery,
     original: crate::error::HarnessError,
     cleanup: Option<ProviderError>,
     secondary: Vec<crate::HarnessError>,
@@ -232,7 +234,7 @@ pub(crate) struct AdmissionCleanupResult {
 #[derive(Clone, Copy)]
 enum AdmissionNativeCollection {
     Required,
-    OwnerCollected,
+    Unnecessary,
 }
 
 enum AdmissionBaseline {
@@ -273,7 +275,7 @@ impl AdmissionCleanupJob {
         let native = async {
             match self.native {
                 AdmissionNativeCollection::Required => self.registry.fence(&self.owner).await,
-                AdmissionNativeCollection::OwnerCollected => Ok(()),
+                AdmissionNativeCollection::Unnecessary => Ok(()),
             }
         };
         let (engine, baseline) = tokio::join!(native, baseline);
@@ -368,6 +370,17 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         error: crate::error::HarnessError,
     ) -> Result<ForegroundAction> {
+        let recovery = Recovery::foreground(&error);
+        self.fail_foreground_with(transaction, error, recovery)
+    }
+
+    /// Collect an attempted turn according to the evidence at the failing operation.
+    pub(in crate::broker) fn fail_foreground_with(
+        &mut self,
+        transaction: &mut ForegroundTransaction,
+        error: crate::error::HarnessError,
+        mut recovery: Recovery,
+    ) -> Result<ForegroundAction> {
         // Cancellation revokes the old task authority before its final worker results drain.
         // Preserve scoped cancellation instead of closing the binding for that expected revocation.
         let error = if matches!(
@@ -379,6 +392,7 @@ impl HarnessBroker {
                 crate::error::HarnessError::ProviderError(provider_error)
                     if provider_error.is_clean_cancellation()
             )) {
+            recovery = Recovery::Interrupt;
             TurnCancelled.into()
         } else {
             error
@@ -423,6 +437,7 @@ impl HarnessBroker {
         let native = std::mem::replace(&mut transaction.native.task, tokio::task::JoinSet::new());
         Ok(ForegroundAction::CancelJobsAndEffect(
             ForegroundJob::CleanupForeground {
+                recovery,
                 engine: transaction.engine.clone(),
                 native,
                 original: error,
@@ -446,19 +461,7 @@ impl HarnessBroker {
         transaction.fail_live_host_observer();
         transaction.failure_cleanup_active = true;
         transaction.failure_inbox_open = true;
-        self.complete_foreground_cleanup(dispatch, TurnCancelled.into(), Ok(()))
-    }
-
-    /// Decide whether foreground cleanup stops only the failed exchange instead of closing its engine.
-    ///
-    /// Cancellation leaves the session usable, so cleanup collects the
-    /// exchange's native turn through its scope and failure settlement later commits that turn's
-    /// ticket. Every other failure closes the engine.
-    pub(crate) fn collects_exchange_scope(original: &crate::error::HarnessError) -> bool {
-        matches!(
-            original.kind(),
-            crate::error::HarnessError::TurnCancelled(_)
-        )
+        self.complete_foreground_cleanup(dispatch, TurnCancelled.into(), Recovery::Keep, Ok(()))
     }
 
     /// Commit a scoped-collected invocation's settlement after failure settlement drains.
@@ -628,6 +631,7 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 admission.failure = Some(ForegroundFailure {
+                    recovery: Recovery::admission(&error),
                     original: error,
                     cleanup: None,
                     secondary: Vec::new(),
@@ -676,15 +680,16 @@ impl HarnessBroker {
         if admission.owner_collection_pending() {
             return Ok(ForegroundAction::Wait);
         }
-        let native = if admission.owner_collection_complete() {
-            AdmissionNativeCollection::OwnerCollected
-        } else {
-            AdmissionNativeCollection::Required
-        };
+        let collected = admission.owner_collection_complete();
         let failure = admission
             .failure
             .as_mut()
             .context("admission failure is missing")?;
+        let native = if collected || failure.recovery == Recovery::Keep {
+            AdmissionNativeCollection::Unnecessary
+        } else {
+            AdmissionNativeCollection::Required
+        };
         failure.admission_cleanup_waiting = false;
         if admission.reset_check_setup {
             self.check_setup = false;
@@ -1037,6 +1042,7 @@ impl HarnessBroker {
         &mut self,
         dispatch: &mut TurnTransaction,
         original: crate::error::HarnessError,
+        recovery: Recovery,
         cleanup: Result<(), ProviderError>,
     ) -> Result<ForegroundAction> {
         let (transaction, _admission) = match dispatch {
@@ -1051,12 +1057,15 @@ impl HarnessBroker {
             _ => crate::error::bail!("cleanup completed without its foreground owner"),
         };
         if transaction.failure.is_none() {
-            let settlement_commit = if cleanup.is_ok() && Self::collects_exchange_scope(&original) {
+            let settlement_commit = if cleanup.is_ok()
+                && matches!(recovery, Recovery::Keep | Recovery::Interrupt)
+            {
                 FailureSettlementCommit::Collected
             } else {
                 FailureSettlementCommit::Closed
             };
             transaction.failure = Some(ForegroundFailure {
+                recovery,
                 original,
                 cleanup: cleanup.err(),
                 secondary: std::mem::take(&mut transaction.failure_secondary),
@@ -1960,6 +1969,9 @@ impl HarnessBroker {
                 return Ok(ForegroundAction::Finish);
             }
         }
+        let recovery = failure
+            .recovery
+            .settled(failure.cleanup.as_ref(), &failure.secondary);
         let error = if failure.cleanup.is_some() || !failure.secondary.is_empty() {
             let original_message = display(&failure.original);
             failure.original.context(ForegroundFailureContext {
@@ -1970,6 +1982,6 @@ impl HarnessBroker {
         } else {
             failure.original
         };
-        Ok(ForegroundAction::FinishFailure(error))
+        Ok(ForegroundAction::FinishFailure(error, recovery))
     }
 }

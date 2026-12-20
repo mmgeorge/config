@@ -2,12 +2,11 @@
 
 use super::background::start_background_reader;
 use super::callback::handle_native_request;
-use super::interrupt::{interrupt_native, record_interrupt_attempt};
+use super::interrupt::{interrupt_native, interrupt_turn, record_interrupt_attempt};
 use super::session::{CodexBinding, RollbackAuthorization};
 use super::terminal::stop_background_commands;
 use crate::error::{combine_errors, failure};
 use crate::transport::protocol::NativeMessage;
-use crate::transport::requests;
 use async_trait::async_trait;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
@@ -688,11 +687,7 @@ async fn observe_execution(
                 if cancelled && method == Some("turn/started")
                     && let Some(turn) = params.turn_id()
                     && children.caller(thread_id, turn).is_some()
-                    && let Err(error) = session.rpc.lock().await.acknowledge(
-                        "turn/interrupt",
-                        requests::Interrupt { thread_id, turn_id: turn },
-                        ProviderOperation::TurnInterrupt,
-                    ).await
+                    && let Err(error) = interrupt_turn(&session, thread_id, turn, "late_child").await
                 {
                     native_cleanup_failed = true;
                     cleanup_errors.push(error);
@@ -908,19 +903,7 @@ async fn lose_observation(
     ));
     for (thread_id, turn_id) in active_turns {
         if let Some(turn_id) = turn_id
-            && let Err(error) = session
-                .rpc
-                .lock()
-                .await
-                .acknowledge(
-                    "turn/interrupt",
-                    requests::Interrupt {
-                        thread_id: &thread_id,
-                        turn_id: &turn_id,
-                    },
-                    ProviderOperation::TurnInterrupt,
-                )
-                .await
+            && let Err(error) = interrupt_turn(session, &thread_id, &turn_id, "observation_loss").await
         {
             errors.push(error);
         }

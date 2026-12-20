@@ -10,9 +10,7 @@ use crate::provider::{ExchangeId, ProviderError};
 
 /// Bound retained stop collection after its command already answered at the stop deadline.
 ///
-/// Twenty seconds is the longest interrupt settlement grace any adapter allows (Claude's), so
-/// a collection retained at the thirty-second stop deadline has had every adapter's full grace
-/// before the backstop ends its binding; a stop leaves `Stopping` within fifty seconds at most.
+/// Twenty seconds is the longest interrupt settlement grace any adapter allows (Claude's).
 pub(super) const STOP_COLLECTION_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Report the owner's actual foreground availability, without inspecting semaphore counts.
@@ -107,6 +105,13 @@ struct InvocationCollection {
     collection: std::sync::Arc<
         std::sync::Mutex<Option<crate::provider::session_execution::ExchangeCollection>>,
     >,
+    interrupt_attempt: std::sync::Arc<std::sync::OnceLock<InterruptAttempt>>,
+}
+
+/// Tie an overdue interrupt to the provider and time that authorized its native request.
+struct InterruptAttempt {
+    provider: std::sync::Arc<crate::provider::Provider>,
+    started_at: tokio::time::Instant,
 }
 
 /// Hold control admission until cancellation settles.
@@ -126,41 +131,15 @@ pub(super) struct ExchangeStop {
     reporting: TransitionReporting,
 }
 
-/// Reach the session's root binding when a stop's collection outlives `STOP_COLLECTION_BACKSTOP`.
-struct StopBackstop {
-    provider: std::sync::Arc<std::sync::RwLock<std::sync::Arc<crate::provider::Provider>>>,
-    owner: crate::provider::ThreadOwner,
-}
-
-impl StopBackstop {
-    fn new(services: &OwnerServices) -> Self {
-        Self {
-            provider: services.provider.clone(),
-            owner: crate::provider::ThreadOwner::root(services.observer.session_id()),
-        }
-    }
-
-    /// Force-end the root binding so its stuck native collection returns or is abandoned.
-    async fn terminate(&self) -> bool {
-        let provider = self
-            .provider
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let terminated = provider.session_terminate_native(&self.owner).await;
-        terminated.is_ok()
-    }
-}
-
 /// Report a stop whose native collection the backstop abandoned.
-fn abandoned_collection() -> ProviderError {
+fn abandoned_collection(disposition: forge_provider_api::FailureDisposition) -> ProviderError {
     forge_provider_api::ProviderFailure::new(
         forge_provider_api::ProviderOperation::TurnInterrupt,
         forge_provider_api::ProviderFailureKind::Timeout,
     )
     .at_phase(
         forge_provider_api::ProviderPhase::Collection,
-        forge_provider_api::FailureDisposition::Invalidated,
+        disposition,
     )
     .into()
 }
@@ -485,6 +464,7 @@ impl ExchangeStop {
                             scope,
                             input: forge_provider_api::operations::InterruptInput::Retain,
                             collection: Default::default(),
+                            interrupt_attempt: Default::default(),
                         })
                     })
                     .transpose()?;
@@ -937,22 +917,88 @@ impl RetainedTransition {
         self.generation = generation;
     }
 
-    /// Collect an overdue native job, force-ending the binding when it never returns.
-    ///
-    /// Collection that is still pending `STOP_COLLECTION_BACKSTOP` after it was retained can no
-    /// longer be waiting on a bounded adapter interrupt, so the session would otherwise stay
-    /// stopping until the editor restarts. The backstop terminates the root binding's native
-    /// process or connection, gives the retained work the same bound again to observe that, and
-    /// reports a failed stop either way, which restarts the provider and settles the exchange.
+    /// Collect an overdue stop and terminate only a binding with an unconfirmed native interrupt.
     pub(super) async fn collect(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
         if let Ok(result) =
             tokio::time::timeout(STOP_COLLECTION_BACKSTOP, self.collect_native(services)).await
         {
             return result;
         }
-        let _ = StopBackstop::new(services).terminate().await;
-        let _ = tokio::time::timeout(STOP_COLLECTION_BACKSTOP, self.collect_native(services)).await;
-        Err(abandoned_collection())
+        let mut secondary = Vec::new();
+        let disposition = match self.terminate_overdue_interrupt(services).await {
+            Ok(false) => return Err(ProviderError::MutationUnconfirmed),
+            Ok(true) => forge_provider_api::FailureDisposition::Invalidated,
+            Err(error) => {
+                secondary.push(error);
+                forge_provider_api::FailureDisposition::Uncertain
+            }
+        };
+        match tokio::time::timeout(STOP_COLLECTION_BACKSTOP, self.collect_native(services)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => secondary.push(error),
+            Err(_) => secondary.push(abandoned_collection(disposition)),
+        }
+        let primary = abandoned_collection(disposition);
+        if secondary.is_empty() {
+            return Err(primary);
+        }
+        Err(ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary,
+        })
+    }
+
+    async fn terminate_overdue_interrupt(
+        &self,
+        services: &OwnerServices,
+    ) -> Result<bool, ProviderError> {
+        let Some(invocation) = &self.invocation else {
+            return Ok(false);
+        };
+        let Some(attempt) = invocation.interrupt_attempt.get() else {
+            return Ok(false);
+        };
+        // A shutdown transition might not hold the command's generation permit.
+        let _generation = if self.generation.is_some() {
+            None
+        } else if let Ok(lease) = services.provider_lane.try_read() {
+            Some(lease)
+        } else {
+            return Ok(false);
+        };
+        let same_provider = {
+            let current = services
+                .provider
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::sync::Arc::ptr_eq(&attempt.provider, &current)
+        };
+        if !same_provider
+            || attempt.started_at.elapsed() < STOP_COLLECTION_BACKSTOP
+            || !invocation
+                .engine
+                .active_invocation_scope()?
+                .is_some_and(|scope| scope == invocation.scope)
+        {
+            return Ok(false);
+        }
+        tokio::time::timeout(
+            STOP_COLLECTION_BACKSTOP,
+            OwnerServices::terminate_binding(
+                &attempt.provider,
+                &invocation.scope.owner(),
+                Some(&invocation.engine),
+                "stop_collection_timeout",
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ProviderError::failure(
+                forge_provider_api::ProviderOperation::ThreadClose,
+                forge_provider_api::ProviderFailureKind::Timeout,
+            )
+        })??;
+        Ok(true)
     }
 
     /// Collect an overdue native job while leaving lifecycle decisions with the driver.
@@ -1434,22 +1480,22 @@ async fn collect_resources(
     let native = async {
         // Closing a controller permanently retires its binding. An ordinary turn Stop
         // still needs the provider's interrupt receipt so it can reuse that binding.
-        let terminate = async {
-            if let Some(invocation) = &invocation {
-                invocation.engine.begin_forced_stop();
-            }
-            generation
-                .provider()
-                .session_terminate_native(&owner)
-                .await?;
-            Ok(())
-        };
+        let terminate = OwnerServices::terminate_binding(
+            generation.provider(),
+            &owner,
+            invocation.as_ref().map(|invocation| invocation.engine.as_ref()),
+            "session_shutdown",
+        );
         let Some(invocation) = &invocation else {
             if shutdown && services.termination.is_cancelled() {
                 return terminate.await;
             }
             return Ok(());
         };
+        invocation.interrupt_attempt.get_or_init(|| InterruptAttempt {
+            provider: generation.provider().clone(),
+            started_at: tokio::time::Instant::now(),
+        });
         let collection = tokio::select! {
             biased;
             _ = services.termination.cancelled(), if shutdown => return terminate.await,

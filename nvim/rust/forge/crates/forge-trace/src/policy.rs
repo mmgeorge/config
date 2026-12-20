@@ -82,6 +82,7 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "step"
             | "sequence"
             | "update_step"
+            | "recovery_step"
             | "work_id"
             | "dispatch"
             | "admission_phase"

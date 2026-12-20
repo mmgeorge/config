@@ -206,6 +206,18 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
     test.shutdown().await
 }
 
+#[derive(Serialize)]
+struct SourcePosition {
+    path: &'static str,
+    line: u32,
+    column: u32,
+}
+
+#[derive(Deserialize)]
+struct EditorCallback {
+    id: String,
+}
+
 /// Authorize and answer the real provider callback only for its owning session and request.
 #[tokio::test]
 async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
@@ -228,29 +240,19 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     let prompt = test.submit("Inspect source.rs").await?;
     let turn = turns.recv().await.context("missing LSP turn")?;
     use forge_harness::protocol::lsp::{Analysis, Analyze, Authorize, Reply, Respond};
-    #[derive(serde::Serialize)]
-    struct ContextPosition {
-        path: &'static str,
-        line: u32,
-        column: u32,
-    }
     let query = call_tool(
         &turn.request,
         "lsp_context",
-        ContextPosition {
+        SourcePosition {
             path: "source.rs",
             line: 1,
             column: 1,
         },
     );
     let callback = async {
-        #[derive(Deserialize)]
-        struct Callback {
-            id: String,
-        }
-        let Callback { id } = test
+        let EditorCallback { id } = test
             .client
-            .wait_for_event::<Callback>(|event, _| event == "lsp.request")
+            .wait_for_event::<EditorCallback>(|event, _| event == "lsp.request")
             .await?;
         let session = Some(test.session.as_str());
         let path = path.to_string_lossy().into_owned();
@@ -310,4 +312,119 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     })?;
     test.settled(&prompt).await?;
     test.shutdown().await
+}
+
+#[tokio::test]
+async fn stopping_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
+    let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
+    let mut test = ledger_lsp_session(native).await?;
+    test.submit("Inspect the ledger definition").await?;
+    let turn = turns.recv().await.context("missing ledger turn")?;
+    let stop = async {
+        test.client
+            .wait_for_event::<EditorCallback>(|event, _| event == "lsp.request")
+            .await?;
+        test.client.cancel_turn(&test.session).await?;
+        Ok::<_, forge_harness::HarnessError>(())
+    };
+    let (reply, ()) = tokio::try_join!(query_ledger_definition(&turn.request), stop)?;
+    assert!(reply.is_failure());
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
+    use forge_harness::protocol::input::InterruptTurn;
+    use forge_provider_api::{
+        ProviderError,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+
+    let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
+    let (offered, mut offers) = tokio::sync::mpsc::unbounded_channel();
+    let interrupted = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = interrupted.clone();
+    native.with_steering(move |request| {
+        let _ = offered.send(request.scope.turn_id);
+        let interrupted = interrupted.clone();
+        async move {
+            interrupted.notified().await;
+            Err(ProviderError::NotConsumed)
+        }
+    });
+    native.with_interrupt_settlement(move |_| {
+        release.notify_one();
+        async { Ok(()) }
+    });
+
+    let mut test = ledger_lsp_session(native).await?;
+    let opening = test.submit("Inspect the ledger definition").await?;
+    let turn = turns.recv().await.context("missing ledger turn")?;
+    let interrupt = async {
+        test.client
+            .wait_for_event::<EditorCallback>(|event, _| event == "lsp.request")
+            .await?;
+        test.client
+            .submit(&test.session, "audit-tax", "Inspect the tax calculation")
+            .await?;
+        assert_eq!(
+            offers.recv().await,
+            Some(turn.request.scope.turn_id.clone())
+        );
+        test.client.rpc(Some(&test.session), InterruptTurn {}).await
+    };
+    let (reply, receipt) = tokio::try_join!(query_ledger_definition(&turn.request), interrupt)?;
+    assert!(!receipt.no_work());
+    assert!(reply.is_failure());
+    let successor = turns.recv().await.context("missing successor turn")?;
+    // A late callback remains attached to the interrupted turn.
+    assert!(query_ledger_definition(&turn.request).await?.is_failure());
+    assert_eq!(
+        successor.request.scope.exchange_id,
+        turn.request.scope.exchange_id
+    );
+    assert_eq!(
+        successor
+            .request
+            .input
+            .restarted_steering_ids()
+            .collect::<Vec<_>>(),
+        ["audit-tax"]
+    );
+    successor.finish(TurnOutcome::Completed {
+        stop_reason: TurnCompletionReason::Normal,
+    })?;
+    test.settled(&opening).await?;
+    test.shutdown().await
+}
+
+async fn ledger_lsp_session(
+    native: std::sync::Arc<forge_test::provider::EventFixtureProvider>,
+) -> Result<forge_test::Test> {
+    let providers = forge_test::provider::MockProvider::default();
+    providers.session(super::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    std::fs::write(test.state.path().join("ledger.rs"), "fn subtotal() {}\n")?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            ConfigureSession::default().lsp_tools(true),
+        )
+        .await?;
+    Ok(test)
+}
+
+async fn query_ledger_definition(
+    request: &forge_provider_api::PromptRequest,
+) -> Result<forge_provider_api::control::ToolReply> {
+    Ok(forge_test::provider::call_tool(
+        request,
+        "lsp_context",
+        SourcePosition {
+            path: "ledger.rs",
+            line: 1,
+            column: 1,
+        },
+    )
+    .await?)
 }

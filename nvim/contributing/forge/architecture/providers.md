@@ -68,6 +68,12 @@ A root interruption can end the parent's response while a [native child](child-a
 
 ### Failure messages and recovery
 
+A cancelled host call can finish before the adapter receives the interrupt. When the executor reports cancellation before it produces a completion batch, Harness sends a failed tool reply. The adapter still collects the native turn. A missing physical edit acknowledgement or an interrupted commit leaves the effect uncertain and blocks successful collection.
+
+The [recovery policy](../../../rust/forge/crates/forge-harness/src/exchange/recovery.rs) decides how much work to stop before the broker closes a provider binding. A confirmed refusal before dispatch or a failed turn with a usable binding and a settlement ticket can leave the conversation open. Harness still records the failed exchange, joins outstanding work and commits any ticket before allowing another prompt. Failed cleanup or a missing required acknowledgement prevents reuse.
+
+The exchange owner coordinates recovery for each provider generation. A failed interrupt, a lost collection result and a closed observation stream can all describe the same failure. The first report starts recovery. Later reports attach to it and can supply the failed turn's resources without extending the deadline. Storage failure closes execution because replacing the provider cannot restore missing history.
+
 Adapters classify failures by operation, phase and what may already have changed. Harness uses that evidence to decide whether retrying could duplicate work. Losing a transport alone does not establish that a request failed before execution.
 
 Diagnostics preserve the provider's explanation when available. If cleanup also fails, the original operation and the collection failure remain distinct. The [protocol trace](../debugging.md#protocol-trace) records operation outcomes separately from user-facing errors.

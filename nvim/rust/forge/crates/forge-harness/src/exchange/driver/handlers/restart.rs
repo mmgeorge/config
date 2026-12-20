@@ -31,7 +31,6 @@ impl ExchangeDriver {
                 match catalog {
                     Ok(catalog) => {
                         services.catalog_publish(catalog).await;
-                        self.observation_recovery.finish(Ok(()));
                         self.restart_succeeded(env, state, step);
                     }
                     Err(_) => self.restart_failed(
@@ -47,43 +46,62 @@ impl ExchangeDriver {
         WakeEnd::Finished
     }
 
-    /// Hold execution and restart the provider after work failed with unknown provider state.
+    /// Release collected work, block on storage loss, or replace an unsafe provider.
     ///
     /// A failed turn or stop can leave native state the owner never observed, so the owner
     /// replaces the provider generation before any later command or turn runs. The failed work
     /// stays retained until that replacement succeeds. Queued turns fail now, because the
     /// restart starts only once the owner is idle and they cannot start while it waits.
-    pub(in crate::exchange::driver) fn restart_after_failure(
+    pub(in crate::exchange::driver) fn recover_after_failure(
         &mut self,
         env: &DriverEnv,
         state: &mut DriverState,
         step: u64,
         failed: FailedWork,
-        cause: &'static str,
+        recovery: Recovery,
     ) {
         let DriverEnv {
             session_id,
             services,
             ..
         } = env;
-        tracing::warn!(session_id, step, cause, "restarting provider generation");
-        state.failed_work = Some(failed);
-        queued_turns_reject(
-            &mut state.pending,
-            "the provider is restarting after a failure",
-            env.context(step),
-        );
-        if !self
-            .observation_recovery
-            .request_after_failure(services.observer.session_events())
+        if recovery == Recovery::Block {
+            self.commands.retention_failed(session_id, step);
+        }
+        if self.execution_state == ExecutionState::Failed || self.commands.storage_unavailable() {
+            state.retain_failed_work(failed);
+            tracing::warn!(session_id, step, ?recovery, "provider recovery blocked by owner failure");
+            self.execution_fail(services);
+            return;
+        }
+        let Recovery::Replace(cause) = recovery else {
+            drop(failed);
+            if self.execution_state == ExecutionState::Stopping {
+                self.execution_reopen(services);
+            }
+            return;
+        };
+        let cause = cause.code();
+        if state.retain_failed_work(failed) {
+            queued_turns_reject(
+                &mut state.pending,
+                "the provider is restarting after a failure",
+                env.context(step),
+            );
+        }
+        if let Some(first) = self.observation_recovery
+            .request_after_failure(services.observer.session_events(), step)
         {
-            self.restart_failed(
-                env,
-                step,
-                crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable,
+            tracing::debug!(
+                target: "forge::record", event_name = "provider.recovery.joined",
+                session_id, step, recovery_step = first, cause,
             );
             return;
         }
+        tracing::warn!(
+            target: "forge::record", event_name = "provider.recovery.requested",
+            session_id, step, cause,
+        );
         self.execution_restart_begin(services);
     }
 
@@ -99,6 +117,13 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
+        tracing::info!(
+            target: "forge::record", event_name = "provider.recovery.finished",
+            session_id, step, recovery_step = self.observation_recovery.failure_step(), succeeded = true,
+        );
+        if self.observation_recovery.active() {
+            self.observation_recovery.finish(Ok(()));
+        }
         if let Some(FailedWork::Turn(runtime)) = state.failed_work.take() {
             tracing::debug!(session_id, step, work_id = %runtime.id, "retired failed turn after restart");
         }
@@ -113,7 +138,11 @@ impl ExchangeDriver {
         step: u64,
         error: crate::exchange::provider_lifecycle::ProviderLifecycleFailure,
     ) {
-        tracing::error!(session_id = %env.session_id, step, %error, "provider restart failed");
+        tracing::error!(
+            target: "forge::record", event_name = "provider.recovery.finished",
+            session_id = %env.session_id, step, recovery_step = self.observation_recovery.failure_step(),
+            succeeded = false, %error,
+        );
         if matches!(
             error,
             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed

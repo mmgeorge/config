@@ -7,8 +7,8 @@ use super::{
 use crate::{
     broker::HarnessBroker,
     provider::{
-        Provider, ThreadOwner,
-        session_execution::{SessionExecutionRegistry, SessionObservationInbox},
+        Provider, ProviderError, ThreadOwner,
+        session_execution::{RegistryError, SessionExecutionRegistry, SessionObservationInbox},
     },
 };
 use std::sync::Arc;
@@ -46,7 +46,7 @@ enum RestartDemand {
     #[default]
     WhenUnhealthy,
     /// Restart unconditionally, because a turn failed and its provider state is unknown.
-    Always,
+    Required { step: u64 },
 }
 
 #[derive(Default)]
@@ -126,28 +126,37 @@ impl ObservationRecovery {
         }
         self.target = Some(target);
         self.replies.push(reply);
-        if matches!(self.stage, Stage::Idle | Stage::Failed) {
-            self.stage = Stage::Requested;
-            self.deadline = Some(tokio::time::Instant::now() + REQUEST_DEADLINE);
+        self.queue();
+    }
+
+    /// Preserve the first mandatory request when a failed Stop and its turn report separately.
+    pub(super) fn failure_step(&self) -> Option<u64> {
+        match self.demand {
+            RestartDemand::WhenUnhealthy => None,
+            RestartDemand::Required { step } => Some(step),
         }
     }
 
-    /// Restart the current provider generation after a turn failed, even when it looks healthy.
-    ///
-    /// A failed turn can leave native state the owner never observed, so execution reopens only
-    /// after the provider is replaced and initialized again. Return whether the restart is queued;
-    /// it is not when owner storage already failed, which no restart can repair.
-    pub(super) fn request_after_failure(&mut self, current: Arc<SessionObservationInbox>) -> bool {
-        if self.storage_failed {
-            return false;
+    /// Upgrade listener demand without resetting an existing collection deadline.
+    pub(super) fn request_after_failure(
+        &mut self,
+        current: Arc<SessionObservationInbox>,
+        step: u64,
+    ) -> Option<u64> {
+        if let Some(first) = self.failure_step() {
+            return Some(first);
         }
         self.target.get_or_insert(current);
-        self.demand = RestartDemand::Always;
+        self.demand = RestartDemand::Required { step };
+        self.queue();
+        None
+    }
+
+    fn queue(&mut self) {
         if matches!(self.stage, Stage::Idle | Stage::Failed) {
             self.stage = Stage::Requested;
             self.deadline = Some(tokio::time::Instant::now() + REQUEST_DEADLINE);
         }
-        true
     }
 
     /// Prevent new caller/native work from overtaking a requested generation recovery.
@@ -202,21 +211,16 @@ impl ObservationRecovery {
                     .map_err(|_| ProviderLifecycleFailure::ControllerClosed)?;
                 let retirement = lane.write_owned().await;
                 let configuration = configuration.lock_owned().await;
-                // Fencing collects the previous generation gracefully and reports whatever that
-                // generation left behind: its driver's exit value, a cleanup that the stop cut
-                // short, a relay result. None of that says anything about the next generation,
-                // so a failed fence falls back to terminating the owner, which proves the old
-                // processes gone and drops the rest. Only a failed termination fails the restart.
-                if let Err(fence) = registry.fence(&owner).await {
-                    tracing::warn!(%fence, "terminating failed provider generation");
-                    if let Err(termination) = registry.terminate(&owner).await {
-                        return Err(ProviderLifecycleFailure::Provider(
-                            crate::provider::ProviderError::Combined {
-                                primary: Box::new(fence),
-                                secondary: vec![termination],
-                            },
-                        ));
+                match registry.fence(&owner).await {
+                    Ok(()) => {}
+                    // The driver has joined. Drain its retained observation before replacement.
+                    Err(ProviderError::Observation(failure)) => {
+                        tracing::warn!(session_id = %owner.session_id(), %failure, "provider observation ended");
                     }
+                    Err(error @ ProviderError::Cleanup(_)) => {
+                        terminate_uncollected(&registry, &owner, error).await?;
+                    }
+                    Err(error) => return Err(ProviderLifecycleFailure::Provider(error)),
                 }
                 Ok(Lease {
                     provider,
@@ -286,32 +290,12 @@ impl ObservationRecovery {
                     };
                     let inbox = match lease.registry.replace(lease.owner.clone()).await {
                         Ok(inbox) => inbox,
-                        // The replacement retires the previous owner first, and that
-                        // retirement can fail on the previous generation's leftovers, such as
-                        // an open whose result stays uncertain. Terminating the owner removes
-                        // them with the owner's slot.
-                        Err(error) => {
-                            tracing::warn!(%error, "retiring owner after observer replacement failed");
-                            if let Err(termination) = lease.registry.terminate(&lease.owner).await {
-                                return Err(ProviderLifecycleFailure::Provider(
-                                    crate::provider::ProviderError::Combined {
-                                        primary: Box::new(
-                                            crate::provider::lifecycle_error::classify(
-                                                forge_provider_api::ProviderOperation::ThreadOpen,
-                                                error.into(),
-                                            ),
-                                        ),
-                                        secondary: vec![termination],
-                                    },
-                                ));
-                            }
-                            // Termination removed the owner's slot, so this installs a fresh
-                            // observer and leaves the native open to the next prompt.
-                            lease
-                                .registry
-                                .observer(lease.owner.clone())
+                        Err(RegistryError::Retirement(error)) => {
+                            terminate_uncollected(&lease.registry, &lease.owner, error).await?;
+                            lease.registry.observer(lease.owner.clone())
                                 .map_err(|error| classify(error.into()))?
                         }
+                        Err(error) => return Err(classify(error)),
                     };
                     Ok(Replacement { lease, inbox })
                 }));
@@ -502,5 +486,28 @@ impl ObservationRecovery {
         } else {
             Stage::Failed
         };
+    }
+}
+
+/// Escalate only a failed retirement of this owner. A joined observer can retain a diagnostic.
+async fn terminate_uncollected(
+    registry: &SessionExecutionRegistry,
+    owner: &ThreadOwner,
+    primary: ProviderError,
+) -> Result<(), ProviderLifecycleFailure> {
+    let session_id = owner.session_id();
+    tracing::warn!(%session_id, error = %primary, "terminating uncollected provider binding");
+    match registry.terminate_confirmed(owner).await {
+        Ok(diagnostic) => {
+            tracing::info!(
+                %session_id, error = diagnostic.as_ref().map(tracing::field::display),
+                "provider binding retired"
+            );
+            Ok(())
+        }
+        Err(termination) => Err(ProviderLifecycleFailure::Provider(ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![termination],
+        })),
     }
 }

@@ -834,7 +834,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            session_id,
             services,
             ..
         } = env;
@@ -842,15 +841,9 @@ impl ExchangeDriver {
         // failure to every later reader. Restart now rather than on the next prompt, so queued
         // commands and later turns never read the failed stream.
         let admission = self.admission(services, state, closed);
-        if admission.request_restart
-            && self
-                .observation_recovery
-                .request_after_failure(services.observer.session_events())
-        {
-            tracing::warn!(
-                session_id,
-                step,
-                "recovering closed provider observation stream"
+        if admission.request_restart {
+            self.recover_after_failure(
+                env, state, step, FailedWork::StreamClosed, Recovery::Replace(RestartCause::StreamClosed),
             );
         }
         if self.observation_recovery.active() {

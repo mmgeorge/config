@@ -10,6 +10,7 @@ use forge_provider_api::{
 use futures_util::FutureExt;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tracing::Instrument;
 
 use crate::retained_task::RetainedTask;
 
@@ -39,8 +40,8 @@ impl RetainedTurn {
         sink: ProviderEventSink,
         address: TurnAddress,
     ) -> Result<Self, ProviderError> {
-        let publisher = sink.turn_publisher(address)?;
-        Ok(Self::spawn_owned(driver, publisher))
+        let span = turn_span(&sink, &address);
+        Ok(Self::spawn_owned(driver, sink.turn_publisher(address)?, span))
     }
 
     /// Retain an explicitly observed child's independent foreground work on its original binding.
@@ -49,14 +50,15 @@ impl RetainedTurn {
         sink: ProviderEventSink,
         address: TurnAddress,
     ) -> Result<Self, ProviderError> {
-        let publisher = sink.observed_turn_publisher(address)?;
-        Ok(Self::spawn_owned(driver, publisher))
+        let span = turn_span(&sink, &address);
+        Ok(Self::spawn_owned(driver, sink.observed_turn_publisher(address)?, span))
     }
 
     /// Spawn one lifecycle worker after its original publication authority has been validated.
     fn spawn_owned(
         driver: Arc<dyn NativeTurnDriver>,
         publisher: forge_provider_api::TurnPublisher,
+        span: tracing::Span,
     ) -> Self {
         let start = publisher.start_handle();
         let owned_start = start.clone();
@@ -69,6 +71,16 @@ impl RetainedTurn {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::Observation)));
+            tracing::trace!(
+                target: "forge::record",
+                event_name = "adapter.turn.native_result",
+                outcome = match result.as_ref().map(TurnResult::outcome) {
+                    Ok(forge_provider_api::turn::TurnOutcome::Interrupted) => "interrupted",
+                    Ok(forge_provider_api::turn::TurnOutcome::Completed { .. }) => "completed",
+                    Ok(forge_provider_api::turn::TurnOutcome::Failed { .. }) => "failed",
+                    Err(_) => "unavailable",
+                },
+            );
             *retained.lock().await = Some(result.clone());
             publisher.native_ended().await;
 
@@ -77,6 +89,13 @@ impl RetainedTurn {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::Collection)));
+            tracing::trace!(
+                target: "forge::record",
+                event_name = "adapter.turn.collection",
+                succeeded = collected.is_ok(),
+                kind = collected.as_ref().err().and_then(ProviderError::primary_failure)
+                    .map(|failure| tracing::field::debug(failure.kind())),
+            );
             if let Err(error) = collected {
                 let original = match result {
                     Ok(_) => error,
@@ -116,7 +135,7 @@ impl RetainedTurn {
             let collected_at_ms = now_ms();
             publisher.completed(result, collected_at_ms).await
         };
-        let worker = RetainedTask::new(ProviderOperation::TurnStart, tokio::spawn(work));
+        let worker = RetainedTask::new(ProviderOperation::TurnStart, tokio::spawn(work.instrument(span)));
         Self {
             driver,
             worker,
@@ -173,6 +192,17 @@ pub fn interrupt_outcome<Settled>(
         Err(error) if left_no_native_work(&error) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn turn_span(sink: &ProviderEventSink, address: &TurnAddress) -> tracing::Span {
+    tracing::trace_span!(
+        target: "forge::record",
+        "native_turn",
+        session_id = address.scope.thread_id.host_parts().ok().map(|(session, _)| session).as_deref(),
+        exchange_id = address.scope.exchange_id.as_str(),
+        turn_id = address.turn_id.as_str(),
+        binding_id = sink.binding_id().as_str(),
+    )
 }
 
 /// Identify a settlement whose turn stopped cleanly or never reached the provider.

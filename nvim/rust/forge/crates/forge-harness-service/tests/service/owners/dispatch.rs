@@ -1,15 +1,22 @@
-//! Native dispatch stalls before confirmation while the service continues accepting commands.
+//! Native dispatch, confirmed failures, and recovery while the service accepts commands.
 use super::{
     Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
 use forge_harness::exchange::ExchangeState;
 use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
-use forge_provider_api::ProviderError;
+use forge_provider_api::{
+    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ProviderPhase,
+    turn::{RetryDecision, TurnOutcome},
+};
 use forge_test::{
     Test,
     provider::{call_tool, step},
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::{mpsc, oneshot};
 
 struct Dispatch {
@@ -17,6 +24,13 @@ struct Dispatch {
     held: mpsc::UnboundedReceiver<()>,
     release: oneshot::Sender<Result<(), ProviderError>>,
     prompts: mpsc::UnboundedReceiver<String>,
+}
+
+#[derive(Clone, Copy)]
+enum TurnFailure {
+    Rejected,
+    Terminal,
+    Uncertain,
 }
 
 impl Dispatch {
@@ -268,6 +282,92 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
 }
 
 #[tokio::test]
+async fn confirmed_rejection_keeps_the_provider_binding() -> Result<()> {
+    assert_binding_opens_after_failure(TurnFailure::Rejected, 1).await
+}
+
+#[tokio::test]
+async fn confirmed_turn_failure_keeps_the_provider_binding() -> Result<()> {
+    assert_binding_opens_after_failure(TurnFailure::Terminal, 1).await
+}
+
+#[tokio::test]
+async fn uncertain_turn_failure_replaces_the_provider_binding() -> Result<()> {
+    assert_binding_opens_after_failure(TurnFailure::Uncertain, 2).await
+}
+
+async fn assert_binding_opens_after_failure(failure: TurnFailure, expected: usize) -> Result<()> {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let native = failing_provider(failure, opens.clone(), attempts.clone());
+    crate::with_models(native.clone())?;
+    let providers = crate::MockProvider::default();
+    providers.session(native);
+    let mut test = Test::new().provider(providers).await?;
+
+    assert_eq!(
+        test.chat("Catalog the field notes").await?.state(),
+        ExchangeState::Failed
+    );
+    if matches!(failure, TurnFailure::Rejected) {
+        // The input queue pauses after history records the rejection. The next prompt resumes it.
+        while !test.client.state(&test.session).await?.input.suspended {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        test.chat("Summarize the weather log").await?.state(),
+        ExchangeState::Complete
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(opens.load(Ordering::Relaxed), expected);
+    test.shutdown().await
+}
+
+fn failing_provider(
+    failure: TurnFailure,
+    opens: Arc<AtomicUsize>,
+    attempts: Arc<AtomicUsize>,
+) -> Arc<EventFixtureProvider> {
+    let delivery_count = attempts.clone();
+    EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
+        let first = delivery_count.load(Ordering::Relaxed) == 1;
+        async move {
+            start.observed(1).await?;
+            let outcome = match (first, failure) {
+                (true, TurnFailure::Uncertain) => TurnOutcome::uncertain_failure(),
+                (true, TurnFailure::Terminal) => TurnOutcome::Failed {
+                    error: ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Quota,
+                    )
+                    .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+                    retry: RetryDecision::NotAllowed,
+                },
+                _ => normal_completion(),
+            };
+            Ok(forge_test::provider::native_result(&request, outcome))
+        }
+    })
+    .with_pre_dispatch(move |_| {
+        let first = attempts.fetch_add(1, Ordering::Relaxed) == 0;
+        async move {
+            if first && matches!(failure, TurnFailure::Rejected) {
+                return Err(ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Rejected,
+                ));
+            }
+            Ok(())
+        }
+    })
+    .with_session_open(move |_| {
+        opens.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    })
+}
+
+#[tokio::test]
 async fn reopening_ignores_an_abandoned_pending_receipt() -> Result<()> {
     let original = Test::new().await?;
     let session = original.session.clone();
@@ -287,7 +387,6 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
     let (mut test, mut dispatch) = dispatch(false)?.start().await?;
     let session = &test.session;
     let client = &mut test.client;
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
     // Restart can reuse the adapter. Fail the next native open on that adapter.
     let (retry, mut retries) = mpsc::unbounded_channel();
     dispatch.native.with_session_open(move |_| {

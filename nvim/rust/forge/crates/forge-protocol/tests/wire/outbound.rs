@@ -1,8 +1,53 @@
 use forge_protocol::MAX_FRAME_BYTES;
-use forge_protocol::message::SessionEvent;
-use forge_protocol::outbound::{InlineDelivery, SendTiming, channel};
+use forge_protocol::message::{Message, Response, SessionEvent};
+use forge_protocol::outbound::{FrameTrace, InlineDelivery, RequestTrace, SendTiming, channel, encode};
 use serde::{Deserialize, Serialize};
-use std::{io, num::NonZeroU64};
+use std::{io, num::NonZeroU64, sync::Arc, time::Instant};
+
+#[tokio::test]
+async fn responses_keep_request_trace_across_reordered_output() {
+    let (sender, mut receiver) = channel();
+    let search = sender.for_request(Arc::new(RequestTrace {
+        request_id: 12,
+        session_id: Some("library".into()),
+        method: "catalog.search".into(),
+        received: Instant::now(),
+    }));
+    let update = sender.for_request(Arc::new(RequestTrace {
+        request_id: 13,
+        session_id: Some("archive".into()),
+        method: "catalog.update".into(),
+        received: Instant::now(),
+    }));
+    let found = Response::success(12, vec!["atlas"]).unwrap();
+    let rejected = Response::failure(13, "unknown_volume", "No matching volume");
+    search.send_response(found.clone()).await.unwrap();
+    update.try_send_control_response(rejected.clone()).unwrap();
+
+    for (response, session, method, code) in [
+        (rejected, "archive", "catalog.update", Some("unknown_volume")),
+        (found, "library", "catalog.search", None),
+    ] {
+        let frame = receiver.recv().await.unwrap().unwrap();
+        let FrameTrace::Response {
+            request_id,
+            request: Some(request),
+            error_code,
+            part: false,
+        } = frame.trace()
+        else {
+            panic!("missing response trace");
+        };
+        assert_eq!(*request_id, response.id);
+        assert_eq!(request.session_id.as_deref(), Some(session));
+        assert_eq!(request.method, method);
+        assert_eq!(error_code.as_deref(), code);
+        assert_eq!(
+            frame.bytes(),
+            encode(&Message::Response(response), MAX_FRAME_BYTES).unwrap().as_slice()
+        );
+    }
+}
 
 /// Verify that publishing a stamped event leaves a later plain delivery unchanged.
 #[test]

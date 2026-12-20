@@ -25,13 +25,15 @@ type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>
 #[derive(Debug)]
 pub enum RegistryError {
     Provider(ProviderError),
+    /// The old binding failed orderly retirement while a replacement was requested.
+    Retirement(ProviderError),
     RetainedWork(super::RetainedCleanupFailure),
 }
 
 impl std::fmt::Display for RegistryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Provider(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Provider(error) | Self::Retirement(error) => std::fmt::Display::fmt(error, formatter),
             Self::RetainedWork(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
@@ -40,7 +42,7 @@ impl std::fmt::Display for RegistryError {
 impl std::error::Error for RegistryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Provider(error) => Some(error),
+            Self::Provider(error) | Self::Retirement(error) => Some(error),
             Self::RetainedWork(error) => Some(error),
         }
     }
@@ -384,7 +386,10 @@ impl SessionExecutionRegistry {
             return Err(protocol("old execution observations have not been consumed").into());
         }
         old.observer.retire()?;
-        self.provider.session_close_owner(&owner).await?;
+        self.provider
+            .session_close_owner(&owner)
+            .await
+            .map_err(RegistryError::Retirement)?;
         let observer = Arc::new(super::SessionObservationInbox::default());
         let engine = Arc::new(
             SessionExecution::open(

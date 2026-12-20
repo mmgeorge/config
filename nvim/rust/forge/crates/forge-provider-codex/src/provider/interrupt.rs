@@ -8,7 +8,7 @@ use crate::transport::requests;
 use forge_provider_api::ProviderError;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Instant};
 
 impl CodexProvider {
     /// Collect only the interrupted attempt's binding, without selecting a later pending or active successor.
@@ -113,7 +113,25 @@ impl CodexProvider {
             }
             task
         };
-        collect_invocation(session.clone(), scope.clone(), task).await?;
+        let collection = collect_invocation(session.clone(), scope.clone(), task).await;
+        tracing::trace!(
+            target: "forge::record",
+            event_name = "adapter.interrupt.collection",
+            provider = "codex",
+            session_id = scope.thread_id.host_parts().ok().map(|(session, _)| session).as_deref(),
+            binding_id = binding.as_str(),
+            exchange_id = scope.exchange_id.as_str(),
+            turn_id = scope.turn_id.as_str(),
+            succeeded = collection.is_ok(),
+            kind = collection.as_ref().err().and_then(ProviderError::primary_failure)
+                .map(|failure| tracing::field::debug(failure.kind())),
+            outcome = match &collection {
+                Ok(()) => "collected",
+                Err(error) if error.is_clean_cancellation() => "cancelled",
+                Err(_) => "failed",
+            },
+        );
+        collection?;
         session
             .settlements
             .lock()
@@ -147,48 +165,79 @@ pub(super) async fn interrupt_native(
 ) -> Result<NativeInterrupt, ProviderError> {
     let mut errors = Vec::new();
     let mut root = NativeInterrupt::Delivered;
-    if let Some(turn_id) = turn_id
-        && let Err(error) = session
-            .rpc
-            .lock()
-            .await
-            .acknowledge(
-                "turn/interrupt",
-                requests::Interrupt {
-                    thread_id,
-                    turn_id: turn_id.as_str(),
-                },
-                ProviderOperation::TurnInterrupt,
-            )
-            .await
-    {
-        if interrupt_found_no_active_turn(&error) {
-            root = NativeInterrupt::NotActive;
-        } else {
-            errors.push(error);
+    if let Some(turn_id) = turn_id {
+        match interrupt_turn(session, thread_id, turn_id.as_str(), "root").await {
+            Ok(receipt) => root = receipt,
+            Err(error) => errors.push(error),
         }
     }
     for (thread_id, turn_id) in descendants.active_turns() {
         if let Some(turn_id) = turn_id
-            && let Err(error) = session
-                .rpc
-                .lock()
-                .await
-                .acknowledge(
-                    "turn/interrupt",
-                    requests::Interrupt {
-                        thread_id: &thread_id,
-                        turn_id: &turn_id,
-                    },
-                    ProviderOperation::TurnInterrupt,
-                )
-                .await
-            && !interrupt_found_no_active_turn(&error)
+            && let Err(error) = interrupt_turn(session, &thread_id, &turn_id, "child").await
         {
             errors.push(error);
         }
     }
     combine_errors(errors).map(|()| root)
+}
+
+/// Interrupt a known turn and distinguish a stale target from a failed request.
+pub(super) async fn interrupt_turn(
+    session: &CodexBinding,
+    thread_id: &str,
+    turn_id: &str,
+    route: &'static str,
+) -> Result<NativeInterrupt, ProviderError> {
+    let started = Instant::now();
+    trace_native_interrupt(session, thread_id, turn_id, route, None);
+    let receipt = match session
+        .rpc
+        .lock()
+        .await
+        .acknowledge(
+            "turn/interrupt",
+            requests::Interrupt { thread_id, turn_id },
+            ProviderOperation::TurnInterrupt,
+        )
+        .await
+    {
+        Ok(()) => Ok(NativeInterrupt::Delivered),
+        Err(error) if interrupt_found_no_active_turn(&error) => Ok(NativeInterrupt::NotActive),
+        Err(error) => Err(error),
+    };
+    trace_native_interrupt(session, thread_id, turn_id, route, Some((started, &receipt)));
+    receipt
+}
+
+fn trace_native_interrupt(
+    session: &CodexBinding,
+    thread_id: &str,
+    turn_id: &str,
+    route: &'static str,
+    receipt: Option<(Instant, &Result<NativeInterrupt, ProviderError>)>,
+) {
+    let outcome = match receipt {
+        None => "requested",
+        Some((_, Ok(NativeInterrupt::Delivered))) => "acknowledged",
+        Some((_, Ok(NativeInterrupt::NotActive))) => "not_active",
+        Some((_, Err(_))) => "failed",
+    };
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "adapter.interrupt.native",
+        provider = "codex",
+        method = "turn/interrupt",
+        session_id = session.owner.host_parts().ok().map(|(session, _)| session).as_deref(),
+        binding_id = session.binding.id.as_str(),
+        thread_id,
+        turn_id,
+        route,
+        outcome,
+        duration_ms = receipt.map(|(started, _)| started.elapsed().as_millis() as u64),
+        kind = receipt.and_then(|(_, result)| result.as_ref().err())
+            .and_then(ProviderError::primary_failure)
+            .map(|failure| tracing::field::debug(failure.kind())),
+    );
 }
 
 /// Get whether Codex positively rejected `turn/interrupt` because it had no matching active turn.
