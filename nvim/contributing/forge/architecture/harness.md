@@ -56,7 +56,32 @@ The exchange owner collects provider completion, admitted callbacks and [project
 
 During a running exchange, the foreground loop operates as a batched in-memory observer. On each wake, `apply_foreground_session_observations` drains `pending_session_observations` in one pass, mutating active root and observed child state in memory and stopping early only at interactive boundaries such as root turn completion, approval requests, question changes, or exchange settlement. Streaming observations coalesce into a single presentation wake without per-event `observation_publication_in_flight` gating, reserving that serialization only when an observation emits broker-level session events.
 
-Stop separates the user's decision from provider cleanup. The host acknowledges cancellation, clears the working status, and settles the exchange immediately without draining steering echoes or waiting on a collection deadline. Once an exchange settles, Harness drops late native item events for that invocation and logs a debug trace entry instead of patching settled SQLite rows. A new request can appear as working while execution waits for the previous invocation to release its resources. The provider owns interruption of its commands. If interruption fails or exceeds its deadline, Harness isolates the failed binding and attempts recovery before admitting further work.
+Stop separates the user's decision from provider cleanup. The host acknowledges cancellation and clears the working status without waiting for collection. Once an exchange settles, Harness drops late native item events for that invocation and logs a debug trace entry instead of patching settled SQLite rows. A new request can appear as working while execution waits for the previous invocation to release its resources. The provider owns interruption of its commands. Harness times that native call separately from host release and settlement. A failed or unanswered interrupt can retire the addressed binding, while a failed required host settlement blocks execution even after the provider has answered.
+
+### Execution recovery
+
+A failed operation, an unusable provider binding and a closed session owner are distinct outcomes. A confirmed refusal or a failed turn can leave the binding usable. While collection or replacement is in progress, the owner fences execution admission. An exchange that failed stays failed after recovery. When the admission gate closes permanently, selecting the conversation in `/sessions` and pressing Enter requests a new owner. Reopening still depends on retirement of the old owner and on the state needed to continue.
+
+The owner matches delivery evidence to the original submission and attempt. Accepted input remains consumed. Input proved unsent can return to its queue position where the workflow supports it. An observer that disappeared provides no delivery evidence. For workspace effects, recovery needs the result of the original operation and its required acknowledgement. Repeating a send or mutation cannot establish what the first attempt did.
+
+The permission coordinator cancels approvals owned by a retired authority. A callback must still have current authority when its decision is applied. An ordinary denial ends the request. Recovery from lost authority requires valid policy and callback ownership before protected work can continue. [Approval ownership](permissions.md) defines that boundary.
+
+The owner can resume only after it establishes the guarantee required by the operation that failed.
+
+| Owner path | Missing guarantee | Evidence needed to continue |
+| --- | --- | --- |
+| [Input acceptance](../../../rust/forge/crates/forge-harness/src/exchange/driver.rs), [receipt intake](../../../rust/forge/crates/forge-harness/src/exchange/driver/intake.rs) and [delivery collection](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/input.rs) | The live input queue, provider attempt and committed receipt may disagree. | Exact submission and attempt evidence, plus a committed outcome for accepted work. |
+| [Foreground completion](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/turn.rs), [Stop and rollback collection](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/stop.rs) | Required records or settlement may be missing, or rollback may have committed only part of a change. | Commit the required records and account for callbacks and retained work. For rollback, the provider conversation, saved history and selected workspace restore agree. |
+| [Catalog construction after a configuration change](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/command.rs) or [foreground completion](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/turn.rs) | The saved native conversation identifier may be invalid. | The owner can resolve the saved identity to the conversation that owns the work. |
+| [Command journal](../../../rust/forge/crates/forge-harness/src/exchange/queue.rs), [task commands](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/command.rs) and [owner step](../../../rust/forge/crates/forge-harness/src/exchange/driver/step.rs) | A command, task decision, deferred setting, question wait or required history write lacks a retained outcome. | A verified commit or rollback for the owning operation, and any required result can be read or delivered by its original identity. |
+| [Publication retry](../../../rust/forge/crates/forge-harness/src/exchange/driver/step.rs), [deferred events](../../../rust/forge/crates/forge-harness/src/exchange/driver.rs) and [check admission](../../../rust/forge/crates/forge-harness/src/exchange/driver/check_admission.rs) | A required publication may be unavailable to its consumer. | Retain the original event or outcome with its ordering and identity intact. |
+| [Binding lifecycle and restart](../../../rust/forge/crates/forge-harness/src/exchange/driver/handlers/restart.rs) | The previous generation may still own work, the replacement may have failed to initialize, or essential host state may be unavailable. Failed host cleanup can also leave effects unconfirmed. | Collection or retirement of the previous generation, a ready replacement and available host state. Unconfirmed host effects require separate evidence about the original operation. |
+
+Refreshable activity and document wakes use [observation publication](../../../rust/forge/crates/forge-harness/src/exchange/publication.rs). The owner logs publication failure on that path. The editor can pick up the current state on a later update or attach. Required ordered events retain their own publication path.
+
+A failing check has its own result. If the worker exits unexpectedly, the [check owner](../../../rust/forge/crates/forge-harness/src/checks/owner.rs) retains the run and scope until the supervisor confirms process collection. Only then can the owner release the run and wake work waiting on it.
+
+[Startup failure](../../../rust/forge/crates/forge-harness/src/exchange/driver.rs) leaves admission closed until a new owner installs check ownership and restores required task queue state. Explicit session shutdown, deletion and failed-owner retirement close the old gate as part of ending its lifetime. These paths collect or retire the old binding and release ownership before another owner takes over. [Provider recovery](providers.md#failure-messages-and-recovery) covers the binding side of this boundary.
 
 ## Tool execution deadlines
 
@@ -89,6 +114,8 @@ Compaction changes the context available to a provider while retaining Forge's s
 ## Rollback
 
 Rollback selects the last exchange to retain. Harness coordinates the saved history boundary with the provider's conversation checkpoint. Restoring workspace files is a separate choice that requires a [workspace checkpoint](checkpoints.md). Keeping the conversation and file boundaries distinct allows an undo that preserves local edits.
+
+The initial checkpoint gate refuses work that requires a baseline when capture fails. A missing closing checkpoint can leave workspace rollback unavailable for that exchange while the owner still commits its outcome and task decision. A failed essential close or a partially applied rollback requires recovery before conflicting work can start.
 
 ## Embedded resources
 

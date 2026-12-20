@@ -77,6 +77,18 @@ impl SqliteStore {
         self.clear_deferred_settlement(&exchange.id);
         Ok(())
     }
+
+    /// Recognize only the manifest write error returned directly by its transaction owner.
+    pub(crate) fn closing_manifest_unavailable(error: &crate::HarnessError) -> bool {
+        use forge_harness_storage::StorageError;
+
+        matches!(
+            error,
+            crate::HarnessError::StorageError(error)
+                if matches!(error.as_ref(), StorageError::Owner(source)
+                    if source.is::<forge_harness_storage::checkpoint::ClosingManifestWrite>())
+        )
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +149,7 @@ mod tests {
             })
             .expect_err("summary failure must abort close");
         assert!(crate::storage::distinct_cause_message(&error).contains("summary refused"));
+        assert!(!SqliteStore::closing_manifest_unavailable(&error));
         assert_eq!(exchange.state(), ExchangeState::Finalizing);
         assert!(store.load_checkpoint(&after_id)?.is_none());
         assert!(!store.has_exchange_summary(&exchange.session_id, &exchange.id)?);

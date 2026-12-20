@@ -372,6 +372,139 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
 }
 
 #[tokio::test]
+async fn retired_delta_cannot_change_a_successor_turn() -> Result<()> {
+    use forge_provider_api::{
+        AdapterActivity, AgentMessageRole, AgentMessageStart, ItemEvent, ItemId, ItemStart,
+        MessageClassification, MessageItemEvent,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+    use forge_test::provider::{activity, address, held_provider, message};
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(crate::descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let complete = TurnOutcome::Completed {
+        stop_reason: TurnCompletionReason::Normal,
+    };
+
+    let original = test.submit("Check the river gauge").await?;
+    let first = turns.recv().await.context("missing original turn")?;
+    let old_sink = first.sink.clone();
+    let old_address = address(&first.request.scope);
+    let item_id = ItemId::new("gauge-reading")?;
+    first
+        .item(
+            &item_id,
+            ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                text: "The river is steady.".to_owned().into(),
+                classification: MessageClassification::Known(AgentMessageRole::Response),
+            })),
+        )
+        .await?;
+    first.finish(complete)?;
+    assert_eq!(
+        test.settled(&original).await?.state(),
+        ExchangeState::Complete
+    );
+
+    let successor = test.submit("Check the orchard").await?;
+    let next = turns.recv().await.context("missing successor turn")?;
+    assert_eq!(next.sink.binding_id(), old_sink.binding_id());
+    old_sink
+        .send_wait(AdapterActivity::Item {
+            thread_id: old_address.thread_id,
+            turn_id: old_address.turn_id,
+            item_id,
+            event: ItemEvent::Message {
+                event: MessageItemEvent::Delta(" A retired reading.".into()),
+            },
+        })
+        .await?;
+    for event in message(
+        &address(&next.request.scope),
+        "orchard-reading",
+        Some(TestMessageContent::Response),
+        "The trees are blooming.",
+    ) {
+        next.sink.send_wait(activity(event)?).await?;
+    }
+    next.finish(complete)?;
+    assert_eq!(
+        test.settled(&successor).await?.state(),
+        ExchangeState::Complete
+    );
+    let visible = text(&transcript.snapshot().await?);
+    assert!(visible.contains("The trees are blooming."));
+    assert!(!visible.contains("A retired reading."));
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
+    use forge_provider_api::{
+        AdapterActivity,
+        agent::{
+            AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId,
+            AgentLifecycleEvent, AgentProfile,
+        },
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+    use forge_test::provider::{activity, address, held_provider, message};
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(crate::descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let submission = test.submit("Survey the trail").await?;
+    let turn = turns.recv().await.context("missing survey turn")?;
+    turn.sink
+        .send_wait(AdapterActivity::Agent {
+            agent_id: AgentId::new("trail-scout")?,
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Started {
+                    agent: AgentDescription {
+                        model: None,
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: Some(AgentDelegation {
+                            parent_thread_id: turn.request.thread_id.clone(),
+                            parent_turn_id: turn.request.turn_id.clone(),
+                            parent_item_id: None,
+                        }),
+                        thread_id: None,
+                        definition: AgentProfile::Unavailable,
+                        nickname: None,
+                        task: None,
+                    }
+                    .into(),
+                    state: AgentActiveState::Running,
+                },
+            },
+        })
+        .await?;
+    for event in message(
+        &address(&turn.request.scope),
+        "survey",
+        Some(TestMessageContent::Response),
+        "The trail is open.",
+    ) {
+        turn.sink.send_wait(activity(event)?).await?;
+    }
+    turn.finish(TurnOutcome::Completed {
+        stop_reason: TurnCompletionReason::Normal,
+    })?;
+    let exchange = test.settled(&submission).await?;
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    let visible = text(&transcript.snapshot().await?);
+    assert!(visible.contains("The trail is open."));
+    assert!(visible.contains("Agents · 1 incomplete"), "{visible}");
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> Result<()> {
     use forge_harness::agent::{ObservedAgentAvailability, ObservedAgentState};
 

@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 use forge_provider_api::progress::TurnProgress;
+use forge_provider_api::identity::{IdentityError, ModelCallId, UsageReportId};
+use forge_provider_api::model::ModelId;
 use forge_provider_api::turn::TurnOutcome;
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentMessageRole, AgentMessageStart,
@@ -55,8 +57,14 @@ struct NativeTurn {
     native_id: String,
     completed_at_ms: Option<i64>,
     settled: bool,
-    model: Option<String>,
+    model: Option<ModelId>,
     writer: AdapterActivityWriter,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallIdentity {
+    api_call_id: Option<Row<ModelCallId>>,
 }
 
 /// Process-local replay evidence. Hash SDK data structurally so object order is irrelevant.
@@ -159,7 +167,7 @@ pub struct CopilotEventDecoder {
     observed: HashMap<String, ReplayDigest>,
     pending_todos: bool,
     settlement: Option<TurnOutcome>,
-    pending_model: HashMap<String, String>,
+    pending_model: HashMap<String, ModelId>,
     callbacks: Option<std::sync::Arc<dyn crate::provider::callbacks::NativeCallbackRouter>>,
     reported_event_types: ReportedEventTypes,
     instructions:
@@ -385,7 +393,6 @@ impl CopilotEventDecoder {
 
     /// Report a recoverable native limitation without changing turn availability.
     async fn diagnostic(
-        &self,
         sink: &AdapterActivityWriter,
         detail: &'static str,
     ) -> Result<(), ProviderError> {
@@ -402,6 +409,12 @@ impl CopilotEventDecoder {
         ))
         .await?;
         Ok(())
+    }
+
+    async fn observation_warning(sink: &AdapterActivityWriter, detail: &'static str) {
+        if let Err(error) = Self::diagnostic(sink, detail).await {
+            tracing::debug!(%error, "Could not deliver Copilot observation warning");
+        }
     }
 
     /// Normalize a fixture observation at its local receipt boundary.
@@ -470,25 +483,25 @@ impl CopilotEventDecoder {
             "subagent.started" | "subagent.completed" | "subagent.failed");
         if lifecycle {
             if event.id.trim().is_empty() {
-                return self.diagnostic(sink, "Copilot omitted the child lifecycle event ID. Skipped the event.").await;
+                return Self::diagnostic(sink, "Copilot omitted the child lifecycle event ID. Skipped the event.").await;
             }
             if let Some(previous) = self.observed.get(&event.id) {
                 if previous != &ReplayDigest::event(event) {
-                    return self.diagnostic(sink, "Copilot replay changed a child lifecycle event. Kept the original event.").await;
+                    return Self::diagnostic(sink, "Copilot replay changed a child lifecycle event. Kept the original event.").await;
                 }
                 return Ok(());
             }
         }
         if event.event_type == "subagent.started" {
             let Some(actor) = event.agent_id.as_deref().filter(|id| !id.trim().is_empty()) else {
-                return self.diagnostic(sink, "Copilot subagent.started omitted the agent ID. Skipped the launch.").await;
+                return Self::diagnostic(sink, "Copilot subagent.started omitted the agent ID. Skipped the launch.").await;
             };
             let data: SubagentStartedData = fields(&event.data);
             if self.children.contains_key(actor) {
-                return self.diagnostic(sink, "Copilot reused an active child agent ID. Kept the original launch.").await;
+                return Self::diagnostic(sink, "Copilot reused an active child agent ID. Kept the original launch.").await;
             }
             if data.tool_call_id.trim().is_empty() || !self.tool.keys().any(|(_, call)| call == &data.tool_call_id) {
-                return self.diagnostic(sink, "Copilot subagent.started had no matching tool call. Skipped the launch.").await;
+                return Self::diagnostic(sink, "Copilot subagent.started had no matching tool call. Skipped the launch.").await;
             }
             let Some(agent) = callbacks.start_child(&self.scope, actor, &data, at).await? else {
                 return Ok(());
@@ -611,24 +624,6 @@ impl CopilotEventDecoder {
             return Ok(());
         }
         let thread = self.thread(output)?;
-        #[derive(Default, serde::Deserialize)]
-        struct Model {
-            model: Option<String>,
-        }
-        if matches!(
-            event.event_type.as_str(),
-            "assistant.turn_start"
-                | "subagent.configured"
-                | "assistant.turn_end"
-                | "assistant.turn_retry"
-                | "assistant.usage"
-        ) && let Some(model) = fields::<Model>(&event.data).model
-        {
-            if model.trim().is_empty() {
-                return Err(Self::protocol("Copilot confirmed an empty model"));
-            }
-            self.pending_model.insert(thread.clone(), model);
-        }
         match event.event_type.as_str() {
             "session.warning" => {
                 let warning: copilot_sdk::session_events::SessionWarningData = fields(&event.data);
@@ -751,30 +746,6 @@ impl CopilotEventDecoder {
                 }
             }
             "assistant.turn_end" => {
-                if event.id.trim().is_empty() {
-                    return Err(Self::protocol(
-                        "Copilot model-call end omitted event identity",
-                    ));
-                }
-                let report_id = forge_provider_api::identity::UsageReportId::new(format!(
-                    "copilot:call-end:{}",
-                    event.id
-                ))
-                .map_err(|_| {
-                    Self::protocol("Copilot model-call end has an invalid report identity")
-                })?;
-                #[derive(serde::Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct TurnEnd {
-                    api_call_id: Option<String>,
-                }
-                let end: TurnEnd = serde::Deserialize::deserialize(&event.data)
-                    .map_err(|_| Self::protocol("Copilot model-call identity is malformed"))?;
-                let model_call_id = end
-                    .api_call_id
-                    .map(forge_provider_api::identity::ModelCallId::new)
-                    .transpose()
-                    .map_err(|_| Self::protocol("Copilot model-call identity is blank"))?;
                 let native_id = fields::<Identity>(&event.data).turn_id;
                 let turn = self
                     .turn
@@ -786,21 +757,8 @@ impl CopilotEventDecoder {
                     ));
                 }
                 let completed_at_ms = *turn.completed_at_ms.get_or_insert(observed_at_ms);
-                let report = forge_provider_api::TurnUsageReport::interval(
-                    report_id,
-                    model_call_id,
-                    observed_at_ms,
-                    None,
-                    Some(completed_at_ms),
-                )
-                .map_err(|_| {
-                    Self::protocol("Copilot model-call end omitted its timing observation")
-                })?;
-                sink.send_wait(turn_activity(
-                    turn.address.clone(),
-                    TurnMetadataEvent::Usage(report),
-                ))
-                .await?;
+                let address = turn.address.clone();
+                Self::publish_call_end(event, address, observed_at_ms, completed_at_ms, sink).await?;
             }
             "assistant.message_start" | "assistant.message_delta" | "assistant.message" => {
                 self.message(event, &thread, sink).await?;
@@ -832,21 +790,22 @@ impl CopilotEventDecoder {
                 let id = fields::<Identity>(&event.data)
                     .tool_call_id
                     .ok_or_else(|| Self::protocol("Copilot tool input omitted toolCallId"))?;
-                let text = fields::<Input>(&event.data)
-                    .input_delta
-                    .ok_or_else(|| Self::protocol("Copilot tool input omitted inputDelta"))?;
-                if let Some(tool) = self.tool.get(&(thread.clone(), id.into())) {
-                    sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
-                        event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
-                            text.into(),
-                        ))),
-                    }))
-                    .await?;
+                if let Some(text) = fields::<Input>(&event.data).input_delta {
+                    if let Some(tool) = self.tool.get(&(thread.clone(), id.into())) {
+                        sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
+                            event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
+                                text.into(),
+                            ))),
+                        }))
+                        .await?;
+                    } else {
+                        self.pending_input
+                            .entry((thread.clone(), id.into()))
+                            .or_default()
+                            .push_str(text);
+                    }
                 } else {
-                    self.pending_input
-                        .entry((thread.clone(), id.into()))
-                        .or_default()
-                        .push_str(text);
+                    Self::observation_warning(sink, "Copilot sent a malformed tool input fragment. Skipped the fragment.").await;
                 }
             }
             "tool.execution_start"
@@ -888,41 +847,12 @@ impl CopilotEventDecoder {
                         event: ThreadEvent::ContextUsage(usage),
                     })
                     .await?;
+                } else {
+                    Self::observation_warning(sink, "Copilot sent an invalid context usage snapshot. Kept the last known usage.").await;
                 }
             }
             "assistant.usage" => {
-                let reading: Usage = fields(&event.data);
-                let report_id = reading
-                    .api_call_id
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| event.id.clone());
-                let report_id = forge_provider_api::identity::UsageReportId::new(report_id)
-                    .map_err(|_| Self::protocol("Copilot usage report has no identity"))?;
-                let usage = forge_provider_api::usage::TokenUsage {
-                    input: reading.input_tokens,
-                    cached_input: reading.cache_read_tokens,
-                    reasoning: reading.reasoning_tokens,
-                    output: reading.output_tokens,
-                };
-                let model_call_id = reading
-                    .api_call_id
-                    .map(str::to_owned)
-                    .map(forge_provider_api::ModelCallId::new)
-                    .transpose()
-                    .map_err(|_| Self::protocol("invalid model-call identity"))?;
-                let report = forge_provider_api::TurnUsageReport::call(
-                    report_id,
-                    model_call_id,
-                    observed_at_ms,
-                    Some(usage),
-                    reading.duration,
-                )
-                .map_err(|_| Self::protocol("Copilot usage report contains no measurement"))?;
-                sink.send_wait(turn_activity(
-                    self.address(&thread)?,
-                    TurnMetadataEvent::Usage(report),
-                ))
-                .await?;
+                self.publish_usage(event, &thread, observed_at_ms, sink).await?;
             }
             "abort" => {}
             // The session's `CompactionMonitor` owns root-thread compaction: it is the reader
@@ -957,23 +887,7 @@ impl CopilotEventDecoder {
                 UnmappedDisposition::Unsupported => self.unsupported(other, sink).await?,
             },
         }
-        if let Some(turn) = self.turn.get_mut(&thread)
-            && let Some(model) = self.pending_model.remove(&thread)
-            && turn.model.as_ref() != Some(&model)
-        {
-            let model_id = forge_provider_api::ModelId::new(model.clone())
-                .map_err(|_| Self::protocol("invalid confirmed model"))?;
-            turn.writer
-                .send_wait(turn_activity(
-                    turn.address.clone(),
-                    TurnMetadataEvent::ModelResolved(forge_provider_api::ResolvedModel {
-                        model_id,
-                        observed_at_ms,
-                    }),
-                ))
-                .await?;
-            turn.model = Some(model);
-        }
+        self.publish_model(event, &thread, observed_at_ms, sink).await?;
         self.observed.insert(event.id.clone(), snapshot);
         if let Some(callbacks) = &self.callbacks
             && let Some(address) = self.callback_address(event)
@@ -987,6 +901,95 @@ impl CopilotEventDecoder {
                 callbacks.bind_native_call(call_id, &address.scope).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn publish_model(
+        &mut self,
+        event: &SessionEvent,
+        thread: &str,
+        observed_at_ms: i64,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        #[derive(Default, Deserialize)]
+        struct Model {
+            model: Option<Row<ModelId>>,
+        }
+        if matches!(event.event_type.as_str(), "assistant.turn_start" | "subagent.configured"
+            | "assistant.turn_end" | "assistant.turn_retry" | "assistant.usage")
+            && let Some(model) = fields::<Model>(&event.data).model
+        {
+            if let Some(model) = model.0 {
+                self.pending_model.insert(thread.to_owned(), model);
+            } else {
+                Self::observation_warning(sink, "Copilot sent an invalid model identity. Kept the last known model.").await;
+            }
+        }
+        let Some(turn) = self.turn.get_mut(thread) else { return Ok(()) };
+        if let Some(model_id) = self.pending_model.remove(thread)
+            && turn.model.as_ref() != Some(&model_id)
+        {
+            turn.writer.send_wait(turn_activity(
+                turn.address.clone(),
+                TurnMetadataEvent::ModelResolved(forge_provider_api::ResolvedModel {
+                    model_id: model_id.clone(),
+                    observed_at_ms,
+                }),
+            )).await?;
+            turn.model = Some(model_id);
+        }
+        Ok(())
+    }
+
+    async fn publish_call_end(
+        event: &SessionEvent,
+        address: TurnAddress,
+        observed_at_ms: i64,
+        completed_at_ms: i64,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        let Ok(model_call_id) = model_call_id(event) else {
+            Self::observation_warning(sink, "Copilot sent an invalid model-call identity. Skipped the timing report.").await;
+            return Ok(());
+        };
+        let report_id = UsageReportId::new(format!("copilot:call-end:{}", event.id))
+            .expect("call-end report has a nonempty prefix");
+        let report = forge_provider_api::TurnUsageReport::interval(
+            report_id, model_call_id, observed_at_ms, None, Some(completed_at_ms),
+        ).expect("call-end report has a completion timestamp");
+        sink.send_wait(turn_activity(address, TurnMetadataEvent::Usage(report))).await?;
+        Ok(())
+    }
+
+    async fn publish_usage(
+        &self,
+        event: &SessionEvent,
+        thread: &str,
+        observed_at_ms: i64,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        let Ok(model_call_id) = model_call_id(event) else {
+            Self::observation_warning(sink, "Copilot sent an invalid model-call identity. Skipped the usage report.").await;
+            return Ok(());
+        };
+        let (usage, duration, invalid_measurement) = call_measurements(fields(&event.data));
+        let report_id = UsageReportId::new(
+            model_call_id.as_ref().map_or(event.id.as_str(), ModelCallId::as_str),
+        ).expect("native call or event has a validated identity");
+        let Ok(report) = forge_provider_api::TurnUsageReport::call(
+            report_id, model_call_id, observed_at_ms, Some(usage), duration,
+        ) else {
+            Self::observation_warning(sink, "Copilot sent an invalid usage report. Kept the last known usage.").await;
+            return Ok(());
+        };
+        if invalid_measurement {
+            Self::observation_warning(sink, "Copilot sent invalid usage measurements. Kept the other measurements.").await;
+        }
+        let Some(turn) = self.turn.get(thread) else {
+            Self::observation_warning(sink, "Copilot sent usage before turn start. Skipped the report.").await;
+            return Ok(());
+        };
+        sink.send_wait(turn_activity(turn.address.clone(), TurnMetadataEvent::Usage(report))).await?;
         Ok(())
     }
 
@@ -1102,9 +1105,20 @@ impl CopilotEventDecoder {
         let id = fields::<Identity>(&event.data)
             .message_id
             .ok_or_else(|| Self::protocol("Copilot message omitted messageId"))?;
+        let text = if event.event_type == "assistant.message_delta" {
+            let Some(text) = body.delta_content else {
+                Self::observation_warning(sink, "Copilot sent a malformed message fragment. Skipped the fragment.").await;
+                return Ok(());
+            };
+            Some(text)
+        } else if event.event_type == "assistant.message" {
+            Some(body.content.ok_or_else(|| Self::protocol("Copilot message omitted text content"))?)
+        } else {
+            None
+        };
         let phase = CopilotPhaseMetadata::parse(body.phase);
         if let CopilotPhaseMetadata::Unknown(_) = &phase {
-            self.diagnostic(sink, "Copilot sent an unknown assistant message phase. Ignored the phase.").await?;
+            Self::observation_warning(sink, "Copilot sent an unknown assistant message phase. Ignored the phase.").await;
         }
         let key = (thread.into(), id.into());
         if (self.settlement.is_some() && self.root_thread.as_deref() == Some(thread)
@@ -1130,15 +1144,9 @@ impl CopilotEventDecoder {
             .message
             .observe(thread, id, phase, event.agent_id.is_none())
             .map_err(|error| Self::protocol(error.to_string()))?;
-        if event.event_type == "assistant.message_start" {
+        let Some(text) = text else {
             return Ok(());
-        }
-        let text = if event.event_type == "assistant.message_delta" {
-            body.delta_content
-        } else {
-            body.content
-        }
-        .ok_or_else(|| Self::protocol("Copilot message omitted text content"))?;
+        };
         let classification = match message.phase {
             CopilotPhaseMetadata::Known(CopilotPhase::Commentary) => {
                 MessageClassification::Known(AgentMessageRole::Commentary)
@@ -1215,6 +1223,12 @@ impl CopilotEventDecoder {
         let id = fields::<Identity>(&event.data)
             .reasoning_id
             .ok_or_else(|| Self::protocol("Copilot reasoning omitted reasoningId"))?;
+        let complete = event.event_type == "assistant.reasoning";
+        let body: Text = fields(&event.data);
+        let Some(text) = (if complete { body.content } else { body.delta_content }) else {
+            Self::observation_warning(sink, "Copilot sent malformed reasoning text. Skipped the observation.").await;
+            return Ok(());
+        };
         let key = (thread.into(), id.into());
         if (self.settlement.is_some() && self.root_thread.as_deref() == Some(thread)
             || self.turn.get(thread).is_some_and(|turn| turn.settled))
@@ -1239,14 +1253,6 @@ impl CopilotEventDecoder {
             .reasoning
             .observe(thread, id, CopilotPhaseMetadata::Missing, false)
             .map_err(|error| Self::protocol(error.to_string()))?;
-        let complete = event.event_type == "assistant.reasoning";
-        let body: Text = fields(&event.data);
-        let text = if complete {
-            body.content
-        } else {
-            body.delta_content
-        }
-        .ok_or_else(|| Self::protocol("Copilot reasoning omitted text content"))?;
         if complete {
             CopilotMessageStore::complete(message, text)
                 .map_err(|error| Self::protocol(error.to_string()))?;
@@ -1410,18 +1416,30 @@ impl CopilotEventDecoder {
             .or(detail.id)
             .map(str::to_owned)
             .ok_or_else(|| Self::protocol("Copilot tool event omitted identity"))?;
+        let mut changes = crate::events::decode::provider_change_set(fields(&event.data));
+        let shell_chunk = if event.event_type == "tool.shell_output" {
+            let Some(chunk) = detail.sequence.zip(detail.text) else {
+                Self::observation_warning(sink, "Copilot sent an incomplete shell output fragment. Skipped the fragment.").await;
+                return Ok(());
+            };
+            Some(chunk)
+        } else {
+            None
+        };
+        let progress = detail.partial_output.or(detail.progress_message)
+            .or(detail.text).or(detail.output).or(detail.chunk);
+        if matches!(event.event_type.as_str(), "tool.execution_partial_result" | "tool.execution_progress")
+            && progress.is_none() && changes.is_empty()
+        {
+            Self::observation_warning(sink, "Copilot sent malformed tool progress. Skipped the observation.").await;
+            return Ok(());
+        }
         let key = (thread.into(), id);
         if !self.tool.contains_key(&key) {
             self.request_tool(thread, fields(&event.data), sink).await?;
         }
         let tool = self.tool.get_mut(&key).expect("tool request inserted");
-        if event.event_type == "tool.shell_output" {
-            let sequence = detail
-                .sequence
-                .ok_or_else(|| Self::protocol("Copilot shell output omitted its sequence"))?;
-            let chunk = detail
-                .text
-                .ok_or_else(|| Self::protocol("shell output omitted text"))?;
+        if let Some((sequence, chunk)) = shell_chunk {
             if let Some(previous) = tool.output_chunks.get(&sequence) {
                 if previous != chunk {
                     return Err(Self::protocol(
@@ -1469,7 +1487,6 @@ impl CopilotEventDecoder {
                 .await?;
                 tool.started = true;
             }
-            let changes = crate::events::decode::provider_change_set(fields(&event.data));
             if !changes.is_empty() {
                 tool.has_changes = true;
                 sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
@@ -1506,15 +1523,8 @@ impl CopilotEventDecoder {
             }
             .map(strip_ansi_escapes::strip_str)
         } else {
-            detail
-                .partial_output
-                .or(detail.progress_message)
-                .or(detail.text)
-                .or(detail.output)
-                .or(detail.chunk)
-                .map(str::to_owned)
+            progress.map(str::to_owned)
         };
-        let mut changes = crate::events::decode::provider_change_set(fields(&event.data));
         if complete
             && succeeded
             && changes.is_empty()
@@ -1682,14 +1692,6 @@ impl CopilotEventDecoder {
             ));
         }
         if self
-            .reasoning
-            .has_unfinished_text(self.root_thread.as_deref())
-        {
-            return Err(Self::protocol(
-                "Copilot became idle before completing streamed reasoning",
-            ));
-        }
-        if self
             .message
             .has_unfinished_text(self.root_thread.as_deref())
         {
@@ -1701,6 +1703,10 @@ impl CopilotEventDecoder {
             .root_thread
             .clone()
             .ok_or_else(|| Self::protocol("Copilot completed without a root conversation"))?;
+        if self.reasoning.has_unfinished_text(Some(&thread)) {
+            Self::observation_warning(sink, "Copilot became idle with an incomplete reasoning summary. Kept the partial summary.").await;
+            self.interrupt_reasoning(sink).await?;
+        }
         // Non-phased models can finish with ordinary message text. Classify the original
         // item only after successful idle so a tool preamble never becomes the answer.
         if let Some(address) = self.unphased_answer.take() {
@@ -1751,12 +1757,10 @@ impl CopilotEventDecoder {
         Ok(())
     }
 
-    /// Interrupt unfinished content without inventing a native turn outcome.
-    pub(crate) async fn interrupt_content(
+    async fn interrupt_reasoning(
         &mut self,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        self.interrupt_messages(sink).await?;
         for (key, text) in self.reasoning.interrupt_open(self.root_thread.as_deref()) {
             let address = self
                 .reasoning_address
@@ -1766,6 +1770,16 @@ impl CopilotEventDecoder {
             sink.send_wait(address.completion(text, MessageOutcome::Interrupted))
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Interrupt unfinished content without inventing a native turn outcome.
+    pub(crate) async fn interrupt_content(
+        &mut self,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        self.interrupt_messages(sink).await?;
+        self.interrupt_reasoning(sink).await?;
         for tool in self.tool.values_mut().filter(|tool| {
             !tool.finished && tool.address.turn.thread_id == self.scope.thread_id.clone()
         }) {
@@ -1947,6 +1961,36 @@ impl NativeChild {
             cursor = Some(page.cursor);
         }
     }
+}
+
+fn model_call_id(event: &SessionEvent) -> Result<Option<ModelCallId>, IdentityError> {
+    fields::<CallIdentity>(&event.data)
+        .api_call_id
+        .map(|row| row.0.ok_or(IdentityError))
+        .transpose()
+}
+
+fn call_measurements(usage: Usage) -> (forge_provider_api::usage::TokenUsage, Option<u64>, bool) {
+    let measurements = [
+        usage.input_tokens,
+        usage.cache_read_tokens,
+        usage.reasoning_tokens,
+        usage.output_tokens,
+        usage.duration,
+    ];
+    let malformed = measurements.iter().flatten().any(|row| row.0.is_none());
+    let [input, cached_input, reasoning, output, duration] =
+        measurements.map(|row| row.and_then(|row| row.0));
+    let bad_cache = cached_input.zip(input).is_some_and(|(cached, input)| cached > input);
+    let bad_reasoning = reasoning.zip(output)
+        .is_some_and(|(reasoning, output)| reasoning > output);
+    let counts = forge_provider_api::usage::TokenUsage {
+        input,
+        cached_input: cached_input.filter(|_| !bad_cache),
+        reasoning: reasoning.filter(|_| !bad_reasoning),
+        output,
+    };
+    (counts, duration, malformed || bad_cache || bad_reasoning)
 }
 
 /// Keep actor-scoped idles and parent-linked events out of root settlement.

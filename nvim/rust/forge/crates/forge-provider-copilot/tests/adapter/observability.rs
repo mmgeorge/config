@@ -8,6 +8,51 @@ use crate::{completed_turn_events, support, test_peer};
 use test_peer::{Empty, Outbound, Request, notification};
 
 #[tokio::test(start_paused = true)]
+async fn empty_model_does_not_discard_turn_end() {
+    let mut turn_count = 0;
+    let (provider, mut opened, _root, _peer) = support::open(
+        tempfile::tempdir().unwrap(),
+        None,
+        move |request| {
+            if request.method != "session.send" {
+                return support::session_reply(request);
+            }
+            turn_count += 1;
+            turn_with_empty_model(request, turn_count)
+        },
+    )
+    .await;
+    let binding = opened.binding.id;
+    for label in ["lithograph", "engraving"] {
+        completed_turn_events(&provider, &binding, &mut opened.events, label).await;
+    }
+    provider.thread_close(support::context("print-close"), &binding).await.unwrap();
+    provider.shutdown(support::context("print-shutdown")).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_usage_does_not_prevent_completion() {
+    let events = run_turn(empty_usage).await;
+    let input_counts: Vec<_> = events.iter().filter_map(|event| {
+        if let ProviderEvent::Turn { event: TurnEvent::Usage(report), .. } = event {
+            return report.usage().as_ref().and_then(|usage| usage.input);
+        }
+        None
+    }).collect();
+    assert_eq!(input_counts, [73]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_message_delta_does_not_prevent_completion() {
+    let events = run_turn(malformed_message_delta).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::Item { event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), .. }
+            if message.text.as_str() == "Native answer"
+    )));
+}
+
+#[tokio::test(start_paused = true)]
 async fn native_notices_keep_severity_and_rewind_stays_silent() {
     let events = run_turn(notices).await;
     let notices: Vec<_> = events.iter().filter_map(|event| match event {
@@ -128,6 +173,58 @@ fn turn_frames(request: &Request, script: fn(&str) -> Vec<Outbound>) -> Vec<Outb
     frames.extend(script(request.session_id()));
     frames.extend(terminal);
     frames
+}
+
+fn turn_with_empty_model(request: &Request, turn_count: u64) -> Vec<Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TurnEnd<'a> {
+        turn_id: &'a str,
+        model: &'a str,
+    }
+    let id = |name| format!("{name}-{turn_count}");
+    let session = request.session_id();
+    let input = id("input");
+    vec![
+        test_peer::response(request, test_peer::message(&input, None)),
+        notification(session, &id("user"), None, "user.message", test_peer::message(&input, Some("0"))),
+        notification(session, &id("start"), Some(&id("user")), "assistant.turn_start", test_peer::turn("0")),
+        notification(session, &id("answer"), Some(&id("start")), "assistant.message", test_peer::answer(&id("print"), "The print is dry.")),
+        notification(session, &id("end"), Some(&id("answer")), "assistant.turn_end", TurnEnd { turn_id: "0", model: "" }),
+        notification(session, &id("idle"), Some(&id("end")), "session.idle", Empty {}),
+    ]
+}
+
+fn empty_usage(session: &str) -> Vec<Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Usage<'a> {
+        input_tokens: u64,
+        output_tokens: &'a str,
+    }
+    vec![
+        notification(session, "usage", Some("native-start"), "assistant.usage", Usage {
+            input_tokens: 73,
+            output_tokens: "unknown",
+        }),
+        notification(session, "empty-usage", Some("usage"), "assistant.usage", Empty {}),
+    ]
+}
+
+fn malformed_message_delta(session: &str) -> Vec<Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MessageDelta<'a> {
+        message_id: &'a str,
+        delta_content: u64,
+    }
+    vec![notification(
+        session,
+        "malformed-delta",
+        Some("native-start"),
+        "assistant.message_delta",
+        MessageDelta { message_id: "answer", delta_content: 47 },
+    )]
 }
 
 async fn compaction_updates(

@@ -269,7 +269,7 @@ impl ExchangeDriver {
         match wake {
             Some(Ok(collected)) => {
                 let FailedForeground {
-                    recovery,
+                    mut recovery,
                     mut runtime,
                     original,
                     cleanup,
@@ -287,26 +287,36 @@ impl ExchangeDriver {
                         .release_failed_host_settlement(&settlement)
                 {
                     finalization.push(error.context("release stopped host settlement"));
+                    if recovery != Recovery::Block {
+                        recovery = Recovery::BlockHost;
+                    }
                 }
                 if stop.is_some() {
                     if broker.lock().await.stopped_close_pending() {
                         let checkpoint = broker.lock().await.prepare_stopped_checkpoint();
-                        let captured = match checkpoint {
-                            Ok(Some(job)) => Some(job.run().await),
-                            Ok(None) => None,
-                            Err(error) => Some(Err(error)),
+                        let result = match checkpoint {
+                            Ok(checkpoint) => {
+                                let captured = match checkpoint {
+                                    Some(job) => Some(job.run().await),
+                                    None => None,
+                                };
+                                broker.lock().await.finish_stopped_close(
+                                    captured,
+                                    runtime.as_mut().map(|runtime| &mut runtime.transaction),
+                                )
+                            }
+                            Err(error) => Err(error.context("prepare stopped checkpoint")),
                         };
-                        let result = broker.lock().await.finish_stopped_close(
-                            captured,
-                            runtime.as_mut().map(|runtime| &mut runtime.transaction),
-                        );
-                        if let Err(error) = result.and_then(|events| {
-                            services
-                                .publications
-                                .publish_batch(events)
-                                .map_err(Into::into)
-                        }) {
-                            finalization.push(error.context("finish stopped exchange"));
+                        match result {
+                            Ok(events) => {
+                                if let Err(error) = services.publications.publish_batch(events) {
+                                    tracing::warn!(session_id, step, %error, "publish stopped exchange result");
+                                }
+                            }
+                            Err(error) => {
+                                finalization.push(error.context("finish stopped exchange"));
+                                recovery = Recovery::Block;
+                            }
                         }
                     } else if let Some(runtime) = runtime.as_mut()
                         && let Err(error) = broker
@@ -315,6 +325,7 @@ impl ExchangeDriver {
                             .record_stopped_native_checkpoint(&mut runtime.transaction)
                     {
                         finalization.push(error.context("record stopped native checkpoint"));
+                        recovery = Recovery::Block;
                     }
                 }
                 publish_updates(
@@ -358,17 +369,24 @@ impl ExchangeDriver {
                         .publications
                         .publish(event, command_messages.as_ref())
                     {
-                        finalization.push(
-                            crate::HarnessError::from(error)
-                                .context("publish stopped cleanup result"),
+                        tracing::warn!(session_id, step, %error, "publish stopped cleanup result");
+                    }
+                }
+                let recovery = recovery.settled(cleanup.as_ref().err(), &finalization);
+                if stop.is_some() && matches!(recovery, Recovery::Block | Recovery::BlockHost) {
+                    let failures = cleanup.as_ref().err().map(|error| format!("{error:#}"))
+                        .into_iter()
+                        .chain(finalization.iter().map(|error| format!("{error:#}")))
+                        .collect::<Vec<_>>();
+                    if !failures.is_empty() {
+                        publish_stop_interrupt(
+                            services,
+                            "stop_host_cleanup_failed",
+                            &format!("Forge could not finish host cleanup after Stop. {}", failures.join(". ")),
+                            Some(crate::exchange::notification::Severity::Error),
                         );
                     }
                 }
-                // Terminating the binding after an unanswered interrupt always requires a new one.
-                let recovery = stop_failure
-                    .as_ref()
-                    .map_or(recovery, |(cause, _)| Recovery::Replace(*cause))
-                    .settled(cleanup.as_ref().err(), &finalization);
                 let mut error = match cleanup {
                     Ok(()) => original,
                     Err(error) => original.with_secondary(error),
@@ -387,17 +405,7 @@ impl ExchangeDriver {
                     FailedWork::Unknown
                 };
                 if let Some((cause, reason)) = stop_failure {
-                    let code = cause.code();
-                    // The provider failed the Stop's interrupt or did not answer it in time.
-                    // The user reads that cause, the prompts that waited behind the Stop fail
-                    // with it, and the provider restarts as after any failure that leaves its
-                    // state unknown.
-                    tracing::error!(
-                        target: "forge::record",
-                        event_name = code,
-                        session_id = %session_id,
-                        error_code = code,
-                    );
+                    tracing::warn!(session_id, step, cause = cause.code(), "reject prompts waiting on failed interruption");
                     for queued in state.pending.drain(..) {
                         notify(
                             queued.completion,
@@ -409,21 +417,8 @@ impl ExchangeDriver {
                             step,
                         );
                     }
-                    let event = forge_protocol::message::SessionEvent::new(
-                        session_id.clone(),
-                        forge_protocol::contract::SessionEventName::ProviderEvent,
-                        crate::exchange::notification::ProviderDiagnostic {
-                            code: Some(code),
-                            text: &reason,
-                            data: Some(crate::exchange::notification::Severity::Error),
-                        },
-                    )
-                    .expect("provider diagnostic is serializable");
-                    let _ = services
-                        .publications
-                        .publish(event, state.command_messages.as_ref());
                 }
-                if stop == Some(StopCollection::Interrupted) && recovery == Recovery::Keep {
+                if stop == Some(StopCollection::Collected) && recovery == Recovery::Keep {
                     services.cancellation.arm();
                 }
                 self.recover_after_failure(env, state, step, failed, recovery);

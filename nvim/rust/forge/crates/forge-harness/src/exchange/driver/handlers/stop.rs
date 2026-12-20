@@ -1,6 +1,7 @@
 //! Apply stop wakes for the exchange driver loop.
 
 use super::super::*;
+use crate::exchange::input_receipts::InputReceiptError;
 
 impl ExchangeDriver {
     /// Apply one finished phase of a command stop.
@@ -14,11 +15,8 @@ impl ExchangeDriver {
         _closed: &mut bool,
         wake: Option<Result<CollectedCancellation, tokio::task::JoinError>>,
     ) -> WakeEnd {
-        let DriverEnv {
-            broker, services, ..
-        } = env;
+        let DriverEnv { broker, .. } = env;
         let DriverState {
-            pending,
             foreground,
             command_messages,
             deferred_publications,
@@ -37,7 +35,7 @@ impl ExchangeDriver {
                     mut retained,
                     phase,
                 } = collected;
-                let mut stop_failed = false;
+                let mut recovery = Recovery::Keep;
                 match phase {
                     CancellationCleanupPhase::Native(outcome) => {
                         let facts = retained.apply_compaction_facts(&mut *broker.lock().await);
@@ -59,72 +57,42 @@ impl ExchangeDriver {
                         // before it settles would otherwise wait forever on a failed one, and
                         // the provider restart below waits in turn for that turn to settle.
                         if let Some(runtime) = foreground.as_mut() {
-                            runtime.collection_signals.push_back(if outcome.is_ok() {
+                            runtime.collection_signals.push_back(if outcome.is_ok() && facts_error.is_none() {
                                 retained.collection_completed_signal()
                             } else {
                                 crate::broker::ForegroundSignal::CollectionFailed
                             });
                         }
-                        let outcome = match (outcome, facts_error) {
-                            (Err(primary), Some(secondary)) => {
-                                Err(TransitionFailure::UncertainProvider(
-                                    primary.with_source(secondary),
-                                ))
-                            }
-                            (Err(error), None) => Err(TransitionFailure::UncertainProvider(error)),
-                            (Ok(()), Some(error)) => Err(error),
-                            (Ok(()), None) => retained.apply_collected(&mut *broker.lock().await),
+                        let outcome = match collection_result(outcome, facts_error) {
+                            Ok(()) => retained.apply_collected(&mut *broker.lock().await),
+                            Err(error) => Err(error),
                         };
-                        let collected = match outcome {
-                            Ok(events) => {
-                                publish_control(events, None, env.context(step), &command_id);
-                                true
-                            }
-                            Err(error) => {
-                                tracing::error!(error = %error, "turn stop collection failed");
-                                stop_failed = true;
-                                false
-                            }
-                        };
+                        let collection = outcome.map(|events| {
+                            publish_control(events, None, env.context(step), &command_id);
+                        });
                         running_stops.spawn(async move {
-                            retained.drain_host().await;
+                            let host = retained.drain_host().await;
                             CollectedCancellation {
                                 command_id,
                                 retained,
-                                phase: CancellationCleanupPhase::HostDrained { collected },
+                                phase: CancellationCleanupPhase::HostDrained { collection, host },
                             }
                         });
                     }
-                    CancellationCleanupPhase::HostDrained { collected } => {
-                        if let Err(error) = retained.abandon_settlement(&mut *broker.lock().await) {
-                            tracing::error!(error = %error, "failed to abandon stopped settlement");
-                        }
+                    CancellationCleanupPhase::HostDrained { collection, host } => {
+                        let abandonment = retained.abandon_settlement(&mut *broker.lock().await);
+                        recovery = cleanup_recovery(
+                            collection,
+                            host,
+                            abandonment,
+                            retained.host_collection_unconfirmed(),
+                            RestartCause::StopFailed,
+                        );
                         retained.release_legacy_control();
                         *retained_cancellation = Some(retained);
-                        if matches!(self.execution_state, ExecutionState::Stopping) {
-                            if collected {
-                                self.execution_reopen(services);
-                            } else {
-                                stop_failed = true;
-                            }
-                        }
                     }
                 }
-                queued_turns_reject(
-                    pending,
-                    "execution is unavailable after cancellation collection",
-                    env.context(step),
-                );
-                // A stop that cannot prove the provider idle leaves its native state unknown.
-                if stop_failed {
-                    self.recover_after_failure(
-                        env,
-                        state,
-                        step,
-                        FailedWork::Unknown,
-                        Recovery::Replace(RestartCause::StopFailed),
-                    );
-                }
+                self.recover_after_failure(env, state, step, FailedWork::Unknown, recovery);
             }
             // The stop task ended without its result, so the provider state is unknown.
             Some(Err(error)) => {
@@ -263,72 +231,53 @@ impl ExchangeDriver {
                             }
                             Err(error) => Some(error),
                         };
-                        if let Some(runtime) = foreground.as_mut() {
-                            runtime.collection_signals.push_back(if outcome.is_ok() {
+                        if collected.work.collects_foreground && let Some(runtime) = foreground.as_mut() {
+                            runtime.collection_signals.push_back(if outcome.is_ok() && facts_error.is_none() {
                                 collected.work.retained.collection_completed_signal()
                             } else {
                                 crate::broker::ForegroundSignal::CollectionFailed
                             });
                         }
-                        let committed = match (outcome, facts_error) {
-                            (Err(primary), Some(secondary)) => {
-                                Err(TransitionFailure::UncertainProvider(
-                                    primary.with_source(secondary),
-                                ))
-                            }
-                            (Err(primary), None) => {
-                                Err(TransitionFailure::UncertainProvider(primary))
-                            }
-                            (Ok(()), Some(error)) => Err(error),
-                            (Ok(()), None) => collected
+                        let committed = match collection_result(outcome, facts_error) {
+                            Ok(()) => collected
                                 .work
                                 .retained
                                 .apply_collected(&mut *broker.lock().await),
+                            Err(error) => Err(error),
                         };
-                        match committed {
-                            Ok(events) => publish_input_events(
+                        let collection = committed.map(|events| {
+                            publish_input_events(
                                 events,
                                 collected.work.messages.as_ref(),
                                 services,
                                 session_id,
                                 input,
                                 step,
-                            ),
-                            Err(error) => {
-                                tracing::error!(error = %error, "input stop collection failed");
-                                if let Some(runtime) = foreground.as_mut() {
-                                    runtime.collection_signals.push_back(
-                                        crate::broker::ForegroundSignal::CollectionFailed,
-                                    );
-                                }
-                            }
-                        }
+                            );
+                        });
                         input_cleanup.spawn(async move {
-                            collected.work.retained.drain_host().await;
+                            let host = collected.work.retained.drain_host().await;
                             CollectedInput {
                                 work: collected.work,
-                                phase: InputCleanupPhase::HostDrained,
+                                phase: InputCleanupPhase::HostDrained { collection, host },
                             }
                         });
                     }
-                    InputCleanupPhase::HostDrained => {
+                    InputCleanupPhase::HostDrained { collection, host } => {
+                        let abandonment = collected.work.retained.abandon_settlement(&mut *broker.lock().await);
+                        let recovery = input_cleanup_recovery(&collected.work, collection, host, abandonment);
                         collected.work.retained.release_legacy_control();
                         collected.work.execution.take();
-                        retained_inputs.push(collected.work);
-                        if matches!(self.execution_state, ExecutionState::Stopping) {
-                            self.recover_after_failure(
-                                env,
-                                state,
-                                step,
-                                FailedWork::Unknown,
-                                Recovery::Replace(RestartCause::InputStopFailed),
-                            );
+                        if recovery != Recovery::Keep {
+                            retained_inputs.push(collected.work);
                         }
+                        self.recover_after_failure(env, state, step, FailedWork::Unknown, recovery);
                     }
                 }
             }
             // The input stop task ended without its result, so the provider state is unknown.
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                tracing::error!(%error, "input stop collection worker failed");
                 if let Some(runtime) = state.foreground.as_mut() {
                     runtime
                         .collection_signals
@@ -346,4 +295,109 @@ impl ExchangeDriver {
         }
         WakeEnd::Finished
     }
+}
+
+fn collection_result(
+    native: Result<(), crate::provider::ProviderError>,
+    commit: Option<TransitionFailure>,
+) -> Result<(), TransitionFailure> {
+    match (native, commit) {
+        (Err(native), Some(commit @ TransitionFailure::Domain(_))) => {
+            tracing::error!(%native, "native collection also failed");
+            Err(commit)
+        }
+        (Err(native), Some(commit)) => {
+            Err(TransitionFailure::UncertainProvider(native.with_source(commit)))
+        }
+        (Err(native), None) => Err(TransitionFailure::UncertainProvider(native)),
+        (Ok(()), Some(commit)) => Err(commit),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+fn input_cleanup_recovery(
+    work: &RetainedInput,
+    collection: Result<(), TransitionFailure>,
+    host: Result<()>,
+    abandonment: Result<()>,
+) -> Recovery {
+    let mut recovery = cleanup_recovery(
+        collection,
+        host,
+        abandonment,
+        work.retained.host_collection_unconfirmed(),
+        RestartCause::InputStopFailed,
+    );
+    let original_receipt = match &work.failure {
+        OperationFailure::Domain(error) => error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<InputReceiptError>()),
+        _ => None,
+    };
+    if original_receipt.is_some_and(InputReceiptError::fences_execution)
+        || work
+            .receipt_failure
+            .as_ref()
+            .is_some_and(InputReceiptError::fences_execution)
+        || matches!(
+            &work.failure,
+            OperationFailure::StorageUncommitted
+                | OperationFailure::Transition(TransitionFailure::Domain(_))
+        )
+    {
+        recovery = Recovery::Block;
+    } else if recovery == Recovery::Keep {
+        match &work.failure {
+            OperationFailure::InputObservation(error)
+                if error.primary_failure().is_some_and(|failure| {
+                    failure.kind() == forge_provider_api::ProviderFailureKind::Persistence
+                }) =>
+            {
+                recovery = Recovery::Block;
+            }
+            OperationFailure::Reconciliation(error) => {
+                recovery = Recovery::native(error, None);
+            }
+            _ => {}
+        }
+    }
+    tracing::warn!(error = %work.failure, ?recovery, "failed input cleanup completed");
+    recovery
+}
+
+fn cleanup_recovery(
+    collection: Result<(), TransitionFailure>,
+    host: Result<()>,
+    abandonment: Result<()>,
+    host_collection_unconfirmed: bool,
+    cause: RestartCause,
+) -> Recovery {
+    let mut recovery = Recovery::Keep;
+    if let Err(error) = collection {
+        tracing::error!(%error, "native collection or its commit failed");
+        recovery = match error {
+            TransitionFailure::Domain(_) => Recovery::Block,
+            TransitionFailure::Rejected(_) => Recovery::Keep,
+            TransitionFailure::Overdue
+            | TransitionFailure::Uncertain
+            | TransitionFailure::UncertainProvider(_) => {
+                if host_collection_unconfirmed {
+                    Recovery::BlockHost
+                } else {
+                    Recovery::Replace(cause)
+                }
+            }
+        };
+    }
+    if let Err(error) = host {
+        tracing::error!(%error, "failed to drain stopped host jobs");
+        if recovery != Recovery::Block {
+            recovery = Recovery::BlockHost;
+        }
+    }
+    if let Err(error) = abandonment {
+        tracing::error!(%error, "failed to abandon stopped settlement");
+        recovery = Recovery::Block;
+    }
+    recovery
 }

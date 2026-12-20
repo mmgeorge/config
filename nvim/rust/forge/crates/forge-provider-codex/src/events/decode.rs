@@ -951,14 +951,16 @@ pub(crate) fn normalize_tool_activity<'native>(
                     .filter(|text| !text.is_empty())
             })
             .or_else(|| {
-                fields
-                    .aggregated_output
-                    .or(fields.alternate_output)
-                    .or(fields.output)
-                    .or(outer.output)
-                    .or(outer.delta)
-                    .or(outer.message)
-                    .text()
+                [
+                    fields.aggregated_output,
+                    fields.alternate_output,
+                    fields.output,
+                    outer.output,
+                    outer.delta,
+                    outer.message,
+                ]
+                    .into_iter()
+                    .find_map(NativeField::text)
                     .map(strip_ansi_escapes::strip_str)
                     .or_else(|| {
                         outer

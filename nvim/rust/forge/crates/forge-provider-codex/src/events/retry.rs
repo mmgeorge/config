@@ -1,10 +1,12 @@
+use crate::events::decode::NativeField;
 use forge_provider_api::{ProviderFailureKind, retry::RetryCategory};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failure<'a> {
-    pub(crate) message: Option<&'a str>,
+    #[serde(default, borrow)]
+    pub(crate) message: NativeField<'a>,
     #[serde(borrow)]
     codex_error_info: Option<ErrorInfo<'a>>,
 }
@@ -69,6 +71,17 @@ impl Failure<'_> {
         self.codex_error_info
             .as_ref()
             .map_or(ProviderFailureKind::Unknown, ErrorInfo::kind)
+    }
+
+    /// Classify a failed completion without treating response stream loss as a refusal.
+    pub(crate) fn terminal_kind(&self) -> ProviderFailureKind {
+        match &self.codex_error_info {
+            Some(ErrorInfo::Connection(
+                ConnectionError::ResponseStreamConnectionFailed(_)
+                | ConnectionError::ResponseStreamDisconnected(_),
+            )) => ProviderFailureKind::Transport,
+            _ => self.kind(),
+        }
     }
 
     /// Get a stable diagnostic label without echoing unknown provider data.

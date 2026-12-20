@@ -1,7 +1,7 @@
 //! Antigravity extensions and the subset of native discovery data used by Forge.
 use agent_client_protocol::JsonRpcMessage;
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, McpServer, RequestPermissionResponse, SubagentUpdate,
+    CreateElicitationRequest, McpServer, RequestPermissionResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -200,7 +200,9 @@ pub(super) struct Mode {
 pub(super) struct Choice {
     pub(super) model_id: Option<String>,
     pub(super) value: Option<String>,
+    #[serde(deserialize_with = "selection")]
     pub(super) name: Option<String>,
+    #[serde(deserialize_with = "selection")]
     pub(super) description: Option<String>,
 }
 
@@ -407,7 +409,7 @@ fn update_kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<UpdateKind,
 pub(super) enum SessionUpdate<'a> {
     Spawned(ChildSession<'a>),
     ChildState(ChildSession<'a>),
-    ChildMetadata(Box<SubagentUpdate>),
+    ChildMetadata(ChildMetadata),
     AvailableCommands,
     Configuration(Catalog),
     Message { thought: bool, chunk: Chunk<'a> },
@@ -465,6 +467,30 @@ impl UpdateKind {
 pub(super) struct ChildSession<'a> {
     pub(super) subagent_session_id: &'a str,
     pub(super) state: Option<&'a str>,
+}
+
+/// Keep valid child labels independently while preserving explicit clears.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChildMetadata {
+    pub(super) session_id: String,
+    #[serde(default, deserialize_with = "optional_label")]
+    pub(super) title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "optional_label")]
+    pub(super) description: Option<Option<String>>,
+}
+
+fn optional_label<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    match Option::<Reported<String>>::deserialize(input)? {
+        None => Ok(Some(None)),
+        Some(Reported::Valid(text)) => Ok(Some(Some(text))),
+        Some(Reported::Malformed(_)) => {
+            tracing::warn!("Antigravity reported a malformed child label");
+            Ok(None)
+        }
+    }
 }
 
 /// Read a piece of model output or a compaction summary.

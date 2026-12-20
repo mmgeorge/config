@@ -81,8 +81,11 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
         },
     )
     .await;
+    send(&mut socket, peer::commentary_delta("atlas", 7)).await;
+    send(&mut socket, peer::commentary_delta("atlas", "Surveyed the quay.")).await;
     send(&mut socket, completed("atlas", "completed")).await;
     let mut warnings = Vec::new();
+    let mut commentary = Vec::new();
     loop {
         let event = tokio::select! {
             event = events.recv() => event.unwrap().unwrap().event,
@@ -92,6 +95,12 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
             ProviderEvent::Provider {
                 event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
             } => warnings.push(warning.message.as_str().to_owned()),
+            ProviderEvent::Item {
+                event: forge_provider_api::ItemEvent::Message {
+                    event: forge_provider_api::MessageItemEvent::Delta(text),
+                },
+                ..
+            } => commentary.push(text),
             ProviderEvent::Turn {
                 event: forge_provider_api::TurnEvent::Completed(done),
                 ..
@@ -107,7 +116,9 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
     }
     assert!(warnings.iter().any(|text| text.contains("part index")));
     assert!(warnings.iter().any(|text| text.contains("model ID")));
+    assert!(warnings.iter().any(|text| text.contains("invalid text")));
     assert!(warnings.iter().all(|text| !text.contains("private")));
+    assert_eq!(commentary, ["Surveyed the quay."]);
     start(
         &provider,
         &session,
@@ -116,9 +127,72 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
         "next-map",
     )
     .await;
+    send(&mut socket, peer::commentary_delta("atlas", "Late draft.")).await;
     let result = finish(&mut socket, &mut events, "next-map", "completed").await;
     assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
     provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_failure_with_invalid_message_keeps_the_original_thread() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "failed-turn").await;
+    send(&mut socket, peer::quota_failure_with_invalid_message()).await;
+    let (warnings, result) = warnings_and_completion(&mut events).await;
+    let TurnOutcome::Failed { error, retry } = result.outcome() else {
+        panic!("expected a failed turn");
+    };
+    assert_eq!(error.kind(), ProviderFailureKind::Quota);
+    assert_eq!(error.disposition(), forge_provider_api::FailureDisposition::Uncertain);
+    assert_eq!(retry, forge_provider_api::turn::RetryDecision::NotAllowed);
+    assert!(warnings.iter().any(|warning| warning.message.as_str().contains("failure message")));
+
+    let next = request_for(&session, "next-survey");
+    let request = start(&provider, &session, &mut socket, next, "next-survey").await;
+    assert_eq!(request.parameters::<peer::StartTurn>().thread_id, peer::THREAD);
+    let result = finish(&mut socket, &mut events, "next-survey", "completed").await;
+    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_model_does_not_erase_turn_admission() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    let app_server = async {
+        answer_native_request(&mut socket, "thread/inject_items", ACK).await;
+        answer_native_request(&mut socket, "turn/start", peer::admitted_with_invalid_model("quay"))
+            .await;
+    };
+    let (admitted, _) = tokio::join!(
+        provider.turn_start(context(), &session.binding.id, request(&session)),
+        app_server,
+    );
+    admitted.unwrap();
+    send(&mut socket, completed("quay", "completed")).await;
+    let (warnings, result) = warnings_and_completion(&mut events).await;
+    assert!(warnings.iter().any(|warning| warning.message.as_str().contains("model ID")));
+    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_before_completion_reports_lost_observation() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "quay").await;
+    socket.close(None).await.unwrap();
+    drop(socket);
+    loop {
+        match events.recv().await {
+            Err(forge_provider_api::events::EventDeliveryError::Observation(observation)) => {
+                assert_eq!(observation.kind(), forge_provider_api::ObservationFailureKind::Disconnected);
+                break;
+            }
+            Ok(Some(event)) => assert!(!matches!(event.event, ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(_), ..
+            })),
+            event => panic!("expected loss of observation: {event:?}"),
+        }
+    }
 }
 
 #[tokio::test]

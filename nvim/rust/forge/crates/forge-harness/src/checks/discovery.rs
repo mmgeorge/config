@@ -67,11 +67,13 @@ pub(super) async fn discover(
     request: CheckDiscoverRequest,
     deadline: tokio::time::Instant,
     mut cancelled: watch::Receiver<bool>,
-    process_owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
+    resources: super::supervisor::CheckProcessResources<'_>,
 ) -> Result<Discovery> {
     let (stop, stopped) = watch::channel(false);
     let scratch = tempfile::tempdir_in(&runner.root)?;
-    let processes = AdapterProcesses::new(stopped, deadline).owner_bind(process_owner);
+    let processes = AdapterProcesses::new(stopped, deadline)
+        .owner_bind(Some(resources.owner.clone()))
+        .collection_bind(resources.collection.clone());
     let operation = collect(runner, inputs, request, &processes, scratch.path());
     tokio::pin!(operation);
     tokio::select! {

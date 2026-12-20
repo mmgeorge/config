@@ -292,7 +292,7 @@ impl ExchangeDriver {
                 receipt = self.input_receipts.next() => DriverWake::InputReceipt(receipt),
                 event = check_events.recv(), if !closed => DriverWake::CheckEvent(event),
                 _ = group_ready.notified() => DriverWake::CheckGroupReady,
-                completed = check_runs.next(), if !check_runs.is_empty() => DriverWake::CheckCollected(completed),
+                completed = check_runs.next(), if check_runs.has_workers() => DriverWake::CheckCollected(completed),
                 update = tool_check_updates.recv() => DriverWake::ToolCheckUpdate(update),
                 event = async {
                     match automatic_checks.as_mut() {
@@ -456,7 +456,7 @@ impl ExchangeDriver {
                     .now_or_never()
                     .map(DriverWake::InputReceipt);
             }
-            if ready_wake.is_none() && !check_runs.is_empty() {
+            if ready_wake.is_none() && check_runs.has_workers() {
                 ready_wake = check_runs
                     .next()
                     .now_or_never()

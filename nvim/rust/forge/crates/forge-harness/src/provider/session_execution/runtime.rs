@@ -513,6 +513,8 @@ pub(crate) enum ContinuationAttempt {
 
 /// Own exclusive settlement authority for one revision, with idempotent commit acknowledgment.
 pub(crate) struct SettlementTicket {
+    /// Failure reported by a covered native turn, before any host publication override.
+    pub(crate) terminal_failure: Option<forge_provider_api::ProviderFailure>,
     scope: InvocationScope,
     revision: u64,
     effects_revision: u64,
@@ -1152,7 +1154,7 @@ impl SettlementTicket {
 pub(crate) struct ExchangeRelease(oneshot::Receiver<Result<(), ProviderError>>);
 
 impl ExchangeRelease {
-    /// Wait for the release. The caller bounds this wait and terminates the provider instead.
+    /// Wait for terminal evidence or a report that the invocation could not settle.
     pub(crate) async fn released(self) -> Result<(), ProviderError> {
         self.0
             .await
@@ -1181,6 +1183,7 @@ enum Command {
     CancelExchange {
         scope: InvocationScope,
         input: forge_provider_api::operations::InterruptInput,
+        progress: Option<tokio::sync::watch::Sender<crate::provider::NativeInterrupt>>,
         reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
     },
     AbandonExchange {
@@ -1380,6 +1383,7 @@ pub(crate) struct ExchangeCollection {
 /// Return the owner-confirmed collection proof for a configuration change.
 struct CancellationReply {
     collection: ExchangeCollection,
+    progress: Option<tokio::sync::watch::Sender<crate::provider::NativeInterrupt>>,
     reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
 }
 
@@ -1396,6 +1400,7 @@ impl CancellationReply {
     ) {
         let Self {
             mut collection,
+            progress: _,
             reply,
         } = self;
         let _ = reply.send(result.map(|withdrawn| {
@@ -1535,6 +1540,7 @@ impl SessionExecution {
         self.collect_exchange(
             scope,
             forge_provider_api::operations::InterruptInput::Retain,
+            None,
         )
         .await
         .map(drop)
@@ -1574,6 +1580,7 @@ impl SessionExecution {
         &self,
         scope: InvocationScope,
         input: forge_provider_api::operations::InterruptInput,
+        progress: Option<tokio::sync::watch::Sender<crate::provider::NativeInterrupt>>,
     ) -> Result<ExchangeCollection, ProviderError> {
         if scope.owner() != self.owner {
             return Err(protocol("exchange cancellation belongs to another owner"));
@@ -1583,6 +1590,7 @@ impl SessionExecution {
             .send(Command::CancelExchange {
                 scope,
                 input,
+                progress,
                 reply,
             })
             .await
@@ -2772,6 +2780,7 @@ impl Driver {
             Command::CancelExchange {
                 scope,
                 input,
+                progress,
                 reply,
             } => {
                 let registered = self
@@ -2808,7 +2817,7 @@ impl Driver {
                 self.command(Command::Cancel {
                     scope: target,
                     input,
-                    reply: CancellationReply { collection, reply },
+                    reply: CancellationReply { collection, progress, reply },
                 });
             }
             Command::AbandonExchange {
@@ -2868,7 +2877,7 @@ impl Driver {
             Command::Cancel {
                 scope,
                 input,
-                reply,
+                mut reply,
             } => {
                 if self.failed || scope.owner() != self.owner {
                     reply.complete(Err(protocol("cancellation has no live owner")));
@@ -2932,6 +2941,7 @@ impl Driver {
                     }
                 };
                 let provider = self.provider.clone();
+                let progress = reply.progress.take();
                 let mut dispatch = attempt.dispatch.clone();
                 let mut finished = attempt.finished.clone();
                 let kind = match retirement {
@@ -2954,7 +2964,7 @@ impl Driver {
                             let stopped = finished.wait_for(|finished| *finished).await.map(drop);
                             match stopped {
                                 Ok(()) => provider
-                                    .cancel_prepared_invocation(&scope, retirement)
+                                    .cancel_prepared_invocation(&scope, retirement, progress)
                                     .await
                                     .map(|()| None),
                                 Err(error) => Err(protocol(
@@ -2965,7 +2975,7 @@ impl Driver {
                         }
                         CancellationKind::Native => match dispatch.wait().await {
                             Ok(confirmation) if confirmation.scope() == &scope => provider
-                                .collect_invocation_with_input(scope.clone(), input)
+                                .collect_invocation_with_input(scope.clone(), input, progress)
                                 .await
                                 .map(|receipt| receipt.withdrawn),
                             Ok(_) => Err(protocol("cancellation dispatch identity changed")),
@@ -3801,24 +3811,31 @@ impl Driver {
         };
         if !self.invocations.contains_key(&scope.turn_id) {
             if let Some((thread_id, turn_id, turn)) = native_turn {
-                let result = match turn {
+                match turn {
                     TurnEvent::Started(_) => {
-                        Err(forge_provider_api::lifecycle::LifecycleError::TerminalConflict)
+                        self.fail_observation(ObservationFailure::ownership_conflict());
+                        return;
                     }
                     TurnEvent::Completed(completed) => {
-                        self.state
-                            .completed(&scope, thread_id, turn_id, completed.clone())
+                        // The original completion already reached its invocation. Check
+                        // retained evidence without publishing a second terminal event.
+                        if let Err(error) =
+                            self.state
+                                .validate_turn(&scope, thread_id, turn_id, Some(completed))
+                        {
+                            self.fail_with_source(
+                                "provider terminal replay validation failed",
+                                error,
+                            );
+                        }
+                        return;
                     }
                     TurnEvent::Error { .. }
                     | TurnEvent::ModelResolved(_)
                     | TurnEvent::Status(_)
                     | TurnEvent::Usage(_)
                     | TurnEvent::InstructionRead(_)
-                    | TurnEvent::TodosChanged => Ok(()),
-                };
-                if result.is_err() {
-                    self.fail_observation(ObservationFailure::ownership_conflict());
-                    return;
+                    | TurnEvent::TodosChanged => {}
                 }
             }
             self.idle_event(event);
@@ -4130,10 +4147,17 @@ impl Driver {
                 .abandoned_exchanges
                 .get_mut(&invocation.scope.exchange_id)
             {
-                // The owner already stopped this exchange, so the unproven state is the answer
-                // to its release, not a session failure.
+                // Stop joins the foreground waiter before replacing the binding. Answer both
+                // waiters while retaining the invocation for the old generation's cleanup.
+                let error = match origin {
+                    FailureOrigin::Observation => ProviderError::Observation(failure),
+                    FailureOrigin::Error(error) => error,
+                };
                 if let Some(reply) = reply.take() {
-                    let _ = reply.send(Err(ProviderError::Observation(failure)));
+                    let _ = reply.send(Err(error.clone()));
+                }
+                if let Some(waiter) = self.invocations.get_mut(id).and_then(|turn| turn.reply.take()) {
+                    let _ = waiter.send(Err(error));
                 }
                 return;
             }
@@ -4265,6 +4289,19 @@ impl Driver {
             outcome,
             batches,
             ticket: SettlementTicket {
+                terminal_failure: terminal.as_ref().ok().and_then(|turn| {
+                    let result = turn.result();
+                    if invocation.publication_failure.is_some()
+                        || result.covered_inputs().is_empty()
+                        || result.checkpoint_id().is_none()
+                    {
+                        return None;
+                    }
+                    match result.outcome() {
+                        forge_provider_api::turn::TurnOutcome::Failed { error, .. } => Some(error),
+                        _ => None,
+                    }
+                }),
                 scope: invocation.scope.clone(),
                 revision: invocation.revision,
                 effects_revision,

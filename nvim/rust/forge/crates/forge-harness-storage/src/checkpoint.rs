@@ -136,6 +136,11 @@ pub enum ClosingCapture {
     AlreadyCommitted,
 }
 
+/// A closing checkpoint manifest could not be saved before writing the exchange close.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ClosingManifestWrite(#[source] crate::StorageError);
+
 /// Publish the final capture in the transaction about to close the exchange.
 ///
 /// A failed pre-submission exchange can use the same manifest for both boundaries.
@@ -153,7 +158,8 @@ pub fn capture_final(
         exchange.is_finished() && previous_after.is_none(),
         "closing checkpoint requires an unsettled exchange and terminal evidence"
     );
-    let id = artifact::checkpoint_put(connection, objects, checkpoint)?;
+    let id = artifact::checkpoint_put(connection, objects, checkpoint)
+        .map_err(|error| crate::StorageError::Owner(Box::new(ClosingManifestWrite(error))))?;
     let expected_baseline = previous_before.unwrap_or(&id);
     ensure!(
         exchange.checkpoint_after.as_deref() == Some(id.as_str())

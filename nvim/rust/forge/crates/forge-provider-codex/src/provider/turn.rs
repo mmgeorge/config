@@ -6,6 +6,7 @@ use super::interrupt::{interrupt_native, interrupt_turn, record_interrupt_attemp
 use super::session::{CodexBinding, RollbackAuthorization};
 use super::terminal::stop_background_commands;
 use crate::error::{combine_errors, failure};
+use crate::events::decode::Observation;
 use crate::transport::protocol::NativeMessage;
 use async_trait::async_trait;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
@@ -59,6 +60,7 @@ pub(super) struct CodexTurnDriver {
     pub(super) started_at_ms: i64,
     pub(super) native_confirmation: Option<forge_provider_api::ResolvedModel>,
     pub(super) admission_model: Option<forge_provider_api::ResolvedModel>,
+    pub(super) invalid_model: bool,
     pub(super) request: Arc<PromptRequest>,
     pub(super) address: forge_provider_api::TurnAddress,
     pub(super) native_address: NativeTurnAddress,
@@ -112,6 +114,16 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             if let Some(event) = event {
                 publish_event(&self.session, event).await?;
             }
+        }
+        if self.invalid_model {
+            publish_event(
+                &self.session,
+                crate::events::normalization::observation_warning(
+                    &self.address,
+                    "Codex reported an invalid model ID in the turn admission.",
+                ),
+            )
+            .await?;
         }
         let cancel =
             self.cancel.lock().await.take().ok_or_else(|| {
@@ -297,13 +309,13 @@ struct CompletionParameters<'a> {
     #[serde(borrow)]
     turn: Option<TurnCompletion<'a>>,
     #[serde(borrow)]
-    error: Option<crate::events::retry::Failure<'a>>,
+    error: Option<Observation<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize)]
 struct TurnCompletion<'a> {
     #[serde(borrow)]
-    error: Option<crate::events::retry::Failure<'a>>,
+    error: Option<Observation<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Default)]
@@ -314,11 +326,14 @@ struct Completion {
 
 impl CompletionParameters<'_> {
     fn into_completion(self) -> Completion {
-        let error = self.turn.map_or(self.error, |turn| turn.error);
+        let error = self
+            .turn
+            .map_or(self.error, |turn| turn.error)
+            .and_then(Observation::known);
         Completion {
             message: error
                 .as_ref()
-                .and_then(|error| error.message)
+                .and_then(|error| error.message.text())
                 .map(str::to_owned),
             category: error
                 .as_ref()

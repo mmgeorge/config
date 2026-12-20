@@ -14,6 +14,21 @@ use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
 #[tokio::test]
+async fn wire_invalid_accounting_does_not_erase_prompt_completion() {
+    use forge_provider_api::{provider::Provider, turn::TurnOutcome};
+
+    let (fixture, provider, mut opened) = provider_fixture("invalid_accounting", "").await;
+    let request = fixture_prompt(&opened, "Count the pear trees");
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
+    assert!(matches!(turn_outcome(&mut opened).await, TurnOutcome::Completed { .. }));
+    assert_eq!(prompt_count(&fixture), 1);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
 async fn wire_live_fork_releases_only_the_child() {
     use forge_provider_api::provider::Provider;
 

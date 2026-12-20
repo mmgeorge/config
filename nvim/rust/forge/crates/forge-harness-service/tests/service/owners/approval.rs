@@ -281,6 +281,64 @@ async fn interrupted_turn_continues_with_guidance_that_forbids_other_routes() ->
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_rejects_a_late_persistent_approval() -> Result<()> {
+    use forge_harness::protocol::approval::{ApprovalAnswer, PermissionApprovalRequest, Resolve};
+
+    #[derive(serde::Deserialize)]
+    struct Review {
+        kind: String,
+        data: PermissionApprovalRequest,
+    }
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = forge_test::provider::held_provider(descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let prompt = test.submit("Inspect the inventory").await?;
+    let turn = turns.recv().await.context("missing inventory turn")?;
+    let request = PermissionRequest {
+        id: "inventory-approval".into(),
+        provider: descriptor().kind,
+        subject: PermissionSubject::Unattached,
+        reason: None,
+        target_list: vec![PermissionTarget::Tool {
+            target: "fixture-inventory".into(),
+        }],
+    };
+    let callback = turn
+        .request
+        .permissions
+        .authorize(&turn.request.scope, request);
+    tokio::pin!(callback);
+    let pending = tokio::select! {
+        result = &mut callback => panic!("permission resolved before review: {result:?}"),
+        review = test.client.wait_for_event::<Review>(|_, update| update.kind == "approval_requested") => review?.data,
+    };
+    test.client.cancel_turn(&test.session).await?;
+    assert!(matches!(callback.await, PermissionResponse::Cancelled));
+    let late = test
+        .client
+        .rpc_response(
+            Some(&test.session),
+            Resolve {
+                approval_id: pending.request_id.into(),
+                answer_list: vec![ApprovalAnswer {
+                    item_id: pending.targets[0].target_id.as_str().into(),
+                    choice_id: "allow_exact".into(),
+                }],
+            },
+        )
+        .await
+        .expect_err("the retired approval must be rejected at dispatch");
+    assert!(format!("{late:#}").contains("no longer pending"), "{late:#}");
+    assert_eq!(
+        test.settled(&prompt).await?.state(),
+        ExchangeState::Cancelled
+    );
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
 async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it() -> Result<()> {
     let (response, _) = resolve_pending(forge_harness::session::ApprovalMode::Allow).await?;
     assert!(

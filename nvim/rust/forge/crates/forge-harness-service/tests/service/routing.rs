@@ -333,6 +333,44 @@ async fn stopping_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn retrying_an_abandoned_lsp_read_returns_a_failed_reply() -> Result<()> {
+    use forge_provider_api::control::{ToolCall, ToolCallId};
+
+    let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
+    let mut test = ledger_lsp_session(native).await?;
+    let prompt = test.submit("Inspect the ledger definition").await?;
+    let turn = turns.recv().await.context("missing ledger turn")?;
+    let call = ToolCall::new(
+        ToolCallId::new("ledger-definition")?,
+        "lsp_context",
+        SourcePosition {
+            path: "ledger.rs",
+            line: 1,
+            column: 1,
+        },
+    )?;
+    let invoke = || {
+        turn.request
+            .provider_tools
+            .call_reply(&turn.request.scope, call.clone())
+    };
+    {
+        let call = invoke();
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("read finished before the editor reply: {result:?}"),
+            callback = test.client.wait_for_event::<EditorCallback>(|event, _| event == "lsp.request") => { callback?; }
+        }
+    }
+    assert!(invoke().await?.is_failure());
+    turn.finish(forge_provider_api::turn::TurnOutcome::Completed {
+        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+    })?;
+    test.settled(&prompt).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
     use forge_harness::protocol::input::InterruptTurn;
     use forge_provider_api::{

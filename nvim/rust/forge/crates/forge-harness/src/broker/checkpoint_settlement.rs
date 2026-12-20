@@ -42,16 +42,7 @@ impl FinalCheckpointJob {
             )
             .await?;
         let expected_before = self.before.as_ref().map(|before| before.id.clone());
-        let before = match self.before.as_deref() {
-            Some(before) => before,
-            None => {
-                crate::error::ensure!(
-                    self.outcome != crate::exchange::ExchangeOutcome::Complete,
-                    "completed interaction has no initial checkpoint"
-                );
-                &checkpoint
-            }
-        };
+        let before = self.before.as_deref().unwrap_or(&checkpoint);
         let checkpoint_diff_text = checkpoint_diff(
             &self.objects,
             &self.repositories.reads,
@@ -146,6 +137,33 @@ pub(crate) enum FinalCheckpointCommit {
     Committed(String),
     /// Newer host or native state requires a fresh capture.
     Stale,
+    /// Workspace capture failed before essential exchange or task state committed.
+    Unavailable(String),
+}
+
+impl FinalCheckpointCommit {
+    /// Carry workspace evidence loss separately from a failed exchange or task commit.
+    pub(crate) fn from_capture(
+        capture: Result<FinalCheckpointResult>,
+        commit: impl FnOnce(FinalCheckpointResult) -> Result<Self>,
+    ) -> Result<Self> {
+        match capture {
+            Ok(capture) => commit(capture),
+            Err(error) => Ok(Self::Unavailable(crate::broker::display_error_chain(&error))),
+        }
+    }
+
+    /// Describe lost workspace rollback without replacing the exchange outcome.
+    pub(crate) fn unavailable_reason(self) -> Option<String> {
+        let reason = match self {
+            Self::Committed(_) => return None,
+            Self::Stale => "closing checkpoint became stale".to_owned(),
+            Self::Unavailable(reason) => reason,
+        };
+        Some(format!(
+            "Workspace rollback is unavailable for this exchange: {reason}"
+        ))
+    }
 }
 
 struct CheckpointFields {
@@ -241,6 +259,10 @@ impl HarnessBroker {
                     .clone(),
             )
         } else {
+            crate::error::ensure!(
+                outcome != crate::exchange::ExchangeOutcome::Complete,
+                "completed interaction has no initial checkpoint"
+            );
             None
         };
         let job = FinalCheckpointJob {
@@ -378,8 +400,8 @@ impl HarnessBroker {
             || self.task_owns_question_gate(interaction)?;
         let mut decision = None;
         self.prepare_agent_totals(interaction)?;
-        fields.swap_into(interaction);
         let observed_children = self.observed_children.settled_children(&interaction.id)?;
+        fields.swap_into(interaction);
         let store = &mut self.store;
         let committed = interaction.commit_finish(outcome, now, |settled, _| {
             if task_close {
@@ -405,10 +427,15 @@ impl HarnessBroker {
                 )
             }
         });
-        if committed.is_err() {
+        if let Err(error) = committed {
             fields.swap_into(interaction);
+            if SqliteStore::closing_manifest_unavailable(&error) {
+                return Ok(FinalCheckpointCommit::Unavailable(
+                    crate::broker::display_error_chain(&error),
+                ));
+            }
+            return Err(error);
         }
-        committed?;
         self.review_approval_release(&interaction.id);
         self.remember_following_usage(interaction);
         self.reported_edits.take();
@@ -449,7 +476,8 @@ impl HarnessBroker {
         let approval = self.approval_prepare(exchange.record(), outcome)?;
         let task_close = phase.is_some()
             || approval.is_some()
-            || self.task_owns_exchange_progress(exchange.record())?;
+            || self.task_owns_exchange_progress(exchange.record())?
+            || self.task_owns_question_gate(exchange.record())?;
         let mut decision = None;
         let exchange_id = exchange.record().id.clone();
         let observed_children = self.observed_children.settled_children(&exchange_id)?;
@@ -506,19 +534,16 @@ impl HarnessBroker {
             .stopped_exchange
             .take()
             .context("stopped exchange lost its closing checkpoint owner")?;
-        let close = match capture {
-            Some(Ok(capture)) => match self.commit_final_checkpoint(&mut exchange, capture) {
-                Ok(FinalCheckpointCommit::Committed(_)) => Ok(()),
-                Ok(FinalCheckpointCommit::Stale) => Err(crate::error::HarnessError::Rejected(
-                    "stopped checkpoint became stale".to_owned(),
-                )),
-                Err(error) => Err(error),
-            },
-            Some(Err(error)) => Err(error),
-            None => Ok(()),
-        };
-        if let Err(error) = close {
-            exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
+        if let Some(capture) = capture {
+            match FinalCheckpointCommit::from_capture(capture, |capture| {
+                self.commit_final_checkpoint(&mut exchange, capture)
+            }) {
+                Ok(committed) => exchange.finalization_error = committed.unavailable_reason(),
+                Err(error) => {
+                    self.stopped_exchange = Some(exchange);
+                    return Err(error);
+                }
+            }
         }
         if exchange.checkpoint_after.is_none() {
             let result = self

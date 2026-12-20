@@ -246,12 +246,15 @@ impl HarnessBroker {
                         if let Some(record) = self.observed_children.records.get(&key) {
                             (key, Some(ObservedSnapshot::of(record)))
                         } else {
+                            let parent = scope
+                                .invocation()
+                                .context("native agent requires a parent turn")?;
+                            if !Self::has_live_observed_parent(&self.presentation, parent)? {
+                                return Ok(AppliedProviderEvent::None);
+                            }
                             let mut agent = ObservedAgent::registered(
                                 key.clone(),
-                                scope
-                                    .invocation()
-                                    .context("native agent requires a parent turn")?
-                                    .clone(),
+                                parent.clone(),
                                 agent_event,
                                 now_ms,
                             )?;
@@ -296,6 +299,9 @@ impl HarnessBroker {
                 let Some(record) = self.observed_children.records.get_mut(&key) else {
                     return Ok(AppliedProviderEvent::None);
                 };
+                if !Self::has_live_observed_parent(&self.presentation, record.parent_scope())? {
+                    return Ok(AppliedProviderEvent::None);
+                }
                 let change = match record.observe(source, scope, event, now_ms) {
                     Ok(Some(change)) => change,
                     Ok(None) => return Ok(AppliedProviderEvent::None),
@@ -407,6 +413,19 @@ impl HarnessBroker {
             .collect()
     }
 
+    /// Check that the parent still has an open presentation before updating child observations.
+    fn has_live_observed_parent(
+        presentation: &std::sync::Mutex<super::SessionPresentation>,
+        parent: &InvocationScope,
+    ) -> Result<bool> {
+        let presentation = presentation
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        Ok(presentation
+            .resident_exchange(parent.exchange_id.as_str())
+            .is_some_and(|exchange| !exchange.is_finished()))
+    }
+
     /// Publish an updated in-place child record to live presentation without mid-exchange SQLite I/O.
     ///
     /// Observed child rows are persisted once in the parent exchange's batched settlement transaction.
@@ -436,24 +455,6 @@ impl HarnessBroker {
             );
         }
         let scope_exchange_id = agent.parent_scope().exchange_id.as_str().to_owned();
-        let parent_settled = {
-            let presentation = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            presentation
-                .resident_exchange(&scope_exchange_id)
-                .is_none_or(|parent| parent.is_finished())
-        };
-        if parent_settled && event.is_some() {
-            tracing::debug!(
-                session_id = %self.session.id,
-                exchange_id = %scope_exchange_id,
-                agent_id = %key.agent_id().as_str(),
-                "dropping post-settlement observed child event"
-            );
-            return Ok(AppliedProviderEvent::None);
-        }
         let summary = crate::agent::summary::ChildSummary::observed(agent);
         let changed_summary = self
             .observed_children

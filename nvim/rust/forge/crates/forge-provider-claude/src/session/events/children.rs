@@ -75,7 +75,6 @@ pub(super) async fn stream(
                     remember_input(decoder, message, index, text);
                     Vec::new()
                 }
-                StreamDelta::Other => Vec::new(),
             }
         }
         _ => Vec::new(),

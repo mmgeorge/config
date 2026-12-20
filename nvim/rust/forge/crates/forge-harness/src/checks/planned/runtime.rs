@@ -3,7 +3,7 @@
 use super::PlannedInventory;
 use crate::checks::adapter::{CheckDiscoverRequest, DiscoverMode, Discovery};
 use crate::checks::discovery::DiscoveryInputs;
-use crate::checks::supervisor::{CheckCancellation, CheckDeadline};
+use crate::checks::supervisor::{CheckCancellation, CheckDeadline, CheckProcessResources};
 use crate::checks::{
     CheckSelection, CheckState, CheckSupervisor, ConfigSnapshot, PreparedCheckRun,
 };
@@ -23,7 +23,7 @@ pub(in crate::checks) async fn resolve_run(
     inputs: &DiscoveryInputs,
     cancelled: &CheckCancellation,
     external: Option<&tokio::sync::watch::Receiver<bool>>,
-    process_owner: &std::sync::Arc<dyn forge_process::process::ProcessOwner>,
+    processes: CheckProcessResources<'_>,
 ) -> Result<()> {
     let expected = run.context.snapshot.clone();
     let current = ConfigSnapshot::load(&supervisor.workspace)?;
@@ -78,7 +78,7 @@ pub(in crate::checks) async fn resolve_run(
                 deadline,
                 cancelled,
                 external,
-                process_owner,
+                processes,
             )
             .await
             else {
@@ -95,7 +95,7 @@ pub(in crate::checks) async fn resolve_run(
                     deadline,
                     cancelled,
                     external,
-                    process_owner,
+                    processes,
                 )
                 .await
                 else {
@@ -194,7 +194,7 @@ async fn discover_owned(
     deadline: CheckDeadline,
     cancelled: &CheckCancellation,
     external: Option<&tokio::sync::watch::Receiver<bool>>,
-    process_owner: &std::sync::Arc<dyn forge_process::process::ProcessOwner>,
+    processes: CheckProcessResources<'_>,
 ) -> OwnedDiscovery {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let operation = crate::checks::discovery::discover(
@@ -203,10 +203,10 @@ async fn discover_owned(
         request,
         deadline.instant(),
         stopped,
-        Some(process_owner.clone()),
+        processes,
     );
     tokio::pin!(operation);
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = cancelled.wait(external.cloned()) => {
             stop.send_replace(true);
@@ -214,7 +214,13 @@ async fn discover_owned(
             OwnedDiscovery::Cancelled
         }
         result = &mut operation => OwnedDiscovery::Finished(result.map_err(crate::checks::owner::CheckOwnerFailure::Worker)),
+    };
+    if !processes.collection.confirm().await {
+        return OwnedDiscovery::Finished(Err(crate::checks::owner::CheckOwnerFailure::Worker(
+            crate::error::HarnessError::Rejected("test discovery process collection failed".into()),
+        )));
     }
+    result
 }
 
 /// Record observed cases against the admitted configuration.

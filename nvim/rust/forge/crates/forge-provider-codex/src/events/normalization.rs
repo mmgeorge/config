@@ -32,7 +32,7 @@ pub(crate) fn terminal_outcome(
         Some("failed") => Ok(TurnOutcome::Failed {
             error: ProviderFailure::new(
                 ProviderOperation::TurnStart,
-                failure.map_or(ProviderFailureKind::Unknown, Failure::kind),
+                failure.map_or(ProviderFailureKind::Unknown, Failure::terminal_kind),
             )
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
@@ -70,9 +70,9 @@ fn error_identity<const N: usize>(
 #[derive(Deserialize, Default)]
 struct MessageParts<'a> {
     #[serde(borrow)]
-    content: Option<Vec<MessagePart<'a>>>,
+    content: Option<Observation<Vec<MessagePart<'a>>>>,
     #[serde(borrow)]
-    summary: Option<Vec<MessagePart<'a>>>,
+    summary: Option<Observation<Vec<MessagePart<'a>>>>,
 }
 
 #[derive(Deserialize)]
@@ -561,7 +561,7 @@ impl CodexNormalization {
         }
         let message = native
             .as_ref()
-            .and_then(|error| error.message)
+            .and_then(|error| error.message.text())
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| {
@@ -958,6 +958,11 @@ impl CodexNormalization {
             }
             return Ok(events);
         };
+        let agent_delta = method.eq_ignore_ascii_case("item/agentMessage/delta");
+        let reasoning_delta = method.starts_with("item/reasoning/");
+        if (agent_delta || reasoning_delta) && self.terminal.contains_key(&address.turn_id) {
+            return Ok(events);
+        }
         let model = params.nested.as_ref().map(|turn| turn.model).unwrap_or_default().or(params.model);
         match model {
             NativeField::Absent | NativeField::Null => {}
@@ -1030,6 +1035,12 @@ impl CodexNormalization {
                 Some(Observation::Known(failure)) => Some(failure),
                 _ => None,
             };
+            if failure.is_some_and(|failure| matches!(failure.message, NativeField::Invalid(_))) {
+                events.push(observation_warning(
+                    &address,
+                    "Codex reported a malformed failure message. Omitted the message.",
+                ));
+            }
             let outcome = terminal_outcome(turn, failure)?;
             match self.terminal.entry(address.turn_id.clone()) {
                 Entry::Vacant(entry) => {
@@ -1185,6 +1196,7 @@ impl CodexNormalization {
             let parts = message_parts(message);
             let text = parts
                 .content
+                .and_then(Observation::known)
                 .map(|content| {
                     content
                         .iter()
@@ -1214,7 +1226,7 @@ impl CodexNormalization {
                 },
                 &mut events,
             )?;
-        } else if method.eq_ignore_ascii_case("item/agentMessage/delta")
+        } else if agent_delta
             || (matches!(method, "item/started" | "item/completed") && item_type == "agentMessage")
         {
             let Some(native) = params.item_identity() else {
@@ -1224,6 +1236,16 @@ impl CodexNormalization {
                 ));
                 return Ok(events);
             };
+            let text = if agent_delta { params.delta } else { item_data.text };
+            if matches!(text, NativeField::Invalid(_)) || (agent_delta && text.text().is_none()) {
+                events.push(observation_warning(
+                    &address,
+                    "Codex message has missing or invalid text. Kept the previous text.",
+                ));
+                if agent_delta {
+                    return Ok(events);
+                }
+            }
             let classification = match item_data.phase.or(params.phase) {
                 NativeField::Absent | NativeField::Null => MessageClassification::Unclassified,
                 NativeField::Text("commentary") => {
@@ -1256,11 +1278,6 @@ impl CodexNormalization {
                 }
             };
             let completed = method == "item/completed";
-            let text = if method.ends_with("/delta") {
-                params.delta.text()
-            } else {
-                item_data.text.text()
-            };
             self.message(
                 &address,
                 native,
@@ -1270,13 +1287,13 @@ impl CodexNormalization {
                     classification,
                 }),
                 if completed {
-                    NativeTextObservation::Completed(text)
+                    NativeTextObservation::Completed(text.text())
                 } else {
-                    NativeTextObservation::Progress(text)
+                    NativeTextObservation::Progress(text.text())
                 },
                 &mut events,
             )?;
-        } else if method.starts_with("item/reasoning/")
+        } else if reasoning_delta
             || (matches!(method, "item/started" | "item/completed") && item_type == "reasoning")
         {
             let Some(native) = params.item_identity() else {
@@ -1300,6 +1317,13 @@ impl CodexNormalization {
                     ));
                     return Ok(events);
                 };
+                if !method.ends_with("summaryPartAdded") && params.delta.text().is_none() {
+                    events.push(observation_warning(
+                        &address,
+                        "Codex reasoning has missing or invalid text. Skipped this reasoning update.",
+                    ));
+                    return Ok(events);
+                }
                 self.message(
                     &address,
                     native,
@@ -1322,6 +1346,7 @@ impl CodexNormalization {
             } else if matches!(method, "item/started" | "item/completed") {
                 let parts = message_parts(message);
                 for (field, summary) in [(parts.summary, true), (parts.content, false)] {
+                    let field = field.and_then(Observation::known);
                     for (index, text) in field.into_iter().flatten().enumerate() {
                         let index = u64::try_from(index).map_err(|source| {
                             protocol_error(
@@ -1420,6 +1445,18 @@ impl CodexNormalization {
                 normalize_tool_activity(method, message, workspace)?.ok_or_else(|| {
                     protocol_error("native tool lifecycle event could not be normalized")
                 })?;
+            if snapshot.output_delta && snapshot.output.is_none() {
+                events.push(observation_warning(
+                    &address,
+                    "Codex tool output delta has missing or invalid text. Skipped the output.",
+                ));
+                if snapshot.status.is_none()
+                    && !snapshot.descriptor.arguments_supplied
+                    && snapshot.change.is_empty()
+                {
+                    return Ok(events);
+                }
+            }
             // Replayed snapshots must derive the same outcome signature, so the answer stays.
             let declined_outcome = match self
                 .approval_refusals

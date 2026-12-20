@@ -408,6 +408,16 @@ impl SqliteStore {
                 {
                     return Ok(None);
                 }
+                if Self::closing_manifest_unavailable(&error)
+                    && !transaction.is_autocommit()
+                    && let Err(rollback) = transaction.rollback()
+                {
+                    return Err(forge_harness_storage::StorageError::RollbackFailure {
+                        rollback,
+                        source: Box::new(error.into()),
+                    }
+                    .into());
+                }
                 return Err(error);
             }
             let rollback_publication = effects

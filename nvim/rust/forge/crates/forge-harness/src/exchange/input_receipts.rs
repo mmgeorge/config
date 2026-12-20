@@ -126,6 +126,16 @@ pub(super) enum InputReceiptWake {
 }
 
 impl InputReceipts {
+    /// Find the receipt registered for the exact input revision a worker claimed.
+    pub(super) fn registered_input(&self, input: &InputRevision) -> Option<SubmissionId> {
+        self.pending
+            .iter()
+            .find(|(_, tracked)| {
+                tracked.input.id == input.id && tracked.input.revision == input.revision
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// Revalidate the exact input and receipt before authorizing a new foreground invocation.
     pub(super) fn capture_dispatch(
         &self,
@@ -235,14 +245,7 @@ impl InputReceipts {
         }
         match fact {
             InputReceiptFact::WorkerFailed { input, reason } => {
-                let registered = self
-                    .pending
-                    .iter()
-                    .find(|(_, tracked)| {
-                        tracked.input.id == input.id && tracked.input.revision == input.revision
-                    })
-                    .map(|(id, _)| id.clone());
-                if let Some(submission) = registered {
+                if let Some(submission) = self.registered_input(&input) {
                     return self.apply(
                         InputReceiptFact::Settled {
                             submission,
@@ -423,7 +426,11 @@ impl InputReceipts {
                         Err(error) => return Err(error),
                     }
                 };
-                self.pending.remove(&submission);
+                if retirement == SubmissionRetirement::Sending && tracked.can_acknowledge()? {
+                    tracked.work = ReceiptWork::AwaitingAcceptance;
+                } else {
+                    self.pending.remove(&submission);
+                }
                 Ok(Some(update))
             }
             InputReceiptFact::Abandoned { submission, reason } => {
@@ -503,7 +510,11 @@ impl InputReceipts {
                             .then(|| "Provider send ended before acceptance.".into()),
                     )?
                 };
-                self.pending.remove(&submission);
+                if retirement == SubmissionRetirement::Sending && tracked.can_acknowledge()? {
+                    tracked.work = ReceiptWork::AwaitingAcceptance;
+                } else {
+                    self.pending.remove(&submission);
+                }
                 Ok(Some(update))
             }
         }
@@ -526,6 +537,9 @@ impl InputReceipts {
                 return Err(InputReceiptError::AcceptanceUnconfirmed);
             }
             tracked.acceptance.borrow_and_update();
+            if matches!(tracked.work, ReceiptWork::AwaitingAcceptance) {
+                self.pending.remove(receipt);
+            }
             return Ok(());
         }
         let retirement = match fact {
@@ -563,7 +577,11 @@ impl InputReceipts {
         {
             fail_direct_source(services, &tracked.purpose, tracked.input.id.as_str())?;
         }
-        self.pending.remove(receipt);
+        if retirement == SubmissionRetirement::Sending && tracked.can_acknowledge()? {
+            tracked.work = ReceiptWork::AwaitingAcceptance;
+        } else {
+            self.pending.remove(receipt);
+        }
         Ok(())
     }
 
@@ -732,6 +750,7 @@ struct TrackedInput {
 /// Keep uncertain delivery observed after its dispatch worker has finished.
 enum ReceiptWork {
     Running,
+    AwaitingAcceptance,
     AwaitingTranscript,
 }
 
@@ -748,6 +767,13 @@ enum ReceiptBinding {
 }
 
 impl TrackedInput {
+    /// Keep an unresolved handoff observable until its original attempt is accepted or retired.
+    fn can_acknowledge(&self) -> Result<bool, InputReceiptError> {
+        let record = self.submission.record().map_err(InputReceiptError::Receipt)?;
+        Ok(!record.retired_for_stop()
+            && matches!(record.delivery, SendAttemptState::Sending { .. } | SendAttemptState::Accepted { .. }))
+    }
+
     /// A transport worker can finish after Stop has retired its queue authority.
     fn retired_by_stop(&self) -> Result<bool, InputReceiptError> {
         match self.purpose {

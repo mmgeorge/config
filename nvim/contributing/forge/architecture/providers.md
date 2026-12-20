@@ -30,8 +30,6 @@ Codex speaks to an app-server, Copilot uses SDK sessions, Claude Code streams JS
 
 ## Sessions
 
-The [Codex normalizer](../../../rust/forge/crates/forge-provider-codex/src/events/normalization.rs) rejects individual optional observations before updating the affected state. A malformed reasoning index, for example, leaves the turn address available for the next notification. A conflicting usage replay leaves the accepted counters and the thread's accounting position intact. The adapter publishes a scoped warning and keeps reading. Failure to prove execution ownership, deliver required events or establish the terminal outcome still enters recovery.
-
 A Forge session can outlive its provider process. The bridge associates the saved native conversation ID with a live binding. Calls and callbacks identify their binding so a delayed event cannot alter a replacement conversation.
 
 An interrupted open may already have created a native conversation. The bridge retains the attempt until it can establish the outcome. A confirmed missing conversation is different. For example, if Codex has no saved history for a thread, the adapter starts a fresh thread. Forge still shows the saved transcript, but the model loses the earlier context.
@@ -41,6 +39,15 @@ An interrupted open may already have created a native conversation. The bridge r
 Adapters filter routine messages before Harness receives a diagnostic. The [Codex ignore list](../../../rust/forge/crates/forge-provider-codex/src/events/notice.rs) matches notification methods before the unknown-event warning. The [Copilot ignore list](../../../rust/forge/crates/forge-provider-copilot/src/events/notice.rs) matches message prefixes only within `session.info`, so it cannot suppress MCP failures or policy warnings.
 
 Adapters translate native notices into diagnostics that carry a severity, a failure category when available, and the scope that reported them. Harness forwards them to Neovim as notifications. For known unsupported interactive callbacks, the adapter returns a native rejection and publishes an error diagnostic while keeping the binding available. The diagnostic carries no authority over turn settlement.
+
+Adapters can drop an optional observation when they can still route the event and retain the evidence required for settlement. Each transport makes that distinction at its decoder.
+
+- Codex warns on malformed text or reasoning deltas and keeps reading. A conflicting usage replay leaves the accepted counters and accounting position intact. [Codex normalizer](../../../rust/forge/crates/forge-provider-codex/src/events/normalization.rs)
+- Copilot can skip a blank model or unusable usage report. The decoder still checks the active turn identity when processing a turn-end event. [Copilot decoder](../../../rust/forge/crates/forge-provider-copilot/src/events/decoder.rs)
+- Claude Code treats optional model, timing and usage data independently of its terminal result. The result decoder requires a known subtype, a result identity and an explicit error flag. [Claude Code wire decoder](../../../rust/forge/crates/forge-provider-claude/src/transport/wire/stdout.rs)
+- Antigravity decodes the ACP stop reason independently of optional usage. An invalid measurement can be omitted while the stop outcome remains available. [Antigravity prompt response](../../../rust/forge/crates/forge-provider-antigravity/src/transport/response.rs)
+
+A missing envelope, callback identity or terminal result can leave execution ownership or settlement unprovable. The owner applies the recovery policy in those cases.
 
 Adapters report temporary waits as turn metadata and attach streamed input, progress, and denial details to the tool items they describe. Harness displays waits in the working status and keeps tool details with their transcript entries. [Timeline and status presentation](timeline.md) describes both lifetimes.
 
@@ -72,8 +79,18 @@ A cancelled host call can finish before the adapter receives the interrupt. When
 
 The [recovery policy](../../../rust/forge/crates/forge-harness/src/exchange/recovery.rs) decides how much work to stop before the broker closes a provider binding. A confirmed refusal before dispatch or a failed turn with a usable binding and a settlement ticket can leave the conversation open. Harness still records the failed exchange, joins outstanding work and commits any ticket before allowing another prompt. Failed cleanup or a missing required acknowledgement prevents reuse.
 
-The exchange owner coordinates recovery for each provider generation. A failed interrupt, a lost collection result and a closed observation stream can all describe the same failure. The first report starts recovery. Later reports attach to it and can supply the failed turn's resources without extending the deadline. Storage failure closes execution because replacing the provider cannot restore missing history.
+For a structured quota, context limit, rate limit, authentication or request rejection, Harness can reuse the binding when the settlement ticket carries the matching native terminal failure. The ticket requires covered input, a native conversation checkpoint and successful publication of required execution evidence. A confirmed Codex quota failure can therefore leave the original thread available for the next prompt. The failed prompt remains failed, and replay still requires independent retry authorization and evidence about effects.
+
+The exchange owner coordinates recovery for each provider generation. A failed interrupt, a lost collection result and a closed observation stream can all describe the same failure. The first report starts recovery. Later reports attach to it and can supply the failed turn's resources without extending the deadline. Required host commit failures follow the [session admission boundary](harness.md#execution-recovery).
 
 Adapters classify failures by operation, phase and what may already have changed. Harness uses that evidence to decide whether retrying could duplicate work. Losing a transport alone does not establish that a request failed before execution.
+
+The [foreground collector](../../../rust/forge/crates/forge-harness/src/broker/mod.rs) closes the engine when the failure calls for replacement. [Admission cleanup](../../../rust/forge/crates/forge-harness/src/broker/execution/failure.rs) fences a staged engine when admission leaves native work uncollected. [Configuration writes](../../../rust/forge/crates/forge-harness/src/broker/configuration.rs) fence it when a settings change may have reached the provider without a corresponding host commit. Recovery in that case also needs the result of the pending configuration intent.
+
+The [execution registry](../../../rust/forge/crates/forge-harness/src/provider/session_execution/runtime.rs) checks that the old engine is unhealthy, collects it and requires its observations to be drained before retiring its slot. If ordinary retirement fails, [observation recovery](../../../rust/forge/crates/forge-harness/src/exchange/observation_recovery.rs) can terminate that exact binding and requires confirmation before continuing. The replacement must initialize successfully before execution admission reopens. The [Background manager](../../../rust/forge/crates/forge-harness/src/generation/manager.rs) also collects an unhealthy retained engine and drains its observer before replacing it.
+
+[Explicit Stop](../../../rust/forge/crates/forge-harness/src/exchange/driver.rs) starts its interrupt warning and deadline when the adapter call begins. It reports native failure or timeout before terminating the captured binding, and checks that the interrupt still addresses that invocation. [Transition collection](../../../rust/forge/crates/forge-harness/src/exchange/transition.rs) also verifies the active invocation and generation before terminating an overdue interrupt. Host release runs separately and can keep admission fenced after a native answer. Recovery needs proof that the captured invocation can no longer execute and that its callbacks and effects have been accounted for.
+
+Closing a controller is a separate lifecycle operation. [Session shutdown and force close](../../../rust/forge/crates/forge-harness/src/service/stop_session.rs) and [failed-owner retirement](../../../rust/forge/crates/forge-harness/src/service.rs) retire the old binding before admitting a successor. Host shutdown collects all remaining owners.
 
 Diagnostics preserve the provider's explanation when available. If cleanup also fails, the original operation and the collection failure remain distinct. The [protocol trace](../debugging.md#protocol-trace) records operation outcomes separately from user-facing errors.

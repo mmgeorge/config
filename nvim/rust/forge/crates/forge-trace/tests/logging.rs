@@ -54,6 +54,36 @@ fn session_log(trace: &TraceStore) -> String {
 }
 
 #[test]
+fn unavailable_aggregate_trace_preserves_session_detail() {
+    let directory = tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("harness-trace.jsonl")).unwrap();
+    let trace = open(directory.path()).unwrap();
+    tracing::dispatcher::with_default(&trace.dispatch(), || {
+        tracing::warn!(target: "forge::test", session_id = "session", event_name = "scan.delayed");
+    });
+
+    assert!(trace.flush().is_err());
+    let path = trace.session_status("session").path;
+    let detail = std::fs::read_to_string(path).unwrap();
+    assert!(detail.contains("scan.delayed"));
+    trace.close().unwrap();
+}
+
+#[test]
+fn trace_preference_applies_when_its_diagnostic_write_fails() {
+    let directory = tempdir().unwrap();
+    let trace = open(directory.path()).unwrap();
+    std::fs::File::create(directory.path().join("logs")).unwrap();
+
+    assert_eq!(
+        trace.configure(LogLevel::Trace).unwrap().level,
+        LogLevel::Trace
+    );
+    assert!(trace.flush().is_err());
+    trace.close().unwrap();
+}
+
+#[test]
 fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
     let directory = tempdir().unwrap();
     let storage = Storage::new(directory.path());

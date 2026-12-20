@@ -422,15 +422,18 @@ impl SessionPublications {
         {
             return Ok(());
         }
-        let result = presentation.flush_document();
         let ordered = std::mem::take(&mut wakes.ordered_flush);
-        if let Some(wake) = wakes.pending.take() {
+        let pending = wakes.pending.take();
+        let result = presentation.flush_document();
+        let pending = pending.filter(|_| result.is_ok());
+        let notify = ordered || pending.is_some();
+        if let Some(wake) = pending {
             match &mut wakes.ready {
                 Some(older) => older.overlay(wake.change),
                 None => wakes.ready = Some(wake.change),
             }
-            self.changed.notify_one();
-        } else if ordered {
+        }
+        if notify {
             self.changed.notify_one();
         }
         result
@@ -647,20 +650,49 @@ impl SessionPublications {
         )
     }
 
+    /// Try to publish a refreshable view update in order without retaining it for recovery.
+    pub(crate) fn publish_observation(&self, event: SessionEvent) {
+        let result = if event.event == DOCUMENT_WAKE {
+            self.decode_wake(&event)
+                .and_then(|change| self.retain_wake(change))
+        } else {
+            (|| {
+                let pending = self
+                    .recovery
+                    .lock()
+                    .map_err(|_| PublicationError::Unavailable)?;
+                if self.storage_failed() || !pending.is_empty() {
+                    return Err(PublicationError::Unavailable);
+                }
+                self.append(&event, None)?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result {
+            self.observation_failed(&event, &error);
+        }
+    }
+
     /// Retain one logical notification group atomically before the owner offers any of its frames.
     pub(crate) fn publish_batch(&self, events: Vec<SessionEvent>) -> Result<(), PublicationError> {
-        for event in &events {
+        for event in events.iter().filter(|event| event.event != DOCUMENT_WAKE) {
             self.validate(event)?;
         }
         let mut ordered = Vec::new();
         for event in events {
             if event.event == DOCUMENT_WAKE {
-                let change: DocumentChange = event.decode_payload()?;
+                let change = match self.decode_wake(&event) {
+                    Ok(change) => change,
+                    Err(error) => {
+                        self.observation_failed(&event, &error);
+                        continue;
+                    }
+                };
                 if change.is_handoff() {
                     self.supersede_pending_wake(change.revision)?;
                     ordered.push(event);
-                } else {
-                    self.retain_wake(change)?;
+                } else if let Err(error) = self.retain_wake(change) {
+                    self.observation_failed(&event, &error);
                 }
             } else {
                 ordered.push(event);
@@ -733,8 +765,7 @@ impl SessionPublications {
         _transport: Option<&MessageSender>,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
         if event.event == DOCUMENT_WAKE {
-            self.validate(&event)?;
-            let change: DocumentChange = event.decode_payload()?;
+            let change = self.decode_wake(&event)?;
             if change.is_handoff() {
                 self.supersede_pending_wake(change.revision)?;
             } else {
@@ -877,6 +908,20 @@ impl SessionPublications {
             return Err(PublicationError::SessionMismatch);
         }
         event.validate().map_err(|_| PublicationError::InvalidEvent)
+    }
+
+    fn decode_wake(&self, event: &SessionEvent) -> Result<DocumentChange, PublicationError> {
+        self.validate(event)?;
+        Ok(event.decode_payload()?)
+    }
+
+    fn observation_failed(&self, event: &SessionEvent, error: &PublicationError) {
+        tracing::warn!(
+            session_id = %self.session,
+            event = %event.event,
+            %error,
+            "session observation publication failed"
+        );
     }
 }
 
@@ -1146,6 +1191,26 @@ mod tests {
         assert_eq!(delivered.text, "after uncertainty");
         assert_eq!(delivered.publication.sequence, later.sequence().get());
         assert!(output.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_document_wake_does_not_discard_ordered_publications()
+    -> Result<(), PublicationError> {
+        let publications = SessionPublications::new("session")?;
+        let malformed = SessionEvent::new(
+            "session".into(),
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            serde_json::json!({"session_id": "session", "revision": "invalid"}),
+        )?;
+        publications.publish_batch(vec![event("first"), malformed, event("second")])?;
+        for text in ["first", "second"] {
+            let offered = publications.begin_offer()?.unwrap();
+            assert_eq!(offered.event().decode_payload::<Message>()?.text, text);
+            publications.complete_offer(offered.sequence(), DeliveryOutcome::Admitted)?;
+        }
+        assert!(!publications.storage_failed());
+        assert!(publications.begin_offer()?.is_none());
         Ok(())
     }
 

@@ -139,19 +139,12 @@ pub(crate) struct ToolEvent<'a> {
 /// Token evidence from an assistant call or a session usage snapshot.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(crate) struct Usage<'a> {
-    #[serde(borrow, deserialize_with = "optional")]
-    pub api_call_id: Option<&'a str>,
-    #[serde(deserialize_with = "optional")]
-    pub input_tokens: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub cache_read_tokens: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub reasoning_tokens: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub output_tokens: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub duration: Option<u64>,
+pub(crate) struct Usage {
+    pub input_tokens: Option<Row<u64>>,
+    pub cache_read_tokens: Option<Row<u64>>,
+    pub reasoning_tokens: Option<Row<u64>>,
+    pub output_tokens: Option<Row<u64>>,
+    pub duration: Option<Row<u64>>,
     #[serde(deserialize_with = "optional")]
     pub current_tokens: Option<u64>,
     #[serde(deserialize_with = "optional")]

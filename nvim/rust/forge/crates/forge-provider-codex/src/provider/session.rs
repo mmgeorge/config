@@ -66,9 +66,29 @@ fn reported_model<'de, D: serde::Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnReply {
     pub(super) turn_id: Option<String>,
-    pub(super) turn: Option<NativeIdentity>,
-    #[serde(default, deserialize_with = "reported_model")]
-    pub(super) model: Option<Option<String>>,
+    pub(super) turn: Option<TurnReplyIdentity>,
+    #[serde(default)]
+    pub(super) model: TurnReplyModel,
+}
+
+/// Keep the acknowledged turn ID independent of optional model metadata.
+#[derive(Deserialize)]
+pub(super) struct TurnReplyIdentity {
+    pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) model: TurnReplyModel,
+}
+
+/// Distinguish an explicit null from a missing or invalid model observation.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+pub(super) enum TurnReplyModel {
+    #[default]
+    #[serde(skip)]
+    Absent,
+    Null,
+    Model(String),
+    Invalid(serde::de::IgnoredAny),
 }
 
 pub(super) fn native_model_confirmation(

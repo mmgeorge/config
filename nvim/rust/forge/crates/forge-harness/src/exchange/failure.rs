@@ -62,19 +62,16 @@ fn mutation_unconfirmed(error: &crate::error::HarnessError) -> bool {
 
 /// Report whether a domain error came from owner storage rather than from domain validation.
 ///
-/// Storage failure fences the session for its lifetime, because no later command can certify its
-/// outcome. A domain rule that refused the command, such as continuing a task that is not
-/// running, leaves storage healthy, so classifying it as storage failure made one rejected
-/// command disable the whole session. Only SQLite, file I/O, and the owner's storage error types
-/// count as storage; everything else is a rejection of this command.
+/// A file read outside the store and a stale receipt say nothing about commit health.
 pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
     error.chain().any(|cause| {
         cause.is::<rusqlite::Error>()
-            || cause.is::<std::io::Error>()
+            || cause.is::<forge_harness_storage::StorageError>()
             || cause.is::<crate::storage::database::DatabaseError>()
             || cause.is::<crate::storage::writer::HistoryWriteFailure>()
             || cause.is::<super::journal::CommandJournalError>()
-            || cause.is::<super::input_receipts::InputReceiptError>()
+            || cause.downcast_ref::<super::input_receipts::InputReceiptError>()
+                .is_some_and(super::input_receipts::InputReceiptError::fences_execution)
             || cause.is::<OwnerStorageUnavailable>()
             || cause
                 .downcast_ref::<super::command::TaskCommandFailure>()
@@ -101,7 +98,8 @@ impl OperationFailure {
             // Contentious writes roll back and can be retried. If a provider mutation may
             // have taken effect, the command stays uncommitted so its caller can settle it.
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
-                if crate::storage::database::storage_busy(&error)
+                if matches!(error.kind(), crate::error::HarnessError::Sqlite(_))
+                    && crate::storage::database::storage_busy(&error)
                     && !mutation_unconfirmed(&error) =>
             {
                 StoppedCommand::Failed(CommandFailure::StorageBusy)
@@ -266,6 +264,24 @@ mod tests {
         .into();
         assert!(matches!(
             OperationFailure::Domain(corrupt).into_stopped_command("task"),
+            StoppedCommand::Uncommitted
+        ));
+    }
+
+    #[test]
+    fn rejected_input_and_file_read_do_not_disable_history() {
+        use super::super::input_receipts::InputReceiptError;
+        for error in [
+            InputReceiptError::StaleInput.into(),
+            std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+        ] {
+            assert!(matches!(
+                OperationFailure::Domain(error).into_stopped_command("task"),
+                StoppedCommand::Failed(super::super::command::CommandFailure::OperationRejected { .. })
+            ));
+        }
+        assert!(matches!(
+            OperationFailure::Domain(InputReceiptError::Queue(busy()).into()).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
     }

@@ -85,8 +85,24 @@ async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -
             "{event:?}"
         );
     }
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    client.wait_for_idle_event().await?;
     let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_deadline() -> Result<()> {
+    let (mut test, sending) = super::dispatch::dispatch(false)?.start().await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    assert!(client.stop(session, "stop").await?.input_suspended);
+    let notice = tokio::time::timeout(Duration::from_secs(21), next_interrupt_notice(client)).await;
+    assert!(notice.is_err(), "{notice:?}");
+    assert!(sending.release.send(Ok(())).is_ok());
+    client.submit(session, "next", "Read the label again").await?;
+    let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
     test.shutdown().await
 }

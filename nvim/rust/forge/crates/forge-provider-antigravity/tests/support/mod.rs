@@ -429,6 +429,20 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                     outgoing.push(rewind());
                     terminal(id, "end_turn")
                 }
+                "invalid_accounting" => reply(
+                    id,
+                    Terminal {
+                        stop_reason: "end_turn",
+                        usage: Some(Usage {
+                            input_tokens: 9,
+                            output_tokens: 2,
+                            cached_read_tokens: 0,
+                            cached_write_tokens: 0,
+                            thought_tokens: 4,
+                            total_tokens: 11,
+                        }),
+                    },
+                ),
                 "cancel_multiple" if !cancelled => {
                     pending_cancellation.push(id.clone());
                     return outgoing;

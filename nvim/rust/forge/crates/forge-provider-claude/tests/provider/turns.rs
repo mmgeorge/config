@@ -1,6 +1,33 @@
 use super::*;
 
 #[tokio::test]
+async fn malformed_terminal_usage_preserves_success_and_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut answer = answering_peer(&["The pond has two islands", "The survey is complete"]);
+        let mut first = true;
+        Box::new(move |frame| {
+            let mut replies = answer(frame)?;
+            if std::mem::take(&mut first) {
+                *replies.last_mut().unwrap() = Reply::ResultWithMalformedUsage {
+                    subtype: "success",
+                    is_error: false,
+                    uuid: uuid::Uuid::new_v4(),
+                    usage: "unavailable",
+                };
+            }
+            Some(replies)
+        })
+    });
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    for prompt in ["Count the islands", "Finish the survey"] {
+        let completed = run_turn(&provider, &mut opened, prompt, false).await;
+        assert!(matches!(completed.result().outcome(), forge_provider_api::turn::TurnOutcome::Completed { .. }));
+    }
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
 async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
     use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity};
     let directory = tempfile::tempdir().unwrap();

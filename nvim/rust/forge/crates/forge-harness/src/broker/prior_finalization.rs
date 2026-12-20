@@ -154,17 +154,11 @@ impl HarnessBroker {
             state.exchange.attributed_matches_checkpoint = false;
             return self.close_prior_without_checkpoint(state, outcome, events);
         }
-        match self.prepare_final_checkpoint(&state.exchange, outcome) {
-            Ok(capture) => Ok(PriorFinalizationAction::Final(Box::new(PriorFinalJob {
-                capture,
-                cancellation: self.turn_cancellation.capture(),
-            }))),
-            Err(error) => {
-                state.exchange.finalization_error =
-                    Some(crate::broker::display_error_chain(&error));
-                self.close_prior_without_checkpoint(state, outcome, events)
-            }
-        }
+        let capture = self.prepare_final_checkpoint(&state.exchange, outcome)?;
+        Ok(PriorFinalizationAction::Final(Box::new(PriorFinalJob {
+            capture,
+            cancellation: self.turn_cancellation.capture(),
+        })))
     }
 
     /// Persist a completed baseline only to the runtime that admitted it.
@@ -200,17 +194,12 @@ impl HarnessBroker {
         }) {
             return Err(TurnCancelled.into());
         }
-        let diagnostic = match result
-            .and_then(|capture| self.commit_final_checkpoint(&mut state.exchange, capture))
-        {
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {
-                return self.finish_prior_finalization(state, events);
-            }
-            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                "closing checkpoint became stale".to_owned()
-            }
-            Err(error) if state.exchange.is_finished() => return Err(error),
-            Err(error) => crate::broker::display_error_chain(&error),
+        let committed =
+            checkpoint_settlement::FinalCheckpointCommit::from_capture(result, |capture| {
+                self.commit_final_checkpoint(&mut state.exchange, capture)
+            })?;
+        let Some(diagnostic) = committed.unavailable_reason() else {
+            return self.finish_prior_finalization(state, events);
         };
         let outcome = state
             .exchange

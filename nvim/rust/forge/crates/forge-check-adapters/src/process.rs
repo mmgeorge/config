@@ -12,6 +12,7 @@ const LINE_LIMIT: usize = 8 * 1024 * 1024;
 const STDERR_LIMIT: usize = 16 * 1024;
 
 use forge_checks::OutputFormat;
+use forge_process::check::{CheckChild, CheckCollection};
 /// Launch child trees with one command's cancellation, absolute deadline, and live output.
 pub struct AdapterProcesses {
     watchdog: crate::watchdog::CheckWatchdog,
@@ -19,6 +20,7 @@ pub struct AdapterProcesses {
     deadline: Instant,
     output: crate::LiveCheckOutput,
     owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
+    collection: Option<CheckCollection>,
 }
 
 impl AdapterProcesses {
@@ -40,6 +42,7 @@ impl AdapterProcesses {
             deadline,
             output: crate::LiveCheckOutput::new(),
             owner: None,
+            collection: None,
         }
     }
 
@@ -54,6 +57,12 @@ impl AdapterProcesses {
         owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
     ) -> Self {
         self.owner = owner;
+        self
+    }
+
+    /// Report process tree cleanup to the containing check supervisor.
+    pub fn collection_bind(mut self, collection: CheckCollection) -> Self {
+        self.collection = Some(collection);
         self
     }
 
@@ -101,8 +110,9 @@ impl AdapterProcesses {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.active()?;
-        let mut child = forge_process::check::CheckChild::spawn(command, self.owner.clone())
-            .map_err(AdapterError::Launch)?;
+        let mut child =
+            CheckChild::spawn_tracked(command, self.owner.clone(), self.collection.as_ref())
+                .map_err(AdapterError::Launch)?;
         let stdin = child.stdin.take();
         let mut stdout = child
             .stdout

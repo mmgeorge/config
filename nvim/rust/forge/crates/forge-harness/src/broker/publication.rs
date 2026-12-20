@@ -178,6 +178,36 @@ pub struct PlanProgressUpdate {
 }
 
 impl SessionUpdate {
+    /// Identify display updates whose loss leaves execution and receipt ownership intact.
+    pub(crate) fn is_observation(&self) -> bool {
+        match self {
+            Self::Agent { .. }
+            | Self::Terminals { .. }
+            | Self::ContextUsage { .. }
+            | Self::TurnStatus { .. }
+            | Self::Timeline { .. }
+            | Self::CleanupProgress { .. }
+            | Self::Diagnostic { .. } => true,
+            Self::DocumentChanged { patch } => !matches!(
+                patch.notification().status(),
+                Some(crate::session::state_machine::SessionPhase::Working {
+                    activity: crate::session::state_machine::WorkflowActivity::HandingOff,
+                    ..
+                })
+            ),
+            Self::ChecksChanged
+            | Self::ExecutionState { .. }
+            | Self::Submission { .. }
+            | Self::Approval { .. }
+            | Self::Runtime { .. }
+            | Self::ContextCompacted { .. }
+            | Self::TurnStarted { .. }
+            | Self::PlanProgress { .. }
+            | Self::Configuration { .. }
+            | Self::CheckFailure { .. } => false,
+        }
+    }
+
     /// Project already attributed native and host observations into editor notifications.
     pub fn from_observation(observation: &HarnessEvent) -> Option<Self> {
         use crate::provider::HostEvent;

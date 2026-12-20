@@ -9,6 +9,7 @@ use crate::{
     buffer::session::SessionPresentation,
     exchange::SessionPublications,
 };
+use forge_process::check::{CheckChild, CheckCollection};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -44,7 +45,14 @@ struct CheckExecutionContext<'target> {
     sink: Option<&'target SessionUpdateSink>,
     deadline: Option<CheckDeadline>,
     planned_inputs: Option<&'target super::discovery::DiscoveryInputs>,
-    process_owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
+    processes: CheckProcessResources<'target>,
+}
+
+/// Keep reservation authority and cleanup evidence shared by a check's launchers.
+#[derive(Clone, Copy)]
+pub(super) struct CheckProcessResources<'target> {
+    pub(super) owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
+    pub(super) collection: &'target CheckCollection,
 }
 
 /// Bound a planned run from admission through its final source validation.
@@ -126,6 +134,13 @@ struct CheckStateStore {
 struct ActiveCheck {
     cancellation: Arc<CheckCancellation>,
     tool_admitted: bool,
+    _uncollected: Option<UncollectedCheck>,
+}
+
+struct UncollectedCheck {
+    _workspace: super::reservation::CheckReservation,
+    _ticket: Option<super::serial_group::Ticket>,
+    _parent_permit: Option<crate::command::ExecutionPermit>,
 }
 
 impl CheckStateStore {
@@ -811,6 +826,14 @@ impl CheckSupervisor {
         Ok(())
     }
 
+    /// Confirm the supervisor settled the named run and removed its process claim.
+    pub(super) fn run_collected(&self, id: &str) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            !state.active.contains_key(id)
+                && state.records.get(id).is_some_and(|run| run.completed_at_ms.is_some())
+        })
+    }
+
     /// Builds exact commands from saved definitions and task selectors before acquiring execution ownership.
     pub(crate) fn prepare(
         &self,
@@ -1266,6 +1289,7 @@ impl CheckSupervisor {
             ActiveCheck {
                 cancellation: Arc::clone(&cancellation),
                 tool_admitted: true,
+                _uncollected: None,
             },
         );
         drop(state);
@@ -1488,6 +1512,7 @@ impl CheckSupervisor {
             ActiveCheck {
                 cancellation: Arc::clone(&cancelled),
                 tool_admitted: queued,
+                _uncollected: None,
             },
         );
         Ok(AdmittedCheckRun {
@@ -1505,7 +1530,7 @@ impl CheckSupervisor {
     async fn run_admitted(
         self: &Arc<Self>,
         admitted: AdmittedCheckRun,
-        ticket: Option<&super::serial_group::Ticket>,
+        ticket: Option<super::serial_group::Ticket>,
         sink: Option<SessionUpdateSink>,
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<CheckRun> {
@@ -1521,15 +1546,19 @@ impl CheckSupervisor {
         } = admitted;
         let path = self.root.join(&run.id).join("record.json");
         let process_owner = _workspace.process_owner();
+        let collection = CheckCollection::default();
         use futures_util::FutureExt;
         let result = std::panic::AssertUnwindSafe(self.run_inner(
             &mut run,
             CheckExecutionContext {
-                ticket,
+                ticket: ticket.as_ref(),
                 sink: sink.as_ref(),
                 deadline,
                 planned_inputs: planned_inputs.as_ref(),
-                process_owner: &process_owner,
+                processes: CheckProcessResources {
+                    owner: &process_owner,
+                    collection: &collection,
+                },
             },
             &cancelled,
             external_cancelled.as_ref(),
@@ -1547,6 +1576,37 @@ impl CheckSupervisor {
                 "check worker panicked: {cause}"
             )))
         });
+        if !collection.confirm().await {
+            let error = crate::error::HarnessError::Rejected(format!(
+                "Check {} could not confirm process collection",
+                run.id
+            ));
+            let retained = self.retain_uncollected(
+                &run.id,
+                UncollectedCheck {
+                    _workspace,
+                    _ticket: ticket,
+                    _parent_permit,
+                },
+            );
+            if let Some(sink) = sink.as_ref() {
+                self.notification().error(
+                    sink,
+                    SessionUpdate::CheckFailure {
+                        run_id: run.id.clone(),
+                        error: error.to_string(),
+                    },
+                );
+            }
+            let error = match result {
+                Err(primary) => primary.with_secondary(error),
+                Ok(()) => error,
+            };
+            return Err(match retained {
+                Err(secondary) => error.with_secondary(secondary),
+                Ok(()) => error,
+            });
+        }
         if let Some(planned) = &mut run.planned_tests {
             planned.record_results(&run.commands);
         }
@@ -1637,6 +1697,19 @@ impl CheckSupervisor {
         Ok(terminal.as_ref().clone())
     }
 
+    fn retain_uncollected(&self, run_id: &str, resources: UncollectedCheck) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
+        let run = state
+            .active
+            .get_mut(run_id)
+            .context("uncollected check lost ownership")?;
+        run._uncollected = Some(resources);
+        Ok(())
+    }
+
     /// Bind check delivery to the inbox of the admitting session owner.
     pub(crate) fn attach_delivery(
         &self,
@@ -1720,7 +1793,7 @@ impl CheckSupervisor {
             sink,
             deadline,
             planned_inputs,
-            process_owner,
+            processes,
         } = execution;
         if let Some(deadline) = deadline {
             deadline.check()?;
@@ -1733,7 +1806,7 @@ impl CheckSupervisor {
                 planned_inputs.context("planned discovery inputs missing")?,
                 cancelled,
                 external_cancelled,
-                process_owner,
+                processes,
             )
             .await?;
             if run.state == CheckState::Interrupted {
@@ -1879,6 +1952,9 @@ impl CheckSupervisor {
                     external_cancelled,
                 )
                 .await;
+            if !processes.collection.confirm().await {
+                return execution_result;
+            }
             if let Err(error) = &execution_result {
                 run.commands[index].state = if cancelled.requested.load(Ordering::Acquire)
                     || external_cancelled.is_some_and(|value| *value.borrow())
@@ -2048,7 +2124,7 @@ impl CheckSupervisor {
             sink,
             deadline,
             planned_inputs: _,
-            process_owner: _,
+            processes: _,
         } = target;
         let workspace = Path::new(&run.workspace);
         let directory = workspace
@@ -2127,10 +2203,13 @@ impl CheckSupervisor {
             None => CheckDeadline::new(self.execution_timeout()?),
         };
         deadline.check()?;
-        let mut child =
-            forge_process::check::CheckChild::spawn(command, Some(target.process_owner.clone()))
-                .map_err(super::failure::CheckFailure::launch)
-                .context("start configured check")?;
+        let mut child = CheckChild::spawn_tracked(
+            command,
+            Some(target.processes.owner.clone()),
+            Some(target.processes.collection),
+        )
+        .map_err(super::failure::CheckFailure::launch)
+        .context("start configured check")?;
         let mut stdout = child.stdout.take().context("check stdout unavailable")?;
         let mut stderr = child.stderr.take().context("check stderr unavailable")?;
         let process_cancelled = Arc::clone(cancelled);
@@ -2314,7 +2393,8 @@ impl CheckSupervisor {
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
         let processes = AdapterProcesses::new(stopped, deadline.instant())
             .bind_output(run.commands[index].live_output.clone())
-            .owner_bind(Some(target.process_owner.clone()));
+            .owner_bind(Some(target.processes.owner.clone()))
+            .collection_bind(target.processes.collection.clone());
         let workspace = dunce::canonicalize(&run.workspace)?;
         let context = ExecutionContext {
             ticket: target.ticket,
@@ -2499,7 +2579,8 @@ impl CheckSupervisor {
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
         let processes = AdapterProcesses::new(receiver, deadline.instant())
             .bind_output(run.commands[index].live_output.clone())
-            .owner_bind(Some(target.process_owner.clone()));
+            .owner_bind(Some(target.processes.owner.clone()))
+            .collection_bind(target.processes.collection.clone());
         let workspace = Path::new(&run.workspace).canonicalize()?;
         let adapter_context = AdapterContext {
             workspace: &workspace,
@@ -2875,26 +2956,6 @@ impl CheckSupervisor {
         if run.state != CheckState::Running {
             state.active.remove(&run.id);
         }
-        let activity = state.check_status();
-        let mut presentation = self.presentation.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("check presentation lock poisoned")
-        })?;
-        if run.completed_at_ms.is_some() && run.owner.exchange_id().is_some() {
-            presentation.remember_check_output(run);
-        }
-        let needs_saved_owner = run.state != CheckState::Running
-            && run
-                .owner
-                .exchange_id()
-                .is_some_and(|id| !presentation.owns_live_exchange(id))
-            && crate::storage::state::database(&self.data_root).exists();
-        let patch = if needs_saved_owner {
-            let store = crate::storage::HistoryReader::current(&self.data_root)?;
-            presentation.update_committed_checks(&store, run, activity)?
-        } else {
-            presentation.update_checks(run, activity)?
-        };
-        drop(presentation);
         let error = run
             .lifecycle
             .last()
@@ -2916,10 +2977,39 @@ impl CheckSupervisor {
                 },
             );
         }
-        self.publish_progress(sink, patch);
+        match self.progress_patch(run, state.check_status()) {
+            Ok(patch) => self.publish_progress(sink, patch),
+            Err(error) => {
+                tracing::warn!(run_id = run.id, %error, "check progress could not be projected");
+            }
+        }
         drop(state);
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    fn progress_patch(
+        &self,
+        run: &Arc<CheckRun>,
+        activity: Option<super::CheckStatus>,
+    ) -> Result<crate::timeline::stream::TimelinePatch> {
+        let mut presentation = self.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("check presentation lock poisoned")
+        })?;
+        if run.completed_at_ms.is_some() && run.owner.exchange_id().is_some() {
+            presentation.remember_check_output(run);
+        }
+        let needs_saved_owner = run.state != CheckState::Running
+            && run
+                .owner
+                .exchange_id()
+                .is_some_and(|id| !presentation.owns_live_exchange(id))
+            && crate::storage::state::database(&self.data_root).exists();
+        if needs_saved_owner {
+            let store = crate::storage::HistoryReader::current(&self.data_root)?;
+            return presentation.update_committed_checks(&store, run, activity);
+        }
+        presentation.update_checks(run, activity)
     }
 
     /// Project the owner's waiting selections under the same lock as running checks.
@@ -3069,9 +3159,8 @@ impl CheckSupervisor {
         state.task.retain(|_, task| !task.is_finished());
         let work = async move {
             let mut result = supervisor
-                .run_admitted(admitted, ticket.as_ref(), sink, external_cancelled)
+                .run_admitted(admitted, ticket, sink, external_cancelled)
                 .await;
-            drop(ticket);
             match supervisor.state.lock() {
                 Ok(mut state) => {
                     state.task.remove(&task_id);

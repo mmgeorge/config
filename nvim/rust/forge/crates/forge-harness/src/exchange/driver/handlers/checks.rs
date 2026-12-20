@@ -234,7 +234,6 @@ impl ExchangeDriver {
         let DriverState {
             command_messages,
             deferred_publications,
-            automatic_checks,
             automatic_publication,
             ..
         } = state;
@@ -251,11 +250,7 @@ impl ExchangeDriver {
             }
             Ok(None) => *automatic_publication = None,
             Err(error) => {
-                *automatic_publication = None;
-                if let Some(checks) = automatic_checks.as_mut() {
-                    checks.fail(error.into());
-                    let _ = checks.cancel();
-                }
+                tracing::warn!(session_id = env.session_id, step, %error, "automatic check update lost");
             }
         }
         WakeEnd::Finished
@@ -375,7 +370,7 @@ impl ExchangeDriver {
         step: u64,
         _foreground_status: &TurnStatus,
         _closed: &mut bool,
-        wake: Option<Result<crate::checks::owner::CheckOwnerCompletion, tokio::task::JoinError>>,
+        wake: Option<crate::checks::owner::CheckOwnerCompletion>,
     ) -> WakeEnd {
         let DriverEnv {
             session_id,
@@ -387,23 +382,21 @@ impl ExchangeDriver {
             check_scope,
             ..
         } = state;
-        match wake {
-            Some(Ok(completion)) => {
-                if let Err(error) = &completion.outcome {
-                    tracing::warn!(session_id, step, ?error, "check completion failed");
-                }
-                check_runs.settle(&completion);
-                if check_scope.as_ref() != Some(&completion.scope) {
-                    let _ = check_runs.retire_scope(&completion.scope);
-                }
-                services.input.changed.notify_one();
-            }
-            Some(Err(error)) => {
-                tracing::error!(session_id, step, %error, "check worker failed");
-                self.execution_fail(services);
-            }
-            None => {}
+        let Some(completion) = wake else {
+            return WakeEnd::Finished;
+        };
+        let run_id = &completion.run_id;
+        if let Err(error) = &completion.outcome {
+            tracing::warn!(session_id, step, run_id, ?error, "check completion failed");
         }
+        if !check_runs.settle(&completion) {
+            tracing::error!(session_id, step, run_id, "check collection remains unconfirmed");
+            return WakeEnd::Finished;
+        }
+        if check_scope.as_ref() != Some(&completion.scope) {
+            let _ = check_runs.retire_scope(&completion.scope);
+        }
+        services.input.changed.notify_one();
         WakeEnd::Finished
     }
 }

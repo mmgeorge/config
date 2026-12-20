@@ -11,7 +11,7 @@ use forge_provider_api::{
     events::{EventDeliveryError, ProviderEventStream},
     session::{HostToolEndpoint, ResourceLease, SessionBinding, SessionMode, SessionRequest},
 };
-use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 use tracing::Instrument;
 
 use crate::tools::control_server::ControlServer;
@@ -1055,6 +1055,7 @@ impl ProviderBridge {
                     .collect_unconsumed_invocation(
                         &native_scope,
                         OperationControl::cancellation_collection()?,
+                        None,
                     )
                     .await;
                 let collected = match collected {
@@ -2836,6 +2837,7 @@ impl ProviderBridge {
             scope,
             forge_provider_api::operations::InterruptInput::Retain,
             OperationControl::fresh(ProviderOperation::TurnInterrupt)?,
+            None,
         )
         .await
     }
@@ -2845,11 +2847,13 @@ impl ProviderBridge {
     pub(crate) async fn collect_invocation(
         &self,
         scope: forge_provider_api::InvocationScope,
+        progress: watch::Sender<super::NativeInterrupt>,
     ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
         self.cancel_in_context(
             scope,
             forge_provider_api::operations::InterruptInput::Retain,
             OperationControl::cancellation_collection()?,
+            Some(progress),
         )
         .await
     }
@@ -2859,8 +2863,9 @@ impl ProviderBridge {
         &self,
         scope: forge_provider_api::InvocationScope,
         input: forge_provider_api::operations::InterruptInput,
+        progress: Option<watch::Sender<super::NativeInterrupt>>,
     ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        self.cancel_in_context(scope, input, OperationControl::cancellation_collection()?)
+        self.cancel_in_context(scope, input, OperationControl::cancellation_collection()?, progress)
             .await
     }
 
@@ -2870,6 +2875,7 @@ impl ProviderBridge {
         scope: forge_provider_api::InvocationScope,
         input: forge_provider_api::operations::InterruptInput,
         operation: OperationControl,
+        progress: Option<watch::Sender<super::NativeInterrupt>>,
     ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
         let host = self
             .sessions
@@ -2897,6 +2903,12 @@ impl ProviderBridge {
             }
         }
         let context = operation.context();
+        if let Some(progress) = &progress {
+            progress.send_replace(super::NativeInterrupt::Pending {
+                scope: scope.clone(),
+                started_at: tokio::time::Instant::now(),
+            });
+        }
         let native = super::operation::observe(
             &self.core_events,
             ProviderOperation::TurnInterrupt,
@@ -2913,9 +2925,7 @@ impl ProviderBridge {
             ),
         )
         .await;
-        let host_collection = collect_selected_invocations(invocation.into_iter().collect()).await;
-        match (native, host_collection) {
-            (Ok(settlement), Ok(())) => {
+        let native = native.and_then(|settlement| {
                 if settlement.operation_id != *context.id()
                     || settlement.thread_id != scope.owner().thread_id()
                     || settlement.turn_id
@@ -2933,8 +2943,18 @@ impl ProviderBridge {
                         forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
                     ));
                 }
-                self.wait_watermark(&scope.owner(), settlement.watermark)
-                    .await?;
+                Ok(settlement)
+        });
+        if let Some(progress) = progress {
+            progress.send_replace(super::NativeInterrupt::Answered {
+                scope: scope.clone(),
+                result: native.as_ref().map(|_| ()).map_err(Clone::clone),
+            });
+        }
+        let host_collection = collect_selected_invocations(invocation.into_iter().collect()).await;
+        match (native, host_collection) {
+            (Ok(settlement), Ok(())) => {
+                self.wait_watermark(&scope.owner(), settlement.watermark).await?;
                 Ok(settlement)
             }
             (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -2952,6 +2972,7 @@ impl ProviderBridge {
         &self,
         scope: &forge_provider_api::InvocationScope,
         retirement: super::submission::SubmissionRetirement,
+        progress: Option<watch::Sender<super::NativeInterrupt>>,
     ) -> Result<(), ProviderError> {
         match retirement {
             super::submission::SubmissionRetirement::Cancelled => {}
@@ -2960,7 +2981,7 @@ impl ProviderBridge {
                 return Err(ProviderError::MutationUnconfirmed);
             }
         }
-        self.collect_unconsumed_invocation(scope, OperationControl::cancellation_collection()?)
+        self.collect_unconsumed_invocation(scope, OperationControl::cancellation_collection()?, progress)
             .await
     }
 
@@ -2970,6 +2991,7 @@ impl ProviderBridge {
         &self,
         scope: &forge_provider_api::InvocationScope,
         collection: OperationControl,
+        progress: Option<watch::Sender<super::NativeInterrupt>>,
     ) -> Result<(), ProviderError> {
         let host = self.sessions.lock().await.get(&scope.owner()).cloned();
         let Some(host) = host else {
@@ -2987,6 +3009,12 @@ impl ProviderBridge {
         {
             let span = self.register_binding_operation(&collection.context(), &bound.binding.id)
                 .await?;
+            if let Some(progress) = &progress {
+                progress.send_replace(super::NativeInterrupt::Pending {
+                    scope: scope.clone(),
+                    started_at: tokio::time::Instant::now(),
+                });
+            }
             let interrupt = self
                 .binding_collection
                 .adapter()
@@ -2998,15 +3026,14 @@ impl ProviderBridge {
                         input: forge_provider_api::operations::InterruptInput::Retain,
                     },
                 );
-            match trace(ProviderOperation::TurnInterrupt, interrupt).instrument(span).await
+            let reply = match trace(ProviderOperation::TurnInterrupt, interrupt).instrument(span).await
             {
                 Ok(settlement)
                     if settlement.operation_id == *collection.context().id()
                         && settlement.thread_id == scope.owner().thread_id()
                         && scope.turn_id().is_ok_and(|turn| settlement.turn_id == turn) =>
                 {
-                    self.wait_watermark(&scope.owner(), settlement.watermark)
-                        .await
+                        Ok(Some(settlement.watermark))
                 }
                 Ok(_) => Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
@@ -3015,8 +3042,19 @@ impl ProviderBridge {
                     if failure.operation() == ProviderOperation::TurnInterrupt
                         && failure.kind() == ProviderFailureKind::WrongInvocation =>
                 {
-                    Ok(())
+                        Ok(None)
                 }
+                Err(error) => Err(error),
+            };
+            if let Some(progress) = progress {
+                progress.send_replace(super::NativeInterrupt::Answered {
+                    scope: scope.clone(),
+                    result: reply.as_ref().map(|_| ()).map_err(Clone::clone),
+                });
+            }
+            match reply {
+                Ok(Some(watermark)) => self.wait_watermark(&scope.owner(), watermark).await,
+                Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }
         } else {

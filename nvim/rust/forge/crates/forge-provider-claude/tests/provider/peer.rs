@@ -307,6 +307,13 @@ pub(super) enum Reply {
         uuid: Uuid,
     },
     Result(TurnResult),
+    #[serde(rename = "result")]
+    ResultWithMalformedUsage {
+        subtype: &'static str,
+        is_error: bool,
+        uuid: Uuid,
+        usage: &'static str,
+    },
     ToolProgress { tool_use_id: &'static str, elapsed_time_seconds: u64 },
     ToolUseSummary { preceding_tool_use_ids: Vec<&'static str>, summary: &'static str },
     ConversationReset,

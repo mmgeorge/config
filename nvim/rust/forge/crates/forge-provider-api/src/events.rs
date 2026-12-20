@@ -62,6 +62,8 @@ enum ObservationAdmission {
     Apply,
     /// Acknowledge an exactly matching replay without publishing its effects again.
     IdenticalReplay,
+    /// Ignore a delta whose original item or turn already ended.
+    RetiredDelta,
 }
 
 /// Retain one item's ownership for the binding's life so late replays are still validated.
@@ -969,7 +971,7 @@ impl ProviderEventSink {
                     match event {
                         crate::MessageItemEvent::Delta(_) => {
                             if turn_completed || owner.completion.is_some() {
-                                return Err(retired());
+                                return Ok(ObservationAdmission::RetiredDelta);
                             }
                         }
                         crate::MessageItemEvent::Classified(incoming) => {
@@ -1078,7 +1080,7 @@ impl ProviderEventSink {
         let admission = self
             .validate(&event)
             .inspect_err(|error| self.fail(error.clone()))?;
-        if admission == ObservationAdmission::IdenticalReplay {
+        if admission != ObservationAdmission::Apply {
             return Ok(());
         }
         self.send_encoded(event)
@@ -1201,7 +1203,7 @@ impl ProviderEventSink {
         let admission = self
             .validate(&event)
             .inspect_err(|error| self.fail(error.clone()))?;
-        if admission == ObservationAdmission::IdenticalReplay {
+        if admission != ObservationAdmission::Apply {
             return Ok(());
         }
         for observer in &self.observer {

@@ -91,14 +91,6 @@ impl SteeringDispatchTarget {
         self.parent.steer(input).await
     }
 
-    /// Fence the exact engine captured before dispatch, rather than looking up its replacement.
-    async fn fence(
-        &self,
-        generation: &ProviderGenerationPermit,
-    ) -> Result<(), crate::provider::ProviderError> {
-        self.execution(generation).await?.close().await
-    }
-
     /// Get one immutable engine binding under the admitted provider generation.
     async fn execution(
         &self,
@@ -1042,12 +1034,9 @@ impl InputDeliveryRun {
                 };
                 // Observe handoff once; the native acknowledgment and actual worker remain owned.
                 queued.take();
-                result.map_err(|_| {
-                    OperationFailure::InputObservation(crate::provider::ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::LifecycleUnavailable,
-                    ))
-                })?;
-                self.release_steering_order(services);
+                if result.is_ok() {
+                    self.release_steering_order(services);
+                }
                 Ok(InputDeliveryProgress::waiting())
             }
             InputDeliveryEvent::Steered(result) => {
@@ -1175,19 +1164,19 @@ impl InputDeliveryRun {
                 if matches!(record.delivery, SendAttemptState::Accepted { .. })
                     && self.message.purpose.task_receipt().is_some()
                 {
-                    events.push(
-                        SessionEvent::new(
-                            services.observer.session_id().into(),
-                            forge_protocol::contract::SessionEventName::SessionChanged,
-                            crate::exchange::notification::Notification::Session {
-                                snapshot: &services
-                                    .observer
-                                    .publish_resident(broker)
-                                    .map_err(OperationFailure::Domain)?,
-                            },
-                        )
-                        .expect("session notification is serializable"),
-                    );
+                    match services.observer.publish_resident(broker) {
+                        Ok(snapshot) => events.push(
+                            SessionEvent::new(
+                                services.observer.session_id().into(),
+                                forge_protocol::contract::SessionEventName::SessionChanged,
+                                crate::exchange::notification::Notification::Session {
+                                    snapshot: &snapshot,
+                                },
+                            )
+                            .expect("session notification is serializable"),
+                        ),
+                        Err(error) => tracing::warn!(%error, "failed to publish accepted task input"),
+                    }
                 }
                 Ok(InputDeliveryProgress::Finished {
                     events,
@@ -1278,27 +1267,18 @@ impl InputDeliveryRun {
     }
 
     /// Transfer all uncertain jobs and capabilities rather than detaching timed-out work.
-    pub(super) fn retain(self) -> RetainedInput {
+    pub(super) fn retain(
+        self,
+        failure: OperationFailure,
+        receipt_failure: Option<super::input_receipts::InputReceiptError>,
+    ) -> RetainedInput {
         let mut completion = None;
-        // A consumed send result must not erase the engine needed after a later commit failure.
-        let settled_steering = match (&self.destination, &self.stage) {
-            (InputDestination::Steering { target, .. }, stage)
-                if !matches!(stage, DeliveryStage::Steering { .. }) =>
-            {
-                target.engine.get().cloned()
-            }
-            (InputDestination::Foreground { .. }, _) | (InputDestination::Steering { .. }, _) => {
-                None
-            }
-        };
+        let collects_foreground = self.transition.is_some();
         let mut retained = self
             .transition
             .map(ExchangeStop::into_retained)
             .unwrap_or_else(|| RetainedTransition::configuration(self.control));
         retained.retain_generation(self.generation);
-        if let Some(engine) = settled_steering {
-            retained.retain_job(tokio::spawn(async move { engine.close().await }));
-        }
         match self.work {
             PreparationWork::Settings(run) => {
                 if let Some(job) = (*run).into_collection_job() {
@@ -1328,18 +1308,10 @@ impl InputDeliveryRun {
                     .map(drop)
                     .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)
             })),
-            DeliveryStage::Steering { task, flight, .. } => {
-                // Fence the captured engine before joining an overdue native send that may need cancellation.
+            DeliveryStage::Steering { task, .. } => {
                 retained.retain_job(tokio::spawn(async move {
-                    let collected = flight.target.fence(&flight.generation).await;
-                    let joined = task.await;
-                    match (collected, joined) {
-                        (Ok(()), Ok(_)) => Ok(()),
-                        (Err(error), _) => Err(error),
-                        (Ok(()), Err(_)) => {
-                            Err(crate::provider::ProviderError::MutationUnconfirmed)
-                        }
-                    }
+                    task.await
+                        .map_err(|_| crate::provider::ProviderError::MutationUnconfirmed)?
                 }));
             }
             DeliveryStage::Work
@@ -1356,6 +1328,9 @@ impl InputDeliveryRun {
         }
         RetainedInput {
             input: self.input,
+            failure,
+            receipt_failure,
+            collects_foreground,
             messages: self.messages,
             retained,
             execution: self.execution,
@@ -1604,6 +1579,9 @@ impl InputDeliveryRun {
 /// Retain failed internal input work until actual collection and owner-side fact application.
 pub(super) struct RetainedInput {
     pub(super) input: InputRevision,
+    pub(super) failure: OperationFailure,
+    pub(super) receipt_failure: Option<super::input_receipts::InputReceiptError>,
+    pub(super) collects_foreground: bool,
     pub(super) messages: Option<MessageSender>,
     pub(super) retained: RetainedTransition,
     pub(super) execution: Option<ExecutionPermit>,

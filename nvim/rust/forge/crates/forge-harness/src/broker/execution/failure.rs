@@ -323,18 +323,6 @@ impl std::fmt::Display for ForegroundFailureContext {
 
 impl std::error::Error for ForegroundFailureContext {}
 
-fn checkpoint_failure(
-    result: Result<checkpoint_settlement::FinalCheckpointCommit>,
-) -> Option<crate::HarnessError> {
-    match result {
-        Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => None,
-        Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-            Some("closing checkpoint became stale".into())
-        }
-        Err(error) => Some(error),
-    }
-}
-
 impl HarnessBroker {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         let observed_children = self.observed_children.settled_children(&exchange.id)?;
@@ -959,14 +947,6 @@ impl HarnessBroker {
                 Err(error) => {
                     staged.exchange.finalization_error =
                         Some(crate::broker::display_error_chain(&error));
-                    if let Some(outcome) = staged.exchange.finalization_outcome()
-                        && let Err(save) =
-                            self.finish_failed_exchange(&mut staged.exchange, outcome)
-                    {
-                        failure
-                            .secondary
-                            .push(save.context("record staged failure"));
-                    }
                     failure
                         .secondary
                         .push(error.context("finalize staged exchange"));
@@ -990,9 +970,7 @@ impl HarnessBroker {
         let patch = self.present_admitted_interaction(exchange);
         match patch {
             Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
-            Err(error) => failure
-                .secondary
-                .push(error.context("stage failed exchange presentation")),
+            Err(error) => tracing::warn!(%error, "could not present failed exchange"),
         }
         self.prepare_foreground_failure_publication(admission)
     }
@@ -1019,20 +997,16 @@ impl HarnessBroker {
             .staged_interaction
             .as_mut()
             .context("staged exchange disappeared")?;
-        if let Some(error) = checkpoint_failure(
-            result.and_then(|capture| self.commit_final_checkpoint(&mut staged.exchange, capture)),
-        ) {
-            let diagnostic = display(&error);
-            failure.secondary.push(error);
+        let committed =
+            checkpoint_settlement::FinalCheckpointCommit::from_capture(result, |capture| {
+                self.commit_final_checkpoint(&mut staged.exchange, capture)
+            })?;
+        if let Some(diagnostic) = committed.unavailable_reason() {
+            tracing::warn!(exchange_id = staged.exchange.id, %diagnostic);
             if let Some(outcome) = staged.exchange.finalization_outcome() {
                 staged.exchange.finalization_error = Some(diagnostic);
-                if let Err(error) = self.finish_failed_exchange(&mut staged.exchange, outcome) {
-                    failure
-                        .secondary
-                        .push(error.context("close staged exchange"));
-                }
+                self.finish_failed_exchange(&mut staged.exchange, outcome)?;
             }
-            failure.admission_baseline_failed = true;
         }
         self.advance_staged_admission_failure(admission)
     }
@@ -1379,16 +1353,7 @@ impl HarnessBroker {
                         interaction.append_checkpoint_diagnostic(
                             crate::broker::display_error_chain(&error),
                         );
-                        if let Some(outcome) = interaction.record().finalization_outcome()
-                            && let Err(save) = interaction.finish_failed_exchange(self, outcome)
-                        {
-                            failure
-                                .secondary
-                                .push(save.context("record failure checkpoint"));
-                        }
-                        failure
-                            .secondary
-                            .push(error.context("prepare failure checkpoint"));
+                        failure.secondary.push(error.context("finalize failed exchange"));
                         failure.checkpoint_done = true;
                     }
                 }
@@ -1426,9 +1391,7 @@ impl HarnessBroker {
                             None => settled,
                         });
                     }
-                    Err(error) => failure
-                        .secondary
-                        .push(error.context("stage failed exchange presentation")),
+                    Err(error) => tracing::warn!(%error, "could not present failed exchange"),
                 }
             }
         }
@@ -1502,11 +1465,12 @@ impl HarnessBroker {
         );
         failure.checkpoint_pending = false;
         let exchange = &mut transaction.state.interaction;
-        if let Some(error) = checkpoint_failure(
-            result.and_then(|capture| exchange.commit_final_checkpoint(self, capture)),
-        ) {
-            let diagnostic = display(&error);
-            failure.secondary.push(error);
+        let committed =
+            checkpoint_settlement::FinalCheckpointCommit::from_capture(result, |capture| {
+                exchange.commit_final_checkpoint(self, capture)
+            })?;
+        if let Some(diagnostic) = committed.unavailable_reason() {
+            tracing::warn!(exchange_id = exchange.record().id, %diagnostic);
             if let Some(outcome) = exchange.record().finalization_outcome() {
                 exchange.append_checkpoint_diagnostic(diagnostic);
                 if let Err(error) = exchange.finish_failed_exchange(self, outcome) {
@@ -1918,6 +1882,9 @@ impl HarnessBroker {
         };
         let mut failure = admission.failure.take().context("failure state missing")?;
         if let Err(error) = collected {
+            if failure.recovery != Recovery::Block {
+                failure.recovery = Recovery::BlockHost;
+            }
             failure
                 .secondary
                 .push(error.context("collect failed host settlement"));

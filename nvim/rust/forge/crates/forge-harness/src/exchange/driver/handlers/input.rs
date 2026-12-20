@@ -159,32 +159,40 @@ impl ExchangeDriver {
                 if !safe {
                     self.execution_stop_begin(services);
                 }
-                let receipt = self
-                    .input_receipts
-                    .apply(
+                let receipt = if matches!(&error, OperationFailure::StorageUncommitted)
+                    || self.commands.storage_unavailable()
+                {
+                    Ok(None)
+                } else {
+                    let direct_unregistered = self.input_receipts.registered_input(&input).is_none();
+                    self.input_receipts.apply(
                         InputReceiptFact::WorkerFailed {
                             input: input.clone(),
                             reason: error.diagnostic(),
                         },
                         services,
-                    )
-                    .and_then(|update| {
-                        run.fail_direct_source(services)?;
+                    ).and_then(|update| {
+                        if direct_unregistered {
+                            run.fail_direct_source(services)?;
+                        }
                         Ok(update)
-                    });
-                let changed = match receipt {
-                    Ok(changed) => changed,
+                    })
+                };
+                let (changed, receipt_failure) = match receipt {
+                    Ok(changed) => (changed, None),
                     Err(failure) => {
                         tracing::error!(session_id, step, %failure, "input receipt failed");
-                        self.execution_fail(services);
-                        None
+                        if safe && failure.fences_execution() {
+                            self.execution_fail(services);
+                        }
+                        (None, Some(failure))
                     }
                 };
                 if safe {
                     drop(run);
                     services.input.changed.notify_one();
                 } else {
-                    let mut work = run.retain();
+                    let mut work = run.retain(error, receipt_failure);
                     publish_input_events(
                         std::mem::take(&mut work.terminal_events),
                         work.messages.as_ref(),
@@ -244,8 +252,8 @@ impl ExchangeDriver {
         let submission = match wake {
             InputReceiptWake::Evidence(id) => id,
             InputReceiptWake::Unavailable(id) => {
-                services.execution.close();
                 self.input_receipts.suspend_observation(&id);
+                tracing::warn!(session_id, step, "input receipt observation ended without new evidence");
                 return WakeEnd::RestartStep;
             }
         };
@@ -274,9 +282,10 @@ impl ExchangeDriver {
                 }
             }
             Err(error) => {
+                tracing::error!(session_id, step, %error, "input receipt acceptance failed");
                 self.input_receipts.suspend_observation(&submission);
                 if error.fences_execution() {
-                    services.execution.close();
+                    self.execution_fail(services);
                 }
             }
         }

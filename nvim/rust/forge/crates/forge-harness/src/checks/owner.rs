@@ -3,6 +3,7 @@
 use super::{CheckPurpose, CheckSupervisor, PreparedCheckRun, RunRequest};
 use crate::{broker::publication::SessionUpdateSink, provider::InvocationScope};
 use forge_provider_api::control::ToolCallId;
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -237,7 +238,7 @@ pub(crate) struct CheckOwnerRuns {
     queued: VecDeque<QueuedToolCheck>,
     running: HashMap<String, OwnedToolCheck>,
     admitted: HashMap<(InvocationScope, ToolCallId), Arc<CheckToolReceipt>>,
-    workers: tokio::task::JoinSet<CheckOwnerCompletion>,
+    workers: FuturesUnordered<BoxFuture<'static, CheckOwnerCompletion>>,
 }
 
 struct OwnedToolCheck {
@@ -319,7 +320,7 @@ impl CheckOwnerRuns {
             queued: VecDeque::new(),
             running: HashMap::new(),
             admitted: HashMap::new(),
-            workers: tokio::task::JoinSet::new(),
+            workers: FuturesUnordered::new(),
         }
     }
 
@@ -532,20 +533,8 @@ impl CheckOwnerRuns {
             });
             let scope = owned.receipt.scope.clone();
             self.running.insert(run_id.clone(), owned);
-            self.workers.spawn(async move {
-                let outcome = match completion {
-                    Ok(receiver) => receiver
-                        .await
-                        .map_err(|error| CheckOwnerFailure::Worker(error.into()))
-                        .and_then(|result| result.map(|_| ()).map_err(CheckOwnerFailure::Worker)),
-                    Err(settled) => settled,
-                };
-                CheckOwnerCompletion {
-                    scope,
-                    run_id,
-                    outcome,
-                }
-            });
+            self.workers
+                .push(Box::pin(collect_check(scope, run_id, completion)));
         }
     }
 
@@ -602,25 +591,53 @@ impl CheckOwnerRuns {
 
     /// Report whether actual worker collection is still required before replacement work.
     pub(crate) fn is_empty(&self) -> bool {
-        self.workers.is_empty()
+        self.running.is_empty()
+    }
+
+    /// Get whether a worker can still wake the owner with a completion.
+    pub(crate) fn has_workers(&self) -> bool {
+        !self.workers.is_empty()
     }
 
     /// Await one worker completion without retaining a broker lock or a caller-command slot.
-    pub(crate) async fn next(
-        &mut self,
-    ) -> Option<Result<CheckOwnerCompletion, tokio::task::JoinError>> {
-        self.workers.join_next().await
+    pub(crate) async fn next(&mut self) -> Option<CheckOwnerCompletion> {
+        self.workers.next().await
     }
 
     /// Release invocation ownership only after the owner processes actual collection.
-    pub(crate) fn settle(&mut self, completion: &CheckOwnerCompletion) {
-        if self
+    pub(crate) fn settle(&mut self, completion: &CheckOwnerCompletion) -> bool {
+        if !self
             .running
             .get(&completion.run_id)
             .is_some_and(|active| active.receipt.scope == completion.scope)
+            || !self.runner.run_collected(&completion.run_id)
         {
-            self.running.remove(&completion.run_id);
+            return false;
         }
+        self.running.remove(&completion.run_id);
+        true
+    }
+}
+
+async fn collect_check(
+    scope: InvocationScope,
+    run_id: String,
+    completion: Result<
+        oneshot::Receiver<crate::error::Result<super::CheckRun>>,
+        Result<(), CheckOwnerFailure>,
+    >,
+) -> CheckOwnerCompletion {
+    let outcome = match completion {
+        Ok(receiver) => receiver
+            .await
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))
+            .and_then(|result| result.map(|_| ()).map_err(CheckOwnerFailure::Worker)),
+        Err(settled) => settled,
+    };
+    CheckOwnerCompletion {
+        scope,
+        run_id,
+        outcome,
     }
 }
 
@@ -747,12 +764,12 @@ mod tests {
         let completion = owner
             .next()
             .await
-            .context("queued cancellation must settle")??;
+            .context("queued cancellation must settle")?;
         completion
             .outcome
             .as_ref()
             .expect("queue cancellation should succeed");
-        owner.settle(&completion);
+        assert!(owner.settle(&completion));
         assert_eq!(completion.run_id, fix.run_id);
         let record = owner.runner.status(&fix.run_id, 0, false).await?;
         assert_eq!(record.state, super::super::CheckState::Interrupted);
@@ -763,6 +780,57 @@ mod tests {
                 .all(|command| command.started_at_ms.is_none())
         );
         assert_eq!(owner.queued_count(), 1);
+        Ok(())
+    }
+
+    // A provider cannot close the supervisor's private completion channel on demand.
+    #[tokio::test]
+    async fn lost_check_result_keeps_its_slot_until_supervisor_settlement()
+    -> crate::error::Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::checks::configure_fixture(root.path());
+        let broker = crate::broker::HarnessBroker::initialize(
+            forge_test::provider::catalog(),
+            crate::broker::test::initialize_request(root.path(), &root.path().join("data"), "lost"),
+        )?;
+        let runner = broker.checks();
+        let mut owner = CheckOwnerRuns::new(Arc::clone(&runner));
+        let scope = InvocationScope::new(
+            crate::provider::ThreadOwner::root(&runner.session_id),
+            "exchange",
+        );
+        let run = runner.prepare_request(
+            runner.session_owner(),
+            RunRequest::default(),
+            None,
+            Default::default(),
+            "Lost check".into(),
+        )?;
+        let (reply, mut admission) = oneshot::channel();
+        owner.accept(PendingCheckTool::Run(Box::new(ToolCheckRequest {
+            scope: scope.clone(),
+            authority: None,
+            call_id: ToolCallId::new("verify-chart")?,
+            request: RunRequest::default(),
+            run,
+            sink: None,
+            cancelled: tokio::sync::watch::channel(false).1,
+            reply,
+        })))?;
+        let run_id = admission.try_recv()??.run_id;
+        let queued = owner.queued.pop_front().context("missing admitted check")?;
+        owner.running.insert(run_id.clone(), queued.owned);
+        let (sender, receiver) = oneshot::channel();
+        drop(sender);
+        let lost = collect_check(scope, run_id.clone(), Ok(receiver)).await;
+        assert_eq!(lost.run_id, run_id);
+        assert!(lost.outcome.is_err());
+        assert!(!owner.settle(&lost));
+
+        let error = crate::error::HarnessError::Rejected("verification worker failed".into());
+        assert!(runner.finish_queued(queued.run, None, Some(error)).is_err());
+        assert!(owner.settle(&lost));
+        assert!(owner.is_empty());
         Ok(())
     }
 }

@@ -123,15 +123,6 @@ enum NativeBlock {
     Untagged(serde::de::IgnoredAny),
 }
 
-const CONTENT_BLOCK_TAGS: &[&str] = &[
-    "text",
-    "thinking",
-    "redacted_thinking",
-    "tool_use",
-    "tool_result",
-    "image",
-];
-
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(match NativeBlock::deserialize(deserializer)? {
@@ -145,7 +136,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 kind: String::new(),
             },
             NativeBlock::Other(super::TypeTag { kind }) => {
-                if CONTENT_BLOCK_TAGS.contains(&kind.as_str()) {
+                if matches!(kind.as_str(), "tool_use" | "tool_result") {
                     return Err(serde::de::Error::custom("malformed Claude content block"));
                 }
                 Self::Other { kind }
@@ -166,14 +157,14 @@ pub(crate) enum UserContent {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AssistantMessage {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub model: Option<String>,
     #[serde(default)]
     pub content: Vec<ContentBlock>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub stop_reason: Option<String>,
     /// Usage of this API message as of the frame, including a message the client aborted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub usage: Option<Usage>,
 }
 
@@ -186,13 +177,13 @@ pub(crate) struct UserMessage {
 /// Token accounting reported on results and API message deltas.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 pub(crate) struct Usage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub input_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub output_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub cache_creation_input_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub cache_read_input_tokens: Option<u64>,
 }
 

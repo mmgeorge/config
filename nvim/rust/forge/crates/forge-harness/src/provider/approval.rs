@@ -140,11 +140,14 @@ pub(crate) struct ApprovalAuthority(Mutex<bool>);
 
 impl ApprovalAuthority {
     /// Revoke this generation after any already-committing decision completes.
-    pub(crate) fn retire(&self) -> Result<()> {
-        *self.0.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("approval authority poisoned".to_owned())
-        })? = true;
-        Ok(())
+    pub(crate) fn retire(&self, publish_revocation: impl FnOnce()) -> Result<()> {
+        let mut retired = self.0.lock();
+        let result = retired
+            .as_mut()
+            .map(|retired| **retired = true)
+            .map_err(|_| crate::error::HarnessError::Poisoned("approval authority poisoned"));
+        publish_revocation();
+        result
     }
 }
 
@@ -310,12 +313,15 @@ impl PermissionCoordinator {
                 .collect::<Vec<_>>()
         };
         let mut decided = Vec::new();
+        let mut authority_failure = None;
         for (id, token, authority) in candidates {
             let Ok(generation) = authority
                 .as_ref()
                 .map(|authority| authority.0.lock())
                 .transpose()
             else {
+                authority_failure =
+                    Some(crate::error::HarnessError::Poisoned("approval authority poisoned"));
                 continue;
             };
             if generation.as_ref().is_some_and(|retired| **retired) {
@@ -343,7 +349,7 @@ impl PermissionCoordinator {
             }
         }
         if decided.is_empty() {
-            return Ok(());
+            return authority_failure.map_or(Ok(()), Err);
         }
         let store = self.store.clone();
         tokio::spawn(async move {
@@ -369,19 +375,25 @@ impl PermissionCoordinator {
                     resolution
                 };
                 // The waiter answers the provider; the resolution event only records why.
-                let _ = Self::emit_mode_resolution(&pending, resolution).await;
+                let _ = Self::emit_automatic_resolution(
+                    &pending,
+                    resolution,
+                    pending.resolution_sink.as_ref(),
+                )
+                .await;
                 let _ = pending.response.send(resolution);
             }
         });
-        Ok(())
+        authority_failure.map_or(Ok(()), Err)
     }
 
-    /// Publish a pending request's automatic decision on its own stream.
-    async fn emit_mode_resolution(
+    /// Publish an automatic approval-mode or saved-policy decision for a pending request.
+    async fn emit_automatic_resolution(
         pending: &PendingApproval,
         resolution: ApprovalResolution,
+        sink: Option<&HarnessEventSink>,
     ) -> Result<()> {
-        let Some(sink) = pending.resolution_sink.as_ref() else {
+        let Some(sink) = sink else {
             return Ok(());
         };
         let choice = ApprovalChoice {
@@ -1392,6 +1404,12 @@ impl PermissionCoordinator {
         };
         let event_sink = pending.resolution_sink.as_ref().or(event_sink);
         if let Err(error) = persisted {
+            if error.chain().any(|cause| cause.is::<PolicyNowDenies>()) {
+                Self::emit_automatic_resolution(&pending, ApprovalResolution::DenyPolicy, event_sink)
+                    .await?;
+                let _ = pending.response.send(ApprovalResolution::DenyPolicy);
+                return Err(error);
+            }
             Self::emit_cancelled(
                 event_sink,
                 &pending,
@@ -1544,13 +1562,27 @@ impl PermissionCoordinator {
         owner: &crate::provider::ThreadOwner,
         event_sink: Option<&HarnessEventSink>,
     ) -> Result<()> {
-        let pending_list = self.take_owner_approvals(owner)?;
+        self.take_timeout_feedback(owner)?;
+        let pending_list = self.take_matching_approvals(|pending| {
+            pending.view.execution_owner.as_ref() == Some(owner)
+        })?;
         Self::cancel_pending(
             pending_list,
             event_sink,
             ApprovalCancellationReason::TurnInterrupted,
         )
         .await
+    }
+
+    /// Cancel callbacks from one retired generation without touching a successor's requests.
+    pub(crate) async fn cancel_authority(&self, authority: &Arc<ApprovalAuthority>) -> Result<()> {
+        let pending_list = self.take_matching_approvals(|pending| {
+            pending
+                .authority
+                .as_ref()
+                .is_some_and(|pending_authority| Arc::ptr_eq(pending_authority, authority))
+        })?;
+        Self::cancel_pending(pending_list, None, ApprovalCancellationReason::TurnInterrupted).await
     }
 
     /// Publish cancellation on each request's own stream and release every waiter on failure.
@@ -1582,18 +1614,17 @@ impl PermissionCoordinator {
         first_error.map_or(Ok(()), Err)
     }
 
-    fn take_owner_approvals(
+    fn take_matching_approvals(
         &self,
-        owner: &crate::provider::ThreadOwner,
+        matches: impl Fn(&PendingApproval) -> bool,
     ) -> Result<Vec<PendingApproval>> {
-        self.take_timeout_feedback(owner)?;
         let pending_list = {
             let mut pending_map = self.pending_map.lock().map_err(|_| {
                 crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned())
             })?;
             let id_list: Vec<_> = pending_map
                 .iter()
-                .filter(|(_, pending)| pending.view.execution_owner.as_ref() == Some(owner))
+                .filter(|(_, pending)| matches(pending))
                 .map(|(id, _)| id.clone())
                 .collect();
             id_list

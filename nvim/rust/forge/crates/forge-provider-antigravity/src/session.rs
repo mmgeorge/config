@@ -1350,7 +1350,7 @@ impl AcpSessionState {
         match update {
             SessionUpdate::Spawned(child) => self.start_child(child.subagent_session_id).await?,
             SessionUpdate::ChildState(child) => self.finish_child(child).await?,
-            SessionUpdate::ChildMetadata(child) => self.update_child(*child).await?,
+            SessionUpdate::ChildMetadata(child) => self.update_child(child).await?,
             SessionUpdate::AvailableCommands => self.publish_capabilities().await,
             SessionUpdate::Configuration(catalog) => {
                 self.update_options(catalog.config_options).await
@@ -1447,15 +1447,13 @@ impl AcpSessionState {
 
     async fn update_child(
         &self,
-        child: agent_client_protocol::v1::schema::SubagentUpdate,
+        child: wire::ChildMetadata,
     ) -> Result<()> {
         let Some(children) = self.children.get() else { return Ok(()) };
-        let id = child.session_id.0.as_ref();
+        let id = child.session_id.as_str();
         self.start_child(id).await?;
-        let title = (!child.title.is_undefined()).then(|| child.title.take());
-        let description = (!child.description.is_undefined()).then(|| child.description.take());
         if let Some(agent) = children.lock().await.active.get_mut(id) {
-            agent.update_metadata(title, description).await?;
+            agent.update_metadata(child.title, child.description).await?;
         }
         Ok(())
     }

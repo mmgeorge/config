@@ -176,13 +176,15 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     options.workspace = workspace.path().to_string_lossy().into_owned();
     std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
     let (session, store) = client.open_with(options).await?;
+    client.submit(&session, "earlier", "Catalog the sketches").await?;
+    assert!(settled(&store, &session, 1).await?[0].checkpoint_after.is_some());
     let first = client.hold_turn(&session).await?;
     std::fs::write(workspace.path().join("checkpoint.txt"), "after\n")?;
     let failure =
         forge_test::storage::WriteFailure::ClosingCheckpoint.install(data.path().join("data"))?;
     client.release(&session, &first).await?;
-    let exchanges = settled(&store, &session, 1).await?;
-    let exchange = &exchanges[0];
+    let exchanges = settled(&store, &session, 2).await?;
+    let exchange = &exchanges[1];
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert!(exchange.checkpoint_before.is_some());
     assert!(exchange.checkpoint_after.is_none());
@@ -196,9 +198,19 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     );
     failure.restore()?;
     client.submit(&session, "second", "Second question").await?;
-    assert_eq!(
-        settled(&store, &session, 2).await?[1].state(),
-        ExchangeState::Complete
-    );
+    let exchanges = settled(&store, &session, 3).await?;
+    assert_eq!(exchanges[2].state(), ExchangeState::Complete);
+    for exchange in &exchanges[1..] {
+        let response = client
+            .rpc_response(
+                Some(&session),
+                forge_harness::protocol::rollback::PrepareRollback::new(&exchange.id),
+            )
+            .await?;
+        assert_eq!(
+            response.error().context("rollback unexpectedly succeeded")?.code,
+            "rollback_missing_closing_checkpoint",
+        );
+    }
     host.sessions.shutdown(Duration::from_secs(5)).await
 }

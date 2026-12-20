@@ -19,10 +19,10 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-struct Dispatch {
+pub(super) struct Dispatch {
     native: Arc<EventFixtureProvider>,
     held: mpsc::UnboundedReceiver<()>,
-    release: oneshot::Sender<Result<(), ProviderError>>,
+    pub(super) release: oneshot::Sender<Result<(), ProviderError>>,
     prompts: mpsc::UnboundedReceiver<String>,
 }
 
@@ -30,11 +30,12 @@ struct Dispatch {
 enum TurnFailure {
     Rejected,
     Terminal,
+    AccountLimit,
     Uncertain,
 }
 
 impl Dispatch {
-    async fn start(mut self) -> Result<(Test, Self)> {
+    pub(super) async fn start(mut self) -> Result<(Test, Self)> {
         let providers = crate::MockProvider::default();
         providers.session(self.native.clone());
         let mut test = Test::new().provider(providers).await?;
@@ -44,7 +45,7 @@ impl Dispatch {
     }
 }
 
-fn dispatch(before_send: bool) -> Result<Dispatch> {
+pub(super) fn dispatch(before_send: bool) -> Result<Dispatch> {
     let (entered, held) = mpsc::unbounded_channel();
     let (dispatched, prompts) = mpsc::unbounded_channel();
     let (release, receiver) = oneshot::channel();
@@ -292,6 +293,11 @@ async fn confirmed_turn_failure_keeps_the_provider_binding() -> Result<()> {
 }
 
 #[tokio::test]
+async fn accounted_quota_failure_keeps_the_binding_without_replaying_input() -> Result<()> {
+    assert_binding_opens_after_failure(TurnFailure::AccountLimit, 1).await
+}
+
+#[tokio::test]
 async fn uncertain_turn_failure_replaces_the_provider_binding() -> Result<()> {
     assert_binding_opens_after_failure(TurnFailure::Uncertain, 2).await
 }
@@ -336,6 +342,21 @@ fn failing_provider(
             start.observed(1).await?;
             let outcome = match (first, failure) {
                 (true, TurnFailure::Uncertain) => TurnOutcome::uncertain_failure(),
+                (true, TurnFailure::AccountLimit) => {
+                    let failure = ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Quota,
+                    )
+                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+                    return Ok(forge_provider_api::TurnResult::new(
+                        TurnOutcome::Failed { error: failure, retry: RetryDecision::NotAllowed },
+                        2,
+                        None,
+                        request.input_coverage(),
+                        Vec::new(),
+                        Some(forge_provider_api::CheckpointId::new("weather-log").unwrap()),
+                    ).unwrap());
+                }
                 (true, TurnFailure::Terminal) => TurnOutcome::Failed {
                     error: ProviderFailure::new(
                         ProviderOperation::TurnStart,

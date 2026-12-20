@@ -9,7 +9,7 @@ use self::decode::{
     remember_input, start_tool, tool_progress,
 };
 use super::{ClaudeSessionState, CompactionEnd, OutputCount, TurnEnd, TurnProgress};
-use crate::transport::wire::content::{ContentBlock, UserContent};
+use crate::transport::wire::content::{ContentBlock, Usage, UserContent};
 use crate::transport::wire::control::{ControlReply, InboundControlRequest};
 use crate::transport::wire::stdout::{
     AssistantFrame, NativeNotice, ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent,
@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use forge_provider_api::{
     AdapterActivity, AgentMessageRole, CompactionState, FailureDisposition, ProviderError,
     ProviderFailure, ProviderFailureKind, ProviderNoticeSeverity, ProviderOperation, ProviderPhase,
-    SanitizedMessage, ThreadEvent,
-    TurnMetadataEvent, TurnUsageReport, events, identity, lifecycle, turn, usage,
+    SanitizedMessage, ThreadEvent, TurnAddress, TurnMetadataEvent, TurnUsageReport, events, identity,
+    lifecycle, turn, usage,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
 use tokio_util::sync::CancellationToken;
@@ -117,12 +117,14 @@ impl ClaudeSessionState {
             StdoutFrame::Notice { title, frame } => self.advisory(title, frame).await,
             StdoutFrame::Compaction(status) => self.compaction_status(status).await,
             StdoutFrame::ToolProgress(progress) => {
-                let text = format!("Running for {} seconds", progress.elapsed_time_seconds);
+                let Some(elapsed) = progress.elapsed_time_seconds else { return Ok(()) };
+                let text = format!("Running for {elapsed} seconds");
                 self.tool_progress(&progress.tool_use_id, text).await
             }
             StdoutFrame::ToolSummary(summary) => {
+                let Some(text) = summary.summary else { return Ok(()) };
                 for id in summary.preceding_tool_use_ids {
-                    self.tool_progress(&id, summary.summary.clone()).await?;
+                    self.tool_progress(&id, text.clone()).await?;
                 }
                 Ok(())
             }
@@ -184,7 +186,6 @@ impl ClaudeSessionState {
                             remember_input(&mut decoder, message, index, text);
                             Vec::new()
                         }
-                        StreamDelta::Other => Vec::new(),
                     }
                 }
                 StreamEvent::MessageDelta { stop_reason, usage } => {
@@ -604,31 +605,7 @@ impl ClaudeSessionState {
             usage => usage,
         };
         if let Some(usage) = usage {
-            self.decoder
-                .lock()
-                .await
-                .usage_durations
-                .push(result.duration_ms);
-            let report = TurnUsageReport::accounting(
-                identity::UsageReportId::new(result.uuid.clone()).map_err(|error| {
-                    provider_failure(ProviderFailureKind::Protocol).with_source(error)
-                })?,
-                now_ms(),
-                Some(usage::TokenUsage {
-                    input: usage.total_input(),
-                    cached_input: usage.cache_read_input_tokens,
-                    reasoning: None,
-                    output: usage.output_tokens,
-                }),
-                result.duration_ms,
-            )
-            .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
-            self.emit(AdapterActivity::Turn {
-                thread_id: address.thread_id,
-                turn_id: address.turn_id,
-                event: TurnMetadataEvent::Usage(report),
-            })
-            .await?;
+            self.report_result_usage(address, &result, usage).await?;
         }
         let outcome = result_outcome(&result);
         let failure_message = if matches!(outcome, turn::TurnOutcome::Failed { .. }) {
@@ -673,5 +650,38 @@ impl ClaudeSessionState {
             unanswered,
         }));
         Ok(())
+    }
+
+    async fn report_result_usage(
+        &self,
+        address: TurnAddress,
+        result: &ResultFrame,
+        usage: Usage,
+    ) -> Result<(), ProviderError> {
+        let report_id = identity::UsageReportId::new(result.uuid.clone())
+            .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
+        let tokens = usage::TokenUsage {
+            input: usage.total_input(),
+            cached_input: usage.cache_read_input_tokens,
+            reasoning: None,
+            output: usage.output_tokens,
+        };
+        let report =
+            TurnUsageReport::accounting(report_id, now_ms(), Some(tokens), result.duration_ms);
+        let Ok(report) = report else {
+            let _ = self.notice("Claude reported unusable turn usage").await;
+            return Ok(());
+        };
+        self.decoder
+            .lock()
+            .await
+            .usage_durations
+            .push(result.duration_ms);
+        self.emit(AdapterActivity::Turn {
+            thread_id: address.thread_id,
+            turn_id: address.turn_id,
+            event: TurnMetadataEvent::Usage(report),
+        })
+        .await
     }
 }

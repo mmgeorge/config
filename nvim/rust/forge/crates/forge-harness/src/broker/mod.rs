@@ -1109,7 +1109,9 @@ impl ForegroundJob {
                 use crate::exchange::recovery::Recovery;
                 let mut cleanup = match recovery {
                     Recovery::Keep => Ok(()),
-                    Recovery::Interrupt | Recovery::Block => engine.cancel_exchange(scope).await,
+                    Recovery::Interrupt | Recovery::Block | Recovery::BlockHost => {
+                        engine.cancel_exchange(scope).await
+                    }
                     Recovery::Replace(_) => engine.close().await,
                 };
                 while let Some(result) = native.join_next().await {
@@ -5474,26 +5476,15 @@ impl HarnessBroker {
                 interaction.attributed_matches_checkpoint = false;
             } else {
                 self.collect_active_initial_checkpoint(interaction).await?;
-                let captured = match self.prepare_final_checkpoint(interaction, outcome) {
-                    Ok(capture) => capture.run().await,
-                    Err(error) => Err(error),
-                };
+                let captured = self.prepare_final_checkpoint(interaction, outcome)?.run().await;
                 if let Some(scope) = &scope {
                     self.refresh_settlement(interaction, scope).await?;
                 }
-                match captured
-                    .and_then(|capture| self.commit_final_checkpoint(interaction, capture))
-                {
-                    Ok(FinalCheckpointCommit::Committed(id)) => return Ok(Some(id)),
-                    Ok(FinalCheckpointCommit::Stale) => {
-                        interaction.finalization_error =
-                            Some("closing checkpoint became stale".into());
-                    }
-                    Err(error) if interaction.is_finished() => return Err(error),
-                    Err(error) => {
-                        interaction.finalization_error =
-                            Some(crate::broker::display_error_chain(&error))
-                    }
+                match FinalCheckpointCommit::from_capture(captured, |capture| {
+                    self.commit_final_checkpoint(interaction, capture)
+                })? {
+                    FinalCheckpointCommit::Committed(id) => return Ok(Some(id)),
+                    unavailable => interaction.finalization_error = unavailable.unavailable_reason(),
                 }
             }
             self.prepare_agent_totals(interaction)?;

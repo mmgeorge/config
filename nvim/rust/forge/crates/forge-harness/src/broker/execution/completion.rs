@@ -365,8 +365,10 @@ impl HarnessBroker {
                     transaction,
                     "native turn failed before terminal settlement",
                 )?;
-                let has_ticket = transaction.settlement.checkout()?.ticket().is_some();
-                let recovery = crate::exchange::recovery::Recovery::native(&error, has_ticket);
+                let recovery = crate::exchange::recovery::Recovery::native(
+                    &error,
+                    transaction.settlement.checkout()?.ticket(),
+                );
                 return self.fail_foreground_with(transaction, error.into(), recovery);
             }
             ForegroundOutcome::RequiredQuestion {

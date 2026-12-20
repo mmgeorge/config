@@ -111,7 +111,7 @@ struct InvocationCollection {
 /// Tie an overdue interrupt to the provider and time that authorized its native request.
 struct InterruptAttempt {
     provider: std::sync::Arc<crate::provider::Provider>,
-    started_at: tokio::time::Instant,
+    progress: tokio::sync::watch::Sender<crate::provider::NativeInterrupt>,
 }
 
 /// Hold control admission until cancellation settles.
@@ -801,6 +801,7 @@ impl ExchangeStop {
             generation: self.generation,
             invocation: self.invocation,
             uncommitted: self.uncommitted,
+            collection_backstop_expired: false,
         }
     }
 }
@@ -839,6 +840,7 @@ pub(super) struct RetainedTransition {
     compactions: Vec<crate::broker::CompactionResult>,
     lost_compactions: Vec<super::command::ContextCompactionId>,
     uncommitted: Option<TransitionEvent>,
+    collection_backstop_expired: bool,
 }
 
 impl RetainedTransition {
@@ -862,6 +864,7 @@ impl RetainedTransition {
             generation: None,
             invocation: None,
             uncommitted: None,
+            collection_backstop_expired: false,
         }
     }
 
@@ -919,11 +922,24 @@ impl RetainedTransition {
 
     /// Collect an overdue stop and terminate only a binding with an unconfirmed native interrupt.
     pub(super) async fn collect(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
-        if let Ok(result) =
-            tokio::time::timeout(STOP_COLLECTION_BACKSTOP, self.collect_native(services)).await
-        {
+        let invocation = self.invocation.clone();
+        let collected = {
+            let collect = self.collect_native(services);
+            tokio::pin!(collect);
+            match tokio::time::timeout(STOP_COLLECTION_BACKSTOP, &mut collect).await {
+                Ok(result) => Some(result),
+                Err(_) => match native_interrupt_progress(invocation.as_ref()) {
+                    Some(crate::provider::NativeInterrupt::Pending { started_at, .. }) => {
+                        tokio::time::timeout_at(started_at + STOP_COLLECTION_BACKSTOP, collect).await.ok()
+                    }
+                    _ => None,
+                },
+            }
+        };
+        if let Some(result) = collected {
             return result;
         }
+        self.collection_backstop_expired = true;
         let mut secondary = Vec::new();
         let disposition = match self.terminate_overdue_interrupt(services).await {
             Ok(false) => return Err(ProviderError::MutationUnconfirmed),
@@ -948,6 +964,15 @@ impl RetainedTransition {
         })
     }
 
+    /// Get whether collection lacks host evidence after a confirmed native response.
+    pub(super) fn host_collection_unconfirmed(&self) -> bool {
+        match native_interrupt_progress(self.invocation.as_ref()) {
+            Some(crate::provider::NativeInterrupt::Answered { result: Ok(()), .. }) => true,
+            Some(crate::provider::NativeInterrupt::NotStarted) => self.collection_backstop_expired,
+            _ => false,
+        }
+    }
+
     async fn terminate_overdue_interrupt(
         &self,
         services: &OwnerServices,
@@ -958,6 +983,32 @@ impl RetainedTransition {
         let Some(attempt) = invocation.interrupt_attempt.get() else {
             return Ok(false);
         };
+        let progress = attempt.progress.borrow().clone();
+        let (scope, cause, message) = match progress {
+            crate::provider::NativeInterrupt::Pending { scope, started_at }
+                if started_at.elapsed() >= STOP_COLLECTION_BACKSTOP => (
+                    scope,
+                    "stop_interrupt_timeout",
+                    format!("The provider did not answer the native interrupt within {} seconds.", STOP_COLLECTION_BACKSTOP.as_secs()),
+                ),
+            crate::provider::NativeInterrupt::Answered { scope, result: Err(error) }
+                if !crate::provider::interrupt_ownership_failure(&error) => (
+                scope,
+                "stop_interrupt_failed",
+                format!("The provider failed the native interrupt. {error:#}"),
+            ),
+            crate::provider::NativeInterrupt::Answered { result: Err(error), .. } => {
+                publish_retained_interrupt_failure(services, &error);
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        };
+        super::driver::publish_stop_interrupt(
+            services,
+            cause,
+            &message,
+            Some(crate::exchange::notification::Severity::Error),
+        );
         // A shutdown transition might not hold the command's generation permit.
         let _generation = if self.generation.is_some() {
             None
@@ -974,11 +1025,12 @@ impl RetainedTransition {
             std::sync::Arc::ptr_eq(&attempt.provider, &current)
         };
         if !same_provider
-            || attempt.started_at.elapsed() < STOP_COLLECTION_BACKSTOP
+            || scope.owner() != invocation.scope.owner()
+            || scope.exchange_id != invocation.scope.exchange_id
             || !invocation
                 .engine
                 .active_invocation_scope()?
-                .is_some_and(|scope| scope == invocation.scope)
+                .is_some_and(|active| active == scope)
         {
             return Ok(false);
         }
@@ -1160,22 +1212,25 @@ impl RetainedTransition {
     }
 
     /// Join already-started checkpoint/observation work after host interruption is requested.
-    pub(super) async fn drain_host(&mut self) {
-        if let TransitionStage::Settling { job, .. } = &mut self.stage {
-            match job {
-                SettlementJob::Advance => {}
-                SettlementJob::Observation(task) => {
-                    let _ = task.await;
-                }
-                SettlementJob::Initial(task) => {
-                    let _ = task.await;
-                }
-                SettlementJob::Final(task) => {
-                    let _ = task.await;
-                }
-            }
-            *job = SettlementJob::Advance;
+    pub(super) async fn drain_host(&mut self) -> crate::error::Result<()> {
+        // A yielded settlement result has already consumed its join handle.
+        match self.uncommitted.take() {
+            Some(TransitionEvent::Observed(result)) => return result,
+            Some(TransitionEvent::Initial(result)) => return result.map(drop),
+            Some(TransitionEvent::Final(result)) => return result.map(drop),
+            other => self.uncommitted = other,
         }
+        let TransitionStage::Settling { job, .. } = &mut self.stage else {
+            return Ok(());
+        };
+        let result = match job {
+            SettlementJob::Advance => return Ok(()),
+            SettlementJob::Observation(task) => task.await,
+            SettlementJob::Initial(task) => task.await.map(|result| result.map(drop)),
+            SettlementJob::Final(task) => task.await.map(|result| result.map(drop)),
+        };
+        *job = SettlementJob::Advance;
+        result?
     }
 
     /// Release the prior finalization of a settlement that its failed or overdue command left.
@@ -1453,6 +1508,27 @@ fn collection_completed_signal(
     crate::broker::ForegroundSignal::CollectionCompleted(disposition, withdrawn)
 }
 
+fn native_interrupt_progress(
+    invocation: Option<&InvocationCollection>,
+) -> Option<crate::provider::NativeInterrupt> {
+    let attempt = invocation?.interrupt_attempt.get()?;
+    Some(attempt.progress.borrow().clone())
+}
+
+fn publish_retained_interrupt_failure(services: &OwnerServices, error: &ProviderError) {
+    let (code, message) = if crate::provider::interrupt_ownership_failure(error) {
+        ("stop_scope_unavailable", format!("Forge could not verify the native interrupt's invocation. {error:#}"))
+    } else {
+        ("stop_interrupt_failed", format!("The provider failed the native interrupt. {error:#}"))
+    };
+    super::driver::publish_stop_interrupt(
+        services,
+        code,
+        &message,
+        Some(crate::exchange::notification::Severity::Error),
+    );
+}
+
 /// Collect native callbacks and the selected check without mutable broker access.
 async fn collect_resources(
     services: &OwnerServices,
@@ -1468,14 +1544,16 @@ async fn collect_resources(
     };
     let session = services.observer.session_id();
     let owner = crate::provider::ThreadOwner::root(session);
-    let approvals = if cancel_approvals {
-        services
-            .permissions
-            .cancel_owner(&owner, None)
-            .await
-            .map_err(collection_failure)
-    } else {
-        Ok(())
+    let approvals = async {
+        if cancel_approvals {
+            services
+                .permissions
+                .cancel_owner(&owner, None)
+                .await
+                .map_err(collection_failure)
+        } else {
+            Ok(())
+        }
     };
     let native = async {
         // Closing a controller permanently retires its binding. An ordinary turn Stop
@@ -1494,13 +1572,25 @@ async fn collect_resources(
         };
         invocation.interrupt_attempt.get_or_init(|| InterruptAttempt {
             provider: generation.provider().clone(),
-            started_at: tokio::time::Instant::now(),
+            progress: tokio::sync::watch::Sender::new(crate::provider::NativeInterrupt::default()),
         });
-        let collection = tokio::select! {
+        let attempt = invocation.interrupt_attempt.get().expect("native progress installed");
+        let collected = invocation.engine.collect_exchange(
+            invocation.scope.clone(),
+            invocation.input,
+            Some(attempt.progress.clone()),
+        );
+        let collected = tokio::select! {
             biased;
             _ = services.termination.cancelled(), if shutdown => return terminate.await,
-            result = invocation.engine.collect_exchange(invocation.scope.clone(), invocation.input) => result?,
+            result = collected => result,
         };
+        if collected.is_err()
+            && let crate::provider::NativeInterrupt::Answered { result: Err(error), .. } = &*attempt.progress.borrow()
+        {
+            publish_retained_interrupt_failure(services, error);
+        }
+        let collection = collected?;
         *invocation
             .collection
             .lock()
@@ -1518,7 +1608,7 @@ async fn collect_resources(
         }
         Ok::<(), crate::error::HarnessError>(())
     };
-    let (native, checks) = tokio::join!(native, checks);
+    let (approvals, native, checks) = tokio::join!(approvals, native, checks);
     let mut errors = Vec::new();
     for outcome in [
         approvals,

@@ -46,7 +46,8 @@ impl WriteFailure {
             ),
             Self::ClosingCheckpoint => (
                 "reject_closing_checkpoint",
-                "UPDATE OF closing_checkpoint_id ON exchange WHEN NEW.closing_checkpoint_id IS NOT NULL",
+                "INSERT ON checkpoint WHEN EXISTS (SELECT 1 FROM exchange
+                    WHERE baseline_checkpoint_id IS NOT NULL AND closed_at_ms IS NULL)",
                 "test refused closing checkpoint",
             ),
             Self::ForkSession => (

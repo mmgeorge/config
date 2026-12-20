@@ -64,7 +64,7 @@ fn refused_before_execution(
             stage = "before_publication",
             outcome = "failed_reply",
         );
-        return ToolReply::failed("Tool call cancelled.");
+        return cancelled_reply();
     }
     ToolReply::failed(crate::tools::control_tool_failure_text(
         name,
@@ -110,20 +110,28 @@ struct HostCallPublication {
     >,
 }
 
-struct RunningHostCall(Arc<HostCall>);
+struct RunningHostCall<'call, 'owner> {
+    record: &'call HostCall,
+    admitted: &'call mut AdmittedEffect<'owner>,
+}
 
-impl Drop for RunningHostCall {
-    /// Preserve ambiguity if a callback disappears before publishing a replayable batch.
+impl Drop for RunningHostCall<'_, '_> {
+    /// Preserve ambiguity only when a dropped requester could abandon an effect.
     fn drop(&mut self) {
         let mut state = self
-            .0
+            .record
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*state, HostCallState::Running) {
-            *state = HostCallState::Complete(Err(ProviderError::MutationUnconfirmed));
+            let result = if self.admitted.published {
+                Ok(cancelled_reply())
+            } else {
+                Err(ProviderError::MutationUnconfirmed)
+            };
+            *state = HostCallState::Complete(result);
         }
-        self.0.changed.notify_waiters();
+        self.record.changed.notify_waiters();
     }
 }
 
@@ -435,6 +443,9 @@ impl HostInvocation {
             return Err(rejected());
         }
         let mut state = self.state.lock().map_err(|_| rejected())?;
+        if matches!(state.admission, Admission::Cancelled) {
+            return Err(ProviderError::Cancelled);
+        }
         if self
             .provider_closed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -448,9 +459,6 @@ impl HostInvocation {
                 forge_provider_api::FailureDisposition::Invalidated,
             )
             .into());
-        }
-        if matches!(state.admission, Admission::Cancelled) {
-            return Err(ProviderError::Cancelled);
         }
         if !matches!(state.admission, Admission::Open) {
             return Err(rejected());
@@ -781,7 +789,7 @@ impl HostInvocation {
         }
         let mut admitted = match self.admit(scope) {
             Ok(admitted) => admitted,
-            Err(ProviderError::Cancelled) => return Ok(ToolReply::failed("Tool call cancelled.")),
+            Err(ProviderError::Cancelled) => return Ok(cancelled_reply()),
             Err(error) => return Err(error),
         };
         // Replay, permission waits, and refusals cannot leave an unpublished effect.
@@ -805,7 +813,10 @@ impl HostInvocation {
             }
         };
         if fresh {
-            let _running = RunningHostCall(record.clone());
+            let running = RunningHostCall {
+                record: &record,
+                admitted: &mut admitted,
+            };
             let result = async {
                 if let Some(child) = child {
                     let decision = self.permissions.authorize_observed_child(scope, child, PermissionRequest {
@@ -817,7 +828,7 @@ impl HostInvocation {
                     }).await;
                     match decision {
                         PermissionResponse::Allow => {}
-                        PermissionResponse::Cancelled => return Err(ProviderError::Cancelled),
+                        PermissionResponse::Cancelled => return Ok(cancelled_reply()),
                         PermissionResponse::Deny { reason } => return Ok(ToolReply::failed(reason.unwrap_or_else(|| "Harness denied the child tool call.".into()))),
                     }
                 }
@@ -828,10 +839,15 @@ impl HostInvocation {
                 }
                 // A dropped inspection cannot abandon a mutation. The owner retires questions
                 // independently of their native reply.
-                admitted.published = crate::tools::is_read_only(&record.call.name)
+                running.admitted.published = crate::tools::is_read_only(&record.call.name)
                     || record.call.name == "question_ask";
-                self.execute_call(record.call.id.clone(), &record, &mut admitted, child)
-                    .await
+                self.execute_call(
+                    record.call.id.clone(),
+                    &record,
+                    &mut *running.admitted,
+                    child,
+                )
+                .await
             }
             .await;
             *record.state.lock().map_err(|_| rejected())? = HostCallState::Complete(result.clone());
@@ -863,7 +879,11 @@ impl HostInvocation {
         scope: &InvocationScope,
         name: &str,
     ) -> Result<Option<ToolReply>, ProviderError> {
-        self.permissions.before_tool(scope).await?;
+        match self.permissions.before_tool(scope).await {
+            Ok(()) => {}
+            Err(ProviderError::Cancelled) => return Ok(Some(cancelled_reply())),
+            Err(error) => return Err(error),
+        }
         let response = self
             .permissions
             .authorize(
@@ -887,7 +907,7 @@ impl HostInvocation {
                     "Harness denied the host tool call.".into()
                 }))))
             }
-            PermissionResponse::Cancelled => Err(ProviderError::Cancelled),
+            PermissionResponse::Cancelled => Ok(Some(cancelled_reply())),
         }
     }
 }
@@ -987,4 +1007,8 @@ fn rejected() -> ProviderError {
         ProviderOperation::TurnStart,
         ProviderFailureKind::Rejected,
     ))
+}
+
+fn cancelled_reply() -> ToolReply {
+    ToolReply::failed("Tool call cancelled.")
 }

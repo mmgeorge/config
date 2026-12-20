@@ -99,7 +99,7 @@ impl StdoutFrame {
         Ok(match kind.as_str() {
             "assistant" => Self::Assistant(serde_json::from_str(line).map_err(invalid)?),
             "user" => Self::User(serde_json::from_str(line).map_err(invalid)?),
-            "result" => Self::Result(serde_json::from_str(line).map_err(invalid)?),
+            "result" => Self::Result(ResultFrame::decode(line).map_err(invalid)?),
             "system" => Self::System(SystemFrame::decode(line).map_err(invalid)?),
             "stream_event" => Self::StreamEvent(serde_json::from_str(line).map_err(invalid)?),
             "rate_limit_event" => {
@@ -158,14 +158,21 @@ impl StdoutFrame {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct NativeNotice {
+    #[serde(deserialize_with = "super::optional_field")]
     pub message: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub text: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub content: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
     pub error: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub decision_reason: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub tool_name: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub original_model: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
     pub fallback_model: Option<String>,
 }
 
@@ -173,13 +180,16 @@ pub(crate) struct NativeNotice {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolProgress {
     pub tool_use_id: String,
-    pub elapsed_time_seconds: f64,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub elapsed_time_seconds: Option<f64>,
 }
 
 /// Summary of one or more preceding tool calls.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolSummary {
-    pub summary: String,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub summary: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_rows")]
     pub preceding_tool_use_ids: Vec<String>,
 }
 
@@ -288,9 +298,9 @@ pub(crate) enum ToolUseResult {
         status: String,
         #[serde(default, deserialize_with = "super::optional_field")]
         content: Option<Vec<super::content::ContentBlock>>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "super::optional_field")]
         usage: Option<super::content::Usage>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "super::optional_field")]
         total_duration_ms: Option<u64>,
     },
     Write {
@@ -317,7 +327,6 @@ pub(crate) struct ResultFrame {
     #[serde(default, deserialize_with = "super::optional_field")]
     pub total_cost_usd: Option<f64>,
     pub subtype: String,
-    #[serde(default)]
     pub is_error: bool,
     #[serde(default, deserialize_with = "super::optional_field")]
     pub result: Option<String>,
@@ -327,15 +336,15 @@ pub(crate) struct ResultFrame {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub terminal_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub num_turns: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub usage: Option<Usage>,
     #[serde(default)]
     pub local_command: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub api_error_status: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
     pub origin: Option<Origin>,
@@ -351,6 +360,26 @@ pub(crate) struct Origin {
 }
 
 impl ResultFrame {
+    fn decode(line: &str) -> serde_json::Result<Self> {
+        use serde::de::Error as _;
+
+        let frame: Self = serde_json::from_str(line)?;
+        if !matches!(
+            frame.subtype.as_str(),
+            "success"
+                | "error_during_execution"
+                | "error_max_turns"
+                | "error_max_budget_usd"
+                | "error_max_structured_output_retries"
+        ) {
+            return Err(serde_json::Error::custom("unsupported Claude result subtype"));
+        }
+        if frame.uuid.trim().is_empty() {
+            return Err(serde_json::Error::custom("Claude result identity is empty"));
+        }
+        Ok(frame)
+    }
+
     /// Collect the CLI's errors in order, using its answer only for an explicit error.
     pub(crate) fn failure_message(&self) -> Option<String> {
         let errors = self
@@ -429,8 +458,6 @@ pub(crate) enum StreamDelta {
     Text(String),
     Thinking(String),
     InputJson(String),
-    /// Signature, citation, or another delta with no displayed text.
-    Other,
 }
 
 impl<'de> Deserialize<'de> for StreamEvent {
@@ -445,9 +472,9 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 index: u64,
             },
             ContentBlockDelta {
-                index: u64,
                 #[serde(default, deserialize_with = "super::optional_field")]
-                delta: Option<Delta>,
+                index: Option<u64>,
+                delta: Delta,
             },
             ContentBlockStop {
                 index: u64,
@@ -455,7 +482,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
             MessageDelta {
                 #[serde(default, deserialize_with = "super::optional_field")]
                 delta: Option<Stop>,
-                #[serde(default, deserialize_with = "usage")]
+                #[serde(default, deserialize_with = "super::optional_field")]
                 usage: Option<Usage>,
             },
             MessageStop,
@@ -465,7 +492,7 @@ impl<'de> Deserialize<'de> for StreamEvent {
         #[derive(Deserialize)]
         struct Message {
             id: String,
-            #[serde(default, deserialize_with = "usage")]
+            #[serde(default, deserialize_with = "super::optional_field")]
             usage: Option<Usage>,
         }
         #[derive(Deserialize)]
@@ -484,12 +511,8 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 thinking: Option<String>,
             },
             InputJsonDelta { partial_json: String },
-        }
-        // Omitted usage is allowed. Explicit null is an invalid usage report.
-        fn usage<'de, D: serde::Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Option<Usage>, D::Error> {
-            Usage::deserialize(deserializer).map(Some)
+            #[serde(other)]
+            Other,
         }
         Ok(match Event::deserialize(deserializer)? {
             Event::MessageStart { message } => Self::MessageStart {
@@ -497,15 +520,35 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 usage: message.usage,
             },
             Event::ContentBlockStart { index } => Self::ContentBlockStart { index },
-            Event::ContentBlockDelta { index, delta } => Self::ContentBlockDelta {
-                index,
-                delta: match delta {
-                    Some(Delta::TextDelta { text }) => StreamDelta::Text(text.unwrap_or_default()),
-                    Some(Delta::ThinkingDelta { thinking }) => {
-                        StreamDelta::Thinking(thinking.unwrap_or_default())
+            Event::ContentBlockDelta { index, delta } => match (index, delta) {
+                (Some(index), Delta::TextDelta { text: Some(text) }) => Self::ContentBlockDelta {
+                    index,
+                    delta: StreamDelta::Text(text),
+                },
+                (
+                    Some(index),
+                    Delta::ThinkingDelta {
+                        thinking: Some(thinking),
+                    },
+                ) => Self::ContentBlockDelta {
+                    index,
+                    delta: StreamDelta::Thinking(thinking),
+                },
+                (Some(index), Delta::InputJsonDelta { partial_json }) => Self::ContentBlockDelta {
+                    index,
+                    delta: StreamDelta::InputJson(partial_json),
+                },
+                (None, Delta::InputJsonDelta { .. }) => {
+                    return Err(serde::de::Error::custom("missing Claude tool delta index"));
+                }
+                (_, Delta::TextDelta { .. } | Delta::ThinkingDelta { .. }) => {
+                    tracing::warn!("Claude reported a malformed text delta");
+                    Self::Other {
+                        kind: "content_block_delta".into(),
                     }
-                    Some(Delta::InputJsonDelta { partial_json }) => StreamDelta::InputJson(partial_json),
-                    None => StreamDelta::Other,
+                }
+                (_, Delta::Other) => Self::Other {
+                    kind: "content_block_delta".into(),
                 },
             },
             Event::ContentBlockStop { index } => Self::ContentBlockStop { index },
@@ -657,11 +700,11 @@ impl SystemFrame {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct InitFrame {
     pub session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub model: Option<String>,
     #[serde(default, rename = "permissionMode")]
     pub permission_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub claude_code_version: Option<String>,
     #[serde(default)]
     pub tools: Vec<String>,
@@ -693,7 +736,7 @@ pub(crate) struct StatusFrame {
     pub compact_result: Option<String>,
     /// The CLI's explanation of a failed `compact_result`, such as "Not enough messages to
     /// compact."; the CLI omits it in some sessions.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub compact_error: Option<String>,
     #[serde(default)]
     pub compact_metadata: Option<CompactMetadata>,
@@ -712,13 +755,13 @@ pub(crate) struct CompactBoundaryFrame {
 /// Token accounting of one compaction.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct CompactMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub trigger: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub pre_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub post_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub duration_ms: Option<u64>,
 }
 
@@ -734,11 +777,11 @@ pub(crate) struct TaskFrame {
     pub status: Option<String>,
     #[serde(default)]
     pub task_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub patch: Option<TaskPatch>,
 }
 

@@ -1,6 +1,5 @@
 use super::matcher::PermissionRequest;
 use crate::error::Result;
-use crate::provider::ScopeOwner;
 use crate::provider::approval::{
     ApprovalAuthority, ApprovalResolution, PermissionCoordinator, protected_target,
 };
@@ -160,9 +159,9 @@ impl ProviderPermissionContext {
 impl ProviderPermissionContext {
     /// Revoke this native generation before disconnecting its callback transport.
     pub(crate) fn retire(&self) -> Result<()> {
-        self.retired.send_replace(true);
-        self.approval_authority.retire()?;
-        Ok(())
+        self.approval_authority.retire(|| {
+            self.retired.send_replace(true);
+        })
     }
 
     /// Capture checkpoint and task authority before native callbacks can run.
@@ -480,14 +479,19 @@ impl ProviderPermissionContext {
             .as_ref()
             .map(|owner| self.coordinator.approval_mode(owner))
         {
-            Some(Ok(Some(mode))) => mode,
-            Some(Ok(None)) | None => approval_mode,
-            Some(Err(error)) => {
-                tracing::warn!(error = %error, "could not refresh permission approval mode");
-                approval_mode
+            Some(Ok(Some(mode))) => Ok(mode),
+            Some(Ok(None)) | None => Ok(approval_mode),
+            Some(Err(error)) => Err(error),
+        };
+        let approval_mode = match current_mode() {
+            Ok(mode) => mode,
+            Err(error) => {
+                return RequestDecision::Respond(
+                    Denial::unavailable(format!("Harness could not verify approval mode: {error}"))
+                        .response(None),
+                );
             }
         };
-        let approval_mode = current_mode();
         let refuse = |denial: Denial| RequestDecision::Refuse {
             response: denial.response(Some(approval_mode)),
             denial,
@@ -676,9 +680,12 @@ impl ProviderPermissionContext {
         let resolution = tokio::select! {
             resolution = &mut approval => resolution,
             _ = async { let _ = retired.wait_for(|retired| *retired).await; } => {
-                let owner = child.map_or(scope, |child| &child.scope).owner();
-                let _ = self.coordinator.cancel_owner(&owner, event_sink.as_ref()).await;
-                return deny(Denial::unavailable("Provider session observation was retired while approval was pending."));
+                if let Err(error) = self.coordinator.cancel_authority(&self.approval_authority).await {
+                    return deny(Denial::unavailable(format!(
+                        "Harness could not retire the pending approval: {error:#}"
+                    )));
+                }
+                return RequestDecision::Respond(PermissionResponse::Cancelled);
             }
         };
         match resolution {
@@ -688,8 +695,11 @@ impl ProviderPermissionContext {
                 | ApprovalResolution::AllowBroad,
             ) => {
                 if !self.matches_scope(scope) {
+                    if *self.retired.borrow() {
+                        return RequestDecision::Respond(PermissionResponse::Cancelled);
+                    }
                     return deny(Denial::unavailable(
-                        "Provider session observation was retired while approval was pending.",
+                            "Provider session observation was retired while approval was pending.",
                     ));
                 }
                 if let Some(authority) = &task_authority
@@ -712,7 +722,7 @@ impl ProviderPermissionContext {
                 "A saved permission rule or Harness access policy rejects this operation.",
             )),
             Ok(ApprovalResolution::DenyMode) => {
-                RequestDecision::Respond(Denial::mode().response(Some(current_mode())))
+                RequestDecision::Respond(Denial::mode().response(current_mode().ok()))
             }
             Ok(ApprovalResolution::DenyOnce) => deny(Denial::user_once()),
             Ok(ApprovalResolution::DenyExact | ApprovalResolution::DenyBroad) => {

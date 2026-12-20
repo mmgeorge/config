@@ -262,7 +262,7 @@ impl TraceWriter {
     /// Create the only filesystem owner for a canonical data root.
     pub(super) fn open(root: &Path, storage: impl TraceStorage) -> TraceResult<Self> {
         let directory = storage.directory().to_owned();
-        let files = Files::open(storage)?;
+        let files = Files::new(storage);
         let shared = Arc::new(Shared::new(files.level, files.configured));
         let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_RECORDS);
         let worker_shared = shared.clone();
@@ -585,22 +585,19 @@ struct Files {
 }
 
 impl Files {
-    /// Open persistent configuration before publishing the writer to producers.
-    fn open(storage: impl TraceStorage) -> TraceResult<Self> {
+    /// Load the saved configuration and defer opening diagnostics to the first write.
+    fn new(storage: impl TraceStorage) -> Self {
         let saved = storage.saved_level();
         let configured = saved.is_some();
         let level = saved.unwrap_or(LogLevel::Info);
         let path = global_path(storage.directory());
-        let file = (level != LogLevel::None)
-            .then(|| open_global(&path))
-            .transpose()?;
-        Ok(Self {
+        Self {
             path,
             configured,
-            file,
+            file: None,
             level,
             storage: Box::new(storage),
-        })
+        }
     }
 
     /// Process ordered records and controls on the sole filesystem thread.
@@ -625,7 +622,7 @@ impl Files {
                     default_only,
                     reply,
                 } => {
-                    let result = self.configure(level, default_only, &shared);
+                    let result = self.configure(level, default_only, &shared, &mut failure);
                     let _ = reply.send(result);
                     continue;
                 }
@@ -671,16 +668,16 @@ impl Files {
         level: LogLevel,
         default_only: bool,
         shared: &Shared,
+        failure: &mut Option<Arc<TraceError>>,
     ) -> TraceResult<()> {
         if default_only && self.configured {
             return Ok(());
         }
-        let file = (level != LogLevel::None)
-            .then(|| open_global(&self.path))
-            .transpose()?;
         self.storage.save_level(level)?;
         self.configured = true;
-        self.file = file;
+        if level == LogLevel::None {
+            self.file = None;
+        }
         if self.level != level {
             shared.epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -692,12 +689,14 @@ impl Files {
             struct Configured {
                 level: LogLevel,
             }
-            self.write_record(
+            if let Err(error) = self.write_record(
                 timestamp_ms(),
                 "global",
                 "trace.configured",
                 &Configured { level },
-            )?;
+            ) {
+                failure.get_or_insert_with(|| Arc::new(error));
+            }
         }
         Ok(())
     }
@@ -772,13 +771,18 @@ impl Files {
             event: bounded_text(event),
             payload,
         };
-        let global_result = serde_json::to_vec(&record)
-            .map_err(TraceError::Encoding)
-            .and_then(|line| match self.file.as_mut() {
-                Some(file) => append_global(file, &self.path, &line),
-                None => Ok(()),
-            });
+        let global_result = self.write_global(&record);
         combine_trace_results(detail_result, global_result)
+    }
+
+    /// Keep the aggregate descriptor after its first successful open.
+    fn write_global(&mut self, record: &impl serde::Serialize) -> TraceResult<()> {
+        let line = serde_json::to_vec(record).map_err(TraceError::Encoding)?;
+        let file = match &mut self.file {
+            Some(file) => file,
+            slot @ None => slot.insert(open_global(&self.path)?),
+        };
+        append_global(file, &self.path, &line)
     }
 
     /// Rotate by rename so active readers retain their original detail segment.
@@ -827,11 +831,7 @@ impl Files {
         }
         // Obsolete in-flight input can finish after disable. Publish only its
         // scalar loss summary, never that input's private body or event metadata.
-        let temporary_file = self.file.is_none();
-        if temporary_file {
-            self.file = Some(open_global(&self.path)?);
-        }
-        let result = self.write_record(
+        self.write_record(
             timestamp_ms(),
             "global",
             "trace.loss",
@@ -846,11 +846,7 @@ impl Files {
                 queue_count: shared.record_count.load(Ordering::Acquire),
                 queue_bytes: shared.bytes.load(Ordering::Acquire),
             },
-        );
-        if temporary_file {
-            self.file = None;
-        }
-        result
+        )
     }
 
     /// Finish buffered file writes before acknowledging a snapshot barrier.
@@ -1090,7 +1086,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let detail = session_path(root.path(), "session");
         File::create(root.path().join("logs")).unwrap();
-        let mut files = Files::open(TestStorage(root.path().to_owned()))?;
+        let mut files = Files::new(TestStorage(root.path().to_owned()));
+        File::create(&files.path).unwrap();
         files.file = Some(File::open(&files.path).unwrap());
 
         let error = files

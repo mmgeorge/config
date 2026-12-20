@@ -676,11 +676,9 @@ impl ExchangeDriver {
         let engine = if collect_stop {
             broker
                 .execution_registry()
-                .existing_owner(&crate::provider::ThreadOwner::root(session_id))
-                .ok()
-                .flatten()
+                .existing_owner(&owner)
         } else {
-            None
+            Ok(None)
         };
         let settlement = broker.host_settlement();
         drop(broker);
@@ -701,7 +699,7 @@ impl ExchangeDriver {
                     engine,
                     provider,
                     settlement,
-                    publications: services.publications.clone(),
+                    services: Box::new(services.clone()),
                 },
                 services.permissions.clone(),
                 session_id.clone(),
@@ -809,16 +807,13 @@ impl ExchangeDriver {
         if stops_work {
             services.publications.expedite_document();
         }
-        if stops_work
-            && let Err(error) = publish_activity(
+        if stops_work {
+            publish_activity(
                 crate::exchange::ActivityPhase::Idle,
                 None,
                 None,
-                state.command_messages.as_ref(),
                 env.context(step),
-            )
-        {
-            tracing::warn!(step, %error, "idle activity publication failed");
+            );
         }
         self.commands.finish(queued, Ok(outcome), session_id, step);
     }
@@ -1132,7 +1127,9 @@ impl ExchangeDriver {
             && publication_recovery_at
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
         {
-            let _ = services.publications.retry_recovery();
+            if let Err(error) = services.publications.retry_recovery() {
+                tracing::warn!(session_id, step, %error, "required publication retention retry failed");
+            }
             *publication_recovery_at = services
                 .publications
                 .has_recovery()
@@ -1242,7 +1239,6 @@ impl ExchangeDriver {
             pending,
             foreground,
             command,
-            command_messages,
             shutdown,
             check_runs,
             pending_automatic_checks,
@@ -1284,17 +1280,12 @@ impl ExchangeDriver {
             }
             ExecutionState::Ready => crate::exchange::ActivityPhase::Idle,
         };
-        if let Err(error) = publish_activity(
+        publish_activity(
             activity,
             foreground.as_ref().map(|turn| turn.id),
             self.failure_reason.clone(),
-            command_messages.as_ref(),
             env.context(step),
-        ) {
-            tracing::error!(session_id, step, %error, "activity publication failed");
-            self.commands.retention_failed(session_id, step);
-            services.execution.close();
-        }
+        );
         if closed && command.is_none() && shutdown.is_none() && !self.observation_recovery.active()
         {
             *shutdown = Some(crate::exchange::shutdown::OwnerShutdown::start(services));

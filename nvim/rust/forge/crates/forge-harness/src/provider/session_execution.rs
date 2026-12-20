@@ -13,7 +13,7 @@ pub(crate) use runtime::{
     ContinuationAttempt, ExchangeCollection, HostEffectAdmission, HostEffectGuard, HostEffectId,
     HostEffectKind, HostEffectOutput, NativeReady, OwnerCloseReason, RegistryError,
     ResultEffectAdmission, SessionExecution, SessionExecutionRegistry, SettlementCell,
-    SettlementCheckout, SettlementError,
+    SettlementCheckout, SettlementError, SettlementTicket,
 };
 
 use super::InvocationScope;

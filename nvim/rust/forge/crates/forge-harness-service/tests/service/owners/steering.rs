@@ -240,6 +240,49 @@ async fn active_stop_retires_steers_when_the_replacement_crossed_handoff() -> Re
     steering_interrupt_during_collection(ReplacementStart::Stopped).await
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
+    use forge_harness::protocol::input::{InputDelivery, InputUpdate};
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(descriptor());
+    let (send_receipt, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+    native.with_steering(move |request| {
+        send_receipt.send(request.delivery.receipt().cloned()).unwrap();
+        async { Err(forge_provider_api::ProviderError::MutationUnconfirmed) }
+    });
+    providers.session(native.with_models(vec![forge_test::model("mock-model")]));
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    test.client.submit(session, "bird-count", "Count the finches").await?;
+    let _opening = turns.recv().await.context("opening missing")?;
+    test.client.submit(session, "correction", "Include the marsh").await?;
+    let receipt = receipts.recv().await.flatten().context("steering receipt missing")?;
+    test.client.wait_for_event::<InputUpdate>(|_, update| {
+        update.upsert.iter().any(|message| {
+            message.id == "correction" && message.delivery() == InputDelivery::Failed
+        })
+    }).await?;
+
+    receipt.record_accepted(None).await?;
+    test.client.wait_for_event::<InputUpdate>(|_, update| {
+        update.removed.iter().any(|id| id == "correction")
+            || update.upsert.iter().any(|message| {
+                message.id == "correction" && message.delivery() == InputDelivery::Accepted
+            })
+    }).await?;
+    let failed = settled(&test.store, session, 1).await?;
+    assert_eq!(failed[0].state(), ExchangeState::Failed);
+    test.client.submit(session, "next", "Describe the habitat").await?;
+    let next = turns.recv().await.context("successor missing")?;
+    next.finish(super::normal_completion())?;
+    let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[1].input_message_id.as_deref(), Some("next"));
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    assert!(receipts.try_recv().is_err());
+    test.shutdown().await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplacementStart {
     Success,

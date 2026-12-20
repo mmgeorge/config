@@ -412,18 +412,25 @@ impl ForegroundFinalization {
         exchange: &mut Exchange,
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
+        use checkpoint_settlement::FinalCheckpointCommit;
+
         crate::error::ensure!(
             self.phase == FinalizationPhase::SettlementCheckpoint,
             "unexpected final checkpoint"
         );
-        match result.and_then(|capture| broker.stage_final_checkpoint(exchange, capture)) {
-            Ok(Some(captured)) => self.closing_checkpoint = Some(captured),
-            Ok(None) => {
-                exchange.finalization_error = Some("closing checkpoint became stale".into());
+        let unavailable = match result {
+            Ok(capture) => {
+                self.closing_checkpoint = broker.stage_final_checkpoint(exchange, capture)?;
+                self.closing_checkpoint
+                    .is_none()
+                    .then_some(FinalCheckpointCommit::Stale)
             }
-            Err(error) => {
-                exchange.finalization_error = Some(crate::broker::display_error_chain(&error))
-            }
+            Err(error) => Some(FinalCheckpointCommit::Unavailable(
+                crate::broker::display_error_chain(&error),
+            )),
+        };
+        if let Some(reason) = unavailable.and_then(FinalCheckpointCommit::unavailable_reason) {
+            exchange.finalization_error = Some(reason);
         }
         self.phase = FinalizationPhase::FinalDrain;
         Ok(ForegroundAction::Wait)
@@ -1337,22 +1344,15 @@ impl HarnessBroker {
                         None
                     };
                     if let Some(checkpoint) = finalization.closing_checkpoint.take() {
-                        match self.commit_owned_final_checkpoint(
+                        let committed = self.commit_owned_final_checkpoint(
                             interaction,
                             checkpoint,
                             outcome,
                             &mut admission.events,
                             phase.as_ref().map(|(phase, _)| phase),
-                        ) {
-                            Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
-                            Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                                interaction.set_finalization_error(
-                                    "closing checkpoint became stale".into(),
-                                );
-                            }
-                            Err(error) if interaction.record().is_finished() => return Err(error),
-                            Err(error) => interaction
-                                .set_finalization_error(crate::broker::display_error_chain(&error)),
+                        )?;
+                        if let Some(reason) = committed.unavailable_reason() {
+                            interaction.set_finalization_error(reason);
                         }
                     }
                     if !interaction.record().is_finished() {
@@ -1740,20 +1740,11 @@ impl HarnessBroker {
                 let outcome = exchange
                     .finalization_outcome()
                     .context("missing admitted close outcome")?;
-                match self.prepare_final_checkpoint(exchange, outcome) {
-                    Ok(job) => {
-                        finalization.phase = FinalizationPhase::SettlementCheckpoint;
-                        return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
-                            Box::new(job),
-                        )));
-                    }
-                    Err(error) => {
-                        transaction
-                            .state
-                            .interaction
-                            .set_finalization_error(crate::broker::display_error_chain(&error));
-                    }
-                }
+                let job = self.prepare_final_checkpoint(exchange, outcome)?;
+                finalization.phase = FinalizationPhase::SettlementCheckpoint;
+                return Ok(ForegroundAction::Effect(ForegroundJob::FinalCheckpoint(
+                    Box::new(job),
+                )));
             }
             let action = finalization.checks_delivered()?;
             if let ForegroundAction::Effect(ForegroundJob::SettlementCommit {

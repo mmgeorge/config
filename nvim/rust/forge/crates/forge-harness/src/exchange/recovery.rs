@@ -11,8 +11,10 @@ pub(crate) enum Recovery {
     Interrupt,
     /// Fence this generation until its replacement is ready.
     Replace(RestartCause),
-    /// A provider restart cannot certify the host's state.
+    /// A required storage write could not be certified.
     Block,
+    /// Host effects or authority could not be settled independently of provider health.
+    BlockHost,
 }
 
 /// Preserve the first reason a generation became unusable across concurrent reports.
@@ -35,9 +37,26 @@ pub(crate) enum RestartCause {
 
 impl Recovery {
     /// Classify a returned native result before choosing whether to close its reader.
-    pub(crate) fn native(error: &ProviderError, has_ticket: bool) -> Self {
+    pub(crate) fn native(
+        error: &ProviderError,
+        ticket: Option<&crate::provider::session_execution::SettlementTicket>,
+    ) -> Self {
+        use ProviderFailureKind as Kind;
+        // Terminal evidence permits reuse only. Delivery and retry policy stay unchanged.
+        if let ProviderError::Failure { failure, .. } = error.outcome()
+            && ticket.and_then(|ticket| ticket.terminal_failure) == Some(*failure)
+            && failure.operation() == forge_provider_api::ProviderOperation::TurnStart
+            && failure.phase() == forge_provider_api::ProviderPhase::Observation
+            && failure.disposition() == FailureDisposition::Uncertain
+            && matches!(
+                failure.kind(),
+                Kind::Quota | Kind::ContextLimit | Kind::RateLimited | Kind::Authentication | Kind::Rejected
+            )
+        {
+            return Self::Keep;
+        }
         let recovery = Self::provider(error);
-        if recovery != Self::Keep || has_ticket {
+        if recovery != Self::Keep || ticket.is_some() {
             return recovery;
         }
         // The bridge collects a refused attempt before returning either no-start result.
@@ -54,7 +73,7 @@ impl Recovery {
             HarnessError::PromptRefused(_)
             | HarnessError::RequestNotAdmitted(_)
             | HarnessError::InputRejection(_) => Self::Keep,
-            HarnessError::ProviderError(error) => Self::native(error, false),
+            HarnessError::ProviderError(error) => Self::native(error, None),
             _ => Self::unsettled(error),
         }
     }
@@ -65,9 +84,15 @@ impl Recovery {
             HarnessError::Context { source, .. } => Self::foreground(source),
             HarnessError::Classified { classification, .. } => Self::foreground(classification),
             HarnessError::Combined { source, secondary } => {
-                Self::foreground(source).settled(None, secondary)
+                secondary.iter().fold(Self::foreground(source), |action, error| {
+                    action.merge(Self::foreground(error))
+                })
             }
-            HarnessError::TurnCancelled(_) | HarnessError::TurnRetracted(_) => Self::Interrupt,
+            HarnessError::TurnCancelled(_)
+            | HarnessError::TurnRetracted(_)
+            | HarnessError::Io(_)
+            | HarnessError::InputRejection(_)
+            | HarnessError::StaleTask(_) => Self::Interrupt,
             HarnessError::ProviderError(error) => match Self::provider(error) {
                 // Outside native completion an unrelated operation can fail while work is live.
                 Self::Keep => Self::Interrupt,
@@ -91,19 +116,31 @@ impl Recovery {
 
     /// Require independent evidence of successful cleanup before reusing a binding.
     pub(crate) fn settled(self, cleanup: Option<&ProviderError>, secondary: &[HarnessError]) -> Self {
-        if self == Self::Block
-            || cleanup.is_some_and(|error| Self::provider(error) == Self::Block)
-            || secondary.iter().any(|error| Self::foreground(error) == Self::Block)
-        {
-            return Self::Block;
+        let mut action = self;
+        if let Some(error) = cleanup {
+            action = action
+                .merge(Self::provider(error))
+                .merge(Self::Replace(RestartCause::CollectionFailed));
         }
-        if let Self::Replace(_) = self {
-            return self;
+        for error in secondary {
+            action = action.merge(Self::foreground(error));
         }
-        if cleanup.is_some() || !secondary.is_empty() {
-            return Self::Replace(RestartCause::CollectionFailed);
+        match action {
+            Self::Interrupt => Self::Keep,
+            other => other,
         }
-        Self::Keep
+    }
+
+    /// Keep the first replacement cause unless local state prevents any restart.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Block, _) | (_, Self::Block) => Self::Block,
+            (Self::BlockHost, _) | (_, Self::BlockHost) => Self::BlockHost,
+            (Self::Replace(_), _) => self,
+            (_, Self::Replace(_)) => other,
+            (Self::Interrupt, _) | (_, Self::Interrupt) => Self::Interrupt,
+            _ => Self::Keep,
+        }
     }
 
     fn provider(error: &ProviderError) -> Self {
@@ -175,5 +212,23 @@ impl RestartCause {
             Self::InterruptFailed => "stop_interrupt_failed",
             Self::InterruptTimeout => "stop_interrupt_timeout",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_read_failure_preserves_collection_and_host_authority() {
+        let read = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+        let secondary = &[read];
+        assert_eq!(Recovery::Interrupt.settled(None, secondary), Recovery::Keep);
+        let lost = Recovery::Replace(RestartCause::ObservationLost);
+        assert_eq!(lost.settled(None, secondary), lost);
+        assert_eq!(
+            Recovery::BlockHost.settled(Some(&ProviderError::MutationUnconfirmed), secondary),
+            Recovery::BlockHost
+        );
     }
 }

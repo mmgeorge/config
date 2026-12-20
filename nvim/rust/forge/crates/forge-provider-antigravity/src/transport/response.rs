@@ -55,11 +55,17 @@ impl NativePromptUsage {
         let input = usage
             .input_tokens
             .and_then(|fresh| fresh.checked_add(cached_input.unwrap_or_default()));
+        let reasoning = usage.thought_tokens.filter(|thought| {
+            usage.output_tokens.is_none_or(|output| *thought <= output)
+        });
+        if reasoning != usage.thought_tokens {
+            tracing::warn!("Antigravity reported more thought tokens than output tokens");
+        }
         let parsed = Self {
             input,
             cached_input,
             output: usage.output_tokens,
-            reasoning: usage.thought_tokens,
+            reasoning,
         };
         (parsed != Self::default()).then_some(parsed)
     }
@@ -91,10 +97,13 @@ impl NativePromptEnd {
         completed_at_ms: i64,
         observed_order: u64,
     ) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Terminal {
+            stop_reason: agent_client_protocol::v1::schema::StopReason,
+        }
         Ok(Self {
-            outcome: prompt_outcome(
-                agent_client_protocol::v1::schema::PromptResponse::deserialize(value)?.stop_reason,
-            )?,
+            outcome: prompt_outcome(Terminal::deserialize(value)?.stop_reason)?,
             completed_at_ms,
             observed_order,
             usage: Report::deserialize(value)

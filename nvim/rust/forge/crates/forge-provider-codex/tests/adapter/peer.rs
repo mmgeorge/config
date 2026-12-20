@@ -228,6 +228,23 @@ pub fn admitted(id: &str) -> Reply<'_, Admitted<'_>> {
     Reply::Result(Admitted { turn: Id { id } })
 }
 
+pub fn admitted_with_invalid_model(id: &str) -> Reply<'_, impl Serialize> {
+    #[derive(Serialize)]
+    struct Turn<'a> {
+        id: &'a str,
+        model: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Admission<'a> {
+        turn: Turn<'a>,
+    }
+
+    Reply::Result(Admission {
+        turn: Turn { id, model: 7 },
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnId<'a> {
@@ -447,6 +464,67 @@ pub fn failed<'a>(
         additional_details: details,
     });
     frame
+}
+
+pub fn quota_failure_with_invalid_message() -> impl Serialize {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Completion {
+        thread_id: &'static str,
+        turn: FailedTurn,
+    }
+
+    #[derive(Serialize)]
+    struct FailedTurn {
+        id: &'static str,
+        status: &'static str,
+        error: InvalidFailure,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InvalidFailure {
+        codex_error_info: &'static str,
+        message: u64,
+    }
+
+    Notification {
+        method: "turn/completed",
+        params: Completion {
+            thread_id: THREAD,
+            turn: FailedTurn {
+                id: "failed-turn",
+                status: "failed",
+                error: InvalidFailure {
+                    codex_error_info: "usageLimitExceeded",
+                    message: 7,
+                },
+            },
+        },
+    }
+}
+
+pub fn commentary_delta(turn_id: &str, delta: impl Serialize) -> impl Serialize {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Delta<'a, T> {
+        thread_id: &'static str,
+        turn_id: &'a str,
+        item_id: &'static str,
+        phase: &'static str,
+        delta: T,
+    }
+
+    Notification {
+        method: "item/agentMessage/delta",
+        params: Delta {
+            thread_id: THREAD,
+            turn_id,
+            item_id: "survey-note",
+            phase: "commentary",
+            delta,
+        },
+    }
 }
 
 #[derive(Serialize)]

@@ -418,7 +418,13 @@ async fn settle_prompt(
             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
         })?;
     finished?;
-    let usage = turn_usage(request, &native_end, completed_at_ms)?;
+    let usage = match turn_usage(request, &native_end, completed_at_ms) {
+        Ok(usage) => usage,
+        Err(error) => {
+            tracing::warn!(%error, "Could not record Antigravity turn usage");
+            None
+        }
+    };
     forge_provider_api::TurnResult::new(
         outcome,
         completed_at_ms,

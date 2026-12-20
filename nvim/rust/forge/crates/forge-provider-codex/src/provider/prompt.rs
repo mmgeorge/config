@@ -11,7 +11,7 @@ use super::input::{
 };
 use super::recovery::delivery_token;
 use super::session::{
-    ActiveExecution, AdmittingInput, CodexBinding, TurnReply, resolve_native_model,
+    ActiveExecution, AdmittingInput, CodexBinding, TurnReply, TurnReplyModel, resolve_native_model,
 };
 use super::turn::{
     CodexTurnDriver, NativeTurnAddress, NativeTurnId, NoticeParameters, collect_finished_execution,
@@ -271,6 +271,7 @@ impl CodexProvider {
             turn_id,
             initial_messages,
             model: admission_model,
+            invalid_model,
             started_at_ms: native_started_at_ms,
         } = match await_admission(&session, &request, pending_request).await {
             Ok(admitted) => admitted,
@@ -366,6 +367,7 @@ impl CodexProvider {
                 started_at_ms: native_started_at_ms,
                 native_confirmation,
                 admission_model,
+                invalid_model,
                 request,
                 address: address.clone(),
                 native_address,
@@ -517,6 +519,7 @@ struct NativeAdmission {
     turn_id: String,
     initial_messages: Vec<NativeMessage>,
     model: Option<forge_provider_api::ResolvedModel>,
+    invalid_model: bool,
     started_at_ms: i64,
 }
 
@@ -539,8 +542,8 @@ async fn await_admission(
                 let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source))?;
                 let (nested_id, nested_model) = result.turn.map(|turn| (turn.id, turn.model)).unwrap_or_default();
                 let turn_id = result.turn_id.or(nested_id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-                let model = resolve_native_model(nested_model.or(result.model).flatten().as_deref(),ProviderOperation::TurnStart)?;
-                return Ok(NativeAdmission { turn_id, initial_messages, model, started_at_ms: now_ms() });
+                let (model, invalid_model) = admitted_model([nested_model, result.model]);
+                return Ok(NativeAdmission { turn_id, initial_messages, model, invalid_model, started_at_ms: now_ms() });
             }
             message = rpc.receive() => {
                 let message = message?;
@@ -561,9 +564,29 @@ async fn await_admission(
                     // invocation's start precedes its consumed terminal; no successor or goal scheduler
                     // can create another start while this exact attempt owns the admission mutex.
                     rpc.abandon_response(request_id).await;
-                    return Ok(NativeAdmission { turn_id, initial_messages, model: None, started_at_ms: now_ms() });
+                    return Ok(NativeAdmission { turn_id, initial_messages, model: None, invalid_model: false, started_at_ms: now_ms() });
                 }
             }
         }
     }
+}
+
+fn admitted_model(
+    models: [TurnReplyModel; 2],
+) -> (Option<forge_provider_api::ResolvedModel>, bool) {
+    let mut invalid = false;
+    for model in models {
+        match model {
+            TurnReplyModel::Absent => {}
+            TurnReplyModel::Null => break,
+            TurnReplyModel::Model(model) => {
+                match resolve_native_model(Some(&model), ProviderOperation::TurnStart) {
+                    Ok(model) => return (model, invalid),
+                    Err(_) => invalid = true,
+                }
+            }
+            TurnReplyModel::Invalid(_) => invalid = true,
+        }
+    }
+    (None, invalid)
 }

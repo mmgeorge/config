@@ -106,7 +106,7 @@ async fn approval_respects_concurrent_denials_and_merges_unrelated_rules() -> Re
             .await;
         if deny_request {
             assert!(answer.unwrap_err().to_string().contains("now denies"));
-            assert!(pending.await.is_err());
+            assert_eq!(pending.await?, ApprovalResolution::DenyPolicy);
         } else {
             answer?;
             assert_eq!(pending.await?, ApprovalResolution::AllowOnce);

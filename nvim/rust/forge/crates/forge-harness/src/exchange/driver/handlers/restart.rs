@@ -65,10 +65,25 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
+        tracing::debug!(
+            target: "forge::record", event_name = "provider.recovery.decision",
+            session_id, step, ?recovery, state = ?self.execution_state,
+        );
         if recovery == Recovery::Block {
+            self.failure_reason.get_or_insert_with(|| {
+                "Forge could not confirm the saved outcome. Work may have run. Check the workspace and reopen the session from /sessions.".into()
+            });
             self.commands.retention_failed(session_id, step);
         }
-        if self.execution_state == ExecutionState::Failed || self.commands.storage_unavailable() {
+        if recovery == Recovery::BlockHost {
+            self.failure_reason.get_or_insert_with(|| {
+                "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.".into()
+            });
+        }
+        if recovery == Recovery::BlockHost
+            || self.execution_state == ExecutionState::Failed
+            || self.commands.storage_unavailable()
+        {
             state.retain_failed_work(failed);
             tracing::warn!(session_id, step, ?recovery, "provider recovery blocked by owner failure");
             self.execution_fail(services);
@@ -76,7 +91,12 @@ impl ExchangeDriver {
         }
         let Recovery::Replace(cause) = recovery else {
             drop(failed);
-            if self.execution_state == ExecutionState::Stopping {
+            if self.execution_state == ExecutionState::Stopping
+                && state.tasks.stops.is_empty()
+                && state.tasks.input_stops.is_empty()
+                && state.tasks.rollbacks.is_empty()
+                && state.tasks.failed_turns.is_empty()
+            {
                 self.execution_reopen(services);
             }
             return;
