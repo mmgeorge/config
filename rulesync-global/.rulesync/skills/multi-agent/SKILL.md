@@ -17,6 +17,7 @@ Do not reach for subagents by default. Match delegation to task size to avoid sp
 Apply these rules across every flow:
 
 - **Native tools only:** Use only native delegation operations exposed in the session, continue locally when unavailable, and respect explicit user agent choices. Prefer the named roles below over built-in general-purpose or command-running agents.
+- **Disabled agents are not required:** If a role is disabled or missing, skip it rather than substituting another agent or working around it. E.g., a disabled review agent means that review is not needed.
 - **Keep architecture and checks local:** Keep final architecture, shared contracts, integration, and all automated checks (tests, lint, format, type checks, builds) local. Children never run builds, tests, or checks.
 - **Bootstrap every brief:** Children may start without parent conversation history. Pass a concrete, bounded task plus specific code links (`path:line` or line ranges), verified symbols, types, signatures, and constraints whenever helpful.
 - **Ownership and escalations:** Give each shared file or interface one writer at a time and remind writers they are not alone in the codebase. Confirm completion before depending on a child (a handle or queued message does not prove completion). Answer child questions by continuing the same child when supported, or with a fresh brief.
