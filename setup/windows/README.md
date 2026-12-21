@@ -4,7 +4,7 @@
 configuration, and calls the Kanata installer to configure launch at login.
 Install Nushell, PowerShell 7 (`pwsh`) and WinGet from Microsoft App Installer first.
 Keep this repository at its intended permanent location
-because Nushell and the Kanata shortcut reference it.
+because Nushell and the Kanata sign-in task reference it.
 
 From Nushell or PowerShell in `D:/config` (the repository root), check installed applications and current
 configuration without installing applications or writing configuration:
@@ -15,7 +15,7 @@ nu --no-config-file setup.nu --preview
 
 Preview uses setup's detection checks and prints one status per item, such as
 `Rust: installed (skip)` or `Zotero: missing (install)`. It compares PowerToys
-settings against the snapshot and checks the Kanata startup shortcut. Checks
+settings against the snapshot and checks the Kanata sign-in task and old Startup shortcut. Checks
 that require a missing Kanata installation are reported as unchecked.
 Detection errors stop preview instead of being reported as missing packages.
 
@@ -27,7 +27,7 @@ nu --no-config-file setup.nu
 
 Use `--desktop` to skip Kanata installation,
 profile validation, and startup configuration. Existing Kanata installations
-and startup shortcuts are left as they are. These commands preview and apply desktop setup.
+and startup settings are left as they are. These commands preview and apply desktop setup.
 
 ```nu
 nu --no-config-file setup.nu --desktop --preview
@@ -53,7 +53,7 @@ in the original terminal so they use the original account.
 
 WinGet requests silent installation and accepts package agreements. Setup does not request an
 automatic reboot. Unless `--desktop` is specified, Kanata setup runs on every setup invocation and preserves an
-already matching startup shortcut.
+already matching sign-in task.
 
 Application IDs live in `setup/windows/packages.json`. Shared CLI dependencies live in
 `setup/dependencies.nu`, which both `env.nu` and setup use. Setup checks for
@@ -112,8 +112,9 @@ separately for interactive sign-in and optional enterprise configuration.
 nu --no-config-file setup.nu github
 ```
 
-Kanata setup preserves an already matching login shortcut and verifies
-the selected keyboard profile. Validate Kanata separately without changing startup:
+[Kanata setup](../../kanata/README.md#windows) registers a per-user Task Scheduler
+task with no sign-in delay and removes the old Startup shortcut after verification.
+Validate the selected keyboard profile separately without changing startup:
 
 ```nu
 nu --no-config-file setup.nu kanata --check

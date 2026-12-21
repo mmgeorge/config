@@ -12,14 +12,25 @@ normal user, without putting `sudo` before `nu`.
 
 ## Windows
 
-Create or update both startup and desktop shortcuts:
+Register a Task Scheduler task for the current user:
+
+```nu
+nu --no-config-file setup.nu kanata
+```
+
+The task launches Kanata in your interactive session at sign-in with no
+configured delay. It runs on battery and has no time limit. Setup verifies
+the task before removing the old `Kanata.lnk` from your Startup folder.
+Use `--preview` to inspect the planned changes.
+
+To also create or update a desktop shortcut, run:
 
 ```nu
 nu --no-config-file setup.nu kanata --desktop
 ```
 
-Omit `--desktop` to update only startup. Existing Kanata processes must be exited and relaunched to receive
-changes to the shortcut's profile list.
+Setup leaves the running Kanata process alone. To use a different profile
+before your next sign-in, exit Kanata and launch the updated task or shortcut.
 
 ## macOS
 

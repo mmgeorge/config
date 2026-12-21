@@ -39,7 +39,7 @@ def 'main kanata' [
   --executable: path  # Use an existing Kanata executable.
   --config: path      # Override the default kanata/layer.kbd layout.
   --check             # Validate without installing or registering startup.
-  --preview           # Preview Windows installation and shortcuts.
+  --preview           # Preview Windows installation, sign-in task and optional desktop shortcut.
   --desktop           # Also create a Windows desktop shortcut.
 ] {
   setup-kanata --paths {executable: $executable, config: $config} --check=$check --preview=$preview --desktop=$desktop

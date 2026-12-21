@@ -7,7 +7,7 @@ export def setup-kanata [
     --desktop
 ] {
     let executable = $paths.executable?
-    const adapter = path self ../windows/native/shortcuts.ps1
+    const adapter = path self ../windows/native/kanata.ps1
     const default_config_path = path self ../../kanata/layer.kbd
     let config_path = ($paths.config? | default $default_config_path | path expand)
     let platform = $nu.os-info.name
@@ -85,18 +85,17 @@ export def setup-kanata [
         macos-startup $executable_path $config_path_list $check
         return
     }
-    let shortcut_path = ($location.startup | path join 'Kanata.lnk')
     print 'Kanata: installed, profiles valid (skip)'
     if $check {
-        print {executable: $executable_path, profiles: $config_path_list, shortcut: $shortcut_path, desktop: $desktop, status: 'Validated without changing startup'}
+        print {executable: $executable_path, profiles: $config_path_list, task: $location.task, desktop: $desktop, status: 'Validated without changing startup'}
         return
     }
-    let shortcut_folder_list = if $desktop { ['Startup' 'Desktop'] } else { ['Startup'] }
-    for shortcut_folder in $shortcut_folder_list {
-        let action = if $preview { 'preview' } else { 'create' }
-        let creation = (^pwsh -NoProfile -NonInteractive -File $adapter $action $shortcut_folder $executable_path ...$config_path_list | complete)
+    let action = if $preview { 'preview' } else { 'create' }
+    let targets = if $desktop { ['Task' 'Desktop'] } else { ['Task'] }
+    for target in $targets {
+        let creation = (^pwsh -NoProfile -NonInteractive -File $adapter $action $target $executable_path ...$config_path_list | complete)
         if $creation.exit_code != 0 {
-            error make {msg: $'Cannot create ($shortcut_folder) shortcut: ($creation.stdout)($creation.stderr)'}
+            error make {msg: $'Kanata ($target) failed: ($creation.stdout)($creation.stderr)'}
         }
         print ($creation.stdout | str trim)
     }
