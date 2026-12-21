@@ -1,45 +1,7 @@
--- vim.keymap.set({'n', 'x'}, 'B', function () require"dap".toggle_breakpoint() end, {})
--- vim.keymap.set({'n', 'x'}, '<A-a>', function () require"dap".step_over() end, {})
--- vim.keymap.set({'n', 'x'}, '<A-i>', function () require"dap".step_into() end, {})
--- vim.keymap.set({'n', 'x'}, '<A-n>', function () require"dap".step_out() end, {})
--- vim.keymap.set({'n', 'x'}, '<A-r>', function () require"dap".restart() end, {})
--- vim.keymap.set({'n', 'x'}, '<A-c>', function () require"dap".continue() end, {})
-
-
 return {
   {
     "mfussenegger/nvim-dap", 
     keys = {
-      -- {
-      --   "<Up>",
-      --   function ()
-      --     require"dap".step_out() 
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Step over",
-      -- },
-      -- {
-      --   "<Down>",
-      --   function ()
-      --     require"dap".step_over() 
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Step over",
-      -- },
-      -- {
-      --   "<Right>",
-      --   function ()
-      --     require"dap".step_into() 
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Step Into",
-      -- },
-      -- {
-      --   "a",
-      --   "5<C-e>",
-      --   mode = { "n", "x" },
-      --   desc = "Down (dap ovrriged)",
-      -- },
       {
         "<leader>dr",
         "<cmd>RustLsp debug<CR>",
@@ -57,7 +19,6 @@ return {
       {
         "oi",
         function ()
-          -- require"dap.ui.widgets".hover() 
           require"dap.ui.widgets".hover() 
         end,
         mode = { "n", "x" },
@@ -169,20 +130,6 @@ return {
         mode = { "n", "x" },
         desc = "Browse breakpoints",
       },
-      -- {
-      --   "<leader>ds",
-      --   function ()
-      --     require('dapui').float_element("scopes", {
-      --       title = "Scopes",
-      --       enter = true,
-      --       height = 15, 
-      --       width = 60, 
-      --       position = "center"
-      --     }) 
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Browse Scopes",
-      -- },
     },
     config = function () 
       require("dapui").setup({
@@ -206,12 +153,6 @@ return {
         floating = {
           border = "single",
           mappings = {
-            -- edit = "de",
-            -- expand = { "<Tab>", "<2-LeftMouse>" },
-            -- open = "<CR>",
-            -- remove = "jj",
-            -- repl = "dr",
-            -- toggle = "dt",
             close = { "q", "<Esc>" }
           }
         },
@@ -222,38 +163,12 @@ return {
           expanded = ""
         },
         layouts = { 
-          -- {
-          --   elements = { 
-          --     {
-          --       id = "watches",
-          --       size = 0.25
-          --     }, 
-          --     {
-          --       id = "stacks",
-          --       size = 0.25
-          --     }, 
-          --     {
-          --       id = "scopes",
-          --       size = 0.25
-          --     },
-          --     {
-          --       id = "breakpoints",
-          --       size = 0.10
-          --     }, 
-          --   },
-          --   position = "right",
-          --   size = 35
-          -- }, 
           {
             elements = { 
               {
                 id = "scopes",
                 size = 1
               }, 
-              -- {
-              --   id = "console",
-              --   size = 0.5
-              -- }
             },
             position = "bottom",
             size = 20
@@ -263,7 +178,6 @@ return {
           edit = "de",
           expand = {
             "<CR>",
-            -- "<2-LeftMouse>",
           },
           open = "<A-CR>",
           remove = "jj",
@@ -305,7 +219,6 @@ return {
         end,
         -- position of virtual text, see `:h nvim_buf_set_extmark()`, default tries to inline the 
         -- virtual text. Use 'eol' to set to end of line
-        -- virt_text_pos = vim.fn.has 'nvim-0.10' == 1 and 'inline' or 'eol',
         virt_text_pos = 'eol',
         -- experimental features:
         all_frames = false,                    -- show virtual text for all stack frames 

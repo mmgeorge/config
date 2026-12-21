@@ -17,7 +17,6 @@
   hunk-header-file-style = white
   hunk-header-line-number-style = white
   hunk-label = "@@"
-  # hunk-header-style = "line-number syntax"
   hunk-header-style = omit
   file-style = "yellow"
   file-mapping-style = yellow
@@ -29,7 +28,6 @@
   file-renamed-label = "Rnamed file"
   syntax-theme = none
   max-line-distance = 0.8
-  # paging = auto
   paging = never
 
 

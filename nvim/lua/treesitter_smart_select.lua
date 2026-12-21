@@ -123,23 +123,8 @@ vim.api.nvim_create_autocmd("ModeChanged", {
     selected_node_ranges = {}
     cursor_stack = {}
   end,
-  -- once = true, -- Ensure it triggers only once
 })
 
--- --- Create an autocommand to clear global 'cursor_stack' on Visual mode exit, only once.
--- local function setup_visual_exit_autocmd()
---   vim.api.nvim_create_autocmd("ModeChanged", {
---     group = augroup_name,
---     pattern = "v:*",
---     desc = "Clear global cursor_stack and remove self on leaving visual mode.",
---     callback = function(args)
---       selected_nodes = {}
---       cursor_stack = {}
---     end,
---     once = true, -- Ensure it triggers only once
---   })
--- end
---
 local function get_selection_start(lines, node, is_list_arg)
   local start_row, start_col = node:range()
   local line = lines[start_row + 1]
@@ -186,9 +171,6 @@ local function get_selection_end(lines, node, at_start, is_list_arg)
     end
   end
 
-  -- If left of the line we have only whitespace, start at 0
-  -- end_col = search_line_after(line, end_col + 1, "%s")
-
   -- Not sure why this adjustment is needed. Indexing? But if we don't adjust
   -- here, then for let x = [te|st, foo] will select the f?
   end_col = end_col - 1
@@ -206,8 +188,6 @@ local function select_chain(lines, tree, node)
   local start_row, start_col, end_row, end_col = node:range()
   local line = lines[start_row + 1]
   local did_capture_dot_start = false
-
-  -- end_col = end_col - 1 -- node:range() is not inclusive?
 
   if line:sub(start_col, start_col):match("%.") then
     start_col = start_col - 1
@@ -623,13 +603,6 @@ function try_select_node(node, query, tree, bufnr)
   end
 end
 
---- Get the current visual selection (region) as start and end positions
---- @return boolean
--- local function get_visual_selection_region()
---   local start_pos = vim.api.nvim_buf_get_mark(0, '<')
---   local end_pos = vim.api.nvim_buf_get_mark(0, '>')
---   return start_pos[1], start_pos[2], end_pos[1], end_pos[2]
--- end
 function select_region(node, start_row, start_col, end_row, end_col)
   local last = cursor_stack[#cursor_stack]
   if last then

@@ -54,7 +54,6 @@ return {
       })
       
       vim.api.nvim_set_hl(0, 'BqfPreviewBorder', { fg = "#ffffff" })
-      -- vim.api.nvim_set_hl(0, 'BqfPreviewSbar', { fg = "#ffffff", bg = "#ffffff" })
     end
   },
   {
@@ -62,14 +61,6 @@ return {
 
     event = "FileType qf",
     keys = {
-      -- {
-      --   "<Up>",
-      --   function ()
-      --     require"dap".step_out() 
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Step over",
-      -- },
     },
     config = function ()
       require("quicker").setup({
@@ -117,26 +108,6 @@ return {
         header_length = function(type, start_col)
           return vim.o.columns - start_col
         end,
-        -- -- Map of quickfix item type to icon
-        -- type_icons = {
-        --   E = "?? ",
-        --   W = "?? ",
-        --   I = "? ",
-        --   N = "? ",
-        --   H = "? ",
-        -- },
-        -- -- Border characters
-        -- borders = {
-        --   vert = "?",
-        --   -- Strong headers separate results from different files
-        --   strong_header = "?",
-        --   strong_cross = "?",
-        --   strong_end = "?",
-        --   -- Soft headers separate results within the same file
-        --   soft_header = "?",
-        --   soft_cross = "?",
-        --   soft_end = "?",
-        -- },
       }) 
     end
   }

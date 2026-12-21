@@ -31,9 +31,6 @@ return {
         -- `false` will change nvim to insert mode, and `"auto"` will change nvim to insert mode
         -- IF the commit message is empty, otherwise leaving it in
         disable_insert_on_commit = true,
-        -- disable_insert_on_commit = "auto",
-        -- When enabled, will watch the `.git/` directory for changes and refresh the status
-        -- buffer in response to filesystem
         filewatcher = {
           interval = 1000,
           enabled = true,
@@ -41,10 +38,6 @@ return {
         -- "ascii"   is the graph the git CLI generates
         -- "unicode" is the graph like https://github.com/rbong/vim-flog
         graph_style = "unicode",
-        -- Used to generate URL's for branch popup action "pull request".
-        -- git_services = {
-        --   ["github.com"] = "https://github.com/${owner}/${repository}/compare/${branch_name}?expand=1",
-        -- },
         initial_branch_name = "matt9222/",
         -- Persist the values of switches/options within and across sessions
         remember_settings = true,
@@ -58,14 +51,6 @@ return {
           "NeogitCommitPopup--allow-empty",
           "NeogitRevertPopup--no-edit",
         },
-        -- Configure highlight group features
-        -- highlight = {
-        --   italic = true,
-        --   bold = true,
-        --   underline = true
-        -- },
-        -- Neogit refreshes its internal state after specific events, which can be
-        -- expensive depending on the repository size. Disabling `auto_refresh`
         auto_refresh = true,
         -- Value used for `--sort` option for `git branch` command
         -- By default, branches will be sorted by commit date descending
@@ -85,7 +70,6 @@ return {
           recent_commit_count = 10,
         },
         commit_editor = {
-          -- kind = "tab",
           kind = "auto",
           show_staged_diff = false,
           spell_check = true
@@ -95,8 +79,6 @@ return {
         },
         commit_view = {
           kind = "vsplit",
-          -- kind = "tab",
-          -- Can be set to true or false, otherwise we try to find the binary
           verify_commit = vim.fn.executable("gpg") == 1,
         },
         log_view = {
@@ -120,13 +102,6 @@ return {
         popup = {
           kind = "split",
         },
-        -- signs = {
-        --   -- { CLOSED, OPENED }
-        --   hunk = { "##", "##" },
-        --   item = { ">", "v" },
-        --   section = { ">", "v" },
-        -- },
-        -- Each Integration is auto-detected through plugin presence, however, it can be disabled by setting to `false`
         integrations = {
           snacks = true,
           diffview = false,
@@ -134,7 +109,6 @@ return {
         use_default_keymaps = false,
         mappings = {
           commit_editor = {
-            -- ["q"] = "Close",
             ["<c-c><c-c>"] = "Submit",
             ["<c-c><c-k>"] = "Abort",
             ["<m-p>"] = "PrevMessage",
@@ -146,7 +120,6 @@ return {
             ["<c-c><c-k>"] = "Abort",
           },
           rebase_editor = {
-            -- ["p"] = "Pick",
             ["R"] = "Reword",
             ["E"] = "Edit",
             ["S"] = "Squash",
@@ -160,8 +133,6 @@ return {
             ["gj"] = "MoveDown",
             ["<c-c><c-c>"] = "Submit",
             ["<c-c><c-k>"] = "Abort",
-            -- ["[c"] = "OpenOrScrollUp",
-            -- ["]c"] = "OpenOrScrollDown",
           },
           rebase_editor_I = {
             ["<c-c><c-c>"] = "Submit",
@@ -195,7 +166,6 @@ return {
             ["oX"] = "ResetPopup",
             ["oz"] = "StashPopup",
             ["oi"] = "IgnorePopup",
-            -- ["t"] = "TagPopup",
             ["ob"] = "BranchPopup",
             ["oB"] = "BisectPopup",
             ["ow"] = "WorktreePopup",
@@ -208,9 +178,6 @@ return {
             ["ov"] = "RevertPopup",
           },
           status = {
-            -- ["j"] = "MoveDown",
-            -- ["k"] = "MoveUp",
-            -- ["o"] = "OpenTree",
             ["<Esc>"] = "Close",
             ["q"] = "Close",
             ["I"] = "InitRepo",
@@ -221,16 +188,12 @@ return {
             ["Q"] = "Command",
             ["<tab>"] = "Toggle",
             ["j"] = "Discard",
-            -- ["s"] = "Stage",
-            -- ["S"] = "StageUnstaged",
             ["S"] = "Stage",
             ["s"] = "MoveUp",
             ["t"] = "MoveDown",
             ["<c-s>"] = "StageAll",
-            -- ["u"] = "Unstage",
             ["U"] = "Unstage",
             ["K"] = "Untrack",
-            -- ["U"] = "UnstageStaged",
             ["<C-u>"] = "UnstageStaged",
             ["y"] = "ShowRefs",
             ["$"] = "CommandHistory",
@@ -238,17 +201,6 @@ return {
             ["<c-r>"] = "RefreshBuffer",
             ["<cr>"] = "GoToFile",
             ["<s-cr>"] = "PeekFile",
-            -- ["<c-v>"] = "VSplitOpen",
-            -- ["<c-x>"] = "SplitOpen",
-            -- ["<c-t>"] = "TabOpen",
-            -- ["{"] = "GoToPreviousHunkHeader",
-            -- ["}"] = "GoToNextHunkHeader",
-            -- ["[c"] = "OpenOrScrollUp",
-            -- ["]c"] = "OpenOrScrollDown",
-            -- ["<c-k>"] = "PeekUp",
-            -- ["<c-j>"] = "PeekDown",
-            -- ["<c-n>"] = "NextSection",
-            -- ["<c-p>"] = "PreviousSection",
           },
         },
         sections = {

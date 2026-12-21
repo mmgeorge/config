@@ -4,23 +4,6 @@
 
 vim.deprecate = function() end
 
-
--- Silence the specific position encoding message
--- local notify_original = vim.notify
--- vim.notify = function(msg, ...)
---   if
---     msg
---     and (
---       msg:match 'position_encoding param is required'
---       or msg:match 'Defaulting to position encoding of the first client'
---       or msg:match 'multiple different client offset_encodings'
---     )
---   then
---     return
---   end
---   return notify_original(msg, ...)
--- end
-
 vim.g.mapleader=" "
 vim.g.maplocalleader=" "
 
@@ -46,15 +29,12 @@ vim.opt.rtp:prepend(runtime_roots)
 vim.opt.rtp:prepend(lazypath)
 
 -- Capture Neovim's built-in selector before plugins load.
-if not vim.g.vscode then require("cursor_picker").setup() end
+require("cursor_picker").setup()
 
 -- Capture the launch directory before plugins can change the working directory.
 require("forge.views.harness.completion.file_source")
 
 require("lazy").setup("plugins", {
-  defaults = {
-    cond = not vim.g.vscode,
-  },
   performance = {
     rtp = {
       paths = runtime_roots,

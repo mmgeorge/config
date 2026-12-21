@@ -1,3 +1,8 @@
+---
+targets: ["claudecode", "copilotcli", "antigravity-cli"]
+globs:
+  - 'wezterm/**/*'
+---
 # Agent Guide: WezTerm Extensions
 
 This document captures the main lessons from building the worktree picker and

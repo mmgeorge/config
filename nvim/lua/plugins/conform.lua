@@ -20,9 +20,6 @@ return {
           end,
         },
       },
-      -- format_after_save = {
-      --   lsp_format = "fallback",
-      -- },
       format_after_save = function(bufnr)
         local ftype = vim.bo[bufnr].filetype
         if ftype == "typescriptreact" or ftype == "typescript" then
@@ -34,18 +31,12 @@ return {
 
         return { lsp_format = "fallback" }
       end,
-      -- tsx = { "trim_whitespace" },
       formatters_by_ft  = {
         -- Run trim_whitespace first, rustfmt can run into issues.
         ["*"] = { "trim_whitespace" },
         ["rust"] = { "trim_whitespace",  "rustfmt" },
         ["slang"] = { "trim_whitespace" },
       }
-      -- format_on_save = {
-      --   -- These options will be passed to conform.format()
-      --   timeout_ms = 200,
-      --   lsp_format = "fallback",
-      -- },
     },
   }
 }

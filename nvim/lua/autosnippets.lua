@@ -3,34 +3,6 @@ local autosnippets = {
     trigger = "la ",
     body = "<- "
   },
-  --         {
-  --           trigger = "efn ",
-  --           body = [[export function $1($2): $3 {
-  --   $4
-  -- }]],
-  --           files = { "typescript", "typescriptreact" }
-  --         },
-  --         {
-  --           trigger = "fn ",
-  --           body = [[function $1($2): $3 {
-  --   $4
-  -- }]],
-  --           files = { "typescript", "typescriptreact" }
-  --         },
-  --         {
-  --           trigger = "cfn ",
-  --           body = [[const $1 = (props: { $2 }) => {
-  --   $4
-  -- }]],
-  --           files = { "typescriptreact" }
-  --         },
-  --         {
-  --           trigger = "fn ",
-  --           body = [[fn $1($2) -> $3 {
-  --   $4
-  -- }]],
-  --           files = { "rust" }
-  --         },
   {
     trigger = "todo: ",
     body = "TODO: "
@@ -112,8 +84,6 @@ vim.api.nvim_create_autocmd("TextChangedI", {
           local buf = vim.api.nvim_get_current_buf()
           -- Remove match token
           vim.api.nvim_buf_set_text(buf, row, start_pos - 1, row, end_pos, {})
-          -- Insert text at cursor
-          -- vim.api.nvim_put(vim.split(item.body, "\n"), "", true, true)
           vim.snippet.expand(item.body)
           break
         end

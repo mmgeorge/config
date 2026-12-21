@@ -2,7 +2,6 @@ local key = require("keyboard_layout").key
 
 local colors = {
   red = "#ef3573",
-  -- light_red = "#c3d0e0",
   off_white = "#ccdbed",
   green = "#5bff94",
   yellow = "#ffe18e",
@@ -10,7 +9,6 @@ local colors = {
   light_gray = "#8a929c",
   white = "#e9e9e9",
   light_blue = "#3ec5ff",
-  -- light_gray = "#b4b4b4",
   teal = "#9dffe7"
 }
 

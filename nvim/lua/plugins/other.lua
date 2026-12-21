@@ -31,28 +31,7 @@ return {
             target = "/esri/%1/%2.ts",
             context = "source" -- optional
           },
-          -- {
-          --   pattern = "/(.*)/esri/(.*)/.*.ts$",
-          --   target = {
-          --     -- {
-          --     --   target = "/%1/%2/%2.component.html",
-          --     --   context = "html"
-          --     -- },
-          --     {
-          --       target = "%1/tests/unitTests/esri/%2/%2.spec.ts",
-          --       context = "unit"
-          --     }
-          --   }
-          -- },
         },
-
-        -- default transformers
-        -- transformers = {
-        -- camelToKebap = transformers.camelToKebap,
-        -- kebapToCamel = transformers.kebapToCamel,
-        -- pluralize = transformers.pluralize,
-        -- singularize = transformers.singularize,
-        -- },
 
         -- Should the window show files which do not exist yet based on
         -- pattern matching. Selecting the files will create the file.

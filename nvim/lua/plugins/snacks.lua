@@ -16,10 +16,6 @@ local no_preview = {
   },
 }
 
--- k.keymap('n', '.', '<CMD>Glance definitions<CR>')
--- k.keymap('n', 'or', '<CMD>Glance references<CR>')
--- k.keymap('n', 'ot', '<CMD>Glance type_definitions<CR>')
-
 return {
   -- Overseer loads Dressing on demand. Keep its input UI without replacing the picker.
   { "stevearc/dressing.nvim", lazy = true, opts = { select = { enabled = false } } },
@@ -81,23 +77,6 @@ return {
 
     end,
     keys = {
-      -- Top Pickers & Explorer
-      -- { "<leader><space>", function() Snacks.picker.smart() end, desc = "Smart Find Files" },
-      -- {
-      --   '.',
-      --   function()
-      --     Snacks.picker.lsp_definitions({
-      --       focus = "list",
-      --       formatters = {
-      --         file = {
-      --           -- filename_only = true,
-      --           truncate = 40
-      --         }
-      --       }
-      --     })
-      --   end,
-      --   desc = "Lsp definitions"
-      -- },
       {
         'of',
         function()
@@ -105,17 +84,14 @@ return {
             on_show = function()
               vim.api.nvim_command('stopinsert')
             end,
-            -- focus = "list",
             formatters = {
               file = {
-                -- filename_only = true,
                 truncate = 40
               }
             },
             transform = function(item, ctx)
               -- Filter out definintions
               if item.line and item.line:find("import") then
-                -- if item.line and item.line:find("import") or item.line:find("class") or item.line:find("fn") or item.line:find("function") then
                 return false
               end
 
@@ -147,11 +123,7 @@ return {
               ".traces",
               "fixtures",
               "codegen",
-              -- For the JS SDK
-              -- "smartMapping",
               "webscene",
-              -- "3d",
-              -- "3D",
               "tests/data",
               "dojo",
               "pkg",
@@ -173,12 +145,8 @@ return {
           Snacks.picker.grep({
             finder = "grep",
             format = "file",
-            -- search = function(picker)
-            --   return picker:word()
-            -- end,
             live = true,
             supports_live = true,
-            -- layout = no_preview,
             exclude = { "refs" },
           })
         end,
@@ -194,131 +162,6 @@ return {
         end,
         desc = "Spelling"
       },
-      -- Currently I prefer treesitter over this as we don't need to wait for the lsp
-      -- to startup
-      -- {
-      --   "oo",
-      --   function ()
-      --     Snacks.picker.lsp_symbols({
-      --       tree = true,
-      --       sort = { fields = { "idx" } },
-      --       filter = {
-      --         default = {
-      --           "Class",
-      --           "Constructor",
-      --           "Enum",
-      --           -- "Field",
-      --           "Function",
-      --           "Interface",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           "Package",
-      --           -- "Property",
-      --           "Struct",
-      --           "Trait",
-      --           "Variable",
-      --           -- "Type",
-      --           -- "Object",
-      --         },
-      --         typescriptreact = {
-      --           "Class",
-      --           "Constructor",
-      --           "Enum",
-      --           -- "Field",
-      --           "Function",
-      --           "Interface",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           "Package",
-      --           -- "Property",
-      --           "Struct",
-      --           "Trait",
-      --           "Variable",
-      --           -- "Type",
-      --           -- "Object",
-      --         },
-      --         rust = {
-      --           "Class",
-      --           "Constructor",
-      --           "Enum",
-      --           -- "Field",
-      --           "Function",
-      --           "Interface",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           "Package",
-      --           -- "Property",
-      --           "Struct",
-      --           "Trait",
-      --           "Object",
-      --         },
-      --         typescript = {
-      --           "Class",
-      --           "Constructor",
-      --           "Enum",
-      --           "Field",
-      --           "Function",
-      --           "Interface",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           "Package",
-      --           "Property",
-      --           "Struct",
-      --           "Trait",
-      --         },
-      --         lua = {
-      --           "Class",
-      --           "Constructor",
-      --           "Enum",
-      --           "Field",
-      --           "Function",
-      --           "Interface",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           -- "Package", -- remove package since luals uses it for control flow structures
-      --           "Property",
-      --           "Struct",
-      --           "Trait",
-      --         },
-      --       }
-      --     })
-      --   end,
-      --   desc = "Symbols"
-      -- },
-      -- {
-      --   "oo",
-      --   function ()
-      --     Snacks.picker.treesitter({
-      --       finder = "treesitter_symbols",
-      --       format = "lsp_symbol",
-      --       tree = true,
-      --       filter = {
-      --         default = {
-      --           "Class",
-      --           "Enum",
-      --           "Field",
-      --           "Function",
-      --           "Method",
-      --           "Module",
-      --           "Namespace",
-      --           "Struct",
-      --           "Trait",
-      --           "Constant",
-      --           "Variable"
-      --         },
-      --         -- set to `true` to include all symbols
-      --         markdown = true,
-      --         help = true,
-      --       },
-      --     })
-      --   end,
-      --   desc = "Symbols"
-      -- },
       {
         "<leader>h",
         function()
@@ -334,14 +177,9 @@ return {
             git_status_open = false,
             git_untracked = true,
             follow_file = true,
-            -- focus = "list",
             focus = "input",
             auto_close = true,
             jump = { close = true },
-            -- layout = { preset = "sidebar", preview = false },
-            -- to show the explorer to the right, add the below to
-            -- your config under `opts.picker.sources.explorer`
-            -- layout = { layout = { position = "right" } },
             formatters = {
               file = { filename_only = true },
               severity = { pos = "right" },
@@ -423,7 +261,6 @@ return {
             finder = "lines",
             format = "lines",
             show_empty = true,
-            -- layout = no_preview,
             jump = { match = true },
             -- allow any window to be used as the main window
             main = { current = true },
@@ -434,7 +271,6 @@ return {
               picker.list:view(cursor[1], info.topline)
               picker:show_preview()
             end,
-            -- sort = { fields = { "score:desc", "idx" } },
             sort = { fields = { "idx" } },
             matcher = {
               fuzzy = false
@@ -537,10 +373,6 @@ return {
         previewers = {
           diff = {
             native = true,
-            -- fancy: Snacks fancy diff (borders, multi-column line numbers, syntax highlighting)
-            -- syntax: Neovim's built-in diff syntax highlighting
-            -- terminal: external command (git's pager for git commands, `cmd` for other diffs)
-            -- style = "fancy", ---@type "fancy"|"syntax"|"terminal"
             style = "terminal", ---@type "fancy"|"syntax"|"terminal"
             cmd = { "delta" },
             wo = {
@@ -584,7 +416,6 @@ return {
               ["<a-w>"] = { "cycle_win", mode = { "i", "n" } },
               ["<c-a>"] = { "select_all", mode = { "n", "i" } },
               ["<c-b>"] = { "preview_scroll_up", mode = { "i", "n" } },
-              -- ["<c-d>"] = { "list_scroll_down", mode = { "i", "n" } },
               ["<c-f>"] = { "preview_scroll_down", mode = { "i", "n" } },
               ["<c-g>"] = { "toggle_live", mode = { "i", "n" } },
               ["<c-j>"] = { "list_down", mode = { "i", "n" } },
@@ -611,9 +442,6 @@ return {
               ["?"] = "toggle_help_input",
               ["G"] = "list_bottom",
               ["gg"] = "list_top",
-              -- ["j"] = "",
-              -- ["k"] = "list_up",
-              -- ["q"] = "close",
             },
             b = {
               minipairs_disable = true,
@@ -659,13 +487,6 @@ return {
               ["?"] = "toggle_help_list",
               ["G"] = "list_bottom",
               ["gg"] = "list_top",
-              -- ["i"] = "focus_input",
-              -- ["j"] = "list_down",
-              -- ["k"] = "list_up",
-              -- ["q"] = "close",
-              -- ["zb"] = "list_scroll_bottom",
-              -- ["zt"] = "list_scroll_top",
-              -- ["zz"] = "list_scroll_center",
             },
             wo = {
               conceallevel = 2,
@@ -684,24 +505,6 @@ return {
         },
         -- https://github.com/folke/snacks.nvim/blob/main/docs/picker.md
         enabled = true,
-        -- layout = {
-        --   layout = {
-        --     box = "vertical",
-        --     backdrop = false,
-        --     row = -1,
-        --     width = 0,
-        --     height = 0.4,
-        --     border = "top",
-        --     title = " {title} {live} {flags}",
-        --     title_pos = "left",
-        --     { win = "input", height = 1, border = "bottom" },
-        --     {
-        --       box = "horizontal",
-        --       { win = "list", border = "none" },
-        --       { win = "preview", title = "{preview}", width = 0.5, border = "left" },
-        --     },
-        --   },
-        -- },
         layout = {
           -- Bottom-anchored Ivy float
           preview = "main",
@@ -733,10 +536,7 @@ return {
           },
         },
         notification_history = {
-          -- zindex = 100,
           width = 0.8,
-          -- height = 0.8,
-          -- minimal = false,
         }
       }
     },

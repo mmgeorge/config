@@ -2,7 +2,6 @@ return {
   {
     "folke/trouble.nvim",
     dependencies = { "nvim-tree/nvim-web-devicons" },
-    -- branch = "dev",
     cmd = { "Trouble" },
     config = function(_, opts)
       require("trouble").setup(opts)
@@ -15,7 +14,6 @@ return {
       },
       {
         "gd",
-        -- '<CMD>Trouble diagnostics toggle focus=true filter.buf=0 <CR>',
         '<CMD>Trouble diagnostics toggle focus=true<CR>',
         mode = { 'n' }
       },
@@ -25,24 +23,8 @@ return {
         mode = { 'n' }
       }
     },
-    -- config = function ()
-    --   -- Open Trouble qflist when qf list opens
-    --   vim.api.nvim_create_autocmd("BufRead", {
-    --     callback = function(ev)
-    --       if vim.bo[ev.buf].buftype == "quickfix" then
-    --         vim.schedule(function()
-    --           vim.cmd([[cclose]])
-    --           vim.cmd([[Trouble qflist open]])
-    --         end)
-    --       end
-    --     end,
-    --   })
-    -- end,
     opts = {
-      -- warn_no_results = false,
-      -- open_no_results = true,
       auto_close = false,   -- auto close when there are no items
-      -- auto_open = true, -- auto open when there are items
       auto_preview = true,  -- automatically open preview when on an item
       auto_refresh = true,  -- auto refresh when open
       focus = true,         -- Focus the window when opened
@@ -76,24 +58,12 @@ return {
         ["?"] = "help",
         r = "refresh",
         R = "toggle_refresh",
-        -- q = "close",
         o = "jump_close",
-        -- ["<esc>"] = "cancel",
         ["<esc>"] = "close",
         ["<cr>"] = "jump",
         ["<2-leftmouse>"] = "jump",
-        -- ["<c-s>"] = "jump_split",
-        -- ["<c-v>"] = "jump_vsplit",
-        -- go down to next item (accepts count)
-        -- j = "next",
-        -- ["]]"] = "next",
-        -- go up to prev item (accepts count)
-        -- k = "prev",
         ["s"] = "prev",
         ["t"] = "next",
-        -- ["[["] = "prev",
-        -- i = "inspect",
-        -- p = "preview",
         P = "toggle_preview",
         zo = "fold_open",
         zO = "fold_open_recursive",

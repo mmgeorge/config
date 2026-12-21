@@ -1,2 +1,0 @@
-
-rm $HOME/.bashrc

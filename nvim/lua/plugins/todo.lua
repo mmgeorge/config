@@ -1,6 +1,5 @@
 local colors = {
   red = "#ef3573",
-  -- light_red = "#c3d0e0",
   off_white = "#ccdbed",
   green = "#5bff94",
   yellow = "#ffe18e",
@@ -8,7 +7,6 @@ local colors = {
   light_gray = "#8a929c",
   white = "#e9e9e9",
   light_blue = "#3ec5ff",
-  -- light_gray = "#b4b4b4",
   teal = "#9dffe7"
 }
 
@@ -24,7 +22,6 @@ return {
         icon = "? ",                                -- icon used for the sign, and in search results
         color = "error",                            -- can be a hex color, or a named color (see below)
         alt = { "FIXME", "BUG", "FIXIT", "ISSUE" }, -- a set of other keywords that all map to this FIX keywords
-        -- signs = false, -- configure signs for some keywords individually
       },
       TODO = { icon = "? ", color = colors.light_gray },
       HACK = { icon = "? ", color = colors.yellow },
@@ -77,7 +74,6 @@ return {
       -- regex that will be used to match keywords.
       -- don't replace the (KEYWORDS) placeholder
       pattern = [[\b(KEYWORDS):]], -- ripgrep regex
-      -- pattern = [[\b(KEYWORDS)\b]], -- match without the extra colon. You'll likely get false positives
     },
   }
 

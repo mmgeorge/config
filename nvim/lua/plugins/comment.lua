@@ -48,46 +48,4 @@ return {
       post_hook = nil,
     }
   }  
-
-
-  -- { 'echasnovski/mini.comment',
-  --   version = '*',
-  --   config = function()
-  --      require("mini.comment").setup({
-  --            -- options which control module behavior
-  --            options = {
-  --               -- function to compute custom 'commentstring' (optional)
-  --               custom_commentstring = nil,
-  --               -- whether to ignore blank lines when commenting
-  --               ignore_blank_line = false,
-  --               -- whether to recognize as comment only lines without indent
-  --               start_of_line = false,
-  --               -- whether to force single space inner padding for comment parts
-  --               pad_comment_parts = true,
-  --            },
-  --
-  --            -- module mappings. use `''` (empty string) to disable one.
-  --            mappings = {
-  --               -- toggle comment (like `gcip` - comment inner paragraph) for both
-  --               -- normal and visual modes
-  --               -- comment_line = '<c-_>',
-  --               -- toggle comment on current line
-  --               -- comment_line = 'i/',
-  --               -- toggle comment on visual selection
-  --               comment_visual = 'i/',
-  --               -- define 'comment' textobject (like `dgc` - delete whole comment block)
-  --               -- works also in visual mode if mapping differs from `comment_visual`
-  --               textobject = '',
-  --            },
-  --
-  --            -- hook functions to be executed at certain stage of commenting
-  --            hooks = {
-  --               -- before successful commenting. does nothing by default.
-  --               pre = function() end,
-  --               -- after successful commenting. does nothing by default.
-  --               post = function() end,
-  --            },
-  --   })
-  --   end
-  -- },
 }

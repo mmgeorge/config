@@ -5,20 +5,12 @@ return {
     keys = {
       {
         "or",
-        -- "<leader>nr",
-        -- function() require('oil').open(nil, { preview = { }, split = "horizontal" })  end,
         function() require('oil').open_float(nil, {})  end,
-        -- function() require('oil').open_float(nil, { preview = { } })  end,
-        -- function() require('oil').open()  end,
         mode = { "n", "x" },
         desc = "Oil file browser",
       }
     },
     config = function ()
-      -- vim.api.nvim_set_hl(0, "OilFloatBg", { bg = "#282c34", sp = "#282c34"  })
-      -- vim.api.nvim_set_hl(0, "FloatBorder", { bg = "#282c34" })
-      -- vim.api.nvim_set_hl(0, 'NormalFloat', { bg = '#282c34' }) -- A common dark background
-      -- vim.api.nvim_set_hl(0, 'FloatBorder', { bg = '#3e4451', fg = '#abb2bf' })
 
       require("oil").setup({
         -- Oil will take over directory buffers (e.g. `vim .` or `:e src/`)
@@ -27,10 +19,7 @@ return {
         -- Id is automatically added at the beginning, and name at the end
         -- See :help oil-columns
         columns = {
-          -- "size",
           "icon",
-          -- "permissions",
-          -- "mtime",
         },
         -- Buffer-local options to use for oil buffers
         buf_options = {
@@ -79,23 +68,11 @@ return {
         -- Set to `false` to remove a keymap
         -- See :help oil-actions for a list of all available actions
         keymaps = {
-          -- ["g?"] = "actions.show_help",
           ["<Esc>"] = { "actions.close", mode = "n" },
           ["<CR>"] = { "actions.select", opts = { close = false }},
-          -- ["<C-s>"] = { "actions.select", opts = { vertical = true }, desc = "Open the entry in a vertical split" },
-          -- ["<C-h>"] = { "actions.select", opts = { horizontal = true }, desc = "Open the entry in a horizontal split" },
-          -- ["<C-t>"] = { "actions.select", opts = { tab = true }, desc = "Open the entry in new tab" },
-          -- ["<C-p>"] = "actions.preview",
-          -- ["<C-c>"] = "actions.close",
-          -- ["<C-l>"] = "actions.refresh",
           ["<BS>"] = "actions.parent",
           ["w"] = "actions.open_cwd",
-          -- ["`"] = "actions.cd",
-          -- ["~"] = { "actions.cd", opts = { scope = "tab" }, desc = ":tcd to the current oil directory" },
-          -- ["gs"] = "actions.change_sort",
-          -- ["gx"] = "actions.open_external",
           ["<Tab>"] = "actions.toggle_hidden",
-          -- ["g\\"] = "actions.toggle_trash",
         },
         -- Set to false to disable all of the above keymaps
         use_default_keymaps = false,
@@ -145,20 +122,14 @@ return {
           max_height = 25,
           border = "rounded",
           win_options = {
-            -- winhighlight = "NormalFloat:OilFloatBg",
             winblend = 0,
           },
-          -- preview_split: Split direction: "auto", "left", "right", "above", "below".
-          -- preview_split = "none",
           -- This is the config that will be passed to nvim_open_win.
           -- Change values here to customize the layout
           override = function(conf)
-            -- return conf
             local width = vim.api.nvim_win_get_width(0)
             local height = vim.api.nvim_win_get_height(0)
             local size = 20
-            -- conf.title = "hi mom"
-            -- return conf
 
             return {
               relative = "win", 
@@ -166,7 +137,6 @@ return {
               col = 0, 
               width = width,
               height = size + 1,
-              -- border = {".", ".", ".", "", "", "", "", ""},
             }
           end,
         },
@@ -183,7 +153,6 @@ return {
           end,
           -- Window-local options to use for preview window buffers
           win_options = {
-            -- winhighlight = "NormalFloat:OilFloatBg",
             winblend = 0
           },
         },

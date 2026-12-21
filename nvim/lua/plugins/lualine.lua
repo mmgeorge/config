@@ -44,13 +44,6 @@ return {
       end
 
       local theme = {
-        -- normal = getColors(colors.white),
-        -- insert = getColors(colors.green),
-        -- visual = getColors(colors.red),
-        -- command = getColors(colors.yellow),
-        -- replace = getColors(colors.white),
-        -- terminal = getColors(colors.white),
-        -- inactive = getColors(colors.gray),
         normal = getColors(colors.white),
         insert = getColors(colors.white),
         visual = getColors(colors.white),
@@ -65,15 +58,8 @@ return {
         options = {
           icons_enabled = true,
           theme = theme,
-          -- section_separators = { left = '', right = '' },
-          -- section_separators = { left = '', right = '' },
           section_separators = '',
           component_separators = '',
-          -- component_separators = { left = '', right = '' },
-          -- component_separators = { left = '', right = '' },
-          -- section_separators = { left = '', right = '' },
-          -- component_separators = { left = '', right = ''},
-          -- section_separators = { left = '', right = ''},
           disabled_filetypes = {
             winbar = {
               "snacks_picker_input",
@@ -83,10 +69,6 @@ return {
               "ForgeHarnessInput",
             },
             statusline = {
-              -- "snacks_picker_input",
-              -- "snacks_picker_list",
-              -- "snacks_layout_box",
-              -- "NeogitStatus"
             },
           },
           ignore_focus = {},
@@ -99,70 +81,8 @@ return {
             winbar = 100,
           }
         },
-        -- inactive_winbar = {
-        --   lualine_a = {
-        --     {
-        --       separator = { left = '', right = '' },
-        --       right_padding = 2,
-        --       'filename',
-        --       file_status = true,    -- Displays file status (readonly status, modified status)
-        --       newfile_status = true, -- Display new file status (new file means no write after created)
-        --       path = 1,              -- 0: Just the filename
-        --       -- 1: Relative path
-        --       -- 2: Absolute path
-        --       -- 3: Absolute path, with tilde as the home directory
-        --       -- 4: Filename and parent dir, with tilde as the home directory
-        --
-        --       shorting_target = 40, -- Shortens path to leave 40 spaces in the window
-        --       -- for other components. (terrible name, any suggestions?)
-        --       symbols = {
-        --         modified = '[+]',      -- Text to show when the file is modified.
-        --         readonly = '[-]',      -- Text to show when the file is non-modifiable or readonly.
-        --         unnamed = '[No Name]', -- Text to show for unnamed buffers.
-        --         newfile = '[New]',     -- Text to show for newly created file before first write
-        --       }
-        --     }
-        --   },
-        --   lualine_b = {
-        --   },
-        --   lualine_c = {
-        --   },
-        --   lualine_x = {
-        --     {
-        --       "overseer",
-        --       label = "",         -- Prefix for task counts
-        --       colored = true,     -- Color the task icons and counts
-        --       unique = false,     -- Unique-ify non-running task count by name
-        --       name = nil,         -- List of task names to search for
-        --       name_not = false,   -- When true, invert the name search
-        --       status = nil,       -- List of task statuses to display
-        --       status_not = false, -- When true, invert the status search
-        --     },
-        --     {
-        --       'diagnostics',
-        --       sections = { 'error', 'warn' }
-        --     }
-        --
-        --     -- 'encoding',
-        --     -- 'fileformat',
-        --     -- 'filetype'
-        --   },
-        --   lualine_y = {},
-        --   lualine_z = {
-        --     {
-        --       'filetype',
-        --       separator = { left = '', right = '' },
-        --       left_padding = 2,
-        --     }
-        --
-        --     -- 'branch',
-        --     -- 'diff',
-        --   }
-        -- },
-        --
         extensions = {},
         sections = {
-          -- lualine_a = {},
           lualine_a = {
           },
           lualine_b = {
@@ -216,33 +136,12 @@ return {
 
 
                 return message
-                -- local message_len = #message
-                -- -- Truncate message to 80 chars or before any newline
-                --
-                -- return message
               end,
               cond = require("noice").api.status.message.has,
             },
-            -- {
-            --   require("noice").api.status.command.get,
-            --   cond = require("noice").api.status.command.has,
-            --   color = { fg = "#ff9e64" },
-            -- },
-            -- {
-            --   require("noice").api.status.mode.get,
-            --   cond = require("noice").api.status.mode.has,
-            --   color = { fg = "#ff9e64" },
-            -- },
-            -- {
-            --   require("noice").api.status.search.get,
-            --   cond = require("noice").api.status.search.has,
-            --   color = { fg = "#ff9e64" },
-            -- },
           },
 
           lualine_c = {
-            -- 'branch',
-            -- 'diff',
             {
               'diagnostics',
               sections = { 'error', 'warn' }
@@ -260,21 +159,10 @@ return {
               status = nil,       -- List of task statuses to display
               status_not = false, -- When true, invert the status search
             },
-            -- 'encoding',
-            -- 'fileformat',
           },
           lualine_y = { 'progress' },
           lualine_z = { 'location' }
         },
-        -- sections = {
-        --   lualine_a = {},
-        --   lualine_b = {},
-        --   lualine_c = {
-        --   },
-        --   lualine_x = {},
-        --   lualine_y = {},
-        --   lualine_z = {}
-        -- },
         inactive_sections = {
           lualine_a = {},
           lualine_b = {},

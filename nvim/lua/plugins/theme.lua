@@ -5,16 +5,12 @@ return {
     "slugbyte/lackluster.nvim",
     lazy = false,
     priority = 1000,
-    -- setup = function()
-    -- vim.cmd.colorscheme("lackluster")
-    -- end,
     init = function()
       local lackluster = require("lackluster")
       lackluster.setup({
         tweak_color = {
           lack = colors.white,
           luster = colors.white,
-          -- black = "#000000",
           gray1 = colors.gray,
           gray2 = colors.gray,
           gray3 = colors.gray,
@@ -22,9 +18,6 @@ return {
 
           gray5 = colors.light_gray, -- controls snacks text
           gray6 = colors.white,
-          -- gray7 = colors.red,
-          -- gray8 = colors.light_gray,
-          -- gray9 = colors.red,
         },
         tweak_background = {
           normal = 'none',
@@ -54,8 +47,6 @@ return {
       })
 
       vim.cmd.colorscheme("lackluster")
-      -- vim.cmd.colorscheme("lackluster-hack") -- my favorite
-      -- vim.cmd.colorscheme("lackluster-mint")
 
       -- Semantic
       vim.api.nvim_set_hl(0, "@tag.attribute", { fg = colors.white })
@@ -125,10 +116,6 @@ return {
 
       -- Backgrounds
       vim.api.nvim_set_hl(0, "BufferLineBackground", { bg = "none" })
-      -- vim.api.nvim_set_hl(0, "RenderMarkdownInlineHighlight", { bg = colors.dark_gray })
-      -- vim.api.nvim_set_hl(0, "RenderMarkdownCodeInline", { bg = colors.dark_gray })
-      -- vim.api.nvim_set_hl(0, "RenderMarkdownCode", { bg = colors.dark_gray })
-      -- vim.api.nvim_set_hl(0, "RenderMarkdownCodeBorder", { bg = colors.dark_gray })
       vim.api.nvim_set_hl(0, "RenderMarkdownInlineHighlight", { bg = colors.black })
       vim.api.nvim_set_hl(0, "RenderMarkdownCodeInline", { bg = colors.black })
       vim.api.nvim_set_hl(0, "RenderMarkdownCode", { bg = colors.black })
@@ -156,54 +143,12 @@ return {
       -- Selection
       vim.api.nvim_set_hl(0, "SnacksPickerSearch", { bg = colors.visual })
       vim.api.nvim_set_hl(0, "SnacksPickerPickWinCurrent", { bg = colors.visual })
-      -- vim.api.nvim_set_hl(0, "SnacksPickerPickWin", { bg = colors.visual })
-      -- vim.api.nvim_set_hl(0, "MatchParen", { fg = colors.black, bg = colors.white })
       vim.api.nvim_set_hl(0, "MatchParen", { bg = colors.visual })
       vim.api.nvim_set_hl(0, "Visual", { bg = colors.visual })
       vim.api.nvim_set_hl(0, "Substitute", { bg = colors.visual })
 
-      -- Dropbar
-      -- vim.api.nvim_set_hl(0, "DropBarKindDefault", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarMenuHoveSymbol", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarMenuNormalFloat", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarKindFile", { fg = colors.white, bold = false })
-      -- vim.api.nvim_set_hl(0, "DropBarKindFileNC", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarKindFolder", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarKindFolderNC", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarKindSection", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarIconKindFolder", { fg = colors.white })
-      -- vim.api.nvim_set_hl(0, "DropBarMenuCurrentContext", { fg = colors.white })
-
       vim.api.nvim_set_hl(0, "DropBarFileName", { fg = colors.white, italic = true, bold = false })
       vim.api.nvim_set_hl(0, "DropBarPath", { fg = colors.white, bold = false })
-
-      -- vim.api.nvim_create_autocmd('ModeChanged', {
-      --   callback = function()
-      --     local new_mode = vim.v.event.new_mode
-      --     if new_mode == "i" then
-      --       vim.api.nvim_set_hl(0, "DropBarFileName", { fg = colors.green, italic = true, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarPath", { fg = colors.green, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarIconKindFolder", { fg = colors.green })
-      --     elseif new_mode == "n" then
-      --       vim.api.nvim_set_hl(0, "DropBarFileName", { fg = colors.white, italic = true, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarPath", { fg = colors.white, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarIconKindFolder", { fg = colors.white })
-      --     elseif new_mode == "c" then
-      --       vim.api.nvim_set_hl(0, "DropBarFileName", { fg = colors.yellow, italic = true, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarPath", { fg = colors.yellow, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarIconKindFolder", { fg = colors.yellow })
-      --     elseif new_mode == "v" then
-      --       vim.api.nvim_set_hl(0, "DropBarFileName", { fg = colors.red, italic = true, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarPath", { fg = colors.red, bold = false })
-      --       vim.api.nvim_set_hl(0, "DropBarIconKindFolder", { fg = colors.red })
-      --     end
-      --   end
-      -- })
-      --
-      --
-      --
-      -- vim.api.nvim_set_hl(0, "DropBarKindFolderNC", { fg = colors.white })
-
 
       -- Diagnostics
       vim.api.nvim_set_hl(0, "DiagnosticUnnecessary", { fg = colors.light_gray, underline = true })
@@ -211,27 +156,21 @@ return {
       vim.api.nvim_set_hl(0, "DiagnosticUnderlineError", {
         fg = colors.error,
         underline = true,
-        -- undercurl = true,
       })
 
       vim.api.nvim_set_hl(0, "DiagnosticUnderlineHint", {
         underline = true
-        -- undercurl = true,
       })
 
       vim.api.nvim_set_hl(0, "DiagnosticUnderlineWarn", {
         fg = "yellow",
         underline = true
-        -- undercurl = true,
       })
 
       vim.api.nvim_set_hl(0, "DiagnosticUnderlineHint", {
-        -- fg = "yellow",
         underline = true,
       })
 
-      -- vim.cmd([[highlight DiagnosticUnderlineError cterm=undercurl ctermfg=red gui=undercurl guifg=red]])
-      -- vim.cmd([[highlight DiagnosticUnderlineWarn cterm=undercurl ctermfg=yellow gui=undercurl guifg=yellow]])
     end,
   }
 }

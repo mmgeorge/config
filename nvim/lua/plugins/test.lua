@@ -153,7 +153,6 @@ return {
       "antoinemadec/FixCursorHold.nvim",
       "nvim-treesitter/nvim-treesitter",
       "marilari88/neotest-vitest",
-      -- "mrcjkb/rustaceanvim",
     },
     cmd = {
       "ScreenshotReviewFile",
@@ -208,7 +207,6 @@ return {
       require("neotest").setup({
         adapters = {
           vitest_adapter(),
-          -- require("rustaceanvim.neotest"),
         },
       })
     end

@@ -10,15 +10,6 @@ return {
         mode = { "n", "x" },
         desc = "Search and replace",
       },
-
-      -- {
-      --   "<leader>ns",
-      --   function ()
-      --     require('grug-far').with_visual_selection()
-      --   end,
-      --   mode = { "n", "x" },
-      --   desc = "Search and replace",
-      -- }
     },
     init = function()
       vim.api.nvim_create_user_command(
@@ -85,28 +76,6 @@ return {
               paths = 'ex: /foo/bar   ../   ./hello\\ world/   ./src/foo.lua',
             },
           },
-          -- see https://ast-grep.github.io
-          -- astgrep = {
-          --   -- ast-grep executable to use, can be a different path if you need to configure
-          --   path = 'sg',
-          --
-          --   -- extra args that you always want to pass
-          --   -- like for example if you always want context lines around matches
-          --   extraArgs = '',
-          --
-          --   -- placeholders to show in input areas when they are empty
-          --   -- set individual ones to '' to disable, or set enabled = false for complete disable
-          --   placeholders = {
-          --     -- whether to show placeholders
-          --     enabled = true,
-          --
-          --     search = 'ex: $A && $A()   foo.bar($$$ARGS)   $_FUNC($_FUNC)',
-          --     replacement = 'ex: $A?.()   blah($$$ARGS)',
-          --     filesFilter = 'ex: *.lua   *.{css,js}   **/docs/*.md   (filters via ripgrep)',
-          --     flags = 'ex: --help (-h) --debug-query=ast --rewrite= (empty replace) --strictness=<STRICTNESS>',
-          --     paths = 'ex: /foo/bar  ../  ./hello\\ world/  ./src/foo.lua',
-          --   },
-          -- },
         },
 
         -- search and replace engine to use.
@@ -119,8 +88,6 @@ return {
         -- ex (horizontal bottom right split): 'botright split'
         -- ex (open new tab): 'tabnew %'
         windowCreationCommand = 'sp',
-        -- windowCreationCommand = 'tabnew %',
-        -- windowCreationCommand = 'botright split',
 
         -- buffer line numbers + match line numbers can get a bit visually overwhelming
         -- turn this off if you still like to see the line numbers
@@ -167,20 +134,7 @@ return {
           replace = { n = '<localleader>r' },
           qflist = { n = '<C-q>' },
           previewLocation = { n = '<localleader>i' },
-          -- syncLocations = { n = '<localleader>s' },
-          -- syncLine = { n = '<localleader>l' },
           close = { n = '<Esc>' },
-          -- close = { n = '<localleader>c' },
-          -- historyOpen = { n = '<localleader>t' },
-          -- historyAdd = { n = '<localleader>a' },
-          -- refresh = { n = '<localleader>f' },
-          -- openLocation = { n = '<localleader>o' },
-          -- gotoLocation = { n = '<enter>' },
-          -- pickHistoryEntry = { n = '<enter>' },
-          -- abort = { n = 'q' },
-          -- help = { n = 'g?' },
-          -- toggleShowCommand = { n = '<localleader>p' },
-          -- swapEngine = { n = '<localleader>e' },
         },
 
         -- highlight the results with TreeSitter, if available
@@ -244,7 +198,6 @@ return {
         -- toggling visibility, etc.
         -- As this needs to be unique per instance, this option is meant to be speficied for a particular instance
         -- as opposed to something set in the setup function
-        -- instanceName = nil,
 
         -- BUG: Getting errors when this is enabled
         folding = {
@@ -283,7 +236,6 @@ return {
           noMatchHlGroup = "ErrorMsg",
           hideSearchReplaceLabels = false,
           ---@type "top"|"bottom"
-          -- position = "bottom",
           position = "top",
         },
         prefill = {

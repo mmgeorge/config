@@ -15,8 +15,6 @@ $env.XDG_CACHE_HOME = $env.XDG_BASE  | path join ".cache"
 $env.XDG_DATA_HOME = $env.XDG_BASE  | path join ".local/share"
 $env.XDG_STATE_HOME = $env.XDG_BASE  | path join ".local/state"
 $env.BIN_HOME = $env.XDG_BASE  | path join ".bin"
-# Problem for nvim:
-# $env.SHELL = "nu"
 if (which nvim | is-not-empty) {
   $env.EDITOR = "nvim"
   $env.config.buffer_editor = "nvim"
@@ -27,12 +25,7 @@ $env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = 64000
 if $nu.os-info.name == "windows" {
   $env.CLAUDE_CODE_USE_POWERSHELL_TOOL = 1
 }
-# $env.CODEX_HOME = $env.XDG_CONFIG_HOME | path join "codex"
-# $env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS = $env.XDG_CONFIG_HOME | path join "copilot"
  
-
-
-
 alias mux = zellij
 alias cls = clear
 alias dc = detect columns
@@ -72,27 +65,7 @@ def wg [
 const webgis_module = $nu.home-dir | path join 'Developer' 'webgis' 'scripts' 'webgis-commands.nu'
 use (if ($webgis_module | path exists) { $webgis_module } else { 'no-local-module.nu' }) *
 
-# def get_copilot_instruction_dirs [] {
-#     let default_dir = ($env.XDG_CONFIG_HOME | path join "copilot")
-#     let git_common_res = (do { ^git rev-parse --path-format=absolute --git-common-dir } | complete)
-#
-#     if $git_common_res.exit_code != 0 or ($git_common_res.stdout | str trim | is-empty) {
-#         return [$default_dir]
-#     }
-#
-#     let repo_name = ($git_common_res.stdout | str trim | path dirname | path basename)
-#     let shared_agents_dir = ($env.HOME | path join "Developer" | path join "agents")
-#     let repo_agents_dir = ($shared_agents_dir | path join $repo_name)
-#
-#     [
-#         $default_dir
-#         $shared_agents_dir
-#         $repo_agents_dir
-#     ]
-# }
-#
 def --wrapped co [...args] {
-    # let instruction_dirs = (get_copilot_instruction_dirs)
     let allowed_tools = [
         'shell(python)'
         'shell(python:*)'
@@ -146,49 +119,23 @@ def --wrapped co [...args] {
     ]
     let allowed_tool_args = ($allowed_tools | each {|tool| [--allow-tool $tool] } | flatten)
     let copilot_args = [
-        # --sandbox
         --no-auto-update
         --add-github-mcp-toolset pull_requests
         --add-github-mcp-toolset discussions
         --add-github-mcp-toolset actions
         ...$allowed_tool_args
-        # --deny-tool 'shell'
         --deny-tool 'shell(git commit)'
         --deny-tool 'shell(git commit:*)'
-        # --deny-tool 'shell(gh)'
-        # --deny-tool 'shell(gh:*)'
         --deny-tool 'shell(az)'
         --deny-tool 'shell(az:*)'
         --deny-tool 'shell(azcopy)'
         --deny-tool 'shell(azcopy:*)'
-        # --deny-tool 'shell(python)'
-        # --deny-tool 'shell(python:*)'
-        # --disable-builtin-mcps
-        # --allow-all-urls
         --add-dir '/Users/matt9222/Developer'
         --add-dir '/Users/matt9222/.cargo'
         --add-dir '/Users/matt9222/Developer/webgis/screenshots/'
         --add-dir '/Users/matt9222/config'
-        # --add-dir '/Users/matt9222/Developer/agents'
-        # --add-dir '/Users/matt9222/config/copilot/.github/instructions'
     ]
   ^copilot ...$copilot_args ...$args
-
-    # with-env {
-    #     COPILOT_CUSTOM_INSTRUCTIONS_DIRS: ($instruction_dirs | str join ",")
-    # } {
-    #     ^copilot ...$copilot_args ...$args
-    # }
-}
-
-# $env.VSCODE_APPDATA = $"($env.XDG_CONFIG_HOME)/vscode"
-
-def code [...args] {
-    if $nu.os-info.name == "macos" {
-        ^"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --user-data-dir $"($env.XDG_CONFIG_HOME)/vscode" ...$args
-    } else {
-        ^code --user-data-dir $"($env.XDG_CONFIG_HOME)/vscode" ...$args
-    }
 }
 
 use worktree-prune.nu *
@@ -593,85 +540,9 @@ $env.config.hooks = {
         hide-env LAST_COMMAND
         return;
       }
-
-      # Hide short commands.
-      # if ($env.LAST_COMMAND? != null and ($env.LAST_COMMAND | str length) < 6) {
-      #   let escaped_cmd = ($env.LAST_COMMAND | str replace --all "'" "''")
-      #   open $nu.history-path
-      #   | query db $"DELETE FROM history WHERE command_line LIKE '($escaped_cmd)%'"
-      #   hide-env LAST_COMMAND
-      #   return;
-      # }
-
-      # Only keep the latest entry of a command.
-      # if ($env.LAST_COMMAND? != null) {
-      #   let pattern = ($env.LAST_COMMAND | str replace --all "'" "''")
-      #   let history_db = $nu.history-path
-      #
-      #   let first_match = (
-      #     open $history_db
-      #     | query db $"SELECT id FROM history WHERE command_line = '($pattern)' ORDER BY id DESC LIMIT 1"
-      #     | get 0?
-      #   )
-      #
-      #   if ($first_match != null) {
-      #     let id_to_delete = $first_match.id
-      #
-      #     open $history_db
-      #     | query db $"DELETE FROM history WHERE command_line = '($pattern)' AND id > ($id_to_delete)"
-      #   }
-      #   hide-env LAST_COMMAND
-      # }
     }
   ]
-  # Avoid keeping track of invalid commands
-  # command_not_found: [
-  #   {
-  #     original_open $nu.history-path
-  #     | query db $"DELETE FROM history WHERE command_line LIKE '($env.LAST_COMMAND)%'"
-  #   }
-  # ]
 }
-
-# $env.config.keybindings ++= [
-#   {
-#     name: move_word_left
-#     modifier: none
-#     keycode: char_r
-#     mode: [vi_insert vi_normal] # Apply to both modes
-#     event: { edit: MoveWordLeft }
-#   }
-#   {
-#     name: move_word_right
-#     modifier: none
-#     keycode: char_h
-#     mode: [vi_insert vi_normal]
-#     event: { edit: MoveWordRight }
-#   }
-#   {
-#     name: move_left_one_char
-#     modifier: none
-#     keycode: char_n
-#     mode: vi_normal
-#     event: { edit: MoveLeft }
-#   }
-#   {
-#     name: move_right_one_char
-#     modifier: none
-#     keycode: char_i
-#     mode: vi_normal
-#     event: { edit: MoveRight }
-#   }
-#   # No way to set this yet.
-#   # {
-#   #   name: enter_insert_mode
-#   #   modifier: none
-#   #   keycode: char_u
-#   #   mode: vi_normal
-#   #   event: { send: EnterViInsert }
-#   #
-#   # }
-# ]
 
 $env.config.edit_mode = "emacs"
 $env.config.keybindings ++= [

@@ -4,32 +4,6 @@ local priorities = {
 
 local completionItemPriorities = {
   Variable = 1,
-
-  -- Text = 1,
-  -- Method = 2,
-  -- Function = 3,
-  -- Constructor = 4,
-  -- Field = 5,
-  -- Variable = 6,
-  -- Class = 7,
-  -- Interface = 8,
-  -- Module = 9,
-  -- Property = 10,
-  -- Unit = 11,
-  -- Value = 12,
-  -- Enum = 13,
-  -- Keyword = 14,
-  -- Snippet = 15,
-  -- Color = 16,
-  -- File = 17,
-  -- Reference = 18,
-  -- Folder = 19,
-  -- EnumMember = 20,
-  -- Constant = 21,
-  -- Struct = 22,
-  -- Event = 23,
-  -- Operator = 24,
-  -- TypeParameter = 25,
 }
 
 local import_blocklist = {
@@ -81,7 +55,6 @@ local function deprioritize_common_rust_traits(a, b)
 
     return vim
         .iter({
-          -- "Clone",
           "Copy",
           "Deref",
           "DerefMut",
@@ -117,7 +90,6 @@ return {
     'saghen/blink.cmp',
     -- optional: provides snippets for the snippet source
     dependencies = {
-      -- 'rafamadriz/friendly-snippets',
       'ribru17/blink-cmp-spell'
     },
 
@@ -146,39 +118,10 @@ return {
           end
           return { "score", "sort_text" }
         end,
-        -- use_frecency = true,
-        -- use_proximity = true,
-        -- max_typos = function(str)
-        --   if #str < 8 then
-        --     return 1
-        --   end
-        --   return 1
-        -- end,
         implementation = "prefer_rust_with_warning",
         prebuilt_binaries = {
           download = true,
         },
-        -- sorts = {
-        --   -- function(a, b)
-        --   --   local a_priority = priorities[a.source_id] or 0
-        --   --   local b_priority = priorities[b.source_id] or 0
-        --   --   if a_priority ~= b_priority then return a_priority > b_priority end
-        --   -- end,
-        --   'exact',
-        --   -- function(a, b)
-        --   --   local a_priority = completionItemPriorities[a.kind] or 100
-        --   --   local b_priority = completionItemPriorities[b.kind] or 100
-        --   --
-        --   --   if a_priority ~= b_priority then return a_priority > b_priority end
-        --   -- end,
-        --   deprioritize_common_rust_traits,
-        --   'sort_text', -- score seems to break things quite a bit. For instance, typing
-        --   'score',     -- in row_g was resolving first to filter_row_groups instead of row_groups
-        --   -- function(a, b)
-        --   --   return #a.label < #b.label
-        --   -- end,
-        --   -- 'label'
-        -- }
       },
       keymap = {
         ['<C-l>'] = { 'show', 'show_documentation', 'hide_documentation' },
@@ -250,7 +193,6 @@ return {
         menu = {
           border = "none",
           draw = {
-            -- treesitter = { 'lsp' },
             components = {
               label = {
                 text = require("forge.views.harness.completion.file_label").text,
@@ -259,8 +201,6 @@ return {
             },
             columns = {
               { "kind_icon" }, { "label", "label_description", gap = 1 },
-              -- { "kind_icon", "label", "label_description", gap = 1 },
-              -- {  "kind" },
             }
           }
         }
@@ -277,8 +217,6 @@ return {
         per_filetype = {
           ForgeHarnessInput = { 'harness_commands', 'harness_files' },
         },
-        -- default = { 'snippets', 'lsp', 'path', 'custom_snippets', 'spell' },
-        -- min_keyword_length = 3,
         providers = {
           snippets = {
             score_offset = 20
@@ -295,38 +233,15 @@ return {
                   return true
                 end
 
-                -- if ctx.bounds.length < 4 and #label >= 8 then
-                --   return true
-                -- end
-                -- if ctx.bounds.length < 5 and #label >= 18 then
-                -- return true
-                -- end
-                --
-                -- return string.sub(label, 1, 2) == "__"
                 return false
               end
 
               local out = {}
               for _, item in ipairs(items) do
                 if not is_blocklisted(item) and not should_filter(item.filterText) then
-                  -- and not should_filter(item.filterText) then
-                  -- print(vim.inspect(item))
                   table.insert(out, item)
                 end
               end
-
-              -- print(vim.inspect(ctx))
-              -- local out = {}
-              -- local ftype = vim.bo.filetype
-              -- if ftype == "typescriptreact" or ftype =="typescript" then
-              --   for _, item in ipairs(items) do
-              --    if item.label ~= "class" then
-              --      table.insert(out, item)
-              --    end
-              --   end
-              -- else
-              --   out = items
-              -- end
 
               return out
             end

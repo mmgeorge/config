@@ -15,25 +15,6 @@ M.get_uuid = function(opts)
     return string.format("%x", v)
   end)
 
-  -- Convert to upper case if requested (always lower case by default)
-  -- if opts.case == "upper" then
-  --   uuid = string.upper(uuid)
-  -- end
-  --
-  -- if opts.quotes == "double" then
-  --   uuid = '"' .. uuid .. '"'
-  -- elseif opts.quotes == "single" then
-  --   uuid = "'" .. uuid .. "'"
-  -- end
-  --
-  -- if opts.prefix ~= "" then
-  --   uuid = opts.prefix .. uuid
-  -- end
-  --
-  -- if opts.suffix ~= "" then
-  --   uuid = uuid .. opts.suffix
-  -- end
-  --
   return uuid
 end
 
@@ -78,7 +59,6 @@ M.get_visual_selection = function()
   if cecol < cscol then cscol, cecol = cecol, cscol end
   local lines = vim.fn.getline(csrow, cerow)
   assert(type(lines) == "table", "line range did not return rows")
-  -- local n = cerow-csrow+1
   local n = tbl_length(lines)
   if n <= 0 then return "" end
   lines[n] = string.sub(lines[n], 1, cecol)
@@ -185,15 +165,6 @@ function M.select_textobject(query_string, query_group, keymap_mode)
   local ts_utils = require "nvim-treesitter.ts_utils"
 
   if textobject then
-    -- local selection_mode = M.detect_selection_mode(query_string, keymap_mode)
-    -- if
-    --   val_or_return(surrounding_whitespace, {
-    --     query_string = query_string,
-    --     selection_mode = selection_mode,
-    --   })
-    -- then
-    --   textobject = include_surrounding_whitespace(bufnr, textobject, selection_mode)
-    -- end
     ts_utils.update_selection(bufnr, textobject, "v")
   end
 end
@@ -333,51 +304,6 @@ M.get_position_before_postfix = function()
   return nil
 end
 
--- -- Type postfix snippet
--- M.type_node = function()
---   local pos = M.get_position_before_postfix()
---   if not pos then
---     return nil
---   end
---
---   local node = vim.treesitter.get_node({
---     pos = pos
---   })
---
---   local function is_type(ty)
---     if
---     -- ts
---         ty == "type_identifier" or
---         ty == "predefined_type" or
---         -- rust
---         ty == "primitive_type" or
---         ty == "scoped_type_identifier" or
---         ty == "generic_type" or
---         ty == "type_identifier" then
---       return true
---     end
---
---     return false
---   end
---
---   while node do
---     local ty = node:type()
---     print("check", ty)
---
---     local parent = node:parent();
---     local parent_ty = parent and parent:type()
---
---     if is_type(ty) and not is_type(parent_ty) then
---       return node
---     end
---
---     node = parent
---   end
---
---   return nil
--- end
---
-
 function is_type(ty)
   if ty == "type_identifier" or
       ty == "nested_type_identifier" or
@@ -393,7 +319,6 @@ function is_type(ty)
   end
 
   return false
-  -- return ty:find("type") ~= nil
 end
 
 -- Expression postfix snippet

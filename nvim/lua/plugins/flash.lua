@@ -10,7 +10,6 @@ return {
 
     { "" .. "f", 
       mode = { "n" }, 
-      -- mode = { "n", "x", "o" }, 
       function() 
       -- Jump ignoring casing
       local gi = vim.go.ignorecase
@@ -20,13 +19,10 @@ return {
       require("flash").jump()
       vim.go.ignorecase = gi
       vim.go.smartcase = gs
-      -- require("flash").jump() 
     end, desc = "Flash" }, 
   },
   opts = {
-    -- labels = "abcdefghijklmnopqrstuvwxyz",
     labels = "rsthneaiwgdluoyxcmp;,./",
-    -- labels = key("asdfjkl;zxcvm,./qweruioptgbyhn"),
     search = {
       -- search/jump in all windows
       multi_window = true,
@@ -184,8 +180,6 @@ return {
           and vim.fn.reg_executing() == ""
           and vim.fn.reg_recording() == ""
 
-          -- Show jump labels only in operator-pending mode
-          -- opts.jump_labels = vim.v.count == 0 and vim.fn.mode(true):find("o")
         end,
         -- hide after jump when not using jump labels
         autohide = false,
@@ -200,24 +194,15 @@ return {
         -- by removing them from the list.
         -- If you rather use another key, you can map them
         -- to something else, e.g., { [";"] = "L", [","] = H }
-        -- keys = { "f", "F", "t", "T", ";", "," },
-        -- keys = {["f"] = "r"},
         keys = {
           ["t"] = "w",
-          -- ["T"] = "F",
         },
         -- The direction for `prev` and `next` is determined by the motion.
         -- `left` and `right` are always left and right.
         char_actions = function(motion)
           return {
-            -- ["b"] = "next", -- set to `right` to always go right
-            -- [","] = "prev", -- set to `left` to always go left
-            -- clever-f style
             [motion:lower()] = "next",
             [motion:upper()] = "prev",
-            -- jump2d style: same case goes next, opposite case goes prev
-            -- [motion] = "next",
-            -- [motion:match("%l") and motion:upper() or motion:lower()] = "prev",
           }
         end,
         search = { wrap = false },
@@ -228,7 +213,6 @@ return {
       -- `require("flash").treesitter()`
       treesitter = {
         labels = "rsthneaiwgdluoyxcmp;,./",
-        -- labels = "abcdefghijklmnopqrstuvwxyz",
         jump = { pos = "range" },
         search = { incremental = false },
         label = { before = true, after = true, style = "inline" },

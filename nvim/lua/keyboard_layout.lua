@@ -1,6 +1,5 @@
 local provides = {}
 
--- local mode = 'qwerty'
 local mode = 'apt3'
 
 local keys = {

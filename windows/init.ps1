@@ -1,5 +1,3 @@
-# oh-my-posh init pwsh --config "D:\config\windows\tokyo.omp.json" | Invoke-Expression
-
 Update-TypeData -PrependPath D:\config\windows\Types.ps1xml  
 
 Register-ArgumentCompleter -Native -CommandName winget -ScriptBlock {
@@ -60,10 +58,3 @@ Set-PSReadLineOption -AddToHistoryHandler {
 
 Set-PSReadLineOption -PredictionSource History
 Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
-# Set-PSReadLineKeyHandler -Key RightArrow -ScriptBlock {
-#     # 1. This "validates" the menu selection and closes the menu
-#     [Microsoft.PowerShell.PSConsoleReadLine]::EndEdit()
-#     
-#     # 2. This moves the cursor to the end of the line so you can keep typing
-#     [Microsoft.PowerShell.PSConsoleReadLine]::EndOfLine()
-# }

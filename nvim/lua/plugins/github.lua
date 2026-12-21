@@ -108,11 +108,8 @@ return {
       picker = "snacks",
       -- bare Octo command opens picker of commands
       enable_builtin = true,
-      -- github_hostname = "devtopia.esri.com",
-      -- gh_cmd = "gh",
       gh_env = {
         GH_HOST = "devtopia.esri.com",
-        -- DBUS_SESSION_BUS_ADDRESS = vim.env["DBUS_SESSION_BUS_ADDRESS"]
       },
       github_hostname = "devtopia.esri.com",
       default_remote = { "origin", "upstream" },
@@ -122,7 +119,6 @@ return {
       reviews = {
         auto_show_threads = false
       },
-      -- resolved_icon = "R",
     },
     keys = {
       {
