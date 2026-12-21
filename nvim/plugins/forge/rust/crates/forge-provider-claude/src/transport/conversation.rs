@@ -796,6 +796,11 @@ impl ClaudeConversation {
         )
     }
 
+    /// Read launch metadata with the workspace default, independent of the binding's selection.
+    pub(crate) async fn workspace_models(&self) -> Vec<ProviderModel> {
+        provider_models(&self.live.read().await.initialized, "default")
+    }
+
     /// Report whether the current process's output has ended.
     pub(crate) async fn is_closed(&self) -> bool {
         self.transport().await.is_closed()

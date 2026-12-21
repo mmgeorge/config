@@ -9,9 +9,28 @@ use forge_provider_api::{
 use forge_provider_mock::REGISTRATION;
 
 #[tokio::test]
+async fn new_session_replaces_a_failed_runtime_without_reopening_its_bindings() {
+    let registry = ProviderInstanceRegistry::from(ProviderCatalog::new(&[REGISTRATION]).unwrap());
+    let root = runtime_root();
+    let acquire = |purpose| registry.acquire(launch(), root.clone(), &root, purpose).unwrap();
+    let first = acquire(ProviderPurpose::Session);
+    let old = first.adapter().thread_open(context("old"), session_request("orchard")).await.unwrap();
+    first.adapter().shutdown(context("lost")).await.unwrap();
+    assert!(!first.healthy());
+
+    let next = acquire(ProviderPurpose::Session);
+    assert!(next.healthy());
+    assert!(next.adapter().capabilities(Some(&old.binding.id)).await.is_err());
+    let opened = next.adapter().thread_open(context("new"), session_request("nursery")).await.unwrap();
+    let sibling = acquire(ProviderPurpose::Generation);
+    assert!(sibling.adapter().capabilities(Some(&opened.binding.id)).await.is_ok());
+    registry.shutdown(context("shutdown")).await.unwrap();
+}
+
+#[tokio::test]
 async fn adopted_fork_transfers_one_reader_and_terminates_independently() {
     let provider =
-        (REGISTRATION.create)(launch(), runtime_root(), REGISTRATION.allocation).unwrap();
+        (REGISTRATION.create)(launch(), runtime_root(), Default::default()).unwrap();
     let provider = provider.adapter;
     let source = provider
         .thread_open(context("open"), session_request("orchard"))

@@ -261,6 +261,10 @@ impl ClaudeProvider {
                 });
             }
         };
+        let models = conversation.workspace_models().await;
+        if !models.is_empty() {
+            self.model_catalog.seed(models);
+        }
         let binding = SessionBinding {
             thread_id: request.thread_id.clone(),
             id: binding_id.clone(),

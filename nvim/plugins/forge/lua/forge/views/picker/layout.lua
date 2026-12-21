@@ -21,6 +21,7 @@ local PickerLayout = {}
 ---@field section_line integer[] Visible section headings.
 ---@field content_range ForgePickerRowRange[] Styled content intervals.
 ---@field content_span_list table[] Per-row byte spans.
+---@field details_note_first? integer First italic row within the side pane.
 ---@field selected_index integer Selected option index.
 ---@field highlight_selected_line boolean Whether selection receives a background.
 ---@field highlight_selected_text boolean Whether selection receives foreground styling.
@@ -45,6 +46,11 @@ local PickerLayout = {}
 
 ---@class ForgePickerContentOption
 ---@field child_content_list? ForgePickerContent[] Styled expandable content below the option.
+
+---@class ForgePickerInspectionOption
+---@field label string
+---@field description? string Primary explanation.
+---@field description_note? string Secondary explanation displayed in a separate italic paragraph.
 
 --- Configuration field rendered beneath an option, aligned with its sibling values.
 ---@class ForgePickerDetailField
@@ -368,8 +374,10 @@ function PickerLayout.build(page, selected_index, width, options)
   end
   local section_prefix = string.rep(" ", section_indent)
   local header_height = #lines
+  ---@type ForgePickerInspectionOption?
   local selected = page.option_list[selected_index]
   local description_lines = {}
+  local note_first
   if page.inspect_only and selected then
     local detail_width = divider and center_width - divider - 3 or usable_width
     if divider then
@@ -379,6 +387,11 @@ function PickerLayout.build(page, selected_index, width, options)
     local target = details or description_lines
     for paragraph in (selected.description or ""):gmatch("[^\n]+") do
       append(target, wrap(paragraph, detail_width, "  "))
+    end
+    if selected.description_note then
+      target[#target + 1] = ""
+      note_first = #target + 1
+      append(target, wrap(selected.description_note, detail_width, "  "))
     end
   end
   -- Let the selected row scroll with its explanation if a fixed footer would hide the list.
@@ -463,7 +476,15 @@ function PickerLayout.build(page, selected_index, width, options)
     end
     local primary = assert(row, "picker option must render at least one row")
     local primary_last = #lines
-    if inline_description and index == selected_index then append(lines, description_lines) end
+    if inline_description and index == selected_index then
+      local first = #lines + 1
+      append(lines, description_lines)
+      if note_first then
+        content_range[#content_range + 1] = {
+          first = first + note_first - 1, last = #lines, group = "ForgePickerNote", priority = 110,
+        }
+      end
+    end
     for _, child in ipairs(option.child_line_list or {}) do
       append(lines, wrap(child, usable_width, "    ", "      "))
     end
@@ -494,7 +515,14 @@ function PickerLayout.build(page, selected_index, width, options)
     lines[#lines + 1] = ""
     local first = #lines + 1
     append(lines, description_lines)
-    content_range[#content_range + 1] = { first = first, last = #lines, group = "ForgePickerHint" }
+    content_range[#content_range + 1] = {
+      first = first, last = note_first and first + note_first - 2 or #lines, group = "ForgePickerHint",
+    }
+    if note_first then
+      content_range[#content_range + 1] = {
+        first = first + note_first - 1, last = #lines, group = "ForgePickerNote",
+      }
+    end
   elseif page.field_navigation and page.field_descriptions ~= false then
     local option = page.option_list[selected_index]
     local selected_id = option and (options.field_by_option or {})[option.id]
@@ -538,6 +566,7 @@ function PickerLayout.build(page, selected_index, width, options)
     header_height = page.read_only and body_end or header_height,
     divider = divider,
     details = details,
+    details_note_first = details and note_first,
     category_width = category_width,
     category_list = page.category_list,
     category_index = page.category_index,
@@ -723,7 +752,9 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
       if #text > #prefix + #"│" then
         spans[#spans + 1] = {
           line = line, first = #prefix + #"│", last = #text,
-          group = detail_index == 1 and "ForgePickerSection" or "ForgePickerText",
+          group = detail_index == 1 and "ForgePickerSection"
+            or frame.details_note_first and detail_index >= frame.details_note_first and "ForgePickerNote"
+            or "ForgePickerText",
         }
       end
     end

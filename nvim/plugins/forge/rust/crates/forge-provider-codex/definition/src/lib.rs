@@ -29,8 +29,9 @@ pub fn capability_report(
             id,
             Method::TemporaryConfiguration,
             Restriction::CustomRoleFiles,
-            "Save a preference for a unique user role before enabling delegation. Workspace roles require a matching Codex source path. Forge applies the private copy on open or resume with agents enabled and waits for a named child to confirm the setting.",
-        );
+            "Applies to custom roles with a unique name and a matching role file.",
+        )
+        .with_workaround("Forge writes the preference to a private copy of the role configuration when opening or resuming with agents enabled.");
         preference.application = forge_provider_api::capability::CapabilityApplication::Restart;
         preference
     };
@@ -38,15 +39,29 @@ pub fn capability_report(
         binding,
         "App Server V2",
         [
-            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated app-server until failed cancellation is isolated across bindings."),
-            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "App-server process collection can terminate work on another loaded conversation."),
-            Capability::unavailable(Id::LiveForkAdoption, Reason::Unverified, "V2 fork restores the source's historical dynamic tools. The fork request cannot set the target's dynamic tool list."),
+            Capability::unavailable(
+                Id::ProviderMultiplexing,
+                Reason::Unsupported,
+                "Forge opens a separate app-server process for each conversation.",
+            ),
+            Capability::unavailable(
+                Id::IndependentTermination,
+                Reason::Unsupported,
+                "Forced cleanup ends the app-server process and all the work it owns.",
+            ),
+            Capability::unavailable(
+                Id::LiveForkAdoption,
+                Reason::Unsupported,
+                "A native fork restores the source tool list and cannot replace it with the target's.",
+            )
+            .with_workaround("Forge releases the fork's writer and resumes the copied history with the target's tools."),
             role_preference(Id::AgentModel),
             role_preference(Id::AgentEffort),
             Capability::forge(
                 Id::MainToolIsolation,
-                "Codex children inherit the tool catalog. Forge uses the calling thread and turn to reject Main-only tools at dispatch.",
-            ),
+                "Children can see the full tool list.",
+            )
+            .with_workaround("Forge checks the calling thread and turn before running Main-only tools."),
             Capability::unavailable(
                 Id::NativeSpawn,
                 Reason::Disabled,
@@ -56,76 +71,97 @@ pub fn capability_report(
                 Id::AgentCatalog,
                 Method::FileScan,
                 Restriction::CustomRoleFiles,
-                "Forge scans custom TOML files because Codex exposes no resolved role list. Built-ins and configuration-only roles may be missing. File presence cannot confirm enablement.",
-            ),
+                "Built-in and config-only roles may be missing. Presence does not indicate enablement.",
+            )
+            .with_workaround("Forge scans custom TOML role files to build the list."),
             Capability::unavailable(
                 Id::AgentEnablement,
                 Reason::Unsupported,
-                "Codex rejects the per-role enabled field. Disabling all delegation is separate.",
+                "Codex can disable delegation as a whole. It has no per-role switch.",
             ),
             Capability::unavailable(
                 Id::ChildToolInheritance,
                 Reason::Disabled,
-                "Codex V2 dynamic tool inheritance requires an opt-in switch and copies the entire tool set.",
+                "Enable agents with a V2-capable model to share Forge tools with children.",
             ),
             Capability::unavailable(
                 Id::ChildToolExclusion,
                 Reason::Unsupported,
-                "Codex copies registered dynamic tools as a group. Individual tools cannot be hidden at registration.",
+                "Codex gives children the full registered tool list.",
             ),
             Capability::unavailable(
                 Id::ChildCallerIdentity,
-                Reason::Unverified,
-                "Native thread and turn IDs identify the caller in probes. Forge must validate them before accepting privileged calls.",
+                Reason::Disabled,
+                "Enable agents to identify child tool callers.",
+            ),
+            Capability::unavailable(
+                Id::ChildApproval,
+                Reason::Disabled,
+                "Enable agents to receive their approval requests.",
+            ),
+            Capability::unavailable(
+                Id::ChildActivity,
+                Reason::Disabled,
+                "Enable agents to see their activity.",
+            ),
+            Capability::unavailable(
+                Id::ChildEditAttribution,
+                Reason::Disabled,
+                "Enable agents to attribute edits to them.",
             ),
             Capability::unavailable(
                 Id::ChildReplay,
-                Reason::Unverified,
-                "While Main is active, Forge can fill a missing final answer from a linked persistent child turn. Live traffic takes priority. Ephemeral threads rely on live events. Full transcript replay is unavailable.",
-            ),
+                Reason::Unsupported,
+                "Forge cannot reload a child's complete activity from history.",
+            )
+            .with_workaround("During the parent turn, Forge can recover a missing final reply from a linked, saved child turn."),
             Capability::unavailable(
                 Id::ChildInterrupt,
-                Reason::Unverified,
-                "A targeted interrupt was acknowledged, but the parent remained waiting.",
+                Reason::Unsupported,
+                "Forge stops the parent and its active children together.",
             ),
         ],
     );
     if native_agents {
-        for (id, explanation) in [
+        for (id, explanation, workaround) in [
             (
                 Id::NativeSpawn,
-                "Codex owns V2 delegation. Main can run checks while children work.",
+                "Codex can launch children while Main continues working.",
+                None,
             ),
             (
                 Id::ChildToolInheritance,
-                "Codex inherits the entire dynamic tool catalog. Forge rejects root-only calls at dispatch.",
+                "Children inherit the entire list of registered Forge tools.",
+                None,
             ),
             (
                 Id::ChildCallerIdentity,
-                "Each callback must match an admitted child thread and turn.",
+                "Requests without a known child identity are rejected.",
+                Some("Forge checks the thread and turn on each tool request."),
             ),
             (
                 Id::ChildActivity,
-                "Forge associates child events using native delegation, thread and turn identifiers.",
+                "Forge shows live child messages and tool activity.",
+                Some("Forge matches live events to the child thread and turn."),
             ),
             (
                 Id::ChildApproval,
-                "Only native requests routed to Forge require a host decision.",
+                "Forge handles the approval requests Codex forwards.",
+                None,
             ),
             (
                 Id::ChildEditAttribution,
-                "Only structured child file events identify an author. Shell changes may remain unattributed.",
+                "Shell changes may have no author.",
+                Some("Forge matches file-change events to the child thread and turn."),
             ),
         ] {
             if let Some(entry) = report.capability.iter_mut().find(|entry| entry.id == id) {
                 entry.support = Support::Supported;
                 entry.unavailable = None;
                 entry.explanation = Some(explanation.to_owned());
-                if matches!(
-                    id,
-                    Id::ChildActivity | Id::ChildCallerIdentity | Id::ChildEditAttribution
-                ) {
+                if let Some(workaround) = workaround {
                     entry.method = Method::EventCorrelation;
+                    entry.workaround = Some(workaround.to_owned());
                 }
             }
         }

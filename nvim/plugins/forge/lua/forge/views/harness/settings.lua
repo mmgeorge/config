@@ -428,6 +428,31 @@ function M.open(state, host)
   })
 end
 
+--- Share provider catalog replies across all sections of the settings view.
+---@alias ForgeScopeModelRequest fun(provider: string, callback: fun(catalog?: ForgeBackgroundModelCatalog, failure?: string))
+---@param request_models ForgeScopeModelRequest
+---@param loading fun(): boolean
+---@return ForgeScopeModelRequest
+local function scope_model_requests(request_models, loading)
+  local requests = {}
+  return function(provider, callback)
+    if not loading() then request_models(provider, callback) return end
+    local entry = requests[provider]
+    if entry then
+      if entry.waiters then table.insert(entry.waiters, callback)
+      else callback(entry.catalog, entry.failure) end
+      return
+    end
+    entry = { waiters = { callback } }
+    requests[provider] = entry
+    request_models(provider, function(catalog, failure)
+      local waiters = entry.waiters
+      entry.waiters, entry.catalog, entry.failure = nil, catalog, failure
+      for _, waiter in ipairs(waiters) do waiter(catalog, failure) end
+    end)
+  end
+end
+
 ---@param state ForgeScopedSettingsState
 ---@param host table
 ---@param resume_state? ForgePickerResumeState State captured before a child editor opened.
@@ -439,6 +464,8 @@ function M.open_scoped(state, host, resume_state, defaults)
   request(session_id, rpc.host_trace_status, {}, function(status)
     if M._revision ~= owner_revision or not defaults.current() then return end
     local pending = false
+    local loading = true
+    local scope_revision = 0
     ---@type table<string, any>
     local active = vim.deepcopy(assert(state.session))
     local category_index = resume_state and resume_state.category_index or 1
@@ -446,6 +473,7 @@ function M.open_scoped(state, host, resume_state, defaults)
     local commit_config
     local background_config
     local current
+    local load_scope
     --- Main and Ask model choices come from the configured session's provider catalog, never from
     --- the Background controller, whose failures concern only the Background rows.
     ---@type {model_list?: ForgeHarnessModel[], failure?: string}
@@ -458,7 +486,7 @@ function M.open_scoped(state, host, resume_state, defaults)
     end
     --- Re-enter only after the owned child closes and the original session remains current.
     local function reopen()
-      if current() and not picker.is_open() then M.open_scoped(state, host, return_state, defaults) end
+      if current() and defaults.focused() and not picker.is_open() then M.open_scoped(state, host, return_state, defaults) end
     end
     ---@type ForgeAskModel
     local ask = vim.deepcopy(state.ask_model or {})
@@ -487,7 +515,7 @@ function M.open_scoped(state, host, resume_state, defaults)
       end)
     end
     local function toggle(context, direction)
-      if pending or not context.option then return end
+      if pending or loading or not context.option then return end
       local id = context.option.id
       if id == "ask-override" then
         if ask.model then configure_ask(vim.empty_dict()) return end
@@ -602,11 +630,11 @@ function M.open_scoped(state, host, resume_state, defaults)
       return M._revision == owner_revision and defaults.current()
     end
     local provider_features = require("forge.views.harness.provider_features").new(current, function()
-      if picker.is_open("harness-config") then picker.update(build_spec()) end
+      if not loading and picker.is_open("harness-config") then picker.update(build_spec()) end
     end)
     local capabilities = state.source and require("forge.views.harness.capability_picker").new(state.source,
       function() return current() and picker.is_open("harness-config") end,
-      function() picker.update(build_spec()) end)
+      function() if not loading then picker.update(build_spec()) end end)
     local function activate(id)
       return_state = capture()
       if id == "compact-threshold" then
@@ -818,15 +846,12 @@ function M.open_scoped(state, host, resume_state, defaults)
           category_list = category_titles, category_index = category_index,
           action_list = {
             { command = "unset_setting", callback = function(context)
-              if pending or not context.field or context.field.read_only then return end
+              if pending or loading or not context.field or context.field.read_only then return end
               pending = true
               local started = defaults.unset(context.field.id, model_provider(context.field.id), function()
                 pending = false
                 if not current() then return end
-                active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
-                commit_config:reload()
-                background_config:reload()
-                if picker.is_open("harness-config") then picker.update(build_spec()) end
+                if picker.is_open("harness-config") then load_scope() end
               end)
               if not started then pending = false end
             end },
@@ -838,12 +863,12 @@ function M.open_scoped(state, host, resume_state, defaults)
         if context.page.id == defaults.scope() then return end
         local scope = context.page.id
         defaults.select_scope(scope)
-        active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
+        scope_revision = scope_revision + 1
+        local revision = scope_revision
+        loading = true
         vim.schedule(function()
-          if not current() or defaults.scope() ~= scope or not picker.is_open("harness-config") then return end
-          commit_config:reload()
-          background_config:reload()
-          picker.update(build_spec())
+          if not current() or scope_revision ~= revision or not picker.is_open("harness-config") then return end
+          load_scope()
         end)
       end
       return {
@@ -856,7 +881,7 @@ function M.open_scoped(state, host, resume_state, defaults)
         keymaps = { close = control_keys.close },
         on_field_submit = function(context, value, complete)
           if not current() then complete("This session is no longer active.") return end
-          if pending then complete("Another setting is being saved. Try again.") return end
+          if pending or loading then complete("Settings are being updated. Try again.") return end
           local id = context.field.id
           if id == "branch-prefix" then
             local prefix = tostring(value)
@@ -878,7 +903,7 @@ function M.open_scoped(state, host, resume_state, defaults)
           end)
         end,
         on_field_action = function(context, action, direction)
-          if not current() or pending then return end
+          if not current() or pending or loading then return end
           local id = context.field.id
           if category.id == "providers" then
             pending = true
@@ -896,34 +921,55 @@ function M.open_scoped(state, host, resume_state, defaults)
         end,
       }
     end
-    do
-      local function receive_models(model_list, failure)
-        if not current() then return end
-        main_catalog.model_list, main_catalog.failure = model_list and model_options.choices(model_list), failure
-        if failure then notifications.error(failure, "Harness models") end
-        if picker.is_open("harness-config") then picker.update(build_spec()) end
+    load_scope = function(initial)
+      scope_revision = scope_revision + 1
+      local revision, scope = scope_revision, defaults.scope()
+      local function scope_current()
+        return current() and revision == scope_revision and scope == defaults.scope()
       end
-      defaults.models(receive_models)
+      loading = true
+      local models = scope_model_requests(defaults.models, function() return loading end)
+      local options = {
+        host = host, models = models, current = scope_current, reopen = reopen,
+        target = function() return { scope = scope, workspace = defaults.workspace } end,
+        persisted = function(callback) defaults.refresh(function() callback() end) end,
+        changed = function()
+          if not loading and picker.is_open("harness-config") then picker.update(build_spec()) end
+        end,
+      }
+      local generation = require("forge.views.harness.background_configuration")
+      local background = generation.new(options)
+      local utility = generation.new(vim.tbl_extend("force", options, { purpose = "commit" }))
+      local main_models, main_failure, capability
+      local remaining = 3
+      local function complete()
+        remaining = remaining - 1
+        if remaining ~= 0 or not scope_current() then return end
+        if initial and not defaults.focused() or not initial and not picker.is_open("harness-config") then return end
+        loading = false
+        active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
+        main_catalog.model_list, main_catalog.failure = main_models, main_failure
+        if capability then state.capability = capability end
+        background_config, commit_config = background, utility
+        if initial then
+          picker.open(build_spec())
+          provider_features.load()
+        else
+          picker.update(build_spec())
+        end
+      end
+      models(state.session.provider, function(catalog, failure)
+        if not scope_current() then return end
+        main_models = catalog and not failure and model_options.choices(catalog.models) or nil
+        main_failure = failure
+        if failure then notifications.error(failure, "Harness models")
+        elseif catalog then capability = catalog.capability end
+        complete()
+      end)
+      background:load(complete)
+      utility:load(complete)
     end
-    local function generation_target()
-      return { scope = defaults.scope(), workspace = defaults.workspace }
-    end
-    local function generation_saved(callback)
-      defaults.refresh(function() callback() end)
-    end
-    background_config = require("forge.views.harness.background_configuration").new({
-      host = host, target = generation_target, persisted = generation_saved,
-      current = current,
-      changed = function() if background_config and picker.is_open("harness-config") then picker.update(build_spec()) end end,
-      reopen = reopen,
-    })
-    commit_config = require("forge.views.harness.background_configuration").new({
-      purpose = "commit", host = host, current = current, target = generation_target, persisted = generation_saved,
-      changed = function() if commit_config and picker.is_open("harness-config") then picker.update(build_spec()) end end,
-      reopen = reopen,
-    })
-    picker.open(build_spec())
-    provider_features.load()
+    load_scope(true)
   end)
 end
 

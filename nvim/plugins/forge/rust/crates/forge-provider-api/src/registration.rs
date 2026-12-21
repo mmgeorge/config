@@ -6,9 +6,13 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    any::Any,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
+
+type ModelList<T> = Result<Vec<T>, ProviderError>;
+type CatalogSlot<T> = Arc<tokio::sync::OnceCell<ModelList<T>>>;
 
 /// Describes a provider identity available to generic consumers.
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
@@ -76,7 +80,81 @@ pub enum ProviderAllocation {
 
 /// Construct a lazy adapter for the selected allocation without starting native work.
 pub type ProviderFactory =
-    fn(ProviderLaunch, PathBuf, ProviderAllocation) -> Result<ProviderInstance, ProviderError>;
+    fn(ProviderLaunch, PathBuf, ProviderResources) -> Result<ProviderInstance, ProviderError>;
+
+/// Share discovery across compatible launches without sharing binding ownership.
+#[derive(Clone, Default)]
+pub struct ProviderResources {
+    models: Arc<OnceLock<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl ProviderResources {
+    /// Get the catalog type chosen by this registration, including native-only metadata.
+    /// Every factory call for the same launch key must use the same entry type.
+    pub fn model_catalog<T: Send + Sync + 'static>(&self) -> Arc<SharedModels<T>> {
+        self.models
+            .get_or_init(|| Arc::new(SharedModels::<T>::default()))
+            .clone()
+            .downcast()
+            .expect("one provider registration owns each launch key")
+    }
+}
+
+/// Retain successful discovery and let overlapping callers observe the same failure.
+pub struct SharedModels<T = crate::ProviderModel> {
+    current: Mutex<CatalogSlot<T>>,
+}
+
+impl<T> Default for SharedModels<T> {
+    fn default() -> Self {
+        Self { current: Mutex::default() }
+    }
+}
+
+impl<T: Clone> SharedModels<T> {
+    /// Load once per generation. Dropping an unfinished initializer allows a waiter to take over.
+    pub async fn get_or_load(&self, load: impl Future<Output = ModelList<T>>) -> ModelList<T> {
+        let current = self.current.lock().unwrap().clone();
+        self.load(&current, load).await
+    }
+
+    /// Repeat a read when the account changes before its result arrives.
+    pub async fn get_or_read<F, Fut>(&self, read: F) -> ModelList<T>
+    where
+        F: Fn() -> Fut + Sync,
+        Fut: Future<Output = ModelList<T>>,
+    {
+        loop {
+            let current = self.current.lock().unwrap().clone();
+            let models = self.load(&current, read()).await?;
+            if Arc::ptr_eq(&current, &self.current.lock().unwrap()) {
+                return Ok(models);
+            }
+        }
+    }
+
+    /// Populate an idle catalog from a conversation's initialization response.
+    /// An existing discovery retains ownership even if its reply has not arrived yet.
+    pub fn seed(&self, models: Vec<T>) {
+        let _ = self.current.lock().unwrap().set(Ok(models));
+    }
+
+    /// Detach any pending load so it cannot populate the replacement catalog.
+    pub fn invalidate(&self) {
+        *self.current.lock().unwrap() = Arc::default();
+    }
+
+    async fn load(&self, current: &CatalogSlot<T>, load: impl Future<Output = ModelList<T>>) -> ModelList<T> {
+        let result = current.get_or_init(|| load).await;
+        if result.is_err() {
+            let mut slot = self.current.lock().unwrap();
+            if Arc::ptr_eq(&slot, current) {
+                *slot = Arc::default();
+            }
+        }
+        result.clone()
+    }
+}
 
 /// Static adapter declaration. Reading metadata never opens a native connection.
 pub struct ProviderDefinition {

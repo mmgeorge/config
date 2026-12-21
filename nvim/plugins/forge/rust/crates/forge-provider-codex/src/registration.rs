@@ -2,7 +2,7 @@
 
 use forge_provider_api::{
     ProviderError, ProviderLaunch,
-    registration::{ProviderAllocation, ProviderDefinition, ProviderInstance},
+    registration::{ProviderDefinition, ProviderInstance, ProviderResources},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -13,10 +13,13 @@ pub const REGISTRATION: ProviderDefinition = forge_provider_codex_definition::de
 fn create(
     launch: ProviderLaunch,
     _runtime_root: PathBuf,
-    _allocation: ProviderAllocation,
+    resources: ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
     Ok(ProviderInstance {
         test_control: None,
-        adapter: Arc::new(super::provider::CodexProvider::new(launch.command)?),
+        adapter: Arc::new(super::provider::CodexProvider::with_model_catalog(
+            launch.command,
+            resources.model_catalog(),
+        )?),
     })
 }

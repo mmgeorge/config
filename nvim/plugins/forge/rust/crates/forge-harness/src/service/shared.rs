@@ -1354,7 +1354,7 @@ pub(super) async fn create_session(
         | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
     };
     let model = crate::broker::NewSessionModel::resolve(
-        || registry.runtime.provider_handle(provider),
+        || registry.runtime.discovery_provider(provider, &catalog_workspace),
         &catalog_workspace,
         &params,
     )

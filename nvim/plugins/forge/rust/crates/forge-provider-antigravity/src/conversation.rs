@@ -597,17 +597,22 @@ impl AcpConversation {
 
     /// Decode native model and reasoning choices for the host catalog.
     pub async fn models(&self) -> Result<Vec<ProviderModel>> {
+        let mut models = self.workspace_models().await;
+        for model in &mut models {
+            model.is_default = self.initial_model.model.as_deref() == Some(model.id.as_str());
+        }
+        Ok(models)
+    }
+
+    /// Read the unmodified opening catalog before applying a new conversation's model.
+    pub(super) async fn workspace_models(&self) -> Vec<ProviderModel> {
         let catalog = self.state.catalog().await;
         let vision = self
             .initialized
             .agent_capabilities
             .prompt_capabilities
             .image;
-        let mut models = decode_model_catalog(&catalog, vision);
-        for model in &mut models {
-            model.is_default = self.initial_model.model.as_deref() == Some(model.id.as_str());
-        }
-        Ok(models)
+        decode_model_catalog(&catalog, vision)
     }
 }
 

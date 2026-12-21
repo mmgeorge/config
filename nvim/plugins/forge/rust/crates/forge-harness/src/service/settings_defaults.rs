@@ -96,19 +96,14 @@ pub(super) async fn catalog(
     workspace: &str,
     mut initial_model: crate::settings::InitialModel,
 ) -> Result<ModelCatalog> {
-    let adapter = workspace_adapter(registry, provider, workspace)?;
+    let adapter = registry.runtime.discovery_provider(provider, workspace)?;
     let mut capability = adapter.descriptor().capability.clone();
-    let result = tokio::time::timeout(
+    let mut models = tokio::time::timeout(
         Duration::from_secs(30),
         adapter.model_list(workspace_context(workspace)),
     )
     .await
-    .context("defaults model catalog exceeded 30 seconds");
-    let cleanup = tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
-        .await
-        .context("defaults model catalog cleanup exceeded 30 seconds");
-    let mut models = result??;
-    cleanup??;
+    .context("defaults model catalog exceeded 30 seconds")??;
     crate::provider::select_model_settings(&mut models, None);
     let selected = ProviderModel::resolve_model(&models, &initial_model.model)
         .or_else(|| ProviderModel::default_model(&models))

@@ -53,6 +53,8 @@ pub struct CapabilityRow {
     pub method: Option<CapabilityMethod>,
     pub unavailable: Option<UnavailableReason>,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workaround: Option<String>,
 }
 
 /// Present the provider manifest and Harness workflows as one inspect-only response.
@@ -69,15 +71,13 @@ pub struct CapabilityMenu {
     pub capability: Vec<CapabilityRow>,
 }
 
-/// Describe a provider capability row; `unsupported_reason` replaces `reason` when the
-/// provider reports the capability as unsupported.
+/// Describe the operation independently of provider support.
 struct ProviderRowText {
     group: &'static str,
     label: &'static str,
     required: bool,
     implementation: CapabilityImplementation,
     reason: &'static str,
-    unsupported_reason: Option<&'static str>,
 }
 
 const fn provider_row(
@@ -92,7 +92,6 @@ const fn provider_row(
         required: false,
         implementation,
         reason,
-        unsupported_reason: None,
     }
 }
 
@@ -104,342 +103,327 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
     };
     match id {
         CapabilityId::Prompt => required(
-            "Streaming prompts",
-            "Send a message and display the provider's response as it arrives, including progress and tool activity.",
+            "Streaming",
+            "Read the reply and follow tool calls as they happen.",
         ),
         CapabilityId::Cancel => required(
-            "Cancel active work",
-            "Ask the provider to stop the current turn. Stopping work leaves completed edits on disk.",
+            "Stop",
+            "Cancel the current turn. Completed edits stay on disk.",
         ),
         CapabilityId::Resume => required(
-            "Resume conversation",
-            "Reconnect to the provider's saved conversation so the next prompt continues with its earlier context.",
+            "Resume",
+            "Continue a saved conversation with its earlier context.",
         ),
         CapabilityId::Cleanup => required(
-            "Collect provider execution",
-            "Wait for outstanding provider work to finish and release its resources before closing the session.",
+            "Cleanup",
+            "Wait for pending work to finish and release session resources.",
         ),
         CapabilityId::Tools => required(
-            "Harness control tools",
-            "Let the provider call tools registered by Forge. Session settings determine which tools are available.",
+            "Forge tools",
+            "Let the model call the tools enabled for this session.",
         ),
         CapabilityId::NativeFork => provider_row(
             "History",
-            "Fork at a checkpoint",
+            "Checkpoint fork",
             Provider,
-            "Start a separate conversation from a selected checkpoint in provider history.",
+            "Start a new conversation at a saved checkpoint.",
         ),
         CapabilityId::LiveFork => provider_row(
             "History",
-            "Fork latest provider history",
+            "Live fork",
             Provider,
-            "Start a separate conversation from the provider's latest available context while the source can keep working.",
+            "Copy the latest conversation while the original keeps running.",
         ),
         CapabilityId::ProviderMultiplexing => provider_row(
             "Conversation",
-            "Provider multiplexing",
+            "Shared process",
             Provider,
-            "Share a compatible native instance across interactive sessions, Background and utility work. Each conversation retains its own binding.",
+            "Run independent sessions in one provider process.",
         ),
         CapabilityId::IndependentTermination => provider_row(
             "Conversation",
-            "Independent termination",
+            "Force stop",
             Provider,
-            "Collect one binding after failed cancellation while preserving sibling conversations on the provider instance.",
+            "End one unresponsive session without closing others in the same process.",
         ),
         CapabilityId::LiveForkAdoption => provider_row(
             "History",
-            "Live fork adoption",
+            "Direct fork",
             Provider,
-            "Keep the copied history's configured native binding and event reader. Begin using the new conversation without a separate resume.",
+            "Use the new conversation immediately, without reopening it.",
         ),
         CapabilityId::NativeCompact => provider_row(
             "History",
-            "Compact context manually",
+            "Compact now",
             Provider,
-            "Ask the provider to summarize earlier messages to free context space before the next prompt.",
+            "Summarize earlier messages to free up context.",
         ),
         CapabilityId::NativeSteer => provider_row(
             "Steering",
-            "Steer active work",
+            "Steering",
             Provider,
-            "Deliver new instructions to a running turn. If the provider cannot accept them, you can still queue a follow-up.",
+            "Send new instructions during the current turn.",
         ),
         CapabilityId::NativeTurnRollback => provider_row(
             "History",
-            "Retract output-free cancelled prompt",
+            "Retract prompt",
             Provider,
-            "Remove a cancelled prompt from provider history when it produced no output. Cancellation can still stop work if the prompt stays in history.",
+            "Remove a cancelled prompt from history if it produced no output.",
         ),
         CapabilityId::NativeConversationRewind => provider_row(
             "History",
-            "Roll back conversation",
+            "Rewind",
             Provider,
-            "Discard later native history. Workspace checkpoint restoration is separate.",
+            "Discard later messages without changing files.",
         ),
         CapabilityId::CompactionLifecycle => provider_row(
             "History",
-            "Compaction timeline events",
+            "Compaction events",
             Provider,
-            "Show when the provider starts and finishes shortening context. Forge relies on provider events to mark these boundaries.",
+            "See when the provider starts and finishes summarizing context.",
         ),
         CapabilityId::BackgroundCompaction => provider_row(
             "History",
-            "Observe background compaction",
+            "Auto-compaction",
             Provider,
-            "Track automatic context reduction between turns, even when no prompt is running.",
+            "Track context summaries the provider creates between turns.",
         ),
         CapabilityId::CompactionSummary => provider_row(
             "History",
-            "Compaction summary",
+            "Summary text",
             Provider,
-            "Show the condensed text the provider kept in place of earlier messages, when it shares that text.",
+            "Read the summary that replaces earlier messages.",
         ),
         CapabilityId::CompactionMetrics => provider_row(
             "History",
-            "Compaction metrics",
+            "Token counts",
             Provider,
-            "Show how context usage changes during compaction using token counts reported by the provider.",
+            "Compare context usage before and after compaction.",
         ),
         CapabilityId::ModelSelection => provider_row(
             "Models",
-            "Select model",
+            "Model",
             Provider,
-            "Choose which model answers subsequent prompts. Forge remembers the choice separately for each provider.",
+            "Choose the model for future prompts to this provider.",
         ),
         CapabilityId::EffortSelection => provider_row(
             "Models",
-            "Select reasoning effort",
+            "Reasoning effort",
             Provider,
-            "Adjust how much reasoning the model uses before answering. The available levels depend on the selected model.",
+            "Choose how much effort the model spends reasoning.",
         ),
         CapabilityId::FastMode => provider_row(
             "Models",
-            "Fast service tier",
+            "Fast mode",
             Provider,
-            "Request the provider's fast processing tier for eligible models. Pricing and availability depend on the account.",
+            "Request faster processing on eligible models and accounts.",
         ),
         CapabilityId::UltrafastMode => provider_row(
             "Models",
-            "Ultrafast service tier",
+            "Ultrafast mode",
             Provider,
-            "Request the provider's ultrafast processing tier. The provider determines which models and accounts can use it.",
+            "Request ultrafast processing on eligible models and accounts.",
         ),
         CapabilityId::SkillCatalog => provider_row(
             "Skills",
-            "Discover skills",
+            "Skill list",
             Provider,
-            "List skill definitions separately from changing their enablement.",
+            "Browse the skills the provider can find.",
         ),
         CapabilityId::McpCatalog => provider_row(
             "MCP",
-            "Discover MCP servers",
+            "Server list",
             Provider,
-            "List configured servers separately from connection status or selection.",
+            "See which MCP servers the provider has configured.",
         ),
         CapabilityId::PermissionCallbacks => ProviderRowText {
             required: true,
             ..provider_row(
                 "Security",
-                "Provider approval requests",
+                "Approvals",
                 Provider,
-                "Forge can answer requests the provider forwards. Native decisions can bypass callbacks.",
+                "Let Forge answer permission requests the provider forwards.",
             )
         },
         CapabilityId::OsSandbox => provider_row(
             "Security",
-            "Enforce OS sandbox",
+            "OS sandbox",
             Provider,
-            "Restrict provider processes through the operating system. Forge approval prompts alone cannot confine a process.",
+            "Use the operating system to restrict provider processes.",
         ),
         CapabilityId::BackgroundTerminals => provider_row(
             "Execution",
-            "Inspect background terminals",
+            "Background jobs",
             Provider,
-            "List background commands that the provider still tracks so you can inspect work continuing after a turn.",
+            "See which commands are still running in the background.",
         ),
         CapabilityId::FileDiff => provider_row(
             "Observability",
-            "Provider file diffs",
+            "File diffs",
             Provider,
-            "Show changes reported by native editing tools in tool history and the timeline. Shell writes may lack a structured diff.",
+            "Review changes the provider reports for individual edits.",
         ),
         CapabilityId::BackgroundTermination => provider_row(
             "Execution",
-            "Terminate one background terminal",
+            "Stop a job",
             Provider,
-            "Stop one background command while leaving the rest of the session running. Without individual controls you can still cancel the active turn.",
+            "End one background command and leave the others running.",
         ),
-        CapabilityId::IsolatedGeneration => ProviderRowText {
-            unsupported_reason: Some(
-                "Requires a provider runtime that generates text outside the main conversation",
-            ),
-            ..provider_row(
-                "Harness",
-                "Generate recap, session name, and commit text",
-                Provider,
-                "Use a separate prompt for short text such as a recap or commit message. Its output stays out of the main conversation.",
-            )
-        },
+        CapabilityId::IsolatedGeneration => provider_row(
+            "Harness",
+            "Text generation",
+            Provider,
+            "Generate recaps, session names and commit messages outside the conversation.",
+        ),
         CapabilityId::NativeAgentSuppression => provider_row(
             "Subagents",
-            "Disable provider-native agent tools",
+            "Disable agents",
             Provider,
-            "Prevent the provider from starting new children when you turn agents off. Existing child transcripts remain available.",
+            "Block new subagents while keeping existing transcripts.",
         ),
-        CapabilityId::SkillMutation => ProviderRowText {
-            unsupported_reason: Some(
-                "This integration cannot replace skill selections on an existing binding",
-            ),
-            ..provider_row(
-                "Skills",
-                "Apply skill selection",
-                Provider,
-                "Choose which skills the provider should load. Forge saves the selection and checks whether the provider applied it.",
-            )
-        },
-        CapabilityId::McpMutation => ProviderRowText {
-            unsupported_reason: Some(
-                "This integration cannot replace MCP selections on an existing binding",
-            ),
-            ..provider_row(
-                "MCP",
-                "Apply MCP selection",
-                Provider,
-                "Choose which MCP servers the session should use. Forge stores this preference separately from the provider's own configuration.",
-            )
-        },
+        CapabilityId::SkillMutation => provider_row(
+            "Skills",
+            "Skill selection",
+            Provider,
+            "Choose which skills the provider loads.",
+        ),
+        CapabilityId::McpMutation => provider_row(
+            "MCP",
+            "Server selection",
+            Provider,
+            "Choose which MCP servers the session uses.",
+        ),
         CapabilityId::McpRuntimeStatus => provider_row(
             "MCP",
-            "Inspect MCP connection status",
+            "Connections",
             Provider,
-            "Check which configured MCP servers are connected and ready to serve requests.",
+            "See which servers are ready to handle requests.",
         ),
         CapabilityId::McpToolCatalog => provider_row(
             "MCP",
-            "Browse MCP tool definitions",
+            "Tool list",
             Provider,
-            "Inspect the tools each MCP server advertises. A configured server may not yet have reported its tools.",
+            "Browse the tools each connected server offers.",
         ),
         CapabilityId::InstructionCatalog => provider_row(
             "Instructions",
-            "List instruction sources",
+            "Sources",
             Provider,
-            "List instructions resolved by this provider.",
+            "See which instruction files the provider found.",
         ),
         CapabilityId::InstructionSelection => provider_row(
             "Instructions",
-            "Select instruction sources",
+            "Exclusions",
             Provider,
-            "Apply workspace exclusions to native instruction files.",
+            "Skip selected instruction files in this workspace.",
         ),
         CapabilityId::AgentCatalog => provider_row(
             "Subagents",
-            "Agent discovery",
+            "Agent list",
             Provider,
-            "List native agent definitions.",
+            "Browse the roles available to the provider.",
         ),
         CapabilityId::NativeSpawn => provider_row(
             "Subagents",
-            "Native spawning",
+            "Delegation",
             Provider,
-            "Let the provider delegate work to a child using its own agent tools. The selected model must expose those tools.",
+            "Let the model assign work to a subagent.",
         ),
         CapabilityId::AgentEnablement => provider_row(
             "Subagents",
-            "Enable individual agents",
+            "Role selection",
             Provider,
-            "Control automatic selection and explicit requests by name.",
+            "Choose which roles the model can use automatically or by name.",
         ),
         CapabilityId::AgentModel => provider_row(
             "Subagents",
-            "Child model override",
+            "Agent model",
             Provider,
-            "Choose a role's default model.",
+            "Set the default model for a role.",
         ),
         CapabilityId::AgentEffort => provider_row(
             "Subagents",
-            "Child reasoning override",
+            "Agent effort",
             Provider,
-            "Choose a role's default reasoning effort.",
+            "Set the default reasoning effort for a role.",
         ),
         CapabilityId::AgentServiceTier => provider_row(
             "Subagents",
-            "Child service tier",
+            "Service tier",
             Provider,
-            "Select a child service tier independently of the parent.",
+            "Choose a different processing tier for subagents.",
         ),
         CapabilityId::ChildToolInheritance => provider_row(
             "Tool access",
-            "Child tool inheritance",
+            "Shared tools",
             Provider,
-            "Expose registered tools to a native child.",
+            "Give subagents access to tools registered by Forge.",
         ),
         CapabilityId::ChildToolExclusion => provider_row(
             "Tool access",
-            "Individual tool exclusion",
+            "Hidden tools",
             Provider,
-            "Hide a registered tool from every child.",
+            "Hide specific tools from all subagents.",
         ),
         CapabilityId::MainToolIsolation => provider_row(
             "Tool access",
-            "Main tool isolation",
+            "Main-only tools",
             Provider,
-            "Prevent children from running tools reserved for Main, including check_run and goal_complete.",
+            "Prevent children from using tools reserved for Main, such as check_run.",
         ),
         CapabilityId::ChildCallerIdentity => provider_row(
             "Tool access",
-            "Child caller identification",
+            "Caller identity",
             Provider,
-            "Match a tool request to the child that issued it before Forge runs the tool. This lets Forge enforce Main-only restrictions on identified calls.",
+            "Identify which subagent requested a tool before running it.",
         ),
         CapabilityId::ChildApproval => provider_row(
             "Tool access",
-            "Child approval requests",
+            "Child approvals",
             Provider,
-            "Show approval requests that the provider forwards during child work. A request can use the session's approval rules without naming a child.",
+            "Review permission requests from subagents.",
         ),
         CapabilityId::ChildInterrupt => provider_row(
             "Subagents",
-            "Individual cancellation",
+            "Stop one agent",
             Provider,
-            "Stop one child without affecting its parent or siblings.",
+            "Cancel one subagent while the others and Main keep working.",
         ),
         CapabilityId::ChildActivity => provider_row(
             "Observability",
-            "Live child activity",
+            "Child activity",
             Provider,
-            "Observe child events while the child runs.",
+            "Follow a subagent’s progress as it works.",
         ),
         CapabilityId::ChildReplay => provider_row(
             "Observability",
-            "Child timeline recovery",
+            "Child history",
             Provider,
-            "Read retained child history after execution.",
+            "Recover a subagent’s timeline from saved messages.",
         ),
         CapabilityId::ChildEditAttribution => provider_row(
             "Observability",
-            "Changed files by child",
+            "Child edits",
             Provider,
-            "Show which child changed a file when a reported edit identifies its author. A workspace diff alone cannot establish who made the change.",
+            "See which subagent made each file change.",
         ),
         CapabilityId::ShellTimeout => provider_row(
             "Timeouts",
-            "Native shell deadline",
+            "Shell commands",
             Provider,
-            "Apply the configured timeout to model-initiated shell commands.",
+            "Apply the configured timeout to commands the model runs.",
         ),
         CapabilityId::McpTimeout => provider_row(
             "Timeouts",
-            "MCP tool deadline",
+            "MCP calls",
             Provider,
-            "Apply the configured timeout to inherited MCP tool calls.",
+            "Apply the configured timeout to calls to inherited MCP servers.",
         ),
         CapabilityId::FilesystemAccess => provider_row(
             "Security",
-            "Filesystem access scopes",
+            "File access",
             Forge,
-            "Scopes and write-off apply to reported file operations. Shell commands, MCP internals, and operations without permission callbacks retain provider-native restrictions",
+            "Enforce read and write permissions on file operations the provider sends to Forge.",
         ),
     }
 }
@@ -449,85 +433,80 @@ const HOST_WORKFLOW: &[(HostCapabilityId, &str, &str, CapabilityApplication, &st
     (
         HostCapabilityId::Goals,
         "Harness",
-        "Set, pause, resume, and clear goals",
+        "Goals",
         CapabilityApplication::Immediate,
-        "Keep an objective active across turns. Pause it to work on something else, resume it later or clear it to end the workflow.",
+        "Keep an objective active across turns. Pause, resume or clear it at any time.",
     ),
     (
         HostCapabilityId::Queue,
         "Harness",
-        "Queue prompts",
+        "Prompt queue",
         CapabilityApplication::Immediate,
-        "Save a follow-up while the current turn runs. Forge delivers it when the session is ready, even if the provider cannot steer active work.",
+        "Save a follow-up for the next turn.",
     ),
     (
         HostCapabilityId::Undo,
         "Harness",
-        "Restore workspace checkpoint",
+        "Restore files",
         CapabilityApplication::Immediate,
-        "Restore files captured by a workspace checkpoint. Rewinding the provider's conversation is a separate operation.",
+        "Restore a workspace checkpoint without changing the conversation.",
     ),
     (
         HostCapabilityId::Plans,
         "Harness",
-        "Plan review and execution",
+        "Plans",
         CapabilityApplication::Immediate,
-        "Review proposed changes before implementation. Forge keeps the accepted revision so it can compare the finished work with the plan.",
+        "Review proposed changes and compare the result with the accepted plan.",
     ),
     (
         HostCapabilityId::Questions,
         "Harness",
-        "Harness question forms",
+        "Questions",
         CapabilityApplication::Immediate,
-        "Answer structured questions in the editor. Forge sends the selected choices or written answers back to the waiting interaction.",
+        "Answer the model’s questions with a choice or a written reply.",
     ),
     (
         HostCapabilityId::SessionDelete,
         "Harness",
-        "Delete Forge history",
+        "Delete session",
         CapabilityApplication::Immediate,
-        "Remove the saved session from Forge history. This does not undo workspace edits or guarantee deletion of the provider's own history.",
+        "Remove a session from Forge history. Files and provider history may remain.",
     ),
     (
         HostCapabilityId::Checks,
         "Tool access",
-        "Main-only checks",
+        "Saved checks",
         CapabilityApplication::Immediate,
-        "Run saved checks from Main while children work. Main tool isolation determines whether Forge can reject child calls to check_run.",
+        "Let Main run project checks while subagents work.",
     ),
     (
         HostCapabilityId::CheckTimeout,
         "Timeouts",
-        "Check execution timeout",
+        "Checks",
         CapabilityApplication::Immediate,
-        "The check supervisor keeps the deadline assigned when each check starts.",
+        "Set a time limit for new checks. Running checks keep their original limit.",
     ),
     (
         HostCapabilityId::LspTools,
         "Tool access",
-        "Language server tools",
+        "Language servers",
         CapabilityApplication::Settled,
-        "Use running editor language servers within the caller's access scope.",
+        "Let the model query editor language servers within its access permissions.",
     ),
     (
         HostCapabilityId::SessionTools,
         "Tool access",
-        "Inspect and search Harness sessions",
+        "Session history",
         CapabilityApplication::Settled,
-        "Disabling history tools leaves configuration inspection available.",
+        "Let the model search and inspect sessions. It can always inspect configuration.",
     ),
 ];
 
 fn provider_capability_row(capability: &Capability) -> CapabilityRow {
     let text = provider_row_text(capability.id);
     let mut reason = text.reason.to_owned();
-    let detail = capability.explanation.as_deref().or_else(|| {
-        matches!(capability.support, Support::Unsupported)
-            .then_some(text.unsupported_reason)
-            .flatten()
-    });
-    if let Some(detail) = detail.filter(|detail| !detail.is_empty() && *detail != text.reason) {
-        reason.push('\n');
+    if let Some(detail) = &capability.explanation {
+        reason.push(' ');
         reason.push_str(detail);
     }
     CapabilityRow {
@@ -549,6 +528,10 @@ fn provider_capability_row(capability: &Capability) -> CapabilityRow {
                 .unwrap_or(UnavailableReason::Unsupported),
         ),
         reason,
+        workaround: capability.workaround.clone().or_else(|| {
+            (capability.id == CapabilityId::NativeSteer && capability.support == Support::Unsupported)
+                .then(|| "Queue a follow-up for the next turn.".to_owned())
+        }),
     }
 }
 
@@ -597,11 +580,8 @@ impl CapabilityMenu {
                     application,
                     method: enabled.then_some(CapabilityMethod::Forge),
                     unavailable: (!enabled).then_some(UnavailableReason::Disabled),
-                    reason: if enabled {
-                        reason.to_owned()
-                    } else {
-                        format!("Disabled in the current session. {reason}")
-                    },
+                    reason: reason.to_owned(),
+                    workaround: None,
                 }
             });
         Self {
@@ -627,8 +607,11 @@ mod tests {
         let capability = Capability::forge(
             CapabilityId::MainToolIsolation,
             "The orchard adapter checks the caller before opening the gate.",
-        );
+        )
+        .with_workaround("Use the side gate.");
         let row = provider_capability_row(&capability);
+        assert_eq!(row.workaround.as_deref(), Some("Use the side gate."));
+        assert!(!row.reason.contains("side gate"));
         assert!(row.reason.contains("Prevent children"));
         assert!(row.reason.contains("checks the caller"));
     }

@@ -241,6 +241,31 @@ async fn session_overrides_target_only_named_native_resources() {
     peer.collected().await;
 }
 
+/// Concurrent workspace reads share the same native catalog request.
+#[tokio::test]
+async fn workspace_model_reads_share_native_discovery() {
+    let (provider, query, _root, peer) = catalog_peer(|request| {
+        assert_eq!(request.method, "models.list");
+        vec![test_peer::response(request, test_peer::models())]
+    })
+    .await;
+    let (first, second) = tokio::join!(
+        provider.model_list(context("first"), query.clone()),
+        provider.model_list(context("second"), query),
+    );
+    assert_eq!(first.unwrap()[0].id, "auto");
+    assert_eq!(second.unwrap()[0].id, "auto");
+    assert_eq!(
+        peer.requests()
+            .iter()
+            .filter(|request| request.method == "models.list")
+            .count(),
+        1
+    );
+    provider.shutdown(context("shutdown")).await.unwrap();
+    peer.collected().await;
+}
+
 /// Publish each tier's context limit without adding the model's output budget.
 #[tokio::test]
 async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {

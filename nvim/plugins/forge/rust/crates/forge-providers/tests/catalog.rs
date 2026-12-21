@@ -70,6 +70,20 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
         if entry.selectable {
             assert!(report.supports(CapabilityId::LiveFork));
             assert_eq!(
+                report.supports(CapabilityId::InstructionCatalog),
+                matches!(entry.id.as_str(), "claude" | "copilot")
+            );
+            for id in [
+                CapabilityId::ChildReplay,
+                CapabilityId::ChildInterrupt,
+                CapabilityId::ShellTimeout,
+                CapabilityId::McpTimeout,
+            ] {
+                let row = report.capability.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(row.support, Support::Unsupported);
+                assert_eq!(row.unavailable, Some(UnavailableReason::Unsupported));
+            }
+            assert_eq!(
                 report.supports(CapabilityId::NativeFork),
                 entry.id.as_str() != "antigravity"
             );
@@ -151,7 +165,7 @@ fn compatible_purposes_share_one_start_and_failed_starts_retry() {
                 ));
             }
             let definition = &forge_provider_mock::REGISTRATION;
-            (definition.create)(launch, root, definition.allocation)
+            (definition.create)(launch, root, Default::default())
         }
     }));
     let root = tempfile::tempdir().unwrap();

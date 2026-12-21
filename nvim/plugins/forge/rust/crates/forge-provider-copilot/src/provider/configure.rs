@@ -90,7 +90,7 @@ impl CopilotProvider {
             // Model selection changes neither native resource ownership nor the
             // permission scope of independently running helper terminals.
             let client = state.runtime.client(&next_request.workspace).await?;
-            let models = client.models().await?;
+            let models = self.model_catalog.get_or_load(client.models()).await?;
             let (model, reasoning) = resolve_model_selection(
                 &configuration.model,
                 &models,
@@ -215,9 +215,10 @@ impl CopilotProvider {
         let workspace = next_request.workspace.clone();
         let model_selection = next_request.configuration.model.clone();
         let capability = self.descriptor().capability;
+        let model_catalog = self.model_catalog.clone();
         let client = async move {
             let client = client_runtime.client(&workspace).await?;
-            let models = client.models().await?;
+            let models = model_catalog.get_or_load(client.models()).await?;
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
         };

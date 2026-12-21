@@ -93,6 +93,11 @@ impl CodexProvider {
         }
         let mut catalog = self.catalog.lock().await;
         crate::operation::check()?;
+        if let Some(CatalogConnection::Ready(rpc)) = catalog.as_ref()
+            && !rpc.is_connected().await
+        {
+            *catalog = None;
+        }
         if catalog.is_none() {
             let runtime = self.runtime.clone();
             let discovery = self.discovery.clone();
@@ -151,12 +156,24 @@ impl CodexProvider {
         &self,
         context: QueryContext,
     ) -> Result<Vec<ProviderModel>, ProviderError> {
-        let connection = self.query_connection(context).await;
-        let (rpc, _, _) = connection?;
-
-        Ok(rpc
-            .models(ProviderOperation::ModelList)
-            .await?
+        let models = match context {
+            QueryContext::Workspace(_) => {
+                self.runtime
+                    .models
+                    .get_or_read(|| async {
+                        self.catalog_connection()
+                            .await?
+                            .read_models(ProviderOperation::ModelList)
+                            .await
+                    })
+                    .await?
+            }
+            context @ QueryContext::Binding(_) => {
+                let (rpc, _, _) = self.query_connection(context).await?;
+                rpc.models(ProviderOperation::ModelList).await?
+            }
+        };
+        Ok(models
             .into_iter()
             .map(|entry| entry.model)
             .collect())

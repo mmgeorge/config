@@ -23,7 +23,7 @@ async fn catalog_launch_permission_denied_retains_cause() {
     let provider = (REGISTRATION.create)(
         launch,
         directory.path().join("runtime"),
-        forge_provider_api::registration::ProviderAllocation::Dedicated,
+        Default::default(),
     )
     .unwrap()
     .adapter;

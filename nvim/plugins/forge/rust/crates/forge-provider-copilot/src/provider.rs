@@ -407,6 +407,8 @@ impl BindingState {
 pub struct CopilotProvider {
     /// Own read-only discovery and supply configuration for dedicated binding runtimes.
     runtime: Arc<CopilotRuntime>,
+    /// Cache the workspace model list across compatible provider leases.
+    pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
     binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
     sessions: Arc<CopilotSessions>,
     bindings: Arc<Mutex<HashMap<BindingId, Arc<BindingState>>>>,
@@ -425,6 +427,7 @@ impl CopilotProvider {
     pub fn new(command: Vec<String>, _runtime_root: PathBuf) -> Result<Self, ProviderError> {
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
+            model_catalog: Default::default(),
             binding_runtimes: Default::default(),
             sessions: Arc::new(CopilotSessions::new()),
             bindings: Arc::new(Mutex::new(HashMap::new())),
@@ -529,6 +532,7 @@ impl CopilotProvider {
         let Some(failed) = runtime.failed_generation().await else {
             return Ok(());
         };
+        self.model_catalog.invalidate();
         self.sessions.fail_generation(&failed).await?;
         let retained = self
             .bindings

@@ -32,7 +32,7 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
 fn create(
     _launch: ProviderLaunch,
     runtime_root: PathBuf,
-    _allocation: ProviderAllocation,
+    _resources: forge_provider_api::registration::ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
     let provider = crate::provider::MockProvider::new(runtime_root)?;
     Ok(ProviderInstance {

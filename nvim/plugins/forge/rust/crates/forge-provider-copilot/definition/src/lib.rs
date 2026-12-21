@@ -28,15 +28,30 @@ pub fn capability_report(
         binding,
         "Copilot SDK",
         [
-            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated SDK runtime because failed binding cleanup can invalidate its generation."),
-            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "The adapter can retire the native generation during failed binding cleanup."),
-            Capability::unavailable(Id::LiveForkAdoption, Reason::Unverified, "Forge resumes the copied history with the target's policy after collecting its temporary writer."),
+            Capability::unavailable(
+                Id::ProviderMultiplexing,
+                Reason::Unsupported,
+                "Each conversation runs with its own SDK runtime.",
+            ),
+            Capability::unavailable(
+                Id::IndependentTermination,
+                Reason::Unsupported,
+                "Forced cleanup ends the SDK runtime.",
+            )
+            .with_workaround("Each conversation has a dedicated runtime, so cleanup leaves other conversations running."),
+            Capability::unavailable(
+                Id::LiveForkAdoption,
+                Reason::Unsupported,
+                "The SDK fork returns a history ID without an open session.",
+            )
+            .with_workaround("Forge resumes the copy with the new conversation's settings."),
             Capability::limited(
                 Id::MainToolIsolation,
                 Method::Forge,
                 Restriction::AttributedCallsOnly,
-                "Forge rejects Main-only tools for calls linked to a child. Unattributed calls may use Main's tools.",
-            ),
+                "Calls without a child identity can still reach Main-only tools.",
+            )
+            .with_workaround("Forge blocks Main-only tools on calls it can link to a child."),
             Capability::native(Id::InstructionCatalog, Application::Immediate),
             Capability::native(Id::InstructionSelection, Application::Settled),
             Capability::native(Id::AgentEnablement, Application::Settled),
@@ -46,7 +61,7 @@ pub fn capability_report(
                 Id::AgentCatalog,
                 Method::Native,
                 Restriction::RoleMetadata,
-                "The SDK discovers workspace agents. A live session can also list built-ins when its server supports that operation.",
+                "Copilot lists workspace agents. Built-ins appear when the SDK supports listing them.",
             ),
             if native_agents {
                 Capability::native(Id::NativeSpawn, Application::Settled)
@@ -54,38 +69,41 @@ pub fn capability_report(
                 Capability::unavailable(
                     Id::NativeSpawn,
                     Reason::Disabled,
-                    "Enable agents in an interactive Copilot session.",
+                    "Enable agents in this interactive session.",
                 )
             },
             Capability::limited(
                 Id::ChildApproval,
                 Method::Native,
                 Restriction::PermissionCallbacksOnly,
-                "Copilot forwards permission requests through the session. The SDK may omit the requesting agent.",
+                "Forge shows requests Copilot forwards. A request may omit the child who made it.",
             ),
             Capability::limited(
                 Id::ChildToolInheritance,
                 Method::Native,
                 Restriction::RoleMetadata,
-                "Copilot roles can inherit registered tools subject to their native restrictions.",
+                "Copilot roles choose which registered tools they inherit.",
             ),
             Capability::limited(
                 Id::ChildCallerIdentity,
                 Method::EventCorrelation,
                 Restriction::AttributedCallsOnly,
-                "Forge uses the SDK agent ID or a matching child tool event. Some calls have neither.",
-            ),
+                "Some tool calls arrive without a child identity.",
+            )
+            .with_workaround("Forge can match a call to a child by its SDK agent ID or a related tool event."),
             Capability::limited(
                 Id::ChildActivity,
                 Method::EventCorrelation,
                 Restriction::AttributedCallsOnly,
-                "Forge displays activity linked to a native launch. Detached or unattributed events may be missing.",
-            ),
+                "Detached or unlabeled child activity can be missing.",
+            )
+            .with_workaround("Forge links events to the child's original launch."),
             Capability::unavailable(
                 Id::ChildReplay,
-                Reason::Unverified,
-                "While the SDK session is active, Forge can complete a partial child reply from matching history. A wholly missing message or a closed session cannot be recovered this way.",
-            ),
+                Reason::Unsupported,
+                "Forge cannot reopen a child's timeline from SDK history.",
+            )
+            .with_workaround("While the session is open, Forge can fill in a partial reply from matching history."),
         ],
     )
 }

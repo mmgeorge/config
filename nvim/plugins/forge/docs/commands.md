@@ -2894,8 +2894,14 @@ grant access or enable restricted tools require local approval. A workspace
 setting can disable those grants without approval. Scoped logging preferences
 take effect when the trace writer next opens.
 
-The picker opens with **Models** highlighted. Use Up and Down to change
-categories, then press Enter to focus the settings list. Up and Down now move
+The picker waits for the selected providers' model lists before showing
+**Models**. Forge reuses the lists in memory across compatible sessions.
+The first lookup can take longer. If a provider fails to respond, Forge
+reports the error and leaves the other settings available. Reopen the
+picker to retry discovery.
+
+Use Up and Down to change categories, then press Enter to focus the settings
+list. Up and Down now move
 between settings. Left and Right cycle through values. Space toggles a switch.
 On rows with multiple fields, Tab moves to the next field and Shift-Tab moves
 to the previous one.
@@ -2925,10 +2931,12 @@ Down scroll long explanations without changing the selection.
 
 **✓ Supported** means the operation is available. **◐ Limited** means it has
 restrictions. **◐ Workaround** identifies another way Forge supplies a feature,
-such as scanning files. A dash marks an unavailable operation. The label tells
-you whether it is unsupported, disabled or unverified.
-For example, a provider may send approval requests for only some commands.
-Select the row to see the restriction and when a change takes effect. Reopen the report to refresh the current session’s capabilities.
+such as scanning files. An italic paragraph explains the workaround or suggests
+an alternative when the operation is unavailable.
+
+**─ Disabled** means Forge has turned the feature off. **─ Unsupported** means
+the provider integration cannot perform the operation. Reopen the report to
+refresh the current session’s capabilities.
 
 **Providers** shows settings for Codex CLI, Copilot CLI, Claude Code and
 Antigravity. Select a row marked `(managed)` to see why Forge controls it. Space and

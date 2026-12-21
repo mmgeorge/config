@@ -3685,7 +3685,8 @@ T["wide capabilities keep provider details beside the selected operation"] = fun
   local report = capability_report("Bloom")
   local sort = report.capability[2]
   sort.method = "file_scan"
-  sort.reason = "Sort apples by size.\nReads the orchard index."
+  sort.reason = "Sort apples by size."
+  sort.workaround = "Reads the orchard index."
   scene.enter():reply(report)
   wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing details")
   eq(buffer.find_row(scene.buf, "Models"), first_category)
@@ -3698,8 +3699,7 @@ T["wide capabilities keep provider details beside the selected operation"] = fun
     if detail then detail_lines[#detail_lines + 1] = vim.trim(detail) end
   end
   local details = table.concat(detail_lines, " "):gsub("%s+", " ")
-  for _, phrase in ipairs({ "File scan", "Sort apples by size", "Reads the orchard index",
-    "Forge reads local configuration", "checkpoint required" }) do
+  for _, phrase in ipairs({ "File scan", "Sort apples by size", "Reads the orchard index", "checkpoint required" }) do
     assert(details:find(phrase, 1, true), "Missing " .. phrase .. " in right pane\n" .. text)
   end
   eq(buffer.find_row(scene.buf, "Out of season"), nil)
@@ -3743,14 +3743,15 @@ T["long capability details can scroll without changing operations"]["scrolls to 
   assert(buffer.find_row(scene.buf, "Sort apples by size"))
 end
 
-T["standalone capabilities distinguish a workaround from unverified support"] = function()
+T["standalone capabilities display the workaround in a separate italic paragraph"] = function()
+  vim.o.columns, vim.o.lines = 72, 36
   local client = mock_client.new()
   local report = capability_report("Bloom")
   report.source = "registration"
-  report.capability[1].unavailable = "unverified"
   local sort = report.capability[2]
   sort.implementation, sort.support, sort.method = "provider", "supported", "file_scan"
   sort.reason = "Uses the local index"
+  sort.workaround = "Reads the bin labels"
   client:respond(require("forge.rpc").active.provider_capabilities_get, report)
   local picker = require("forge.views.picker")
   MiniTest.finally(function() pcall(picker.close, false) end)
@@ -3758,12 +3759,20 @@ T["standalone capabilities distinguish a workaround from unverified support"] = 
   state.session = { id = "orchard", provider = "mock" }
   require("forge.views.harness.capability_picker").open({ control_win = vim.api.nvim_get_current_win() }, state)
   local buf = picker._state_for_test().buf
-  wait_until(function() return buffer.find_row(buf, "─ Unverified") end, "unverified operation missing")
+  wait_until(function() return buffer.find_row(buf, "─ Unsupported") end, "unsupported operation missing")
   assert(buffer.find_row(buf, "Provider defaults"))
   keymap.invoke("<Down>", { buffer = buf })
   assert(buffer.find_row(buf, "◐ Workaround"))
   assert(buffer.find_row(buf, "File scan"))
-  assert(buffer.find_row(buf, "Uses the local index"))
+  local detail = assert(buffer.find_row(buf, "Uses the local index"))
+  local note = assert(buffer.find_row(buf, "Reads the bin labels"))
+  eq(note, detail + 2)
+  local namespace = vim.api.nvim_get_namespaces().ForgePicker
+  local marks = vim.api.nvim_buf_get_extmarks(buf, namespace, { note - 1, 0 }, { note, 0 }, { details = true })
+  assert(vim.iter(marks):any(function(mark)
+    local group = mark[4].hl_group
+    return group and vim.api.nvim_get_hl(0, { name = group, link = false }).italic == true
+  end))
 end
 
 T["main tool isolation distinguishes provider enforcement, emulation and disabled isolation"] = function()
@@ -3792,7 +3801,7 @@ T["main tool isolation distinguishes provider enforcement, emulation and disable
     wait_until(function() return buffer.find_row(buf, case.expected) end, "missing " .. case.expected)
     assert(buffer.find_row(buf, "Main tool isolation"))
     if type(case.support) == "table" then
-      assert(buffer.text(buf):gsub("%s+", " "):find("only calls identified as child requests", 1, true))
+      assert(buffer.text(buf):gsub("%s+", " "):find("identified child calls only", 1, true))
     end
     picker.close(false)
   end
@@ -3869,6 +3878,10 @@ local function timeout_editor(id)
   settings.open(state, host)
   local bindings = { buffer = picker._state_for_test().buf }
   keymap.invoke("<S-Tab>", bindings)
+  wait_until(function()
+    local spec = picker._state_for_test().spec
+    return spec.page_list[spec.initial_page].id == "workspace"
+  end, "workspace settings did not finish loading")
   keymap.invoke("<Down>", bindings)
   keymap.invoke("<Down>", bindings)
   keymap.invoke("<CR>", bindings)

@@ -119,6 +119,25 @@ fn mock_models() -> GetSettings {
 }
 
 #[tokio::test]
+async fn repeated_settings_reads_reuse_the_workspace_discovery_owner() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let mut starts = providers.session_controls();
+    let root = tempfile::tempdir()?;
+    let host = crate::service_with(&providers);
+    host.initialize_services(1, initialize(&root)?).await?;
+    let mut client = Client::new(&host);
+    for _ in 0..2 {
+        let mut query = mock_models();
+        query.target.provider = Some("codex".into());
+        let reply = client.rpc(None, query).await?;
+        assert!(reply.settings()?.model_catalog.is_some());
+    }
+    assert!(starts.try_recv().is_ok());
+    assert!(starts.try_recv().is_err());
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
 async fn routing_only_catalog_reports_no_concrete_model() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (peer, _) = forge_test::provider::recording_provider(crate::descriptor());

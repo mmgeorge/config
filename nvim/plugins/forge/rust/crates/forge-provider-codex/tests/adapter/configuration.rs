@@ -21,6 +21,104 @@ struct SkillQuery {
     cwds: Vec<String>,
 }
 
+/// Workspace discovery reuses models observed while opening the conversation.
+#[tokio::test]
+async fn workspace_models_reuse_the_initialized_catalog_without_opening_a_socket() {
+    let (provider, session, _events, _socket) = open_durable().await;
+    let query = forge_provider_api::QueryContext::Workspace(
+        forge_provider_api::catalog::WorkspaceContext {
+            workspace: session.workspace.clone(),
+        },
+    );
+    let models = tokio::select! {
+        result = provider.model_list(context(), query) => result.unwrap(),
+        _ = session.listener.accept() => panic!("cached discovery opened another connection"),
+    };
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "native-model");
+    provider.shutdown(context()).await.unwrap();
+}
+
+/// A new registry lease can read the catalog after its dedicated predecessor shuts down.
+#[tokio::test]
+async fn dedicated_registry_leases_reuse_the_same_catalog() {
+    use forge_provider_api::{
+        ProviderLaunch, QueryContext,
+        catalog::WorkspaceContext,
+        registration::{ProviderDefinition, ProviderInstance, ProviderResources},
+        registry::{ProviderCatalog, ProviderInstanceRegistry, ProviderPurpose},
+    };
+
+    fn open_local(
+        launch: ProviderLaunch,
+        _: std::path::PathBuf,
+        resources: ProviderResources,
+    ) -> Result<ProviderInstance, ProviderError> {
+        let port = launch.command[1].parse().unwrap();
+        Ok(ProviderInstance {
+            adapter: Arc::new(forge_provider_codex::local_app_server(port, resources)),
+            test_control: None,
+        })
+    }
+
+    const PROVIDERS: &[ProviderDefinition] = &[ProviderDefinition {
+        create: open_local,
+        ..forge_provider_codex::REGISTRATION
+    }];
+    let registry = ProviderInstanceRegistry::from(ProviderCatalog::new(PROVIDERS).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let launch = ProviderLaunch {
+        kind: forge_provider_codex::REGISTRATION.identity(),
+        command: vec![
+            "codex".into(),
+            listener.local_addr().unwrap().port().to_string(),
+        ],
+    };
+    let acquire = || {
+        registry
+            .acquire(
+                launch.clone(),
+                directory.path().join("runtime"),
+                directory.path(),
+                ProviderPurpose::Discovery,
+            )
+            .unwrap()
+    };
+    let query = QueryContext::Workspace(WorkspaceContext {
+        workspace: directory.path().to_string_lossy().into_owned(),
+    });
+    let first = acquire();
+    let peer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        answer_native_request(
+            &mut socket,
+            "initialize",
+            Reply::Result(peer::Initialize {
+                user_agent: Some("codex/0.167.0"),
+            }),
+        )
+        .await;
+        assert_eq!(receive(&mut socket).await.method, "initialized");
+        answer_native_request(&mut socket, "model/list", peer::models()).await;
+        socket
+    };
+    let (models, _socket) = tokio::join!(first.adapter().model_list(context(), query.clone()), peer);
+    let models = models.unwrap();
+    assert_eq!(models[0].id, "native-model");
+    first.adapter().shutdown(context()).await.unwrap();
+
+    let second = acquire();
+    assert!(!Arc::ptr_eq(first.adapter(), second.adapter()));
+    let cached = tokio::select! {
+        result = second.adapter().model_list(context(), query) => result.unwrap(),
+        _ = listener.accept() => panic!("second lease reopened the discovery connection"),
+    };
+    assert_eq!(cached[0].id, models[0].id);
+    second.adapter().shutdown(context()).await.unwrap();
+}
+
 /// Ordinary resume and opening a durable fork both rebuild overrides from the original file.
 #[tokio::test]
 async fn resumed_role_receives_a_private_override_until_a_child_confirms_it() {

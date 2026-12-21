@@ -228,6 +228,29 @@ async fn unapplied_notification_type_warns_once_per_binding() {
     provider.shutdown(context("warned-shutdown")).await.unwrap();
 }
 
+/// Switching models and submitting a turn both reuse startup discovery.
+#[tokio::test]
+async fn configuration_and_turn_reuse_the_startup_model_list() {
+    let (provider, mut opened, _root, peer) = opened_fixture(HelperBehavior::CompleteTurn).await;
+    let binding = &opened.binding.id;
+    let mut configured = configuration();
+    configured.model.model = Some("alternate".into());
+    provider
+        .thread_configure(context("set-model"), binding, configured)
+        .await
+        .unwrap();
+    completed_turn_events(&provider, binding, &mut opened.events, "reuse-model-list").await;
+    let requests = peer.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method == "models.list")
+            .count(),
+        1
+    );
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
 /// A manual compaction reports the Harness thread it compacted, publishes one lifecycle
 /// under the host operation identity, and returns the CLI's refusal in the CLI's words.
 ///

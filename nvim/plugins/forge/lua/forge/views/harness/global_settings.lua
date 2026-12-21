@@ -111,15 +111,18 @@ function M.open(host, source, resume_state)
   local workspace = source and source.workspace or vim.fn.getcwd()
   local function current()
     return owner == sequence and vim.api.nvim_win_is_valid(host.control_win)
-      and vim.api.nvim_win_get_tabpage(host.control_win) == vim.api.nvim_get_current_tabpage()
   end
-  local function read(callback, include_models)
-    rpc.settings_get(nil, { provider = provider, workspace = workspace, include_models = include_models },
+  local function focused()
+    return current() and vim.api.nvim_win_get_tabpage(host.control_win) == vim.api.nvim_get_current_tabpage()
+  end
+  local function read(callback)
+    rpc.settings_get(nil, { provider = provider, workspace = workspace },
       function(result, failure)
         if current() then callback(present(result), failure) end
       end)
   end
   read(function(snapshot, failure)
+    if not focused() then return end
     if failure then notifications.error(failure, "ForgeConfig") return end
     provider = snapshot.selected_provider or provider or config.options.harness.provider
     local defaults = default_settings(provider, workspace, source)
@@ -127,7 +130,7 @@ function M.open(host, source, resume_state)
     local state = { source = source and source.state, capability = (config.options.harness.providers[provider] or {}).capability or {} }
     local scope = resume_state and resume_state.page_id or "global"
     ---@class ForgeScopedSettings
-    local target = { current = current, scope = function() return scope end, workspace = workspace,
+    local target = { current = current, focused = focused, scope = function() return scope end, workspace = workspace,
       scope_list = scope_list, scope_label = scope_label }
     local function sync()
       local selected = vim.deepcopy(defaults)
@@ -142,14 +145,15 @@ function M.open(host, source, resume_state)
       scope = value
       sync()
     end
-    target.models = function(callback)
-      read(function(result, model_failure)
-        if model_failure then callback(nil, model_failure) return end
-        local catalog = result.model_catalog
-        if not catalog then callback(nil, "No model catalog") return end
-        state.capability = catalog.capability
-        callback(catalog.models)
-      end, true)
+    target.models = function(selected_provider, callback)
+      rpc.settings_get(nil, { provider = selected_provider, workspace = workspace, include_models = true },
+        function(result, model_failure)
+          local catalog = result and result.model_catalog
+          if not model_failure and (type(catalog) ~= "table" or type(catalog.models) ~= "table") then
+            model_failure = "Invalid model catalog for " .. selected_provider
+          end
+          callback(catalog, model_failure)
+        end)
     end
     target.refresh = function(callback)
       read(function(result, read_failure)

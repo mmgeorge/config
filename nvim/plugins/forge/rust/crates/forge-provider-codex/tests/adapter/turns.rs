@@ -176,7 +176,7 @@ async fn malformed_model_does_not_erase_turn_admission() {
 }
 
 #[tokio::test]
-async fn disconnect_before_completion_reports_lost_observation() {
+async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catalog() {
     let (provider, session, mut events, mut socket) = open_durable().await;
     start(&provider, &session, &mut socket, request(&session), "quay").await;
     socket.close(None).await.unwrap();
@@ -193,6 +193,59 @@ async fn disconnect_before_completion_reports_lost_observation() {
             event => panic!("expected loss of observation: {event:?}"),
         }
     }
+
+    let reopened = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("new-survey"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: session.workspace.clone(),
+        history: forge_provider_api::SessionHistory::Durable { resume: None },
+        configuration: configuration(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+    };
+    let replacement = async {
+        let (stream, _) = session.listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        answer_native_request(
+            &mut socket,
+            "initialize",
+            Reply::Result(peer::Initialize {
+                user_agent: Some("codex/0.167.0"),
+            }),
+        )
+        .await;
+        assert_eq!(receive(&mut socket).await.method, "initialized");
+        answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
+        answer_native_request(&mut socket, "model/list", peer::models()).await;
+        answer_native_request(&mut socket, "thread/start", opened("new-survey-history")).await;
+        no_background_terminals(&mut socket).await;
+        socket
+    };
+    let (opened, _socket) = tokio::join!(provider.thread_open(context(), reopened), replacement);
+    let opened = opened.unwrap();
+    assert_ne!(opened.binding.id, session.binding.id);
+    assert_eq!(
+        opened.binding.provider_session_id.as_ref().unwrap().as_str(),
+        "new-survey-history"
+    );
+    provider
+        .thread_terminate(context(), &session.binding.id)
+        .await
+        .unwrap();
+    // Shutdown collects the original connection and its interrupted turn.
+    let error = provider.shutdown(context()).await.unwrap_err();
+    let ProviderError::Combined { primary, secondary } = error else {
+        panic!("expected both transport failures: {error:?}");
+    };
+    let shutdown = primary.primary_failure().unwrap();
+    assert_eq!(shutdown.operation(), ProviderOperation::Shutdown);
+    assert_eq!(shutdown.kind(), ProviderFailureKind::Transport);
+    assert_eq!(secondary.len(), 1);
+    let turn = secondary[0].primary_failure().unwrap();
+    assert_eq!(turn.operation(), ProviderOperation::TurnStart);
+    assert_eq!(turn.kind(), ProviderFailureKind::Transport);
 }
 
 #[tokio::test]

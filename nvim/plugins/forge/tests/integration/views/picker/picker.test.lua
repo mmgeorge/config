@@ -1263,7 +1263,7 @@ T["ordinary_picker_keeps_existing_behavior"] = function()
   eq(vim.o.guicursor, cursor)
 end
 
-local function open_scoped_settings()
+local function open_scoped_settings(hold_catalogs, background_provider)
   -- Headless Neovim can retain its initial window dimensions after a resize.
   stub(require("forge.views.picker.layout"), "host_bounds", function()
     return { top = 0, left = 0, width = 130, height = 38, right = 130, bottom = 38 }
@@ -1281,10 +1281,16 @@ local function open_scoped_settings()
     callback({ data_root = directory })
   end)
   local revision = 3
-  local models = { { id = "atlas", reasoning = { "low", "high" }, default_reasoning = "low" } }
+  local models = { { id = "atlas", label = "Atlas Survey", reasoning = { "low", "high" }, default_reasoning = "low" } }
+  local catalog_requests = {}
   mock:respond(rpc.host_trace_status, { level = "none" })
   mock:respond(rpc.provider_model_pin_list, {})
   mock:handle(rpc.settings_get, function(request)
+    if request.spec.params.include_models and hold_catalogs then
+      eq(request.spec.params.workspace, vim.fn.getcwd())
+      catalog_requests[#catalog_requests + 1] = request
+      return
+    end
     request:reply({ revision = revision, layers = layers, selected_provider = "fixture_alpha",
       provider_features = {}, model_catalog = { capability = { model_selection = true }, models = models } })
   end)
@@ -1297,9 +1303,10 @@ local function open_scoped_settings()
   end)
   mock:handle(rpc.background_settings, function(request)
     local params = request.spec.params
+    local provider = params.purpose == "background" and background_provider or "fixture_alpha"
     local settings = params.settings or {
-      provider = "fixture_alpha", auto_compaction = { enabled = true, threshold_tokens = 128000 },
-      models = { fixture_alpha = { model = "atlas", thinking = "low" } },
+      provider = provider, auto_compaction = { enabled = true, threshold_tokens = 128000 },
+      models = { [provider] = { model = "atlas", thinking = "low" } },
     }
     request:reply({ revision = revision, settings = settings })
   end)
@@ -1310,7 +1317,41 @@ local function open_scoped_settings()
   local function press(key)
     keymap.invoke(key, { buffer = picker._state_for_test().buf })
   end
-  return picker, layers, press
+  return picker, layers, press, catalog_requests
+end
+
+T["settings wait for one catalog shared by all model sections"] = function()
+  local picker, _, _, requests = open_scoped_settings(true)
+  eq(picker.is_open(), false)
+  eq(#requests, 1)
+  eq(requests[1].spec.params.provider, "fixture_alpha")
+  requests[1]:reply({ model_catalog = {
+    capability = { model_selection = true, effort_selection = true },
+    models = { { id = "atlas", label = "Atlas Survey", reasoning = { "low" }, default_reasoning = "low" } },
+  } })
+  local instance = picker._state_for_test()
+  eq(instance.state.page_index, 1)
+  assert(buffer.find_row(instance.buf, "Atlas Survey"))
+  assert(buffer.find_row(instance.buf, "Thinking"))
+end
+
+T["a catalog failure leaves settings usable after the other provider replies"] = function()
+  local previous_notify = vim.notify
+  local errors = {}
+  vim.notify = function(message) errors[#errors + 1] = message end
+  MiniTest.finally(function() vim.notify = previous_notify end)
+  local picker, _, _, requests = open_scoped_settings(true, "fixture_beta")
+  eq(vim.tbl_map(function(request) return request.spec.params.provider end, requests),
+    { "fixture_alpha", "fixture_beta" })
+  requests[2]:fail("Catalog unavailable")
+  eq(picker.is_open(), false)
+  requests[1]:reply({ model_catalog = {
+    capability = { model_selection = true },
+    models = { { id = "atlas", label = "Atlas Survey" } },
+  } })
+  eq(picker.is_open("harness-config"), true)
+  assert(buffer.find_row(picker._state_for_test().buf, "Atlas Survey"))
+  wait_until(function() return #errors > 0 end, "Catalog failure was not reported")
 end
 
 T["escape clears the setting highlight before closing settings"] = function()
@@ -1415,15 +1456,24 @@ T["settings tabs select scopes while categories stay beside the settings"] = fun
 end
 
 T["unsetting a workspace value restores inheritance without changing global settings"] = function()
-  local picker, layers, press = open_scoped_settings()
+  local picker, layers, press, requests = open_scoped_settings(true)
+  local catalog = { model_catalog = { capability = {}, models = { { id = "atlas" } } } }
+  requests[1]:reply(catalog)
   press("<Up>")
   press("<CR>")
   press("<S-Tab>")
   local instance = picker._state_for_test()
-  wait_until(function() return buffer.find_row(instance.buf, "orchard/") end, "Workspace scope did not open")
+  wait_until(function() return requests[2] end, "Workspace catalog request did not start")
+  assert(buffer.find_row(instance.buf, "team/ (overridden)"))
+  press("J")
+  eq(layers.workspace.branch_prefix, "orchard/")
+  requests[2]:reply(catalog)
+  local field = require("forge.views.picker.state").selected_field(instance.state, instance.spec)
+  eq(field.value, "orchard/")
   press("J")
   eq(layers.workspace.branch_prefix, nil)
   eq(layers.global.branch_prefix, "team/")
+  requests[3]:reply(catalog)
   assert(buffer.find_row(instance.buf, "team/ (global)"))
 end
 

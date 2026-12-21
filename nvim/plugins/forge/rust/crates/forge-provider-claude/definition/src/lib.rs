@@ -21,87 +21,124 @@ pub fn capability_report(
     native_agents: bool,
 ) -> forge_provider_api::CapabilityManifest {
     use forge_provider_api::capability::{
-        Capability, CapabilityId as Id, CapabilityMethod as Method,
+        Capability, CapabilityApplication as Application, CapabilityId as Id, CapabilityMethod as Method,
         CapabilityRestriction as Restriction, UnavailableReason as Reason,
     };
     manifest.report(
         binding,
         "Stream JSON",
         [
-            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unsupported, "Stream JSON uses a dedicated CLI process per conversation."),
-            Capability::unavailable(Id::IndependentTermination, Reason::Unsupported, "Force collection ends this conversation's dedicated CLI process."),
-            Capability::unavailable(Id::LiveForkAdoption, Reason::Unsupported, "Stream JSON does not transfer an open target through a provider fork."),
+            Capability::unavailable(
+                Id::ProviderMultiplexing,
+                Reason::Unsupported,
+                "Each conversation runs in its own Claude CLI process.",
+            ),
+            Capability::unavailable(
+                Id::IndependentTermination,
+                Reason::Unsupported,
+                "Forced cleanup ends the Claude CLI process for the conversation.",
+            ),
+            Capability::unavailable(
+                Id::LiveForkAdoption,
+                Reason::Unsupported,
+                "The fork leaves the new session closed after copying its history.",
+            )
+            .with_workaround("Forge starts a new process with the copied history."),
+            Capability::native(Id::InstructionCatalog, Application::Immediate),
             Capability::forge(
                 Id::MainToolIsolation,
-                "Forge checks the linked Agent tool use and rejects Main-only tools during discovery or dispatch.",
-            ),
+                "Only Main can run these tools.",
+            )
+            .with_workaround("Forge checks the originating Agent call during tool discovery and dispatch."),
             if native_agents {
                 Capability::limited(
                     Id::NativeSpawn,
                     Method::Native,
                     Restriction::RoleMetadata,
-                    "Foreground Agent calls only. Main can run checks while children work. Role restrictions still apply.",
+                    "Supports foreground agents within their role permissions.",
                 )
             } else {
                 Capability::unavailable(
                     Id::NativeSpawn,
                     Reason::Disabled,
-                    "Enable agents in an interactive session to allow foreground Agent calls.",
+                "Enable agents in an interactive session to launch foreground agents.",
                 )
             },
             Capability::limited(
                 Id::AgentCatalog,
                 Method::Native,
                 Restriction::RoleMetadata,
-                "Claude reports role metadata during initialization. A listed role may still be denied.",
+                "Claude lists role metadata at startup. Its permissions still govern which roles can run.",
             ),
             Capability::limited(
                 Id::AgentEnablement,
                 Method::Forge,
                 Restriction::RoleMetadata,
-                "Forge denies disabled names in Claude's Agent hook. Enabling a name removes that restriction without overriding Claude's own denials.",
-            ),
+                "Enabled roles still need permission from Claude.",
+            )
+            .with_workaround("Forge blocks disabled roles in Claude's Agent hook."),
             Capability::limited(
                 Id::AgentModel,
                 Method::Forge,
                 Restriction::RoleMetadata,
-                "Forge sets the model family on a named foreground Agent call. Claude loads the original role, permissions and hooks. Forks inherit the parent model.",
-            ),
+                "Applies to named foreground agents. Forked agents inherit the parent's model.",
+            )
+            .with_workaround("Forge supplies the model family on the Agent call. Claude still applies the role's permissions and hooks."),
             Capability::limited(
                 Id::AgentEffort,
                 Method::Forge,
                 Restriction::RoleMetadata,
-                "Forge supplies the default effort on foreground Agent calls. An explicit effort on the invocation takes precedence. Forks inherit the parent's effort.",
-            ),
+                "An explicit effort takes precedence. Forked agents inherit the parent's effort.",
+            )
+            .with_workaround("Forge supplies the default effort on foreground Agent calls."),
             Capability::limited(
                 Id::ChildToolInheritance,
                 Method::Native,
                 Restriction::RoleMetadata,
-                "Interactive foreground agents inherit SDK tools subject to each native role's permissions.",
+                "Foreground agents inherit Forge tools within their role permissions.",
             ),
             Capability::limited(
                 Id::ChildCallerIdentity,
                 Method::EventCorrelation,
                 Restriction::PermissionCallbacksOnly,
-                "Forge rejects calls without a matching live tool-use ID and verified agent link.",
-            ),
+                "Forge rejects requests it cannot link to a child during permission checks.",
+            )
+            .with_workaround("Forge matches the live tool request to its originating Agent call."),
             Capability::limited(
                 Id::ChildApproval,
                 Method::EventCorrelation,
                 Restriction::PermissionCallbacksOnly,
-                "Only forwarded requests reach Forge. Claude may apply its own role restrictions locally.",
-            ),
+                "Forge can ask about requests Claude forwards. Claude also applies role permissions locally.",
+            )
+            .with_workaround("Forge links forwarded requests to the originating Agent call."),
             Capability::limited(
                 Id::ChildActivity,
                 Method::EventCorrelation,
                 Restriction::RoleMetadata,
-                "Forge links forwarded assistant blocks and tool results to foreground agents.",
-            ),
+                "Forge shows the messages and tool results Claude forwards for foreground agents.",
+            )
+            .with_workaround("Forge matches forwarded events to the originating Agent call."),
+            if native_agents {
+                Capability::limited(
+                    Id::ChildEditAttribution,
+                    Method::EventCorrelation,
+                    Restriction::UnstructuredDiffs,
+                    "Shows edits when Claude includes structured changes in a child's tool result.",
+                )
+                .with_workaround("Forge matches the edit result to the originating Agent call.")
+            } else {
+                Capability::unavailable(
+                    Id::ChildEditAttribution,
+                    Reason::Disabled,
+                    "Enable agents to attribute edits to them.",
+                )
+            },
             Capability::unavailable(
                 Id::ChildReplay,
-                Reason::Unverified,
-                "Forge can fill a missing reply from a completed Agent result linked to one foreground child. Claude does not supply a verified transcript link for reopening the child later.",
-            ),
+                Reason::Unsupported,
+                "Forge cannot reopen a child's transcript.",
+            )
+            .with_workaround("During live observation, Forge can recover a missing reply from a completed Agent result linked to one foreground child."),
         ],
     )
 }

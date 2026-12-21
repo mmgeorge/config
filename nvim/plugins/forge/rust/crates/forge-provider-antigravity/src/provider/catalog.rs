@@ -22,7 +22,10 @@ impl AcpProvider {
         let binding = match request {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
-                return self.workspace_models(&workspace.workspace, &cleanup).await;
+                return self
+                    .model_catalog
+                    .get_or_load(self.workspace_models(&workspace.workspace, &cleanup))
+                    .await;
             }
         };
         let session = self.binding(&binding, ProviderOperation::ModelList)?;

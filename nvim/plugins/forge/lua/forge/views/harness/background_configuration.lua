@@ -1,6 +1,5 @@
 local BackgroundConfiguration = {}
 BackgroundConfiguration.__index = BackgroundConfiguration
-local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 local model_options = require("forge.views.harness.model_options")
@@ -8,7 +7,7 @@ local threshold = require("forge.views.harness.compaction_threshold")
 
 ---@class ForgeBackgroundConfigurationOptions
 ---@field purpose? "commit" Use isolated generation selections instead of Background settings.
----@field session_id? string Root session that owns catalog requests; absent when editing global defaults.
+---@field models fun(provider: string, complete: fun(catalog?: ForgeBackgroundModelCatalog, failure?: string))
 ---@field host table
 ---@field current fun(): boolean
 ---@field changed fun()
@@ -18,7 +17,7 @@ local threshold = require("forge.views.harness.compaction_threshold")
 
 ---@class ForgeBackgroundModelCatalog
 ---@field models ForgeHarnessModel[]
----@field capability {fast_mode?: boolean, ultrafast_mode?: boolean}
+---@field capability table<string, any>
 
 ---@class ForgeBackgroundConfiguration
 ---@field options ForgeBackgroundConfigurationOptions
@@ -40,14 +39,13 @@ end
 ---@param options ForgeBackgroundConfigurationOptions
 ---@return ForgeBackgroundConfiguration
 function BackgroundConfiguration.new(options)
-  local self = setmetatable({ options = options, pending = false, revision = 0, label = options.purpose == "commit" and "Utility" or "Background",
+  return setmetatable({ options = options, pending = false, revision = 0, label = options.purpose == "commit" and "Utility" or "Background",
     store = require(options.purpose == "commit" and "forge.integrations.commit_settings" or "forge.integrations.background_settings"),
   }, BackgroundConfiguration)
-  self:reload()
-  return self
 end
 
-function BackgroundConfiguration:reload()
+---@param complete fun()
+function BackgroundConfiguration:load(complete)
   local options = self.options
   self.revision = self.revision + 1
   local revision = self.revision
@@ -57,8 +55,7 @@ function BackgroundConfiguration:reload()
     if not options.current() or revision ~= self.revision then return end
     self.snapshot, self.failure = snapshot, failure
     if failure then notifications.error(failure, (self.label .. " settings")) end
-    self:load_models()
-    options.changed()
+    self:load_models(complete)
   end, options.target and options.target())
 end
 
@@ -67,43 +64,26 @@ function BackgroundConfiguration:provider()
   return self.snapshot and self.store.provider(self.snapshot)
 end
 
-local function request_models(session_id, provider, callback)
-  if session_id then
-    rpc.active.agent_model_list(session_id, { provider = provider }, callback)
-  else
-    rpc.settings_get(nil, { provider = provider, include_models = true }, function(settings, failure)
-      callback(settings and settings.model_catalog, failure)
-    end)
-  end
-end
-
---- Read the selected provider's catalog through the root session, which can list any provider.
----@param on_loaded? fun(catalog: ForgeBackgroundModelCatalog)
-function BackgroundConfiguration:load_models(on_loaded)
+--- Prepare the selected provider's model fields before publishing the section.
+---@param complete fun()
+function BackgroundConfiguration:load_models(complete)
   local provider = self:provider()
-  if not provider then return end
-  if self.catalog_key == provider then
-    if on_loaded and self.catalog then on_loaded(self.catalog) end
-    return
-  end
-  self.catalog_key, self.catalog = provider, nil
+  if not provider or (self.catalog_key == provider and self.catalog) then complete() return end
+  self.catalog_key, self.catalog = nil, nil
   self.revision = self.revision + 1
   local revision = self.revision
-  request_models(self.options.session_id, provider,
+  self.options.models(provider,
     function(catalog, failure)
       if not self.options.current() or revision ~= self.revision then return end
-      if not failure and (type(catalog) ~= "table" or type(catalog.models) ~= "table") then
-        failure = "Invalid model catalog for " .. provider
-      end
       if failure then
         self.failure = failure
         notifications.error(failure, (self.label .. " models"))
-      else
-        catalog.models = model_options.choices(catalog.models)
-        self.failure, self.catalog = nil, catalog
-        if on_loaded then on_loaded(catalog) end
+      elseif catalog then
+        self.failure = nil
+        self.catalog_key = provider
+        self.catalog = { models = model_options.choices(catalog.models), capability = catalog.capability }
       end
-      self.options.changed()
+      complete()
     end)
 end
 
@@ -201,6 +181,9 @@ function BackgroundConfiguration:save(preferences, back)
   local target = self.options.target and self.options.target()
   self.pending = true
   self.options.changed()
+  local function refresh()
+    if back then self.options.reopen() else self.options.changed() end
+  end
   local function saved(snapshot, failure)
     if not self.options.current() or (target and not vim.deep_equal(target, self.options.target())) then return end
     self.pending = false
@@ -209,17 +192,16 @@ function BackgroundConfiguration:save(preferences, back)
       self.store.request(nil, nil, function(current, read_failure)
         if not self.options.current() then return end
         if read_failure then notifications.error(read_failure, (self.label .. " settings")) end
-        if current then self.snapshot = current self:load_models() end
-        if back then self.options.reopen() else self.options.changed() end
+        if not current then refresh() return end
+        self.snapshot = current
+        self:load_models(refresh)
       end, target)
       return
     end
     self.snapshot = snapshot
-    self:load_models()
-    local function refresh()
-      if back then self.options.reopen() else self.options.changed() end
-    end
-    if self.options.persisted then self.options.persisted(refresh) else refresh() end
+    self:load_models(function()
+      if self.options.persisted then self.options.persisted(refresh) else refresh() end
+    end)
   end
   -- Main and both generation sections share a settings revision. Rebase this edit on
   -- the current purpose settings before writing, preserving other fields changed elsewhere.
@@ -281,7 +263,7 @@ function BackgroundConfiguration:change_provider(direction)
   preferences.provider = provider
   self.pending = true
   self.options.changed()
-  request_models(self.options.session_id, provider,
+  self.options.models(provider,
     function(catalog, failure)
       if not self.options.current() then return end
       self.pending = false

@@ -1708,7 +1708,7 @@ struct ProviderRuntimeKey {
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ProviderRuntimeOwner {
-    Discovery,
+    Discovery(PathBuf),
     SharedSessions,
     Session(String),
 }
@@ -1892,18 +1892,31 @@ impl BrokerRuntime {
     fn provider_runtime(
         &self,
         launch: &ProviderLaunch,
-        session_id: Option<&str>,
+        session_id: &str,
     ) -> Result<Arc<RootProviderRuntime>> {
         let workspace = match &self.workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => path,
         };
         let configured = self.configured_provider_launch(launch.clone());
-        let owner = match session_id {
-            None => ProviderRuntimeOwner::Discovery,
-            Some(_) if self.provider_instances.shares_sessions(&configured.kind) => {
-                ProviderRuntimeOwner::SharedSessions
+        let owner = if self.provider_instances.shares_sessions(&configured.kind) {
+            ProviderRuntimeOwner::SharedSessions
+        } else {
+            ProviderRuntimeOwner::Session(session_id.to_owned())
+        };
+        self.acquire_runtime(configured, owner, workspace)
+    }
+
+    fn acquire_runtime(
+        &self,
+        configured: ProviderLaunch,
+        owner: ProviderRuntimeOwner,
+        workspace: &std::path::Path,
+    ) -> Result<Arc<RootProviderRuntime>> {
+        let purpose = match &owner {
+            ProviderRuntimeOwner::Discovery(_) => forge_provider_api::registry::ProviderPurpose::Discovery,
+            ProviderRuntimeOwner::Session(_) | ProviderRuntimeOwner::SharedSessions => {
+                forge_provider_api::registry::ProviderPurpose::Session
             }
-            Some(session_id) => ProviderRuntimeOwner::Session(session_id.to_owned()),
         };
         let key = ProviderRuntimeKey {
             provider: configured.kind.clone(),
@@ -1926,11 +1939,6 @@ impl BrokerRuntime {
                 *slot = Default::default();
             }
             slot.clone()
-        };
-        let purpose = if session_id.is_some() {
-            forge_provider_api::registry::ProviderPurpose::Session
-        } else {
-            forge_provider_api::registry::ProviderPurpose::Discovery
         };
         let result = reservation.get_or_init(|| {
             let provider = Provider::acquire(
@@ -1989,10 +1997,11 @@ impl BrokerRuntime {
         Ok(launch)
     }
 
-    /// Get the adapter and preserve its shared execution lifetime for later session opens.
-    pub(crate) fn provider_handle(&self, provider: &str) -> Result<Arc<Provider>> {
-        let launch = self.provider_launch(provider)?;
-        Ok(self.provider_runtime(&launch, None)?.provider.clone())
+    /// Keep the discovery bridge alive across settings reads and new-session model selection.
+    pub(crate) fn discovery_provider(&self, provider: &str, workspace: &str) -> Result<Arc<Provider>> {
+        let launch = self.configured_provider_launch_for_workspace(self.provider_launch(provider)?, workspace)?;
+        let owner = ProviderRuntimeOwner::Discovery(PathBuf::from(workspace));
+        Ok(self.acquire_runtime(launch, owner, Path::new(workspace))?.provider.clone())
     }
 
     /// Locate the interactive bridge a saved session acquires when it opens.
@@ -2003,7 +2012,7 @@ impl BrokerRuntime {
     ) -> Result<Arc<Provider>> {
         let launch = self.provider_launch(provider)?;
         Ok(self
-            .provider_runtime(&launch, Some(session_id))?
+            .provider_runtime(&launch, session_id)?
             .provider
             .clone())
     }
@@ -3151,7 +3160,7 @@ impl HarnessBroker {
                 &preference_for_session(&session, None),
             )?;
         }
-        let provider_runtime = runtime.provider_runtime(&request.provider, Some(&session.id))?;
+        let provider_runtime = runtime.provider_runtime(&request.provider, &session.id)?;
         let provider = provider_runtime.provider.clone();
         // Only an attached editor starts its binding immediately. Deferred owners
         // resolve resources at first use, after any intervening configuration changes.

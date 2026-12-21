@@ -20,13 +20,10 @@ async fn unsupported_options_reject_before_launch() {
                 .into(),
         ],
     };
-    let provider = (REGISTRATION.create)(
-        launch,
-        directory.path().join("runtime"),
-        forge_provider_api::registration::ProviderAllocation::Dedicated,
-    )
-    .unwrap()
-    .adapter;
+    let provider =
+        (REGISTRATION.create)(launch, directory.path().join("runtime"), Default::default())
+            .unwrap()
+            .adapter;
     let mut request = session_request(directory.path());
     request.configuration.access.sandbox = true;
     assert!(matches!(
@@ -91,6 +88,28 @@ async fn workspace_models_use_an_unpersisted_process() {
             .iter()
             .any(|argument| argument == "--no-session-persistence")
     );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Reuse the model list from CLI initialization for subsequent workspace discovery.
+#[tokio::test]
+async fn opened_session_supplies_workspace_models() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| Box::new(|_| None));
+    let (provider, _opened) = open(launcher.clone(), directory.path()).await;
+    let query = forge_provider_api::QueryContext::Workspace(forge_provider_api::WorkspaceContext {
+        workspace: directory.path().to_string_lossy().into_owned(),
+    });
+    let models = provider
+        .model_list(operation_context(), query)
+        .await
+        .unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|model| model.id == "default" && model.is_default)
+    );
+    assert_eq!(launcher.record.lock().unwrap().launches.len(), 1);
     provider.shutdown(operation_context()).await.unwrap();
 }
 

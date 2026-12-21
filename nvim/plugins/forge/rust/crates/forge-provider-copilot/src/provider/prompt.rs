@@ -178,7 +178,7 @@ impl CopilotProvider {
                 pending.check_admission(ProviderOperation::TurnStart)?;
                 unreachable!("pending cancellation is sticky");
             }
-            models = client.models() => models?,
+            models = self.model_catalog.get_or_load(client.models()) => models?,
         };
         let (selected_model, reasoning) = resolve_model_selection(
             &request.configuration.model,

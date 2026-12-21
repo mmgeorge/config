@@ -201,10 +201,22 @@ impl ClaudeProvider {
                 Ok(session.conversation.models().await)
             }
             forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
-                let initialized = self
-                    .workspace_catalog(&context, &workspace.workspace, cleanup, SessionStart::Ephemeral)
-                    .await?;
-                Ok(crate::transport::conversation::provider_models(&initialized, "default"))
+                self.model_catalog
+                    .get_or_load(async {
+                        let initialized = self
+                            .workspace_catalog(
+                                &context,
+                                &workspace.workspace,
+                                cleanup,
+                                SessionStart::Ephemeral,
+                            )
+                            .await?;
+                        Ok(crate::transport::conversation::provider_models(
+                            &initialized,
+                            "default",
+                        ))
+                    })
+                    .await
             }
         }
     }

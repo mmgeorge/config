@@ -2,7 +2,7 @@
 
 use forge_provider_api::{
     ProviderError, ProviderLaunch,
-    registration::{ProviderAllocation, ProviderDefinition, ProviderInstance},
+    registration::{ProviderDefinition, ProviderInstance, ProviderResources},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -13,13 +13,12 @@ pub const REGISTRATION: ProviderDefinition = forge_provider_copilot_definition::
 fn create(
     launch: ProviderLaunch,
     runtime_root: PathBuf,
-    _allocation: ProviderAllocation,
+    resources: ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
+    let mut provider = super::provider::CopilotProvider::new(launch.command, runtime_root)?;
+    provider.model_catalog = resources.model_catalog();
     Ok(ProviderInstance {
         test_control: None,
-        adapter: Arc::new(super::provider::CopilotProvider::new(
-            launch.command,
-            runtime_root,
-        )?),
+        adapter: Arc::new(provider),
     })
 }

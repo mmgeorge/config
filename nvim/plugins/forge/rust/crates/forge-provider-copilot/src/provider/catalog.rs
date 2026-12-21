@@ -17,17 +17,18 @@ impl CopilotProvider {
         crate::operation::check()?;
         match context {
             QueryContext::Workspace(context) => {
-                self.runtime
-                    .client(&context.workspace)
-                    .await?
-                    .models()
+                self.model_catalog
+                    .get_or_load(async {
+                        let client = self.runtime.client(&context.workspace).await?;
+                        client.models().await
+                    })
                     .await
             }
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::ModelList).await?;
                 let client = state.session.read().await.client();
                 client.ensure_healthy()?;
-                client.models().await
+                self.model_catalog.get_or_load(client.models()).await
             }
         }
     }

@@ -6,3 +6,4 @@ OrthographicConsistency = false
 access = { sandbox = true, read_access = "full", write_access = "workspace", readable_directory = [], writable_directory = [] }
 tui_test = false
 auto_compaction = { enabled = false, threshold_tokens = 128000 }
+provider_settings = { commit = { models = { codex = { model = "gpt-6-luna", thinking = "low", service_tier = "fast" } } } }

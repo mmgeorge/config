@@ -295,6 +295,8 @@ struct HistoryReservation {
 #[derive(Clone)]
 pub struct ClaudeProvider {
     launcher: Arc<dyn ClaudeLauncher>,
+    /// Cache the workspace model list across compatible provider leases.
+    pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
     cleanup: ResourceCleanup,
     runtime_root: PathBuf,
     opening_cleanup: Arc<
@@ -338,6 +340,7 @@ impl ClaudeProvider {
     pub fn with_launcher(launcher: Arc<dyn ClaudeLauncher>, runtime_root: PathBuf) -> Self {
         Self {
             launcher,
+            model_catalog: Default::default(),
             cleanup: ResourceCleanup::default(),
             runtime_root,
             opening_cleanup: Default::default(),

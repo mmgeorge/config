@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 #[derive(Serialize)]
@@ -131,23 +131,9 @@ impl std::ops::Deref for RpcGuard {
 
 type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
 
-/// Share one successful model catalog among sockets attached to the same app-server.
-#[derive(Clone)]
-pub(crate) struct ModelCatalog(
-    watch::Sender<Arc<OnceCell<Vec<crate::catalog::CatalogModel>>>>,
-);
-
-impl Default for ModelCatalog {
-    fn default() -> Self {
-        Self(watch::channel(Arc::new(OnceCell::new())).0)
-    }
-}
-
-impl ModelCatalog {
-    pub(crate) fn same_runtime(&self, other: &Self) -> bool {
-        self.0.same_channel(&other.0)
-    }
-}
+/// Share one native model catalog lookup across compatible launches.
+pub(crate) type ModelCatalog =
+    forge_provider_api::registration::SharedModels<crate::catalog::CatalogModel>;
 
 /// Keep startup observations scoped to their thread and the dispatcher that received them.
 pub(crate) type McpStatuses = HashMap<
@@ -215,7 +201,7 @@ pub(crate) struct PendingRequest {
 /// Own request correlation and continuously dispatch replies away from session notifications.
 pub(crate) struct NativeRpc {
     mcp: Arc<Mutex<HashMap<String, Arc<McpStatuses>>>>,
-    models: ModelCatalog,
+    models: Arc<ModelCatalog>,
     connection: Arc<CodexConnection>,
     next_id: AtomicU64,
     waiters: RpcWaiters,
@@ -230,8 +216,16 @@ pub(crate) struct NativeRpc {
 }
 
 impl NativeRpc {
-    pub(crate) fn model_catalog(&self) -> &ModelCatalog {
-        &self.models
+    pub(crate) fn belongs_to(&self, runtime_id: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.connection.runtime_id, runtime_id)
+    }
+
+    pub(crate) async fn is_connected(&self) -> bool {
+        self.reader
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
     }
 
     /// Create a response dispatcher that keeps native request waiters independent of its reader.
@@ -257,6 +251,9 @@ impl NativeRpc {
                 let received = match reader_connection.receive().await {
                     Ok(received) => received,
                     Err(error) => {
+                        if !matches!(error, super::connection::CodexConnectionError::Released) {
+                            model_updates.invalidate();
+                        }
                         let error = crate::error::codex(error, ProviderOperation::TurnStart);
                         let pending = std::mem::take(&mut *reader_waiters.lock().await);
                         for (_, waiter) in pending {
@@ -308,7 +305,7 @@ impl NativeRpc {
                     terminal_updates.send_replace(());
                 }
                 if method == Some("account/updated") {
-                    model_updates.0.send_replace(Arc::new(OnceCell::new()));
+                    model_updates.invalidate();
                 }
                 if method == Some("mcpServer/startupStatus/updated") {
                     if let Ok(update) =
@@ -350,29 +347,23 @@ impl NativeRpc {
         }
     }
 
-    /// Share a successful catalog read until the app-server or authenticated account changes.
+    /// Read the catalog for this binding's launch.
     pub(crate) async fn models(
         &self,
         operation: ProviderOperation,
     ) -> Result<Vec<crate::catalog::CatalogModel>, ProviderError> {
-        loop {
-            let catalog = self.models.0.borrow().clone();
-            let models = catalog
-                .get_or_try_init(|| async {
-                    let response = self
-                        .request_typed(
-                            "model/list",
-                            crate::transport::requests::Empty {},
-                            operation,
-                        )
-                        .await?;
-                    Ok::<_, ProviderError>(crate::catalog::parse_model_catalog(response))
-                })
-                .await?;
-            if Arc::ptr_eq(&catalog, &self.models.0.borrow()) {
-                return Ok(models.clone());
-            }
-        }
+        self.models.get_or_read(|| self.read_models(operation)).await
+    }
+
+    /// Perform the native read after the launch catalog reserves its initialization.
+    pub(crate) async fn read_models(
+        &self,
+        operation: ProviderOperation,
+    ) -> Result<Vec<crate::catalog::CatalogModel>, ProviderError> {
+        let response = self
+            .request_typed("model/list", crate::transport::requests::Empty {}, operation)
+            .await?;
+        Ok(crate::catalog::parse_model_catalog(response))
     }
 
     /// Get observations from this thread's native connection, even before its first turn.

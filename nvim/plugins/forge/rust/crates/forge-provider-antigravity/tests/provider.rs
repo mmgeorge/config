@@ -13,6 +13,32 @@ use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
 
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
+/// Reuse the native new-session catalog for discovery without opening another ACP session.
+#[tokio::test]
+async fn opened_session_supplies_workspace_models() {
+    use forge_provider_api::{QueryContext, WorkspaceContext, provider::Provider};
+
+    let (fixture, provider, _opened) = provider_fixture("held", "").await;
+    let query = QueryContext::Workspace(WorkspaceContext {
+        workspace: fixture.directory.path().to_string_lossy().into_owned(),
+    });
+    let models = provider
+        .model_list(operation_context(), query)
+        .await
+        .unwrap();
+    assert!(models.iter().any(|model| model.is_default));
+    assert_eq!(
+        fixture
+            .peer
+            .requests()
+            .iter()
+            .filter(|request| request.method == "session/new")
+            .count(),
+        1
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 #[tokio::test]
 async fn wire_invalid_accounting_does_not_erase_prompt_completion() {
     use forge_provider_api::{provider::Provider, turn::TurnOutcome};

@@ -82,7 +82,7 @@ impl Drop for DiagnosticReader {
 
 struct CodexAppServer {
     child: Box<dyn ChildWrapper>,
-    models: crate::transport::rpc::ModelCatalog,
+    id: Arc<()>,
     endpoint: String,
     diagnostics: DiagnosticReader,
 }
@@ -108,19 +108,20 @@ impl Drop for CodexAppServer {
     }
 }
 
-/// Select who owns the native process and the model catalog shared by its sockets.
+/// Select who owns the native process.
 #[derive(Clone)]
 enum ServerSource {
     Managed(Vec<String>),
     Local {
         port: std::num::NonZeroU16,
-        models: crate::transport::rpc::ModelCatalog,
+        id: Arc<()>,
     },
 }
 
 /// Own one app-server or connect to a server whose lifetime the caller controls.
 pub struct CodexRuntime {
     source: ServerSource,
+    pub(super) models: Arc<crate::transport::rpc::ModelCatalog>,
     server: Mutex<Option<CodexAppServer>>,
     closed: AtomicBool,
     process_owner: Option<Arc<dyn process::ProcessOwner>>,
@@ -128,27 +129,37 @@ pub struct CodexRuntime {
 
 impl CodexRuntime {
     /// Build a lazy provider runtime from the configured Codex command.
-    pub fn new(command: Vec<String>) -> Self {
-        Self::from_source(ServerSource::Managed(command))
+    pub(crate) fn new(
+        command: Vec<String>,
+        models: Arc<crate::transport::rpc::ModelCatalog>,
+    ) -> Self {
+        Self::from_source(ServerSource::Managed(command), models)
     }
 
     /// Connect to a caller-owned app-server without launching a child.
-    pub(super) fn local(port: std::num::NonZeroU16) -> Self {
-        Self::from_source(ServerSource::Local {
-            port,
-            models: Default::default(),
-        })
+    pub(super) fn local(
+        port: std::num::NonZeroU16,
+        models: Arc<crate::transport::rpc::ModelCatalog>,
+    ) -> Self {
+        Self::from_source(
+            ServerSource::Local {
+                port,
+                id: Arc::new(()),
+            },
+            models,
+        )
     }
 
     /// Keep conversation shutdown independent while preserving the server selection.
     pub(super) fn conversation(&self) -> Self {
-        Self::from_source(self.source.clone())
+        Self::from_source(self.source.clone(), Arc::clone(&self.models))
     }
 
     /// Start with no live process or host reservation.
-    fn from_source(source: ServerSource) -> Self {
+    fn from_source(source: ServerSource, models: Arc<crate::transport::rpc::ModelCatalog>) -> Self {
         Self {
             source,
+            models,
             server: Mutex::new(None),
             closed: AtomicBool::new(false),
             process_owner: None,
@@ -166,14 +177,14 @@ impl CodexRuntime {
         &self,
         rpc: &crate::transport::rpc::NativeRpc,
     ) -> Result<bool> {
-        if let ServerSource::Local { models, .. } = &self.source {
+        if let ServerSource::Local { id, .. } = &self.source {
             return Ok(
-                !self.closed.load(Ordering::Acquire) && models.same_runtime(rpc.model_catalog())
+                !self.closed.load(Ordering::Acquire) && rpc.belongs_to(id)
             );
         }
         let mut server = self.server.lock().await;
         match server.as_mut() {
-            Some(server) if server.models.same_runtime(rpc.model_catalog()) => {
+            Some(server) if rpc.belongs_to(&server.id) => {
                 Ok(server.child.try_wait()?.is_none())
             }
             _ => Ok(false),
@@ -191,20 +202,19 @@ impl CodexRuntime {
             }
             return self.connect().await.map(Some);
         }
-        let (endpoint, models) = {
+        let (endpoint, id) = {
             let mut server = self.server.lock().await;
             let Some(server) = server.as_mut() else {
                 return Ok(None);
             };
-            if !server.models.same_runtime(rpc.model_catalog())
-                || server.child.try_wait()?.is_some()
-            {
+            if !rpc.belongs_to(&server.id) || server.child.try_wait()?.is_some() {
                 return Ok(None);
             }
-            (server.endpoint.clone(), server.models.clone())
+            (server.endpoint.clone(), Arc::clone(&server.id))
         };
         let mut connection = CodexConnection::connect(&endpoint).await?;
-        connection.models = models;
+        connection.runtime_id = id;
+        connection.models = Arc::clone(&self.models);
         Ok(Some(connection))
     }
 
@@ -216,10 +226,11 @@ impl CodexRuntime {
         }
         let command = match &self.source {
             ServerSource::Managed(command) => command,
-            ServerSource::Local { port, models } => {
+            ServerSource::Local { port, id } => {
                 let mut connection =
                     CodexConnection::connect(&format!("ws://127.0.0.1:{port}")).await?;
-                connection.models = models.clone();
+                connection.runtime_id = Arc::clone(id);
+                connection.models = Arc::clone(&self.models);
                 return Ok(connection);
             }
         };
@@ -243,11 +254,12 @@ impl CodexRuntime {
             let result = CodexConnection::connect(&endpoint).await;
             match result {
                 Ok(mut connection) => {
-                    connection.models = server
+                    connection.runtime_id = server
                         .as_ref()
-                        .expect("connected app-server owns its model catalog")
-                        .models
+                        .expect("connected app-server owns its runtime identity")
+                        .id
                         .clone();
+                    connection.models = Arc::clone(&self.models);
                     return Ok(connection);
                 }
                 Err(error) => {
@@ -318,7 +330,7 @@ impl CodexRuntime {
             .take()
             .ok_or(CodexError::MissingStderr)?;
         Ok(CodexAppServer {
-            models: Default::default(),
+            id: Arc::new(()),
             child,
             endpoint,
             diagnostics: DiagnosticReader::start(stderr_pipe),

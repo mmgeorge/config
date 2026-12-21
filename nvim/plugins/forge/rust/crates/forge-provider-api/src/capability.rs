@@ -180,8 +180,6 @@ pub enum UnavailableReason {
     Unsupported,
     /// Forge has explicitly disabled the path.
     Disabled,
-    /// The transport has not established the required guarantees.
-    Unverified,
 }
 
 /// Describe how the integration delivers an available operation.
@@ -234,9 +232,19 @@ pub struct Capability {
     /// Describe an adapter-specific limitation without exposing provider configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    /// Alternative steps or the indirect method Forge uses for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workaround: Option<String>,
 }
 
 impl Capability {
+    /// Describe the workaround separately from the operation's limits.
+    #[must_use]
+    pub fn with_workaround(mut self, workaround: &str) -> Self {
+        self.workaround = Some(workaround.to_owned());
+        self
+    }
+
     /// Describe an operation that Forge enforces at dispatch.
     pub fn forge(id: CapabilityId, explanation: &str) -> Self {
         Self {
@@ -246,6 +254,7 @@ impl Capability {
             method: CapabilityMethod::Forge,
             unavailable: None,
             explanation: Some(explanation.to_owned()),
+            workaround: None,
         }
     }
 
@@ -258,6 +267,7 @@ impl Capability {
             method: CapabilityMethod::Native,
             unavailable: None,
             explanation: None,
+            workaround: None,
         }
     }
 
@@ -277,18 +287,27 @@ impl Capability {
             method,
             unavailable: None,
             explanation: Some(explanation.to_owned()),
+            workaround: None,
         }
     }
 
     /// Explain an operation that the adapter cannot currently perform.
     pub fn unavailable(id: CapabilityId, reason: UnavailableReason, explanation: &str) -> Self {
         Self {
+            explanation: Some(explanation.to_owned()),
+            ..Self::declined(id, reason)
+        }
+    }
+
+    fn declined(id: CapabilityId, reason: UnavailableReason) -> Self {
+        Self {
             id,
             support: Support::Unsupported,
             application: CapabilityApplication::Immediate,
             method: CapabilityMethod::Native,
             unavailable: Some(reason),
-            explanation: Some(explanation.to_owned()),
+            explanation: None,
+            workaround: None,
         }
     }
 }
@@ -424,6 +443,7 @@ impl CapabilityManifest {
             method: CapabilityMethod::Native,
             unavailable: None,
             explanation: None,
+            workaround: None,
             support: if supported {
                 Support::Supported
             } else {
@@ -437,6 +457,7 @@ impl CapabilityManifest {
             method: CapabilityMethod::Forge,
             unavailable: None,
             explanation: None,
+            workaround: None,
             support: Support::Limited {
                 restrictions: vec![CapabilityRestriction::PermissionCallbacksOnly],
             },
@@ -564,136 +585,45 @@ impl CapabilityManifest {
         declarations: impl IntoIterator<Item = Capability>,
     ) -> Self {
         use CapabilityId::*;
-        use UnavailableReason::{Disabled, Unsupported, Unverified};
         self.source = if binding.is_some() {
             CapabilitySource::Binding
         } else {
             CapabilitySource::Registration
         };
         self.transport = Some(transport.to_owned());
-        let defaults = [
-            (
-                ProviderMultiplexing,
-                Unverified,
-                "Forge uses a dedicated instance until the adapter establishes independent binding isolation.",
-            ),
-            (
-                IndependentTermination,
-                Unverified,
-                "Collection after failed cancellation can affect the native instance.",
-            ),
-            (
-                LiveForkAdoption,
-                Unverified,
-                "Forge resumes the copied history after releasing its temporary writer.",
-            ),
-            (
-                InstructionCatalog,
-                Unsupported,
-                "Forge cannot list native instruction sources on this transport.",
-            ),
-            (
-                InstructionSelection,
-                Unsupported,
-                "The provider loads its own instructions. Forge cannot change individual sources.",
-            ),
-            (
-                AgentCatalog,
-                Unsupported,
-                "The adapter cannot enumerate native roles.",
-            ),
-            (
-                NativeSpawn,
-                Disabled,
-                "Forge has not enabled native spawning on this path.",
-            ),
-            (
-                AgentEnablement,
-                Unverified,
-                "Named suppression must cover both automatic and explicit invocation.",
-            ),
-            (
-                AgentModel,
-                Unverified,
-                "Model overrides require a verified native launch with the original role restrictions.",
-            ),
-            (
-                AgentEffort,
-                Unverified,
-                "Child reasoning defaults have not been verified through this adapter.",
-            ),
-            (
-                AgentServiceTier,
-                Unsupported,
-                "The provider controls child service tier.",
-            ),
-            (
-                ChildToolInheritance,
-                Unverified,
-                "Inheritance of registered tools has not been verified on this binding.",
-            ),
-            (
-                ChildToolExclusion,
-                Unverified,
-                "Role restrictions alone cannot exclude a tool from every child.",
-            ),
-            (
-                MainToolIsolation,
-                Disabled,
-                "This adapter cannot prevent children from calling tools reserved for Main.",
-            ),
-            (
-                ChildCallerIdentity,
-                Unverified,
-                "A tool call ID alone cannot identify its caller.",
-            ),
-            (
-                ChildApproval,
-                Unverified,
-                "Only requests forwarded by the provider can prompt in Forge.",
-            ),
-            (
-                ChildInterrupt,
-                Unverified,
-                "Stopping one child must preserve parent and sibling progress.",
-            ),
-            (
-                ChildActivity,
-                Unverified,
-                "The adapter has not verified live child event attribution.",
-            ),
-            (
-                ChildReplay,
-                Unverified,
-                "Recovering an individual child's events requires a verified history link.",
-            ),
-            (
-                ChildEditAttribution,
-                Unverified,
-                "Workspace changes alone cannot identify the child that made an edit.",
-            ),
-            (
-                ShellTimeout,
-                Unverified,
-                "Model-initiated commands retain provider deadlines.",
-            ),
-            (
-                McpTimeout,
-                Unverified,
-                "Inherited MCP calls retain server and provider deadlines.",
-            ),
+        let operations = [
+            ProviderMultiplexing,
+            IndependentTermination,
+            LiveForkAdoption,
+            InstructionCatalog,
+            InstructionSelection,
+            AgentCatalog,
+            NativeSpawn,
+            AgentEnablement,
+            AgentModel,
+            AgentEffort,
+            AgentServiceTier,
+            ChildToolInheritance,
+            ChildToolExclusion,
+            MainToolIsolation,
+            ChildCallerIdentity,
+            ChildApproval,
+            ChildInterrupt,
+            ChildActivity,
+            ChildReplay,
+            ChildEditAttribution,
+            ShellTimeout,
+            McpTimeout,
         ];
         let mut declared = declarations
             .into_iter()
             .map(|entry| (entry.id, entry))
             .collect::<std::collections::HashMap<_, _>>();
-        for (id, reason, explanation) in defaults {
+        for id in operations {
             if self.support(id).is_none() {
-                self.capability.push(
-                    declared
-                        .remove(&id)
-                        .unwrap_or_else(|| Capability::unavailable(id, reason, explanation)),
-                );
+                self.capability.push(declared.remove(&id).unwrap_or_else(|| {
+                    Capability::declined(id, UnavailableReason::Unsupported)
+                }));
             }
         }
         self

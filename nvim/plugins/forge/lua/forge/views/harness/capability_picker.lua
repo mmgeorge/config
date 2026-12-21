@@ -6,16 +6,16 @@ local M = {}
 
 local restrictions = {
   permission_callbacks_only = "permission callbacks only",
-  attributed_calls_only = "only calls identified as child requests",
-  unconfined_reads = "reads are not OS-confined",
-  unstructured_diffs = "native edits may omit structured diffs",
-  enterprise_terminal_policy = "enterprise terminal policy may bypass approval callbacks",
-  inherited_skills = "inherited native skills remain available",
+  attributed_calls_only = "identified child calls only",
+  unconfined_reads = "read scopes lack OS enforcement",
+  unstructured_diffs = "some edits lack structured diffs",
+  enterprise_terminal_policy = "enterprise policy can bypass approval prompts",
+  inherited_skills = "project skills remain available",
   checkpoint_required = "checkpoint required",
-  settled_only = "settled invocation required",
-  custom_role_files = "custom files only, enablement unknown",
-  role_metadata = "catalog metadata only",
-  after_compaction = "checkpoint after the latest compaction required",
+  settled_only = "invocation must be idle",
+  custom_role_files = "custom role files only",
+  role_metadata = "depends on the provider’s role definitions",
+  after_compaction = "requires a checkpoint after compaction",
 }
 
 local methods = {
@@ -27,13 +27,13 @@ local methods = {
   forge = "Forge",
 }
 
-local unavailable = { unsupported = "Unsupported", disabled = "Disabled", unverified = "Unverified" }
+local unavailable = { unsupported = "Unsupported", disabled = "Disabled" }
 
-local workaround = {
-  file_scan = "Forge reads local configuration files. A file can be present even if the provider has not loaded it.",
-  temporary_configuration = "Forge prepares a private configuration for the provider process and leaves the original files unchanged.",
-  event_correlation = "Forge matches related provider events by their identifiers. Missing events can leave the activity incomplete.",
-  transcript_replay = "Forge reconstructs activity from saved messages. Only information retained in the transcript can be recovered.",
+local workaround_method = {
+  file_scan = true,
+  temporary_configuration = true,
+  event_correlation = true,
+  transcript_replay = true,
 }
 
 local timing = {
@@ -48,10 +48,11 @@ local timing = {
 ---@field group string
 ---@field implementation string
 ---@field method? string
----@field unavailable? string
+---@field unavailable? "unsupported"|"disabled"
 ---@field application string
 ---@field required boolean
 ---@field reason string
+---@field workaround? string
 ---@field support "supported"|"unsupported"|{limited:{restrictions:string[]}}
 
 ---@class ForgeCapabilityMenu
@@ -77,9 +78,8 @@ local function operation(row)
   else
     method = methods[row.method] or owner
     if row.id == "main_tool_isolation" and row.method == "forge" then method = "Forge emulation" end
-    if workaround[row.method] then
+    if workaround_method[row.method] then
       status = "◐ Workaround"
-      detail[#detail + 1] = workaround[row.method]
     end
     if type(row.support) == "table" then
       status = "◐ Limited"
@@ -96,6 +96,7 @@ local function operation(row)
     id = row.id, label = row.label, section = row.group,
     columns = { row.label, status },
     description = table.concat(detail, "\n"),
+    description_note = row.workaround,
   }
 end
 

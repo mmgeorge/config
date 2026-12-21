@@ -41,7 +41,6 @@ use forge_provider_api::usage::ProviderUsage;
 use forge_provider_api::{OperationContext, ProviderError, ProviderModel};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
@@ -78,21 +77,27 @@ pub struct CodexProvider {
 /// the server process and must keep it available until adapter shutdown.
 pub fn local_app_server(
     port: std::num::NonZeroU16,
-    _runtime_root: PathBuf,
+    resources: forge_provider_api::registration::ProviderResources,
 ) -> impl Provider + Clone {
-    CodexProvider::from_runtime(vec!["app-server".into()], CodexRuntime::local(port))
+    CodexProvider::from_runtime(
+        vec!["app-server".into()],
+        CodexRuntime::local(port, resources.model_catalog()),
+    )
 }
 
 impl CodexProvider {
-    /// Create the native owner with its configured command.
-    pub fn new(command: Vec<String>) -> Result<Self, ProviderError> {
+    /// Keep discovery and conversation sockets on the launch's shared catalog.
+    pub(super) fn with_model_catalog(
+        command: Vec<String>,
+        models: Arc<crate::transport::rpc::ModelCatalog>,
+    ) -> Result<Self, ProviderError> {
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
             ));
         }
-        let runtime = CodexRuntime::new(command.clone());
+        let runtime = CodexRuntime::new(command.clone(), models);
         Ok(Self::from_runtime(command, runtime))
     }
 

@@ -203,11 +203,12 @@ impl CopilotProvider {
             .and_then(|lease| lease.process_owner());
         let model_selection = request.configuration.model.clone();
         let capability = self.descriptor().capability;
+        let model_catalog = self.model_catalog.clone();
         let client = async move {
             let client = client_runtime
                 .client_with_process_owner(&workspace, process_owner.as_deref())
                 .await?;
-            let models = client.models().await?;
+            let models = model_catalog.get_or_load(client.models()).await?;
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
         };

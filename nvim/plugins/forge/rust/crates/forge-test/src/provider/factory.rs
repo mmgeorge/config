@@ -43,11 +43,7 @@ pub fn scripted(
     path: PathBuf,
     _purpose: ProviderPurpose,
 ) -> Result<ProviderInstance, ProviderError> {
-    (forge_provider_mock::REGISTRATION.create)(
-        launch,
-        path,
-        forge_provider_api::registration::ProviderAllocation::Dedicated,
-    )
+    (forge_provider_mock::REGISTRATION.create)(launch, path, Default::default())
 }
 
 impl MockProvider {

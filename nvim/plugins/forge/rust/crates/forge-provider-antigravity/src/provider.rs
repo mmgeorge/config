@@ -235,6 +235,8 @@ struct HistoryReservation {
 pub struct AcpProvider {
     kind: AcpKind,
     runtime: Arc<AcpRuntime>,
+    /// Cache the workspace model list across compatible provider leases.
+    pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
     connector: Option<Arc<crate::transport::AcpConnector>>,
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
     runtime_root: PathBuf,
@@ -305,6 +307,7 @@ impl AcpProvider {
         Self {
             kind: runtime.kind(),
             runtime: Arc::new(runtime),
+            model_catalog: Default::default(),
             connector: None,
             cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup::default(),
             runtime_root,

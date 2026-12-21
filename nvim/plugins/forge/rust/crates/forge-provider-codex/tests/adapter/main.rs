@@ -87,7 +87,7 @@ async fn open_version(
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
-    let provider = forge_provider_codex::local_app_server(port, directory.path().join("runtime"));
+    let provider = forge_provider_codex::local_app_server(port, Default::default());
     let isolated = matches!(history, forge_provider_api::SessionHistory::Temporary);
     let mut settings = configuration();
     settings.resources.native_agents = native_agents;

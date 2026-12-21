@@ -30,72 +30,96 @@ pub fn capability_report(
             Id::NativeSpawn,
             Method::Native,
             Restriction::SettledOnly,
-            "The interactive profile permits delegation, but the selected model may omit the tools. Shared MCP calls use session authority, so children may call tools reserved for Main.",
+            "Delegation is available in interactive sessions when the selected model exposes it.",
         )
     } else {
         Capability::unavailable(
             Id::NativeSpawn,
             Reason::Disabled,
-            "Enable agents in a durable interactive session to include delegation tools in the next ACP profile.",
+            "Enable agents and restart the interactive session.",
         )
     };
     spawn.application = forge_provider_api::capability::CapabilityApplication::Restart;
+    let mut replay = Capability::unavailable(
+        Id::ChildReplay,
+        Reason::Unsupported,
+        "Forge cannot reopen a child's timeline from ACP history.",
+    );
+    if native_agents && reports_children {
+        replay = replay.with_workaround(
+            "During live observation, Forge can recover a final reply from a fresh log linked to the child.",
+        );
+    }
     manifest.report(
         binding,
         "ACP",
         [
-            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated ACP client until concurrent sessions and independent cleanup are verified."),
-            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "The adapter has no verified way to force collection of one ACP session on a shared client."),
-            Capability::unavailable(Id::LiveForkAdoption, Reason::Unsupported, "The ACP adapter does not transfer an open fork target."),
+            Capability::unavailable(
+                Id::ProviderMultiplexing,
+                Reason::Unsupported,
+                "Each conversation runs with its own ACP client and profile.",
+            ),
+            Capability::unavailable(
+                Id::IndependentTermination,
+                Reason::Unsupported,
+                "ACP has no force-stop request for one session on a shared client.",
+            )
+            .with_workaround("If cancellation fails, Forge can stop the conversation's dedicated ACP process."),
+            Capability::unavailable(
+                Id::LiveForkAdoption,
+                Reason::Unsupported,
+                "Forge closes the ACP fork before using it.",
+            )
+            .with_workaround("Forge resumes the copy in a separate session when ACP supports forking."),
             Capability::unavailable(
                 Id::MainToolIsolation,
                 Reason::Disabled,
-                "The shared MCP endpoint cannot distinguish Main from a child. Children can invoke Main-only tools with the session's authority.",
+                "Forge cannot distinguish Main from a child on the shared MCP connection.",
             ),
             spawn,
             Capability::unavailable(
                 Id::AgentCatalog,
                 Reason::Unsupported,
-                "Antigravity manages its own roles. Forge does not discover or edit their definitions.",
+                "Antigravity manages its roles outside Forge.",
             ),
             Capability::unavailable(
                 Id::ChildCallerIdentity,
-                Reason::Unverified,
-                "A request on the shared MCP endpoint does not establish which agent called the tool.",
+                Reason::Unsupported,
+                "Shared MCP requests identify the session only.",
             ),
             Capability::unavailable(
                 Id::ChildApproval,
-                Reason::Unverified,
-                "Forge handles forwarded permission requests for the session. ACP may omit the requesting agent.",
+                Reason::Unsupported,
+                "Forge handles permissions for Main. Child sessions have no separate approval route.",
             ),
             Capability::unavailable(
                 Id::ChildToolInheritance,
-                Reason::Unverified,
-                "Native roles control MCP inheritance. Forge cannot verify the tools available to each child.",
+                Reason::Unsupported,
+                "ACP gives Forge no way to pass its tool list to a child.",
             ),
             if native_agents && reports_children {
                 Capability::limited(
                     Id::ChildActivity,
                     Method::Native,
                     Restriction::AttributedCallsOnly,
-                    "Forge records messages and tools for sessions announced by the parent. ACP may omit the announcement or final state, leaving only partial activity.",
+                    "Forge shows messages and tools for children announced by ACP.",
                 )
             } else {
                 Capability::unavailable(
                     Id::ChildActivity,
-                    if native_agents { Reason::Unverified } else { Reason::Disabled },
-                    "Child activity requires enabled delegation and negotiated ACP subagent notifications.",
+                    if native_agents { Reason::Unsupported } else { Reason::Disabled },
+                    if native_agents {
+                        "ACP must advertise child session events."
+                    } else {
+                        "Enable agents to collect child activity."
+                    },
                 )
             },
-            Capability::unavailable(
-                Id::ChildReplay,
-                Reason::Unverified,
-                "Forge can recover a missing final reply from a fresh log linked by ACP. It cannot reopen an arbitrary child or reconstruct unreported tools from a descriptor.",
-            ),
+            replay,
             Capability::unavailable(
                 Id::McpTimeout,
-                Reason::Unverified,
-                "The native timeout also affects connection and discovery. Forge leaves it unchanged.",
+                Reason::Unsupported,
+                "The native timeout also governs MCP connection and discovery.",
             ),
         ],
     )

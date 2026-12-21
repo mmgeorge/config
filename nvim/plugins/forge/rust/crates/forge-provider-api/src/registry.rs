@@ -3,7 +3,7 @@ use crate::{
     OperationContext, ProviderDescriptor, ProviderError, ProviderFailureKind, ProviderId,
     ProviderLaunch, ProviderOperation,
     discovery::NativeSources,
-    registration::{ProviderAllocation, ProviderDefinition, ProviderFeature, ProviderRegistration},
+    registration::{ProviderAllocation, ProviderDefinition, ProviderFeature, ProviderRegistration, ProviderResources},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -112,6 +112,7 @@ pub struct ProviderLease {
 #[derive(Default)]
 struct Instances {
     closed: bool,
+    resources: HashMap<LaunchKey, ProviderResources>,
     shared: HashMap<LaunchKey, Arc<Instance>>,
     dedicated: Vec<Arc<Instance>>,
     retired: Vec<Arc<Instance>>,
@@ -212,18 +213,19 @@ impl ProviderInstanceRegistry {
                     ProviderFailureKind::Initialization,
                 )
             })?;
-        let key = (definition.allocation == ProviderAllocation::Shared).then(|| LaunchKey {
+        let launch_key = LaunchKey {
             provider: launch.kind.clone(),
             command: launch.command.clone(),
             runtime_root: runtime_root.clone(),
             workspace: workspace.to_owned(),
-        });
-        let instance = {
+        };
+        let key = (definition.allocation == ProviderAllocation::Shared).then_some(&launch_key);
+        let (instance, resources) = {
             let mut state = self.state.lock().unwrap();
             if state.closed {
                 return Err(registry_closed());
             }
-            if let Some(key) = &key {
+            let instance = if let Some(key) = key {
                 if state
                     .shared
                     .get(key)
@@ -238,6 +240,7 @@ impl ProviderInstanceRegistry {
                     // Existing leases keep their exact instance and callback identities. The
                     // registry retains any unfinished native collection until shutdown.
                     state.retired.push(retired);
+                    state.resources.remove(key);
                 }
                 state.shared.entry(key.clone()).or_default().clone()
             } else {
@@ -249,17 +252,19 @@ impl ProviderInstanceRegistry {
                 });
                 state.dedicated.push(instance.clone());
                 instance
-            }
+            };
+            let resources = state.resources.entry(launch_key.clone()).or_default().clone();
+            (instance, resources)
         };
 
         // Local construction may fail or block. Waiters on other keys remain independent.
         let start = instance
             .started
-            .get_or_init(|| self.source.create(launch, runtime_root, purpose));
+            .get_or_init(|| self.source.create(launch, runtime_root, purpose, resources));
         let registered = start
             .as_ref()
             .map_err(|error| {
-                if let Some(key) = &key {
+                if let Some(key) = key {
                     let mut state = self.state.lock().unwrap();
                     if state
                         .shared
@@ -295,6 +300,7 @@ impl ProviderInstanceRegistry {
         let instances = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
+            state.resources.clear();
             state
                 .shared
                 .values()
@@ -419,9 +425,10 @@ impl ProviderSource {
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
         purpose: ProviderPurpose,
+        resources: ProviderResources,
     ) -> Result<RegisteredProvider, crate::ProviderError> {
         self.catalog
-            .create_provider(launch, runtime_root, purpose, self.constructor.as_deref())
+            .create_provider(launch, runtime_root, purpose, resources, self.constructor.as_deref())
     }
 }
 
@@ -458,6 +465,7 @@ impl ProviderCatalog {
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
         purpose: ProviderPurpose,
+        resources: ProviderResources,
         constructor: Option<&Constructor>,
     ) -> Result<RegisteredProvider, crate::ProviderError> {
         let entry = self.lookup(launch.kind.as_str()).ok_or_else(|| {
@@ -468,7 +476,7 @@ impl ProviderCatalog {
         })?;
         let instance = match constructor {
             Some(create) => create(launch, runtime_root, purpose)?,
-            None => (entry.create)(launch, runtime_root, entry.allocation)?,
+            None => (entry.create)(launch, runtime_root, resources)?,
         };
         Ok(RegisteredProvider::new(
             entry.registration().descriptor(),
