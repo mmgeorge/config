@@ -137,7 +137,9 @@ function M.setup(opts, context)
   end
   current = nil
   if opts.enabled == false then return end
-  local config = { context = context, modes = opts.modes or { "n", "x" }, delay = opts.delay or 500, excluded = {} }
+  -- Ctrl-C interrupts getcharstr before a second Ctrl-C can complete a chord.
+  local excluded = { [vim.keycode("<C-c>")] = true }
+  local config = { context = context, modes = opts.modes or { "n", "x" }, delay = opts.delay or 500, excluded = excluded }
   for _, key in ipairs(opts.exclude or {}) do config.excluded[vim.keycode(key)] = true end
   current = config
   api.nvim_create_autocmd({ "BufEnter", "FileType", "LspAttach" }, { group = group, callback = function(event)

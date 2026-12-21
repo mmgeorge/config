@@ -71,6 +71,16 @@ T["ambiguous global actions still execute alone and as counted chords"] = functi
   eq(preview(), nil)
 end
 
+T["a repeated interrupt key completes a buffer-local chord"] = function()
+  vim.cmd.enew()
+  local calls = 0
+  vim.keymap.set("n", "<C-c><C-c>", function() calls = calls + 1 end, { buffer = true, desc = "Clear canvas" })
+  require("keyhelp").setup()
+  eq(keymap.find("<C-c>", { buffer = vim.api.nvim_get_current_buf() }), nil)
+  keymap.feed("<C-c><C-c>")
+  eq(calls, 1)
+end
+
 T["refresh respects exclusions, mode limits and local actions"] = function()
   vim.cmd.enew()
   local help = require("keyhelp")

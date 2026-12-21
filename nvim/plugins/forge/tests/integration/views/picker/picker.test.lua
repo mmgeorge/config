@@ -730,6 +730,21 @@ T["picker toggles take precedence over global leader shortcuts"] = function()
   eq(keymap.get("<Space>", { buffer = picker._state_for_test().buf }).nowait, 1)
 end
 
+T["closing a picker keeps a global shortcut changed while it was open"] = function()
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  vim.keymap.set("n", "v", "w")
+  picker.open({
+    owner = "palette", title = "Palette",
+    keymaps = { next = "v" },
+    page_list = { { id = "colors", title = "Colors", option_list = { { id = "red", label = "Red" } } } },
+  })
+  eq(keymap.get("v", { buffer = picker._state_for_test().buf }).buffer, 1)
+  vim.keymap.set("n", "v", "b")
+  picker.close(false)
+  eq(keymap.get("v").rhs, "b")
+end
+
 T["picker aliases wait only for explicit or local prefixes"] = function()
   require("forge").setup({ harness = { provider = "mock" } })
   local picker = require("forge.views.picker")
@@ -2987,7 +3002,7 @@ T["issue help lists thread commands and returns to the issue"] = function()
   eq(vim.bo.filetype, "Keyhelp")
   keymap.invoke("<F2>")
   for _, key in ipairs({ "A", "E", "J" }) do
-    assert(buffer.find_row(0, " " .. key .. " %S", { pattern = true }), "missing issue help for " .. key)
+    assert(buffer.find_row(0, " " .. key .. " +%S", { pattern = true }), "missing issue help for " .. key)
   end
   keymap.invoke("<Esc>")
   eq(vim.api.nvim_get_current_buf(), issue)

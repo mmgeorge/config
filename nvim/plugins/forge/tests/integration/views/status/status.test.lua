@@ -60,7 +60,7 @@ T["ok_opens_status_from_an_editor_buffer"] = function()
   require("keyhelp").open()
   eq(vim.bo.filetype, "Keyhelp")
   keymap.invoke("<F2>")
-  assert(buffer.find_row(0, "S stage"))
+  assert(buffer.text(0):match("S +stage"))
   keymap.invoke("<Esc>")
 end
 
@@ -2884,7 +2884,7 @@ T["ok opens Status from BranchDiff and returns to the same Status tab"] = functi
   local branch_tab = vim.api.nvim_get_current_tabpage()
   local branch_buffer = vim.api.nvim_get_current_buf()
   go("A.txt")
-  eq(keymap.get("o").nowait, 0, { fail_reason = "o must allow the next key of the global ok mapping" })
+  eq(keymap.find("o", { buffer = branch_buffer }), nil)
   eq(keymap.get("<CR>").nowait, 1)
   eq(keymap.get(".").nowait, 1)
   keymap.feed("ok")
@@ -2910,7 +2910,7 @@ T["a global shortcut installed after BranchDiff opens can share its local prefix
   local opened_from
   stub(package.loaded, "github.pickers", { reviews = function() opened_from = vim.api.nvim_get_current_buf() end })
   go("A.txt")
-  eq(keymap.get("o").nowait, 0)
+  eq(keymap.find("o", { buffer = state.replica.buffer }), nil)
   keymap.feed("onr")
   eq(opened_from, state.replica.buffer)
 end

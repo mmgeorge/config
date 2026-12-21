@@ -44,7 +44,8 @@ or press Escape to cancel.
 
 Keyhelp discovers prefixes from multi-key mappings at setup, on buffer
 entry, when the filetype changes and when an LSP client attaches. It leaves
-existing buffer-local actions on the first key untouched. Set
+existing buffer-local actions on the first key untouched. Neovim handles
+chords starting with Ctrl-C directly because Ctrl-C interrupts the preview's input reader. Set
 `auto.enabled = false` to keep only the manual browser, or list first keys
 in `auto.exclude` to skip specific prefixes.
 

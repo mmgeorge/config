@@ -376,7 +376,7 @@ local function clear_modal_keymaps(instance)
   for _, mapping in ipairs(instance.mapping_list) do
     if vim.api.nvim_buf_is_valid(mapping.buf) then
       pcall(vim.keymap.del, "n", mapping.key, { buffer = mapping.buf })
-      if mapping.previous and next(mapping.previous) then
+      if mapping.previous then
         vim.api.nvim_buf_call(mapping.buf, function() vim.fn.mapset("n", false, mapping.previous) end)
       end
     end
@@ -392,7 +392,7 @@ local function preserve_mapping(instance, buf, key)
   instance.mapping_list[#instance.mapping_list + 1] = {
     buf = buf,
     key = key,
-    previous = previous,
+    previous = previous.buffer == 1 and previous or nil,
   }
 end
 

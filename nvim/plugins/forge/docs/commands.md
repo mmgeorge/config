@@ -307,8 +307,7 @@ On a file heading, both commands collapse the file as it moves to the other sect
 They keep the cursor in the same column when
 advancing to another file, or at the end of the heading if it is shorter.
 These buffer-local shortcuts run without waiting for longer global mappings
-such as `Sa`. Forge still waits for the next key when a shortcut starts another
-configured command or uses the shared `o` prefix.
+such as `Sa`. The `o` key starts a chord and has no standalone Status action.
 A partially viewed file appears in both sections. Reopening the same comparison
 restores its review progress, including after a Neovim restart. If a file's
 saved contents or mode have changed, it reopens as unviewed. Changing review marks
@@ -778,7 +777,7 @@ integration sources to the index if they should appear in that comparison.
 Revision arguments use the shared revision completion source. File-specific
 commands complete the file argument before the revision argument.
 
-Opening a file from ForgeStatus with `.`, `o`, or `<CR>` uses the Status window by
+Opening a file from ForgeStatus with `.` or `<CR>` uses the Status window by
 default. Press `,` to return to the diff. Set
 `status_open_target = "tab"` in `require("forge").setup({ ... })` to open files in
 a new tab. The default is `status_open_target = "buffer"`. Working-tree files

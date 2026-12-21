@@ -67,7 +67,7 @@ M.defaults = {
     stash_restore = "zu",
     discard = "j",
     ask = "A",
-    open = { { "o", nowait = false }, "<CR>", "." },
+    open = { "<CR>", "." },
     commit = "cc",
     commit_amend = "ca",
     regenerate_about = "<C-a>",
