@@ -1,33 +1,19 @@
-# Emit the Keyhelp Lua catalog to stdout. Keep curated entries across updates.
+# Emit the unnamed Lua template to stdout, independent of the curated catalog.
 # Visual mode lists differences from Normal mode. Terminal has no command table.
 def main [] {
-  const path = path self | path dirname | path join ../../keyhelp/lua/keyhelp/builtins.lua | path expand
-  let previous = if ($path | path exists) { read-catalog $path } else { {} }
   let sections = read-sections
   let groups = [i completion n x o c] | each {|mode|
     let commands = $sections | where {|section| $mode in $section.modes } | get commands | flatten
     if ($commands | is-empty) { error make {msg: $"No indexed commands for mode ($mode)"} }
-    let existing = $previous | get -o $mode | default {}
-    render-mode $mode (by-command $commands) $existing
+    render-mode $mode $commands
   }
   ["return {" ...$groups "}"] | str join (char nl)
 }
 
-def read-catalog [path: path] {
-  let reader = 'lua local ok, data = pcall(dofile, vim.fn.argv(0)) if not ok then io.stderr:write(data) vim.cmd("cquit") end io.write(vim.json.encode(data))'
-  let result = ^nvim --clean --headless -i NONE -n -c $reader -c 'qa!' -- $path | complete
-  if $result.exit_code != 0 { error make {msg: $result.stderr} }
-  $result.stdout | from json --strict
-}
-
-def render-mode [mode: string, commands: record, existing: record] {
-  let removed = $existing | columns | where {|key| $key not-in $commands }
-  for key in $removed { print --stderr $"Removed ($mode) ($key)" }
-  let entries = $commands | items {|key, command|
-    let entry = $existing | get -o ([$key] | into cell-path) | default {name: '<TODO>', desc: $command.description}
-    let name = $entry.name | to json --raw
-    let desc = $entry.desc | to json --raw
-    $'    [($key | to json --raw)] = { name = ($name), desc = ($desc) },'
+def render-mode [mode: string, commands: table] {
+  let entries = $commands | group-by command | items {|key, variants|
+    let desc = $variants.description | str join ' ' | to json --raw
+    $'    [($key | to json --raw)] = { name = "<TODO>", desc = ($desc) },'
   }
   [$'  ($mode) = {' ...$entries '  },'] | str join (char nl)
 }
@@ -87,8 +73,3 @@ def parse-commands [section: string] {
       }
 }
 
-def by-command [commands: table] {
-  $commands | group-by command | items {|command, variants|
-    {command: $command, entry: {description: ($variants.description | str join ' ')}}
-  } | transpose --header-row --as-record
-}

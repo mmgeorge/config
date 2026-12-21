@@ -209,7 +209,7 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Only the current opening can name a blank session or replace a fork's expected name.
+/// Name an unnamed session or replace the expected name for the current opening.
 /// An explicit rename releases the opening's claim even when the text stays the same.
 pub fn rename(
     connection: &Connection,
@@ -227,7 +227,7 @@ pub fn rename(
             settings = CASE WHEN ?4 IS NULL THEN json_remove(settings, '$.automatic_name_exchange_id')
                             ELSE json_set(settings, '$.automatic_name_exchange_id', ?4) END
          WHERE id = ?1 AND deleted = 0 AND (?4 IS NULL OR (
-             (name = '' OR (session_type = 5 AND name = ?6)) AND ?4 = (
+             (name = '' OR name = ?6) AND ?4 = (
              SELECT id FROM exchange WHERE session_id = ?1
                AND history_disposition = ?5 AND retracted_at_ms IS NULL
              ORDER BY opened_at_ms, id LIMIT 1

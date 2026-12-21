@@ -50,6 +50,8 @@ Queued input waits for an exchange boundary. Steering targets the current exchan
 
 [Provider adapters](providers.md) declare how configuration changes affect a binding. Local settings can take effect immediately. Other changes need an idle binding or a restart. The owner coordinates that transition with ongoing work so a replacement cannot take over an unfinished invocation.
 
+Each provider invocation receives a fixed list of tools. When check-editing permission changes, the owner interrupts the active invocation and resumes the same exchange with updated permissions and tools. The provider session and running checks continue across that change.
+
 ## Exchanges and cancellation
 
 The exchange owner collects provider completion, admitted callbacks and [project checks](project-checks.md). Checks can run alongside native agents in either launch order. The provider delivers [native child](child-agents.md) results inside its own conversation. Harness attaches observed activity to the originating exchange without injecting a second answer. An exchange can remain open after the provider turn ends while checks finish and their results reach the parent.

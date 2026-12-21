@@ -102,6 +102,37 @@ async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    test.chat("Catalog the seed stock").await?;
+    let source = test.session.as_str();
+    test.client
+        .rpc(Some(source), RenameSession::new(source, "SeedStock"))
+        .await?;
+    let fork = ForkSession {
+        aside: true,
+        ..ForkSession::default()
+    };
+    let aside = test.client.rpc(Some(source), fork).await?.snapshot.session;
+    assert_eq!(aside.name, "SeedStock");
+
+    test.client
+        .provider(&aside.id)
+        .respond("Store the seeds in a cool, dry place.")
+        .await?;
+    test.client
+        .submit(&aside.id, "storage", "How should we store the seeds?")
+        .await?;
+    let exchanges = settled(&test.store, &aside.id, 1).await?;
+    let mut generated = RenameSession::new(&aside.id, "SeedStorage");
+    generated.expected_name = Some(aside.name);
+    generated.opening_exchange_id = Some(exchanges[0].id.clone());
+    let renamed = test.client.rpc(Some(&aside.id), generated).await?;
+    assert_eq!(renamed.name, "SeedStorage");
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;

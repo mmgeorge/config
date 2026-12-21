@@ -1,4 +1,5 @@
-local builtins = require("keyhelp.builtins")
+local plugin_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
+local builtins = dofile(vim.fs.joinpath(plugin_root, "codegen", "builtins.lua"))
 local M = {}
 -- Reserve these roots even if their global descendants load after a local map.
 M.triggers = { n = { "<Leader>", "o" }, x = { "<Leader>" } }

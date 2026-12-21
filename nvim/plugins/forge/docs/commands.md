@@ -3152,9 +3152,10 @@ selected check and saves the worktree preference in Forge’s private preference
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
 Press `Enter` on a check to open its saved JSON definition.
-`/checks edit on` and
-`/checks edit off` toggle check-editing permission without sending a prompt.
-Request configuration changes in chat after enabling editing. The `forge-checks`
+`/checks edit on` and `/checks edit off` change permission to edit check definitions.
+If the agent is working, Harness resumes the same request with the updated
+tools. Checks already running continue. An idle session stays idle.
+The `forge-checks`
 skill supplies setup guidance. Bare `/checks edit` is not a command.
 The Harness winbar appends `ce` to the permissions code while editing is enabled.
 See [Project checks](checks.md) for publication approval, command templates, and explicit selectors.

@@ -116,6 +116,47 @@ pub(super) fn toggle_write() -> SetPermission {
     SetPermission::new("write-scope", PermissionChange::ToggleWriteEnabled)
 }
 
+#[derive(serde::Serialize)]
+struct SetCheckEditing {
+    enabled: bool,
+}
+
+impl forge_protocol::RpcRequest for SetCheckEditing {
+    const METHOD: &'static str = "session.active.check.editing.set";
+    type Response = CheckEditing;
+}
+
+#[derive(serde::Deserialize)]
+struct CheckEditing {
+    check_editing: bool,
+}
+
+#[tokio::test]
+async fn check_editing_refreshes_the_active_turn() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    test.submit("Review the orchard schedule").await?;
+    let mut turn = turns.recv().await.context("missing first turn")?;
+    let tool = "check_definition_edit";
+    assert!(!turn.request.tools.iter().any(|item| item.name == tool));
+    for enabled in [true, false] {
+        let result = test.client.rpc(Some(&test.session), SetCheckEditing { enabled }).await?;
+        assert_eq!(result.check_editing, enabled);
+        let next = tokio::time::timeout(Duration::from_millis(500), turns.recv())
+            .await?
+            .context("missing replacement turn")?;
+        assert_eq!(next.request.scope.exchange_id, turn.request.scope.exchange_id);
+        assert_eq!(next.request.tools.iter().any(|item| item.name == tool), enabled);
+        let permissions = next.request.context.permissions.as_ref().context("missing permissions")?;
+        assert!(permissions.toolsets.iter().any(|set| set.name == tool && set.enabled == enabled));
+        turn = next;
+    }
+    turn.finish(normal_completion())?;
+    test.shutdown().await
+}
+
 #[tokio::test]
 async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Result<()> {
     let mut test = forge_test::Test::new().await?;

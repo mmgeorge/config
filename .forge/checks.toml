@@ -61,4 +61,4 @@ builtin = "rust-nextest"
 
 [[checks]]
 name = "extract-nvim-builtins"
-command = { type = "custom", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", "nvim/plugins/forge/scripts/extract-nvim-builtins.nu"] }] } }
+command = { type = "custom", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", "nvim/plugins/keyhelp/scripts/extract-nvim-builtins.nu"] }] } }
