@@ -1,3 +1,4 @@
+local PaneLayout = require("forge.views.picker.pane_layout")
 local PickerLayout = {}
 
 --- Rendered row interval and optional first-row text styling.
@@ -12,6 +13,10 @@ local PickerLayout = {}
 
 --- Page text and geometry shared by the viewport, navigation, renderer, and overlays.
 ---@class ForgePickerFrame
+---@field panes ForgePickerPanes
+---@field details? string[] Wrapped side pane rows.
+---@field category_list? string[]
+---@field category_index? integer
 ---@field lines string[] Rendered buffer rows.
 ---@field header_height integer Number of logical header rows before options.
 ---@field body_end integer Last logical body row before input and footer.
@@ -234,7 +239,8 @@ function PickerLayout.build(page, selected_index, width, options)
   local content_range = {}
   local content_span_list, content_focus_line = {}, nil
   local usable_width = math.max(20, width - 4)
-  if page.category_title and width < 60 then
+  local panes = PaneLayout.measure(page, width)
+  if page.category_title and panes.category_width == 0 then
     append(lines, wrap(page.category_title, usable_width, "  "))
   end
   if page.subtitle and page.subtitle ~= "" then
@@ -255,13 +261,8 @@ function PickerLayout.build(page, selected_index, width, options)
   local content_end = #lines
   if #(page.content_list or {}) > 0 and #page.option_list > 0 then lines[#lines + 1] = "" end
 
-  local category_width = page.category_list and width >= 60 and 14 or 0
-  local center_width = width - category_width
-  local divider, details
-  if page.field_details_pane and (width >= 104 or category_width > 0) then
-    divider = math.floor(center_width * (category_width > 0 and 0.59 or 0.55))
-    usable_width = divider - 2
-  end
+  usable_width = panes.body_width
+  local details
   local column_width = {}
   local reserved_width = {}
   for column, heading in ipairs(page.column_headers or {}) do
@@ -379,8 +380,8 @@ function PickerLayout.build(page, selected_index, width, options)
   local description_lines = {}
   local note_first
   if page.inspect_only and selected then
-    local detail_width = divider and center_width - divider - 3 or usable_width
-    if divider then
+    local detail_width = panes.detail_width or usable_width
+    if panes.detail_width then
       details = wrap(selected.label, detail_width, "  ")
       details[#details + 1] = ""
     end
@@ -534,8 +535,8 @@ function PickerLayout.build(page, selected_index, width, options)
     if not options.field_message and page.category_list and field and field.disabled_reason and field.description then
       description = field.disabled_reason .. "\n\n" .. field.description
     end
-    if divider then
-      local detail_width = center_width - divider - 3
+    if panes.detail_width then
+      local detail_width = panes.detail_width
       details = wrap(option and option.label or "", detail_width, "  ")
       details[#details + 1] = ""
       for _, paragraph in ipairs(vim.split(description or "", "\n", { plain = true })) do
@@ -564,10 +565,9 @@ function PickerLayout.build(page, selected_index, width, options)
   return {
     lines = lines,
     header_height = page.read_only and body_end or header_height,
-    divider = divider,
+    panes = panes,
     details = details,
     details_note_first = details and note_first,
-    category_width = category_width,
     category_list = page.category_list,
     category_index = page.category_index,
     body_end = body_end,
@@ -586,38 +586,6 @@ function PickerLayout.build(page, selected_index, width, options)
     search_start = search_start,
     input_start = input_start,
   }
-end
-
-local function prepend_categories(projected, frame, header_height, body_rows)
-  local prefixes = {}
-  for index = 1, body_rows do
-    local row = header_height + index
-    local label = frame.category_list[index] or ""
-    local padding = string.rep(" ", math.max(0, frame.category_width - 2 - vim.fn.strdisplaywidth(label)))
-    local prefix = " " .. label .. padding .. "│"
-    prefixes[row] = #prefix
-    projected.lines[row] = prefix .. projected.lines[row]
-  end
-  for _, span in ipairs(projected.content_span_list) do
-    local offset = prefixes[span.line] or 0
-    span.first, span.last = span.first + offset, span.last + offset
-  end
-  for _, range in pairs(projected.primary_range) do
-    local offset = prefixes[range.first] or 0
-    if range.key_start then range.key_start, range.key_end = range.key_start + offset, range.key_end + offset end
-    for _, span in ipairs(range.spans or {}) do
-      span.first, span.last = span.first + offset, span.last + offset
-      if span.edit_start then span.edit_start = span.edit_start + offset end
-    end
-  end
-  for index = 1, body_rows do
-    local row = header_height + index
-    local spans = projected.content_span_list
-    spans[#spans + 1] = {
-      line = row, first = 0, last = prefixes[row],
-      group = index == frame.category_index and "ForgePickerSelected" or "ForgePickerHint",
-    }
-  end
 end
 
 ---@param frame table
@@ -736,31 +704,13 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
   if first_visible and (first_visible > 1 or last_visible < option_count) then
     projected.option_overflow = { first = first_visible, last = last_visible, count = option_count }
   end
-  -- Compose after scrolling so the focused description stays at the top of the body.
+  local visible_rows = fill_height and capacity or body_rows
   if frame.details then
-    for index = 1, fill_height and capacity or body_rows do
-      local line = visible_header_height + index
-      local left = projected.lines[line]
-      local prefix = left .. string.rep(" ", math.max(0, frame.divider - vim.fn.strdisplaywidth(left)))
-      local detail_index = index + math.min(option_offset, math.max(0, #frame.details - capacity))
-      local text = prefix .. "│" .. (frame.details[detail_index] or "")
-      projected.lines[line] = text
-      local spans = projected.content_span_list
-      spans[#spans + 1] = {
-        line = line, first = #prefix, last = #prefix + #"│", group = "ForgePickerHint",
-      }
-      if #text > #prefix + #"│" then
-        spans[#spans + 1] = {
-          line = line, first = #prefix + #"│", last = #text,
-          group = detail_index == 1 and "ForgePickerSection"
-            or frame.details_note_first and detail_index >= frame.details_note_first and "ForgePickerNote"
-            or "ForgePickerText",
-        }
-      end
-    end
+    local offset = math.min(option_offset, math.max(0, #frame.details - capacity))
+    PaneLayout.append_details(projected, frame, visible_header_height, visible_rows, offset)
   end
-  if (frame.category_width or 0) > 0 then
-    prepend_categories(projected, frame, visible_header_height, fill_height and capacity or body_rows)
+  if frame.panes.category_width > 0 then
+    PaneLayout.prepend_categories(projected, frame, visible_header_height, visible_rows)
   end
   projected.viewport_top = top
   projected.option_offset = option_offset
