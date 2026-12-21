@@ -813,13 +813,11 @@ function M.open_scoped(state, host, resume_state, defaults)
       end
       for index, scope in ipairs(defaults.scope_list) do
         page_list[index] = vim.tbl_extend("force", category, {
-          id = scope, title = defaults.scope_label[scope],
+          id = scope, title = defaults.scope_label[scope], subtitle = "",
           category_title = category_titles[category_index],
           category_list = category_titles, category_index = category_index,
           action_list = {
-            { command = "category_previous", show_hint = true },
-            { command = "category_next", show_hint = true },
-            { command = "unset_setting", show_hint = true, callback = function(context)
+            { command = "unset_setting", callback = function(context)
               if pending or not context.field or context.field.read_only then return end
               pending = true
               local started = defaults.unset(context.field.id, model_provider(context.field.id), function()

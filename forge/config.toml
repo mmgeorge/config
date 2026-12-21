@@ -1,3 +1,8 @@
 [harper.linters]
 ExpandConfiguration = false
 OrthographicConsistency = false
+
+[settings]
+access = { sandbox = true, read_access = "full", write_access = "workspace", readable_directory = [], writable_directory = [] }
+tui_test = false
+auto_compaction = { enabled = false, threshold_tokens = 128000 }

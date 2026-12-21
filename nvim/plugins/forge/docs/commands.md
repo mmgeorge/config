@@ -2894,25 +2894,26 @@ take effect when the trace writer next opens.
 
 The picker opens with **Models** highlighted. Use Up and Down to change
 categories, then press Enter to focus the settings list. Up and Down now move
-between settings. Left and Right cycle through values. On rows with multiple
-fields, Tab moves to the next field and Shift-Tab moves to the previous one.
+between settings. Left and Right cycle through values. Space toggles a switch.
+On rows with multiple fields, Tab moves to the next field and Shift-Tab moves
+to the previous one.
 Esc returns to categories. Press Esc again to close the picker.
 
 Use `[` and `]` to switch scopes. Tab and Shift-Tab also switch scopes from
-the category list or a single-field row. Ctrl-Up and Ctrl-Down jump directly
-to the previous or next category’s settings.
+the category list or a single-field row.
 
 The right pane shows the selected setting’s description, default value and
 inheritance chain. Values inherited from another scope name that scope.
 `(overridden)` means a higher-priority scope
 supplies the effective value, even if both scopes specify the same value.
-Editing a field saves an explicit value in the current scope. Press `d` to
+Editing a field saves an explicit value in the current scope. Press `J` to
 remove it and restore inheritance. Some fields, such as access policy and
 compaction, inherit as a group. Press `?` for the picker’s key bindings.
 
-Use `/capabilities` to inspect
-the current session. Both views are read-only. The heading identifies the
-provider and shows its version and connection type when available. **Provider
+Inspect the current session in the **Capabilities** category or with
+`/capabilities`. Both views are read-only. The standalone `/capabilities`
+heading identifies the provider and shows its version and connection type
+when available. **Provider
 defaults** describes support before a connection opens. **Current session**
 shows what the provider reports for this conversation. Use Up and Down to
 select an operation. The right pane explains what it does, how Forge or the

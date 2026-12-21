@@ -3636,7 +3636,8 @@ local function capability_settings(width)
     scene.buf = picker._state_for_test().buf
   end
   function scene.enter()
-    keymap.invoke("<C-Up>", { buffer = scene.buf })
+    keymap.invoke("<Up>", { buffer = scene.buf })
+    keymap.invoke("<CR>", { buffer = scene.buf })
     return client:take(rpc.active.provider_capabilities_get)
   end
   scene.open()
@@ -3663,7 +3664,7 @@ T["session capabilities explain restrictions without offering edits"] = function
   local scene = capability_settings(54)
   scene.enter():reply(capability_report("Cider"))
   wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing capability detail")
-  assert(buffer.find_row(scene.buf, "Cider · 1.5"))
+  eq(buffer.find_row(scene.buf, "Cider"), nil)
   assert(buffer.find_row(scene.buf, "─ Unsupported"))
   eq(keymap.find("<CR>", { buffer = scene.buf }), nil)
   eq(keymap.find("<Space>", { buffer = scene.buf }), nil)
@@ -3672,19 +3673,22 @@ T["session capabilities explain restrictions without offering edits"] = function
   local text = buffer.text(scene.buf)
   assert(text:gsub("%s+", " "):find("checkpoint required", 1, true), text)
   eq(buffer.find_row(scene.buf, "Out of season"), nil)
-  keymap.invoke("<C-Down>", { buffer = scene.buf })
+  keymap.invoke("<Esc>", { buffer = scene.buf })
+  keymap.invoke("<Down>", { buffer = scene.buf })
   assert(keymap.find("<CR>", { buffer = scene.buf }))
 end
 
 T["wide capabilities keep provider details beside the selected operation"] = function()
   vim.o.columns, vim.o.lines = 160, 36
   local scene = capability_settings(160)
+  local first_category = assert(buffer.find_row(scene.buf, "Models"))
   local report = capability_report("Bloom")
   local sort = report.capability[2]
   sort.method = "file_scan"
   sort.reason = "Sort apples by size.\nReads the orchard index."
   scene.enter():reply(report)
   wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing details")
+  eq(buffer.find_row(scene.buf, "Models"), first_category)
   keymap.invoke("<Down>", { buffer = scene.buf })
   local text = buffer.text(scene.buf)
   assert(text:match("Sort +◐ Limited +│"), text)
@@ -3704,13 +3708,15 @@ end
 T["capability refresh follows the selected operation when rows move"] = function()
   local scene = capability_settings(100)
   scene.enter():reply(capability_report("Bloom"))
-  wait_until(function() return buffer.find_row(scene.buf, "Bloom") end, "missing capabilities")
+  wait_until(function() return buffer.find_row(scene.buf, "Harvest") end, "missing capabilities")
   keymap.invoke("<Down>", { buffer = scene.buf })
-  keymap.invoke("<C-Down>", { buffer = scene.buf })
+  keymap.invoke("<Esc>", { buffer = scene.buf })
+  keymap.invoke("<Down>", { buffer = scene.buf })
   local updated = capability_report("Summer")
+  updated.capability[2].label = "Grade produce"
   updated.capability[1], updated.capability[2] = updated.capability[2], updated.capability[1]
   scene.enter():reply(updated)
-  wait_until(function() return buffer.find_row(scene.buf, "Summer") end, "missing updated capabilities")
+  wait_until(function() return buffer.find_row(scene.buf, "Grade produce") end, "missing updated capabilities")
   assert(buffer.find_row(scene.buf, "Sort apples by size"))
 end
 
@@ -3805,7 +3811,7 @@ T["a delayed capability reply cannot replace a new session's discovery error"] =
   vim.schedule(function() drained = true end)
   wait_until(function() return drained end, "capability callbacks did not run")
   assert(buffer.find_row(scene.buf, "Catalog unavailable"))
-  eq(buffer.find_row(scene.buf, "Orchard"), nil)
+  eq(buffer.find_row(scene.buf, "Harvest"), nil)
   assert(vim.tbl_contains(errors:messages(), "Catalog unavailable"))
 end
 

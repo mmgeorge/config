@@ -301,6 +301,30 @@ local function input_hints(instance)
   return hint_list
 end
 
+local function multiple_fields(instance)
+  local option = picker_state.selected_option(instance.state, instance.spec)
+  return option and option.fields and #option.fields > 1
+end
+
+local function settings_hints(instance, page, add)
+  local specs = command_specs.view_spec_by_id.picker
+  local function hint(command, label, pinned)
+    add(picker_keys(instance, command)[1], label or specs[command].label, pinned)
+  end
+  local command = page.field_navigation and "next_field" or "page_next"
+  hint(command, multiple_fields(instance) and specs.next_field.label or specs.switch_scope.label, true)
+  if instance.state.category_focused then
+    hint("select", "enter")
+    return
+  end
+  hint("category_back")
+  local field = picker_state.selected_field(instance.state, instance.spec)
+  if not field or field.read_only then return end
+  if field.kind == "toggle" then hint("toggle_field") end
+  hint("select")
+  hint("unset_setting")
+end
+
 function Picker._border_footer(instance, page, width)
   local hints = {}
   local function add(key, label, pinned)
@@ -310,6 +334,7 @@ function Picker._border_footer(instance, page, width)
     hints = input_hints(instance)
   else
     local specs = command_specs.view_spec_by_id.picker
+    if instance.spec.move_category then settings_hints(instance, page, add) end
     if instance.spec.show_close_hint then add(picker_keys(instance, "close")[1], specs.close.label) end
     local actions = action_list(instance, false)
     local function add_actions(after_search)
@@ -974,8 +999,7 @@ local function focus_categories(instance, focused)
 end
 
 local function move_field(instance, direction)
-  local option = picker_state.selected_option(instance.state, instance.spec)
-  if instance.spec.move_category and (not option or #option.fields < 2) then
+  if instance.spec.move_category and not multiple_fields(instance) then
     move_page(instance, direction)
     return
   end
@@ -1032,12 +1056,6 @@ install_keymaps = function(instance)
       if instance.state.category_focused then Picker.close(true, "user") return end
       focus_categories(instance, true)
     end)
-    for _, entry in ipairs({ { "category_previous", -1 }, { "category_next", 1 } }) do
-      command_set.register(set, entry[1], function()
-        instance.state.category_focused = false
-        instance.spec.move_category(entry[2])
-      end)
-    end
   end
   if page.field_navigation then
     for _, entry in ipairs({ { "next_field", 1 }, { "previous_field", -1 } }) do
