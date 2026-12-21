@@ -3414,6 +3414,27 @@ T["Tab waits for filtered membership and never requests a nonmatching file body"
   eq(count("filter_files"), 1)
 end
 
+T["native addition filters hide new files and restore them when cleared"] = function()
+  local state, take = review_status("unstaged", nil, true)
+  local function toggle(key, revision, hidden)
+    keymap.invoke(key)
+    take("diff_view"):reply({ { document = state.document, body = {}, delta = {
+      document = state.document, base = revision - 1, next = revision, file = {}, removed = {}, section = {},
+      diff_view = { presentation = "full", visibility = "all", filters = { adds = hidden, imports = true } },
+    } } })
+    wait_until(function() return state.replica.revision == revision end, "view did not settle")
+  end
+  toggle("<leader>w", 1, false)
+  toggle("<leader>a", 2, true)
+  local page = take("filter_files")
+  eq(page.spec.params.filters.adds, true)
+  page:reply({ { id = 1, generation = 1, matches = false } })
+  local function visible() return buffer.find_row(state.replica.buffer, "A.txt") ~= nil end
+  wait_until(function() return not visible() end, "nonmatching heading stayed visible")
+  toggle("<leader>a", 3, false)
+  wait_until(visible, "clearing native filters left the heading hidden")
+end
+
 T["clearing filters ignores an outstanding membership reply"] = function()
   local state, take = review_status("unstaged", nil, true)
   keymap.invoke("<leader>r")

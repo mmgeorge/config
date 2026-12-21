@@ -740,8 +740,7 @@ function M.demand(state)
       or (state.demand_count or 0) >= MAX_CONCURRENT_DEMANDS or state.replica.status ~= "Applied" then return end
     if not expanding_now and not parallel_now then prune_commits(state) end
     if state.request_active and not expanding_now and not parallel_now then return end
-    local choice = state.replica.projection and state.replica.projection.choice
-    if not expanding_now and not parallel_now and choice and require("forge.diff_filters").active(choice) then
+    if not expanding_now and not parallel_now and state.replica.projection then
       if require("forge.views.status.filter_files").prepare(state, function(params, receive)
         request(state, params, receive)
       end, function() M.demand(state) end, notice) then return end

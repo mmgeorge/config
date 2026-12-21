@@ -583,9 +583,15 @@ local function source_blocks(session, prepared)
   return source, source_entry, cache, regions
 end
 
+local function filtered(session)
+  local choice = session.projection and session.projection.choice
+  return choice and (require("forge.diff_filters").active(choice)
+    or choice.excluded_files and next(choice.excluded_files) ~= nil)
+end
+
 local function file_local(session)
   return session.projection and session.status == "Applied" and not session.render_folded
-    and not require("forge.diff_filters").active(session.projection.choice)
+    and not filtered(session)
 end
 
 -- A continuation replaces at most the preceding exclusive marker. Include the last
@@ -889,7 +895,7 @@ function M.apply_snapshot(session, snapshot, callback, candidates, origin)
     end
     local prepared, initial
     if snapshot.view.kind == "status" and snapshot ~= session.inventory and not session.render_folded and not candidates
-      and not (session.projection and require("forge.diff_filters").active(session.projection.choice)) then
+      and not filtered(session) then
       -- Fence the whole candidate, including the time spent choosing representatives.
       local publication = session.publication_revision
       if checkpoint then checkpoint() end
@@ -1032,7 +1038,7 @@ local function apply_updates(session, updates)
         end
       end
     end
-    if session.status == "Applied" and session.projection and not require("forge.diff_filters").active(session.projection.choice)
+    if session.status == "Applied" and session.projection and not filtered(session)
       and (session.inventory.view.kind == "status" or (#updates == 1 and updates[1].origin
         and (updates[1].origin.action == "viewed" or updates[1].origin.action == "unviewed")))
       and session.presentation_regions and session.presentation_regions.tail_count then

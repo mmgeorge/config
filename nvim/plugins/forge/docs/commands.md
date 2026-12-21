@@ -1112,10 +1112,12 @@ edit disappears even if the unfiltered outline labeled it modified. In Full view
 token edits on paired lines count as modifications. Unpaired inline insertions
 and deletions count as additions and removals. Hiding comments leaves code with
 trailing comments visible.
-File counts describe the original changes. If Full view reports **Additions
-are hidden** on a new file, press `<leader>a` to show its contents. For
-**Deletions are hidden**, press `<leader>r`. These display filters do not
-alter the files or Git index.
+
+File counts describe the original changes. Status hides a file when none of
+its edits match the active change filters. If you hid additions, press
+`<leader>a` again to restore new files. Use `<leader>r` to restore deleted
+files after hiding deletions. These display filters do not alter the files
+or Git index.
 
 **Tree-sitter diff** in `/config` → **System** → **Display** sets the default
 for new Status and BranchDiff documents. It starts on. Press `<leader>u`
