@@ -1681,7 +1681,7 @@ impl SourceDiffProjection {
                     label
                         .metadata
                         .decoration
-                        .insert(0, crate::projection::gap_background());
+                        .insert(0, crate::projection::gap_background(0));
                     label.metadata.extraction_target =
                         Some(if self.expanded_calls.contains(&link.call) {
                             BlockAnchor {

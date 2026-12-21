@@ -1,22 +1,25 @@
 //! Retain verified source context, captures and suggestion pages across message reflow.
 use std::collections::HashMap;
-use std::path::Path;
+use std::{ops::Range, path::Path};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
-use forge_buffer::block::{BlockMetadata, Decoration, TargetRange, TextPosition, TextRange};
+use forge_buffer::block::{
+    BlockMetadata, Decoration, DiffGap, GapExpansion, Gutter, TargetRange, TextPosition, TextRange,
+};
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::LayoutWidth;
 use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
+use forge_diff_view::projection::{GapExtent, append_gap_row, append_syntax_row, line_number};
 use forge_diff_view::view::suggestion::Preview;
 use forge_markdown::markdown::{LinkedCodeFence, MarkdownLink, MarkdownLinkKind, RenderedMarkdown};
 use forge_markdown::markdown::{LinkedDiffFence, MarkdownCode, MarkdownCodeRow, MarkdownFormula};
 use forge_markdown::suggestion::{RenderedSuggestion, SuggestionTarget};
 use forge_syntax::source::{Representation, SourceVersion};
-use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
 use forge_transcript::message::{MarkdownRole, MessageTail};
 
@@ -30,6 +33,7 @@ pub struct ExcerptCache {
     pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     fragment_owner: HashMap<BlockId, BlockId>,
     fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
+    gap_extent: HashMap<BlockId, HashMap<String, GapExtent>>,
     failure: HashMap<BlockId, HashMap<LinkedCodeFence, Arc<dyn std::error::Error + Send + Sync>>>,
     pub math: HashMap<BlockId, HashMap<String, String>>,
     pub linked_diff: HashMap<BlockId, LinkedDiffMap>,
@@ -98,22 +102,105 @@ impl ExcerptCache {
             .get(&fence)
             .map(|failure| failure.as_ref())
     }
+
+    /// Reveal source from one edge of a published excerpt gap and return its prior extent.
+    pub fn expand_source_gap(
+        &mut self,
+        block: &BlockId,
+        gap: &DiffGap,
+        request: &GapExpansion,
+    ) -> Result<Option<GapExtent>> {
+        if !gap.id.starts_with("excerpt:") {
+            return Ok(None);
+        }
+        let extent = self.gap_extent.entry(block.clone()).or_default();
+        let prior = extent.get(&gap.id).copied().unwrap_or_default();
+        let mut next = prior;
+        next.expand(gap, request)?;
+        extent.insert(gap.id.clone(), next);
+        Ok(Some(prior))
+    }
+
+    /// Restore the revealed extent after a failed transcript replacement.
+    pub fn restore_source_gap(&mut self, block: &BlockId, gap: &str, prior: GapExtent) {
+        if let Some(extent) = self.gap_extent.get_mut(block) {
+            if prior == GapExtent::default() {
+                extent.remove(gap);
+            } else {
+                extent.insert(gap.to_owned(), prior);
+            }
+        }
+    }
 }
 
-#[derive(Default)]
+/// Captured source and the intervals shown around a verified excerpt.
 pub struct ExcerptContext {
-    before: Vec<ContextRow>,
-    after: Vec<ContextRow>,
+    source: SourceVersion,
+    line_start: Vec<usize>,
+    syntax: Option<HighlightedSource>,
+    before: Vec<ExcerptPart>,
+    after: Vec<ExcerptPart>,
 }
 
-struct ContextRow {
-    text: String,
-    source: Option<usize>,
-    decoration: Vec<Decoration>,
+enum ExcerptPart {
+    Visible { rows: Range<usize>, end_column: Option<usize> },
+    Hidden(Range<usize>),
 }
 
-/// Insert resolved context before layout, so the fence's ordinary border, syntax and selection
-/// cover the whole excerpt. Keep unresolved fences for the asynchronous syntax queue.
+enum ContextRow {
+    Line { source: usize, end_column: Option<usize> },
+    Gap(DiffGap),
+}
+
+impl ExcerptContext {
+    fn rows(
+        &self,
+        parts: &[ExcerptPart],
+        id: &str,
+        expanded: Option<&HashMap<String, GapExtent>>,
+    ) -> Vec<ContextRow> {
+        let mut output = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            match part {
+                ExcerptPart::Visible { rows, end_column } => {
+                    output.extend(rows.clone().map(|source| ContextRow::Line {
+                        source,
+                        end_column: if source + 1 == rows.end { *end_column } else { None },
+                    }));
+                }
+                ExcerptPart::Hidden(rows) => {
+                    let id = format!("{id}:{index}");
+                    let extent = expanded.and_then(|map| map.get(&id)).copied().unwrap_or_default();
+                    let start = rows.start + extent.down.min(rows.len());
+                    let end = rows.end.saturating_sub(extent.up).max(start);
+                    output.extend((rows.start..start).map(context_line));
+                    if start < end {
+                        output.push(ContextRow::Gap(DiffGap {
+                            row: 0,
+                            id,
+                            remaining: end - start,
+                            up: true,
+                            down: true,
+                        }));
+                    }
+                    output.extend((end..rows.end).map(context_line));
+                }
+            }
+        }
+        output
+    }
+
+    fn line(&self, row: usize) -> &str {
+        let bytes = self.line_start[row]..self.line_start[row + 1];
+        self.source.text()[bytes].lines().next().expect("captured source row")
+    }
+}
+
+fn context_line(source: usize) -> ContextRow {
+    ContextRow::Line { source, end_column: None }
+}
+
+/// Insert resolved source rows and gap controls while retaining unresolved fences for enrichment.
 fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::error::Result<()> {
     let block = &rendered.block.id;
     let owner = cache.fragment_owner.get(block).unwrap_or(block);
@@ -122,13 +209,21 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
     };
     let mut insertions = std::collections::BTreeMap::new();
     let mut authored = HashMap::new();
+    let mut headers = std::collections::HashSet::new();
+    let mut ordinal = 0;
+    let expanded = cache.gap_extent.get(block);
     rendered.linked_fence.retain(|fence| {
+        ordinal += 1;
         let mut key = fence.clone();
         key.first_row = 0;
         let Some(context) = resolved.get(&key) else {
             return true;
         };
         if let Some(context) = context {
+            if let Some(header) = fence.first_row.checked_sub(1) {
+                headers.insert(header);
+            }
+            let width = context.line_start.len().saturating_sub(1).to_string().len();
             let prefix = rendered
                 .block
                 .text
@@ -150,16 +245,18 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
                             fence.path.clone(),
                             fence.source.start + offset,
                             prefix.len(),
+                            width,
                         ),
                     );
                 }
             }
-            for (row, added) in [
-                (fence.first_row, &context.before),
-                (fence.first_row + fence.source.len(), &context.after),
+            for (row, added, side) in [
+                (fence.first_row, &context.before, "before"),
+                (fence.first_row + fence.source.len(), &context.after, "after"),
             ] {
                 if !added.is_empty() {
-                    insertions.insert(row, (fence.path.clone(), prefix.clone(), added));
+                    let rows = context.rows(added, &format!("excerpt:{ordinal}:{side}"), expanded);
+                    insertions.insert(row, (fence.path.clone(), prefix.clone(), width, context, rows));
                 }
             }
         }
@@ -172,8 +269,7 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
     let mut rows = Vec::new();
     let mut original_row = Vec::new();
     let mut targets = Vec::new();
-    let mut background = Vec::new();
-    let mut captures = Vec::new();
+    let mut presentation = BlockMetadata::default();
     let mut source_link = |row: usize, path: &str, source: usize, prefix: usize| {
         let destination = format!("{path}#L{}", source + 1);
         let target = TargetId(format!("{}:source:{row}:{destination}", block.id.0));
@@ -193,47 +289,46 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
             kind: MarkdownLinkKind::SourceLine { prefix },
         });
     };
-    for (index, text) in block.text.rows().enumerate() {
-        if let Some((path, prefix, additions)) = insertions.get(&index) {
-            for addition in *additions {
+    for (index, text) in block.text.rows().map(Some).chain([None]).enumerate() {
+        if let Some((path, prefix, width, context, additions)) = insertions.get(&index) {
+            for addition in additions {
                 let row = rows.len();
-                rows.push(format!("{prefix}{}", addition.text));
-                background.push(Decoration {
-                    range: TextRange {
-                        start: TextPosition { row, column: 0 },
-                        end: TextPosition {
-                            row: row + 1,
-                            column: 0,
-                        },
-                    },
-                    capture: "RenderMarkdownCode".into(),
-                    priority: 90,
-                });
-                if let Some(source) = addition.source {
-                    source_link(row, path, source, prefix.len());
-                }
-                for mut span in addition.decoration.iter().cloned() {
-                    span.range.start.row = row;
-                    span.range.end.row = row;
-                    span.range.start.column += prefix.len();
-                    span.range.end.column += prefix.len();
-                    captures.push(span);
+                match addition {
+                    ContextRow::Gap(gap) => {
+                        rows.push(prefix.clone());
+                        let mut gap = gap.clone();
+                        gap.row = row;
+                        append_gap_row(&mut presentation, gap, *width, prefix.len())?;
+                        // An enclosing code background can span the inserted gap.
+                        presentation.decoration.last_mut().expect("gap background").priority += 1;
+                    }
+                    ContextRow::Line { source, end_column } => {
+                        let line = context.line(*source);
+                        let line = &line[..end_column.unwrap_or(line.len())];
+                        rows.push(format!("{prefix}{line}"));
+                        append_context_line(&mut presentation, context, row, *source, line, prefix.len(), *width)?;
+                        source_link(row, path, *source, prefix.len());
+                    }
                 }
             }
         }
         original_row.push(rows.len());
-        if let Some((path, source, prefix)) = authored.get(&index) {
+        let Some(text) = text else { break };
+        if let Some((path, source, prefix, width)) = authored.get(&index) {
             source_link(rows.len(), path, *source, *prefix);
+            append_line_number(&mut presentation, rows.len(), *prefix, *source, *width);
         }
         rows.push(text.to_owned());
     }
-    original_row.push(rows.len());
     let translate = |range: &mut TextRange| {
         range.start.row = original_row[range.start.row];
         range.end.row = original_row[range.end.row];
     };
     for gutter in &mut block.metadata.gutter {
         gutter.position.row = original_row[gutter.position.row];
+    }
+    for gap in &mut block.metadata.gaps {
+        gap.row = original_row[gap.row];
     }
     for row in &mut block.metadata.preview_rows {
         *row = original_row[*row];
@@ -248,7 +343,14 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
         preview.rows = original_row[preview.rows.start]..original_row[preview.rows.end];
     }
     for target in &mut block.metadata.target {
+        let header = headers.contains(&target.range.start.row)
+            && rendered.link.iter().any(|link| {
+                link.target == target.id && matches!(link.kind, MarkdownLinkKind::CodeFence)
+            });
         translate(&mut target.range);
+        if header {
+            target.range.end = TextPosition { row: target.range.start.row + 1, column: 0 };
+        }
     }
     for span in &mut block.metadata.decoration {
         translate(&mut span.range);
@@ -270,13 +372,63 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
     // The specific context line wins over its enclosing fence's destination.
     targets.append(&mut block.metadata.target);
     block.metadata.target = targets;
-    block.metadata.decoration.extend(background);
-    block.metadata.visible_decoration.extend(captures);
+    block.metadata.gutter.extend(presentation.gutter);
+    block.metadata.decoration.extend(presentation.decoration);
+    block.metadata.visible_decoration.extend(presentation.visible_decoration);
+    block.metadata.gaps.extend(presentation.gaps);
     block.text = BufferText::from_rows(rows)?;
     Ok(())
 }
 
-/// Exact row navigation also works in files without a supported enclosing declaration.
+fn append_context_line(
+    metadata: &mut BlockMetadata,
+    context: &ExcerptContext,
+    row: usize,
+    source: usize,
+    text: &str,
+    prefix: usize,
+    width: usize,
+) -> Result<()> {
+    append_line_number(metadata, row, prefix, source, width);
+    metadata.decoration.push(Decoration {
+        range: TextRange {
+            start: TextPosition { row, column: 0 },
+            end: TextPosition { row: row + 1, column: 0 },
+        },
+        capture: "RenderMarkdownCode".into(),
+        priority: 90,
+    });
+    if let Some(syntax) = &context.syntax {
+        let first = metadata.visible_decoration.len();
+        append_syntax_row(metadata, syntax, source, row, text)?;
+        for span in &mut metadata.visible_decoration[first..] {
+            span.range.start.column += prefix;
+            span.range.end.column += prefix;
+            span.priority = span.priority.saturating_add(20);
+        }
+    }
+    Ok(())
+}
+
+fn append_line_number(
+    metadata: &mut BlockMetadata,
+    row: usize,
+    column: usize,
+    source: usize,
+    width: usize,
+) {
+    let mut chunk: Vec<_> =
+        line_number(Some(source + 1), width, "ForgeContextLineNr", "RenderMarkdownCode").into();
+    chunk[1].text.push_str("  ");
+    metadata.gutter.push(Gutter {
+        placement: Default::default(),
+        position: TextPosition { row, column },
+        chunk,
+        priority: 100,
+    });
+}
+
+/// Load the source intervals around an excerpt and keep the verified source for later expansion.
 pub async fn declaration_context(
     path: &Path,
     source: String,
@@ -284,102 +436,63 @@ pub async fn declaration_context(
     engine: &Arc<SourceAnalysis>,
     deadline: Instant,
 ) -> Result<Option<ExcerptContext>> {
-    let Some(path_text) = path.to_str() else {
-        return Ok(None);
-    };
-    let Some(language) = SyntaxLanguage::for_path(path_text) else {
-        return Ok(None);
-    };
     let source = SourceVersion::new(source.into_bytes(), Representation::Raw)?;
-    let syntax = forge_syntax::syntax::HighlightedSource::scoped(
-        engine
-            .parse(ParseRequest {
-                source,
+    let syntax = if let Some(language) = path.to_str().and_then(SyntaxLanguage::for_path) {
+        Some(HighlightedSource::scoped(
+            engine.parse(ParseRequest {
+                source: source.clone(),
                 language,
                 priority: WorkPriority::Visible,
                 deadline: Some(deadline),
-            })
-            .await?,
-    );
-    let outline = syntax.outline();
-    let scope = outline
-        .scope
-        .iter()
-        .filter(|scope| {
-            scope.extent.start <= fence.source.start && fence.source.end <= scope.extent.end
-        })
-        .min_by_key(|scope| scope.extent.len());
-    let Some(scope) = scope else {
-        return Ok(None);
+            }).await?,
+        ))
+    } else {
+        None
     };
-    let lines: Vec<_> = syntax.source().text().lines().collect();
-    let body_indent = fence
-        .text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .chars()
-        .take_while(|indent| matches!(indent, ' ' | '\t'))
-        .collect::<String>();
-    let omitted = format!("{body_indent}...");
-    let omission = || ContextRow {
-        text: omitted.clone(),
-        source: None,
-        decoration: vec![Decoration {
-            range: TextRange {
-                start: TextPosition {
-                    row: 0,
-                    column: body_indent.len(),
-                },
-                end: TextPosition {
-                    row: 0,
-                    column: omitted.len(),
-                },
-            },
-            capture: "Comment".into(),
-            priority: 150,
-        }],
+    let source = match &syntax {
+        Some(syntax) => syntax.source().clone(),
+        None => source,
     };
-    let source_row = |row: usize, text: &str| -> Result<ContextRow> {
-        let mut metadata = BlockMetadata::default();
-        forge_diff_view::projection::append_syntax_row(&mut metadata, &syntax, row, 0, text)?;
-        for span in &mut metadata.visible_decoration {
-            span.priority = span.priority.saturating_add(20);
-        }
-        Ok(ContextRow {
-            text: text.into(),
-            source: Some(row),
-            decoration: metadata.visible_decoration,
-        })
-    };
+    let mut line_start = vec![0];
+    let mut end = 0;
+    for line in source.text().split_inclusive('\n') {
+        end += line.len();
+        line_start.push(end);
+    }
+    let (before, after) = excerpt_parts(syntax.as_ref(), &fence.source);
+    Ok(Some(ExcerptContext { source, line_start, syntax, before, after }))
+}
 
+fn excerpt_parts(
+    syntax: Option<&HighlightedSource>,
+    excerpt: &Range<usize>,
+) -> (Vec<ExcerptPart>, Vec<ExcerptPart>) {
+    let scope = syntax.and_then(|syntax| {
+        syntax.outline().scope.iter().filter(|scope| {
+            scope.extent.start <= excerpt.start && excerpt.end <= scope.extent.end
+        }).min_by_key(|scope| scope.extent.len()).cloned()
+    });
     let mut before = Vec::new();
-    for (row, &line) in lines
-        .iter()
-        .enumerate()
-        .take(scope.signature.end.min(fence.source.start))
-        .skip(scope.signature.start)
-    {
-        let line = if row + 1 == scope.signature.end {
-            &line[..scope.signature_end_column]
-        } else {
-            line
-        };
-        before.push(source_row(row, line)?);
-    }
-    if scope.signature.end < fence.source.start {
-        before.push(omission());
-    }
-
     let mut after = Vec::new();
-    if fence.source.end < scope.closing.unwrap_or(scope.extent.end) {
-        after.push(omission());
+    if let Some(scope) = scope {
+        let signature_end = scope.signature.end.min(excerpt.start);
+        if scope.signature.start < signature_end {
+            before.push(ExcerptPart::Visible {
+                rows: scope.signature.start..signature_end,
+                end_column: (signature_end == scope.signature.end).then_some(scope.signature_end_column),
+            });
+            if signature_end < excerpt.start {
+                before.push(ExcerptPart::Hidden(signature_end..excerpt.start));
+            }
+        }
+        if let Some(closing) = scope.closing.filter(|&row| row >= excerpt.end) {
+            if excerpt.end < closing {
+                after.push(ExcerptPart::Hidden(excerpt.end..closing));
+            }
+            after.push(ExcerptPart::Visible { rows: closing..closing + 1, end_column: None });
+        }
     }
-    if let Some(closing) = scope.closing.filter(|closing| *closing >= fence.source.end) {
-        after.push(source_row(closing, lines[closing])?);
-    }
-
-    Ok(Some(ExcerptContext { before, after }))
+    (before, after)
 }
 
 /// Retain literal fenced source and its exact rendered positions for stale-result checks.
@@ -530,7 +643,9 @@ impl ExcerptCache {
             .filter(|formula| math.is_none_or(|output| !output.contains_key(&formula.expression)))
             .collect();
         let paged = suggestion.is_some() || (rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty());
+        let excerpt = rendered.block.metadata.gaps.iter().any(|gap| gap.id.starts_with("excerpt:"));
         let syntax = if paged
+            || excerpt
             || !rendered.linked_diff.is_empty()
             || !rendered.code.is_empty()
             || !rendered.linked_fence.is_empty()
@@ -548,6 +663,7 @@ impl ExcerptCache {
                 text: rendered.block.text.clone(),
                 code: Arc::new(rendered.code),
                 message: (paged
+                    || excerpt
                     || !rendered.linked_fence.is_empty()
                     || !rendered.linked_diff.is_empty()
                     || !math.is_empty())

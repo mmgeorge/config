@@ -3591,7 +3591,19 @@ impl SessionPresentation {
                                 .iter()
                                 .any(|section| section.more && section.id.0 != source.block.0)
                         });
-                if partial {
+                let excerpt = open
+                    .view
+                    .transcript
+                    .document
+                    .block(&source.block)
+                    .is_some_and(|block| {
+                        block
+                            .metadata
+                            .gaps
+                            .iter()
+                            .any(|gap| gap.id.starts_with("excerpt:"))
+                    });
+                if partial || excerpt {
                     open.syntax_done.insert(source.target.clone());
                 } else {
                     open.syntax.remove(job.target());
@@ -3975,7 +3987,14 @@ fn markdown_syntax_ready(
     open: &OpenSession,
     timeline: &TimelineStream,
 ) -> bool {
-    !linked_diff_exchange(job, open).is_some_and(|exchange| timeline.owns_live_exchange(exchange))
+    let pending = job.suggestion.is_some()
+        || !job.code.is_empty()
+        || !job.linked_fence.is_empty()
+        || !job.linked_diff.is_empty()
+        || !job.math.is_empty();
+    pending
+        && !linked_diff_exchange(job, open)
+            .is_some_and(|exchange| timeline.owns_live_exchange(exchange))
 }
 
 fn linked_diff_exchange<'a>(

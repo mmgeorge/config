@@ -1446,12 +1446,13 @@ such as `D:/project/src/lib.rs:42` or `/D:/project/src/lib.rs:42` on Windows.
 Agents can also link code excerpts with a fence header such as
 `` ```rust src/lib.rs#L42-L48 ``. Include both endpoints, repeating the number
 for a single line. Press `.` or `Enter` on verified code to open the source at
-the character under the cursor. The header, omission markers, and excerpts
-that differ from the file open the range's first line. Paths are relative to the session workspace.
-When an excerpt matches the file at that range, Forge can display the enclosing
-declaration and mark omitted lines with `...`, aligned with the excerpt's first
-nonblank line. You can select and copy these rows along with the excerpt.
-Press `.` on an added declaration line to open that line in the source file.
+the character under the cursor. The header and excerpts that differ from
+the file open the range's first line. Paths are relative to the session workspace.
+
+Verified excerpts show source line numbers in the gutter. Forge includes the
+enclosing declaration when available. Shaded rows show gaps only inside
+that declaration. Press `Enter` to reveal lines from the top of a gap or
+`Tab` to reveal them from the bottom. Each press reveals up to ten lines.
 
 Markdown table headers use the body row highlight by default.
 Wrapped Markdown table cells occupy real buffer rows. Use normal cursor motion

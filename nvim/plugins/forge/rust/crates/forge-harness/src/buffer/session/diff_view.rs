@@ -14,7 +14,7 @@ use crate::buffer::{
     projection::SavedCheckpoint,
 };
 use forge_buffer::{
-    block::{BufferBlock, GapExpansion},
+    block::{BufferBlock, DiffGap, GapExpansion},
     identity::{BlockId, FoldId},
     node::NodeKind,
 };
@@ -301,6 +301,17 @@ pub(crate) async fn update(
                     .block(&input.block)
                     .context("timeline gap is no longer visible")?;
                 let expansion = forge_diff_view::view::action::gap_request(input, block)?;
+                if expansion.id.starts_with("excerpt:") {
+                    let gap = block
+                        .metadata
+                        .gaps
+                        .iter()
+                        .find(|gap| gap.row == input.position.row && gap.id == expansion.id)
+                        .context("published excerpt gap disappeared")?
+                        .clone();
+                    return expand_excerpt(open, &input.block, &gap, &expansion)
+                        .map(|()| Some(DiffUpdate::Empty {}));
+                }
                 let root =
                     node_root(open, &input.block.0).context("timeline gap owner disappeared")?;
                 let gap = TimelineGap {
@@ -930,6 +941,49 @@ async fn prepare_diff(
         })
     })
     .await
+}
+
+fn expand_excerpt(
+    open: &mut OpenSession,
+    block: &BlockId,
+    gap: &DiffGap,
+    expansion: &GapExpansion,
+) -> Result<()> {
+    let prior = open
+        .excerpts
+        .expand_source_gap(block, gap, expansion)?
+        .context("source excerpt is no longer retained")?;
+    if let Err(error) = replace_excerpt(open, block) {
+        open.excerpts.restore_source_gap(block, &gap.id, prior);
+        return Err(error);
+    }
+    open.view.apply_projection()?;
+    Ok(())
+}
+
+fn replace_excerpt(open: &mut OpenSession, block: &BlockId) -> Result<()> {
+    let target = TargetId(format!("{}:markdown-syntax", block.0));
+    let source = open.syntax.get(&target).context("missing excerpt source")?;
+    let message = source
+        .message
+        .as_deref()
+        .context("missing excerpt message")?;
+    let transcript = &open.view.transcript;
+    let previous = transcript
+        .document
+        .block(block)
+        .context("missing excerpt block")?;
+    let width = transcript.views.profile().unwrap_or(&open.view.last_width);
+    let mut rendered = super::super::projection::reproject_message(
+        previous,
+        message,
+        Some(source.role),
+        source.indent,
+        width,
+        &open.excerpts,
+    )?;
+    streaming::set_origin(&mut rendered, source.origin);
+    install_indexed_body(open, rendered, None)
 }
 
 fn in_edit_group(open: &OpenSession, target: &TargetId) -> bool {

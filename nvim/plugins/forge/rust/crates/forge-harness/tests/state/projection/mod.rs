@@ -15,6 +15,94 @@ use forge_harness::{
 };
 use std::collections::HashMap;
 
+#[tokio::test]
+async fn verified_excerpt_expands_numbered_source_without_changing_the_quote() -> Result<()> {
+    use forge_buffer::block::{GapDirection, GapExpansion};
+    use forge_session_view::source_excerpt::{ExcerptCache, declaration_context};
+    use forge_syntax::syntax::SourceAnalysis;
+    use forge_syntax::workers::{AnalysisPool, PoolLimits};
+    use forge_transcript::message::MarkdownRole;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let source = "fn harvest() {\n    gather();\n    weigh();\n    pack();\n}";
+    let quote = "```rust orchard.rs#L4-L4\n    weigh();\n```";
+    let width = WidthProfile::default();
+    let render = |cache: &ExcerptCache| {
+        cache.render(
+            "fruit",
+            quote,
+            MarkdownRole::Response,
+            (&width).into(),
+            2,
+            None,
+        )
+    };
+    let mut cache = ExcerptCache::default();
+    let initial = render(&cache)?;
+    let fence = initial.syntax.unwrap().linked_fence[0].clone();
+    let engine = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 2,
+    })));
+    let context = declaration_context(
+        std::path::Path::new("orchard.rs"),
+        format!("fn plant() {{}}\n{source}\nfn store() {{}}"),
+        &fence,
+        &engine,
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await?;
+    cache.remember(&initial.block.id, fence, context);
+    let block = render(&cache)?.block;
+    block.validate().unwrap();
+    assert_eq!(block.metadata.gaps.len(), 2);
+    let gap = &block.metadata.gaps[0];
+    assert_eq!(gap.remaining, 1);
+    assert!(block.text.row(gap.row).unwrap().trim().is_empty());
+    let request = GapExpansion {
+        id: gap.id.clone(),
+        remaining: gap.remaining,
+        direction: GapDirection::Down,
+    };
+    assert!(cache.expand_source_gap(&block.id, gap, &request)?.is_some());
+    let expanded = render(&cache)?;
+    expanded.block.validate().unwrap();
+    assert_eq!(expanded.block.metadata.gaps.len(), 1);
+    let row = expanded
+        .block
+        .text
+        .rows()
+        .position(|line| line.ends_with("gather();"))
+        .unwrap();
+    assert!(expanded.block.metadata.gutter.iter().any(|gutter| {
+        gutter.position.row == row
+            && gutter.chunk.iter().any(|chunk| chunk.text.trim() == "3")
+    }));
+    assert!(
+        expanded.link.iter().any(|link| link.destination == "orchard.rs#L3")
+    );
+    let remaining = &expanded.block.metadata.gaps[0];
+    let upward = GapExpansion {
+        id: remaining.id.clone(),
+        remaining: remaining.remaining,
+        direction: GapDirection::Up,
+    };
+    cache.expand_source_gap(&block.id, remaining, &upward)?;
+    let complete = render(&cache)?.block;
+    assert!(complete.metadata.gaps.is_empty());
+    for (offset, line) in source.lines().enumerate() {
+        let index = row - 1 + offset;
+        assert!(complete.text.row(index).unwrap().ends_with(line));
+        let number = (offset + 2).to_string();
+        assert!(complete.metadata.gutter.iter().any(|gutter| {
+            gutter.position.row == index
+                && gutter.chunk.iter().any(|chunk| chunk.text.trim() == number)
+        }));
+    }
+    Ok(())
+}
+
 /// Project one instruction row per turn and show its full navigation path.
 #[test]
 fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::error::Result<()> {

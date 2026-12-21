@@ -55,8 +55,27 @@ pub(crate) fn gap_padding(width: usize, digits: usize, arrows: usize) -> (usize,
 /// Render one empty physical line. The arrow-count unit can borrow the
 /// separator and sign cells after the number columns in a narrow gutter.
 pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock, ContractError> {
-    if gap.row != 0 || gap.remaining == 0 || !(gap.up || gap.down) {
+    if gap.row != 0 {
         return Err(ContractError("invalid diff gap control"));
+    }
+    let mut metadata = BlockMetadata::default();
+    append_gap_row(&mut metadata, gap, width, 0)?;
+    Ok(BufferBlock {
+        id,
+        text: BufferText::from_rows([""])?,
+        metadata,
+    })
+}
+
+/// Add the navigation controls and full-width background for a hidden source interval.
+pub fn append_gap_row(
+    metadata: &mut BlockMetadata,
+    gap: DiffGap,
+    width: usize,
+    column: usize,
+) -> Result<(), ContractError> {
+    if gap.remaining == 0 || !(gap.up || gap.down) {
+        return Err(ContractError("invalid source gap control"));
     }
     let count = gap.remaining.to_string();
     let arrows = usize::from(gap.up) + usize::from(gap.down);
@@ -81,30 +100,44 @@ pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock,
         push(" ↓".into(), "ForgeDiffGapArrow");
     }
     push(" ".repeat(right), "ForgeDiffGap");
-    let start = TextPosition { row: 0, column: 0 };
-    Ok(BufferBlock {
-        id,
-        text: BufferText::from_rows([""])?,
-        metadata: BlockMetadata {
-            gaps: vec![gap],
-            gutter: vec![Gutter {
-                placement: Default::default(),
-                position: start,
-                chunk,
-                priority: 100,
-            }],
-            decoration: vec![gap_background()],
-            ..Default::default()
+    let row = gap.row;
+    metadata.gaps.push(gap);
+    metadata.gutter.push(Gutter {
+        placement: Default::default(),
+        position: TextPosition { row, column },
+        chunk,
+        priority: 100,
+    });
+    metadata.decoration.push(gap_background(row));
+    Ok(())
+}
+
+/// Format a numeric gutter column and the spacing before the next column.
+pub fn line_number(
+    line: Option<usize>,
+    width: usize,
+    number: &str,
+    background: &str,
+) -> [TextChunk; 2] {
+    let text = line.map_or_else(String::new, |line| line.to_string());
+    [
+        TextChunk {
+            text: format!("{text:>width$}"),
+            capture: if line.is_some() { number } else { background }.into(),
         },
-    })
+        TextChunk {
+            text: "  ".into(),
+            capture: background.into(),
+        },
+    ]
 }
 
 /// Fill one unnumbered diff control row to the window edge.
-pub(crate) fn gap_background() -> Decoration {
+pub(crate) fn gap_background(row: usize) -> Decoration {
     Decoration {
         range: TextRange {
-            start: TextPosition { row: 0, column: 0 },
-            end: TextPosition { row: 1, column: 0 },
+            start: TextPosition { row, column: 0 },
+            end: TextPosition { row: row + 1, column: 0 },
         },
         capture: "ForgeDiffGap".into(),
         priority: 90,
@@ -655,49 +688,17 @@ pub fn append_display_row(
     };
     let (_, background, number, _) = change.style();
     let number = muted.unwrap_or(number);
-    let old = display
-        .old_coordinate()
-        .map_or(String::new(), |coordinate| {
-            (coordinate.line + 1).to_string()
-        });
-    let new = display
-        .new_coordinate()
-        .map_or(String::new(), |coordinate| {
-            (coordinate.line + 1).to_string()
-        });
+    let old = display.old_coordinate().map(|coordinate| coordinate.line + 1);
+    let new = display.new_coordinate().map(|coordinate| coordinate.line + 1);
     let (old_width, new_width) = number_widths(group);
     append_change_row(
         metadata,
         row,
         change,
-        vec![
-            TextChunk {
-                text: format!("{old:>old_width$}"),
-                capture: if display.old_coordinate().is_some() {
-                    number
-                } else {
-                    background
-                }
-                .into(),
-            },
-            TextChunk {
-                text: "  ".into(),
-                capture: background.into(),
-            },
-            TextChunk {
-                text: format!("{new:>new_width$}"),
-                capture: if display.new_coordinate().is_some() {
-                    number
-                } else {
-                    background
-                }
-                .into(),
-            },
-            TextChunk {
-                text: "  ".into(),
-                capture: background.into(),
-            },
-        ],
+        line_number(old, old_width, number, background)
+            .into_iter()
+            .chain(line_number(new, new_width, number, background))
+            .collect(),
         indent,
     )?;
     if display.is_gap() {

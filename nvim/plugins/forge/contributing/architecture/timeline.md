@@ -40,6 +40,14 @@ Spawn rows link to the corresponding child transcript. Codex child interactions 
 
 The transcript keeps interim replies in the Thought fold and places the confirmed final reply outside it. Interrupted assistant messages remain in history but do not appear as completed answers. A suggestion preview uses the captured source and edit coordinates, so a later worktree change cannot silently change the proposal.
 
+### Linked source excerpts
+
+Harness verifies a linked quote against the workspace file before adding context.
+The session view keeps the verified source and expansion state with the message.
+It projects line numbers into the gutter so copying code omits the numbers.
+Excerpts share gap controls and highlighting with diffs. Expanding a gap reveals
+lines from the same source snapshot and preserves the authored message.
+
 ## Node state and paging
 
 The presentation tracks expansion by node identity. Reflow can change screen rows without losing the selected exchange. A page request addresses an existing node and revision. Obsolete replies cannot attach output to a replacement node. Closing a fold removes its visible descendants while keeping their expansion choices.
