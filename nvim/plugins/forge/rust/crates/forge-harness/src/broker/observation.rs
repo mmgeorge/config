@@ -1192,6 +1192,7 @@ impl BrokerObserver {
             show_transcript_guides: settings.show_transcript_guides.unwrap_or(true),
             show_exchange_timestamps: settings.show_exchange_timestamps.unwrap_or(true),
             show_sticky_prompt: settings.show_sticky_prompt.unwrap_or(true),
+            auto_scroll_timeline: settings.auto_scroll_timeline.unwrap_or(true),
             check_editing: self.check_editing.load(Ordering::Acquire),
             tui_test: settings.tui_test.unwrap_or(false),
             runtime_epoch: self.runtime_epoch.clone(),

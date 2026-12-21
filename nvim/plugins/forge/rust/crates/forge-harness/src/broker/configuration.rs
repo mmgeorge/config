@@ -1353,6 +1353,7 @@ impl HarnessBroker {
             || candidate.params.show_transcript_guides.is_some()
             || candidate.params.show_exchange_timestamps.is_some()
             || candidate.params.show_sticky_prompt.is_some()
+            || candidate.params.auto_scroll_timeline.is_some()
         {
             crate::settings::SettingScope::Session
         } else {
@@ -1427,6 +1428,10 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.params.show_sticky_prompt {
                 portable.show_sticky_prompt = Some(enabled);
+                changed = true;
+            }
+            if let Some(enabled) = candidate.params.auto_scroll_timeline {
+                portable.auto_scroll_timeline = Some(enabled);
                 changed = true;
             }
         }

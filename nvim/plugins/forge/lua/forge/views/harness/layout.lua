@@ -359,12 +359,49 @@ function M.position_tail(transcript_buf, transcript_win, visible_height)
   end)
 end
 
+---Show a long response from its prompt, allowing room for the cursor's scroll margin.
+---@param window integer
+---@param line integer One-based prompt line.
+---@param fill integer Timestamp rows above the prompt.
+---@param height integer Available text rows.
+function M.position_prompt(window, line, fill, height)
+  vim.api.nvim_win_set_cursor(window, { line, 0 })
+  vim.api.nvim_win_call(window, function()
+    local scrolloff = vim.wo[window].scrolloff
+    if scrolloff < 0 then scrolloff = vim.o.scrolloff end
+    local margin = math.min(scrolloff, math.floor((height - 1) / 2))
+    if margin > 0 then vim.cmd("normal! " .. margin .. "gj") end
+    vim.fn.winrestview({ topline = line, skipcol = 0, topfill = fill, leftcol = 0 })
+  end)
+end
+
+---Show the end of an exchange above later history without pulling earlier rows down.
+---@param window integer
+---@param line integer One-based final line.
+function M.position_exchange_end(window, line)
+  vim.api.nvim_win_call(window, function()
+    local top = vim.fn.winsaveview()
+    vim.api.nvim_win_set_cursor(window, { line, 0 })
+    vim.cmd("normal! $zb")
+    if vim.fn.line("w0") < top.topline then
+      vim.fn.winrestview({ topline = top.topline, topfill = top.topfill, skipcol = top.skipcol })
+    end
+  end)
+end
+
+---Check whether the last display row fits below the current top line, including wrapped text.
+---@param transcript_buf integer
+---@param transcript_win integer
+---@return boolean
+function M.at_tail(transcript_buf, transcript_win)
+  return vim.fn.line("w0", transcript_win) >= M.maximum_content_topline(transcript_buf, transcript_win)
+end
+
 ---Reveal newly overflowing content while retaining blank space left by a shrinking tail.
 ---@param transcript_buf integer
 ---@param transcript_win integer
 function M.follow_tail(transcript_buf, transcript_win)
-  local topline = vim.fn.line("w0", transcript_win)
-  if topline < M.maximum_content_topline(transcript_buf, transcript_win) then
+  if not M.at_tail(transcript_buf, transcript_win) then
     M.position_tail(transcript_buf, transcript_win)
   end
 end

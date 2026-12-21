@@ -130,6 +130,7 @@ M.empty_diff_rows = {}
 ---@field show_transcript_guides? boolean
 ---@field show_exchange_timestamps? boolean
 ---@field show_sticky_prompt? boolean
+---@field auto_scroll_timeline? boolean
 ---@field subagent_tools? boolean
 ---@field lsp_tools? boolean
 ---@field session_tools? boolean

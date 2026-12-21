@@ -650,6 +650,7 @@ local function render()
     workspace = state.session.workspace,
     show_exchange_timestamps = state.show_exchange_timestamps,
     show_sticky_prompt = state.show_sticky_prompt,
+    auto_scroll_timeline = state.auto_scroll_timeline,
     startup_trace = state.startup_trace,
     attachment = startup_attachment,
     capability = function() return state.capability end,

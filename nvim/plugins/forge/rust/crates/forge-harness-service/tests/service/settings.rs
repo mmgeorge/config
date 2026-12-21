@@ -191,6 +191,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
             approval_mode: Some(ApprovalMode::Deny),
             show_token_usage: Some(false),
             show_sticky_prompt: Some(false),
+            auto_scroll_timeline: Some(false),
             ..PortableSettings::default()
         },
     )).await?;
@@ -209,6 +210,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         .context("missing initial snapshot")?;
     assert_eq!(initial.show_token_usage, Some(false));
     assert!(!initial.show_sticky_prompt);
+    assert!(!initial.auto_scroll_timeline);
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
     assert_eq!(initial.session.model, "mock-model");
     assert_eq!(initial.session.model, preview.model);
@@ -264,6 +266,35 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
     assert!(!disabled.lsp_tools);
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     assert_eq!(snapshot.desired.subagent_tools, Some(false));
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let session = Some(test.session.as_str());
+    let resume = ResumeSession {
+        session_id: test.session.as_str().into(),
+    };
+    let initial = test.client.rpc(session, resume.clone()).await?;
+    assert!(initial.auto_scroll_timeline);
+
+    test.client
+        .rpc(
+            session,
+            ConfigureSession::default().auto_scroll_timeline(false),
+        )
+        .await?;
+    let updated = test.client.rpc(session, resume).await?;
+    assert!(!updated.auto_scroll_timeline);
+    let settings = test
+        .client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
+    assert_eq!(settings.layers.session.auto_scroll_timeline, Some(false));
+    let sibling = test.client.rpc(session, NewSessionRequest::default()).await?;
+    assert!(sibling.auto_scroll_timeline);
     test.shutdown().await
 }
 

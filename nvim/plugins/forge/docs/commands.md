@@ -2552,29 +2552,23 @@ checks, with their answer control beside the phase label.
 Formatting checks show file counts only when the formatter supplies a total or reports
 file outcomes. Otherwise, the running check shows its label and elapsed time.
 
-While the prompt buffer is focused, new activity in the current live exchange
-scrolls the transcript only when new content needs more room. Folding progress or
-shrinking status leaves blank space below the transcript instead of moving earlier rows down.
-While the transcript is focused, updates preserve the cursor and reading position,
-including when the thought preview changes. Active selections retain both endpoints and their selection type.
-If selected text disappears, each endpoint moves to the nearest surviving position.
-The reading position holds while the cursor is outside the transcript's bottom scroll
-margin of three rows. A cursor on the last rows of the streaming exchange lies inside
-that margin, so Neovim advances the view as rows arrive below it to keep the margin
-visible; a cursor on an earlier line leaves the view where it is.
-Submitting a prompt positions the transcript at its tail once.
-When an exchange finishes, Harness reveals it if focus is outside that transcript.
-Completion is an explicit reveal: if the prompt and response fit in the visible
-transcript window, Harness aligns the exchange to the bottom. Otherwise, it places the prompt at the top so you can
-read the response from its beginning.
-This decision uses current focus, not previous scrolling or cursor movement.
-An exchange that hands off to a queued message is not revealed, because that
-message's turn takes its place at the end of the transcript a moment later.
-Focused transcripts and folded responses keep their reading position, within the
-same scroll margin.
-Skipped reveals do not run later when focus changes. An exchange that finishes while
-its tab is hidden is revealed when you show the tab again, by the same rules, unless
-focus is then in its transcript.
+**Auto-scroll at timeline end** under `/config` → **System** → **Display** is on
+by default. Each transcript window follows new activity while it shows the bottom
+of the timeline. Scroll up to keep your place, even while typing in the prompt.
+Scroll back to the bottom to resume following. Turning the setting off stops
+both live scrolling and the automatic reveal of completed responses.
+Submitting a prompt always jumps to the bottom.
+Folding progress or shrinking status can leave blank space below the transcript.
+Active selections keep both endpoints and their selection type. If selected text
+disappears, each endpoint moves to the nearest surviving position.
+
+When an exchange finishes, Harness reveals the response only in windows that
+were at the bottom. If the prompt and response fit, Harness aligns the exchange
+to the bottom. Otherwise, it places the prompt at the top so you can read the
+response from its beginning. Folded responses and exchanges that hand off to a
+queued message skip this reveal. If the tab is hidden, Harness defers the
+reveal until you show the tab again.
+
 Codex and Copilot request concise reasoning summaries when the selected model supports them.
 Claude Code always streams summarized thinking. Antigravity retains provider-defined summary detail
 through its ACP integration.
@@ -3081,7 +3075,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff, Hide rename references, Highlight diff delimiters and Detect extractions under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Auto-scroll at timeline end, Tree-sitter diff, Hide rename references, Highlight diff delimiters and Detect extractions under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

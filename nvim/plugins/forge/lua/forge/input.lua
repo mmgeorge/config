@@ -72,6 +72,14 @@ function M.set_wrapping(view, wrapping)
   if view.active then present(view) end
 end
 
+---Update the cursor margin while retaining the original window options for release.
+---@param view ForgeInputView
+---@param rows integer
+function M.set_scrolloff(view, rows)
+  view.scrolloff = rows
+  if view.active then present(view) end
+end
+
 ---@class ForgeDocumentInput
 ---@field document string
 ---@field revision integer

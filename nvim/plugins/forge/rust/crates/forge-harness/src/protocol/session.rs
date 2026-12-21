@@ -91,6 +91,8 @@ pub struct SessionSnapshot {
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
+    /// Whether live transcript windows follow updates at the bottom.
+    pub auto_scroll_timeline: bool,
     /// Whether the host exposes language server tools to this session.
     pub lsp_tools: bool,
     /// Visibility of token counts inherited from defaults.

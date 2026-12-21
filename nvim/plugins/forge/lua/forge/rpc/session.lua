@@ -107,6 +107,7 @@ local M = {}
 ---@field show_transcript_guides boolean
 ---@field show_exchange_timestamps boolean
 ---@field show_sticky_prompt boolean
+---@field auto_scroll_timeline boolean
 ---@field check_editing boolean
 ---@field tui_test? boolean
 ---@field checks_running boolean

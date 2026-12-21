@@ -300,6 +300,59 @@ T["signed response rows show literal signs in folded and expanded transcripts"] 
   end
 end
 
+local function survey_timeline()
+  local owner, window, input, take, reply = timeline_scene()
+  local height = vim.api.nvim_win_get_height(window)
+  local function publish(revision, lifecycle)
+    local exchange = { id = "survey", kind = "exchange", lifecycle = lifecycle, display = "full",
+      default_display = "full", generation = 1, content_revision = revision, loaded_rows = 1,
+      loaded_bytes = 6, order = 0, more = false }
+    local blocks = {
+      { id = "survey", text = { "Survey" }, metadata = { node = exchange, target = {}, decoration = {}, editable_region = {} } },
+      { id = "results", text = vim.fn["repeat"]({ "Observation" }, height + revision * 5),
+        metadata = { target = {}, decoration = {}, editable_region = {},
+          layout = { indent = 2, marker = { text = "*", capture = "ForgeHarnessResponse" } } } },
+    }
+    if revision > 1 then owner.sync() end
+    reply(take(revision == 1 and "open" or "sync"), {
+      [revision == 1 and "transcript" or "snapshot"] = { document = owner.document, revision = revision, block = blocks },
+    })
+    wait_until(function() return owner.ready and not owner.syncing end, "survey did not publish")
+  end
+  publish(1, "live")
+  vim.api.nvim_set_current_win(input)
+  return owner, window, publish
+end
+
+T["timeline follows the bottom across focus changes and leaves history in place"] = function()
+  local owner, window, publish = survey_timeline()
+  local input = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_call(window, function() vim.cmd("normal! ggzt") end)
+  publish(2, "live")
+  eq(vim.fn.line("w0", window), 1)
+  vim.api.nvim_set_current_win(window)
+  vim.cmd("normal! Gzb")
+  publish(3, "live")
+  eq(vim.fn.line("w$", window), vim.api.nvim_buf_line_count(owner.transcript.buffer))
+  vim.cmd("normal! ggzt")
+  vim.api.nvim_set_current_win(input)
+  publish(4, "settled")
+  eq(vim.fn.line("w0", window), 1)
+end
+
+T["disabling auto-scroll keeps the timeline still through streaming and completion"] = function()
+  local owner, window, publish = survey_timeline()
+  owner.set_auto_scroll(false)
+  owner.follow_tail()
+  local top = vim.fn.line("w0", window)
+  publish(2, "live")
+  eq(vim.fn.line("w0", window), top)
+  owner.follow_tail()
+  top = vim.fn.line("w0", window)
+  publish(3, "settled")
+  eq(vim.fn.line("w0", window), top)
+end
+
 T["completed response anchors to the visible commentary steer and skips unconfirmed steering"] = function()
   local owner, window, input, take, reply = timeline_scene()
   local function row(id, capture, kind, parent)
@@ -3824,21 +3877,21 @@ T["a delayed capability reply cannot replace a new session's discovery error"] =
   assert(vim.tbl_contains(errors:messages(), "Catalog unavailable"))
 end
 
-local function timeout_editor(id)
+local function workspace_settings(category)
   vim.o.columns = 130
   require("forge").setup({ harness = { provider = "mock" } })
   local picker = require("forge.views.picker")
   local settings = require("forge.views.harness.settings")
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win(), closed = function() end }
-  local configured = { id = "timeout-settings", provider = "mock", approval_timeout = { amount = 10, unit = "m" } }
+  local configured = { id = "garden-settings", provider = "mock", approval_timeout = { amount = 10, unit = "m" } }
   local state = { session = configured }
-  local timeout = { configured = configured, count = 0 }
+  local fixture = { configured = configured, count = 0 }
   local rpc = require("forge.rpc")
   local client = mock_client.new()
   client:respond(rpc.host_trace_status, { level = "none" })
   local layer = { approval_timeout = { amount = 10, unit = "m" } }
   client:handle(rpc.settings_get, function(request)
-    request:reply({ revision = timeout.count, selected_provider = "mock", provider_features = {},
+    request:reply({ revision = fixture.count, selected_provider = "mock", provider_features = {},
       layers = { global = {}, user = {}, workspace = layer }, model_catalog = { models = {}, capability = {} } })
   end)
   client:handle(rpc.background_settings, function(request)
@@ -3847,32 +3900,30 @@ local function timeout_editor(id)
   client:handle(rpc.settings_update, function(request)
     local value = request.spec.params.desired
     eq(request.spec.params.scope, "workspace")
-    timeout.count = timeout.count + 1
+    fixture.count = fixture.count + 1
     local function complete(applied)
       if applied then
         layer = vim.deepcopy(value)
         for key, entry in pairs(value) do configured[key] = entry end
-        request:reply({ revision = timeout.count })
+        request:reply({ revision = fixture.count })
       else
         request:fail("fixture write failure")
       end
     end
-    if timeout.defer then timeout.complete = complete else complete(true) end
+    if fixture.defer then fixture.complete = complete else complete(true) end
   end)
-  local function edit(id)
+  function fixture.select(id)
     local current = picker._state_for_test()
     local page = require("forge.views.picker.state").page(current.state, current.spec)
     for index, option in ipairs(page.option_list) do
       if option.id == id then
-        assert(#option.fields == 1, "timeout uses separate amount and unit fields")
-        timeout.label = option.label
+        fixture.label = option.label
         current.state.selected_index_by_page[page.id] = index
         picker.update(current.spec)
-        keymap.invoke("<CR>", { buffer = current.buf })
-        return assert(current.field_editor)
+        return option.fields[1]
       end
     end
-    error("missing timeout " .. id)
+    error("missing setting " .. id)
   end
   MiniTest.finally(function() pcall(picker.close, false) end)
   settings.open(state, host)
@@ -3882,11 +3933,29 @@ local function timeout_editor(id)
     local spec = picker._state_for_test().spec
     return spec.page_list[spec.initial_page].id == "workspace"
   end, "workspace settings did not finish loading")
-  keymap.invoke("<Down>", bindings)
-  keymap.invoke("<Down>", bindings)
+  local spec = picker._state_for_test().spec
+  local categories = spec.page_list[spec.initial_page].category_list
+  local index = vim.fn.index(categories, category)
+  assert(index >= 0, "missing category " .. category)
+  for _ = 1, index do keymap.invoke("<Down>", bindings) end
   keymap.invoke("<CR>", bindings)
+  return fixture, bindings
+end
+
+T["workspace display settings toggle timeline following from its enabled default"] = function()
+  local fixture, bindings = workspace_settings("System")
+  eq(fixture.select("auto-scroll-timeline").value, true)
+  keymap.invoke("<Space>", bindings)
+  eq(fixture.configured.auto_scroll_timeline, false)
+  eq(fixture.select("auto-scroll-timeline").value, false)
+end
+
+local function timeout_editor(id)
+  local timeout, bindings = workspace_settings("Permissions")
   function timeout.open()
-    timeout.editor = edit(id)
+    timeout.select(id)
+    keymap.invoke("<CR>", bindings)
+    timeout.editor = assert(require("forge.views.picker")._state_for_test().field_editor)
   end
   function timeout.press(key)
     keymap.invoke(key, { buffer = timeout.editor.buffer })

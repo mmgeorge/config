@@ -247,3 +247,5 @@ supportsst
 exceedslimit
 Multipoint
 featurelayer
+
+vscode

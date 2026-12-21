@@ -136,6 +136,7 @@ submitted_layer! {
     show_transcript_guides: bool,
     show_exchange_timestamps: bool,
     show_sticky_prompt: bool,
+    auto_scroll_timeline: bool,
     skill: BTreeMap<String, bool>,
     mcp: BTreeMap<String, bool>,
 }

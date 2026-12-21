@@ -5,27 +5,90 @@ local layout = require("forge.views.harness.layout")
 ---@field newest? string Newest exchange seen in transcript order.
 ---@field settled boolean Whether that exchange had completed.
 ---@field revision? integer Last observed transcript revision.
----@field composer_window? integer Window whose focus enables live progress following.
----@field deferred? string Completed exchange whose reveal waits for a window of the current tab
----  page, because it finished while every transcript window was in a hidden tab page.
+---@field owner HarnessPresentation
+---@field following? table<integer, true> Windows at the bottom before the first edit in a sync.
+---@field deferred? table<integer, true> Windows awaiting a completed response in a hidden tab.
 local Reveal = {}
 Reveal.__index = Reveal
 
----Create a progress and completion observer without retaining viewport snapshots.
----@param composer_window? integer
+---@param owner HarnessPresentation
 ---@return HarnessResponseReveal
-function Reveal.new(composer_window)
-  return setmetatable({ settled = false, composer_window = composer_window }, Reveal)
+function Reveal.new(owner)
+  return setmetatable({ settled = false, owner = owner }, Reveal)
 end
 
----Report whether focus is in the composer or in a popup entered from it, such as a permission
----review, so a popup that takes focus mid-stream does not stop the transcript from following.
----@return boolean
-function Reveal:composer_focused()
+---Sample once per sync so the first patch cannot displace the bottom for the rest of the batch.
+function Reveal:capture()
+  if self.following or not self.owner.auto_scroll_timeline then return end
+  local buffer = self.owner.transcript.buffer
+  self.following = {}
+  for window in pairs(self.owner.views) do
+    if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
+      and layout.at_tail(buffer, window) then
+      self.following[window] = true
+    end
+  end
+end
+
+---Follow live output or reveal a complete response in windows that were at the bottom.
+---@param reset? boolean Adopt initial or switched history without revealing it.
+---@param handoff? boolean A queued turn will immediately replace the completed exchange.
+function Reveal:publish(reset, handoff)
+  local document = self.owner.transcript
+  if not reset and self.revision == document.revision and not self.deferred then
+    self.following = nil
+    return
+  end
+  local target = self:target(document)
+  local follow = target.live and self.revision ~= document.revision
+  local deferred = self.exchange == target.exchange and self.deferred or nil
+  local completed = target.settled and (self.exchange ~= target.exchange or not self.settled or deferred)
+  local windows = deferred or self.following
+  self.exchange, self.newest = target.exchange, target.newest
+  self.settled, self.revision = target.settled, document.revision
+  self.following, self.deferred = nil, nil
+  if reset or not self.owner.auto_scroll_timeline or not windows then return end
+  if follow or (completed and target.first_row and not handoff) then
+    self:show(windows, target)
+  end
+end
+
+---Defer completed responses in hidden tabs and leave active selections intact.
+function Reveal:show(windows, target)
+  local tabpage = vim.api.nvim_get_current_tabpage()
   local current = vim.api.nvim_get_current_win()
-  if current == self.composer_window then return true end
-  if vim.api.nvim_win_get_config(current).relative == "" then return false end
-  return self.composer_window ~= nil and vim.fn.win_getid(vim.fn.winnr("#")) == self.composer_window
+  local selecting = vim.fn.mode():match("^[vV\22sS\19]")
+  for window in pairs(windows) do
+    if self.owner.views[window] and vim.api.nvim_win_is_valid(window)
+      and vim.api.nvim_win_get_buf(window) == self.owner.transcript.buffer and not (window == current and selecting) then
+      if target.settled and vim.api.nvim_win_get_tabpage(window) ~= tabpage then
+        self.deferred = self.deferred or {}
+        self.deferred[window] = true
+      else
+        self:position(window, target)
+      end
+    end
+  end
+end
+
+---Keep the prompt visible when the completed exchange exceeds the window.
+function Reveal:position(window, target)
+  local buffer = self.owner.transcript.buffer
+  if target.settled then
+    local height = vim.api.nvim_win_get_height(window) - (vim.wo[window].winbar ~= "" and 1 or 0)
+    local measured = vim.api.nvim_win_text_height(window, { start_row = target.first_row, end_row = target.last_row })
+    if measured.all > height then
+      layout.position_prompt(window, target.first_row + 1, target.prompt_fill, height)
+      return
+    end
+  end
+  if target.last_row < vim.api.nvim_buf_line_count(buffer) - 1 then
+    layout.position_exchange_end(window, target.last_row + 1)
+  elseif target.live then
+    layout.follow_tail(buffer, window)
+  else
+    layout.position_tail(buffer, window)
+  end
 end
 
 ---Select the live exchange, retaining its bounds through settlement until a newer exchange opens.
@@ -55,14 +118,8 @@ local function follows_output(document, parent)
   return node and node ~= vim.NIL and node.kind == "thought" and (not node.parent or node.parent == vim.NIL)
 end
 
----Follow live progress from the composer and reveal completed exchanges outside transcript focus.
----@param document table Committed native transcript replica.
----@param views table<integer, table> Attached transcript windows.
----@param reset? boolean Adopt initial or switched history without revealing it.
----@param handoff? boolean The host reports that a queued turn follows the settled exchange. The
----successor replaces that exchange at the tail within a few owner steps, so revealing it would
----move the transcript twice; the settlement is adopted as seen instead.
-function Reveal:publish(document, views, reset, handoff)
+---Find the rows belonging to the live or most recently completed exchange.
+function Reveal:target(document)
   local prompt_row, response_row
   local complete_response = true
   local exchange, settled, live
@@ -101,74 +158,17 @@ function Reveal:publish(document, views, reset, handoff)
       end
     end
   end
-  local completed = exchange and settled and (self.exchange ~= exchange or not self.settled
-    or self.deferred == exchange)
-  local follow = live and self.revision ~= document.revision and self:composer_focused()
-  self.exchange, self.settled, self.newest = exchange, settled == true, newest
-  self.revision = document.revision
-  self.deferred = nil
-  if reset or handoff and not follow
-    or not follow and (not completed or not response_row or not complete_response) then return end
-  if vim.api.nvim_get_current_buf() == document.buffer then return end
-
-  local first_row = not follow and require("forge.buffer").physical_row(document, prompt_row or response_row) or nil
+  local first_row
+  if settled and response_row and complete_response then
+    first_row = require("forge.buffer").physical_row(document, prompt_row or response_row)
+  end
   local last_row = vim.api.nvim_buf_line_count(document.buffer) - 1
   if finish < document.sequence:count() - 1 then
     local _, next_row = document.sequence:position(document.sequence:at(finish + 1).id)
     last_row = require("forge.buffer").physical_row(document, next_row) - 1
   end
-  local function position_end(window)
-    if finish == document.sequence:count() - 1 then
-      if follow then
-        layout.follow_tail(document.buffer, window)
-      else
-        layout.position_tail(document.buffer, window)
-      end
-    else
-      local top = vim.api.nvim_win_call(window, vim.fn.winsaveview)
-      vim.api.nvim_win_set_cursor(window, { last_row + 1, 0 })
-      vim.api.nvim_win_call(window, function() vim.cmd("normal! $zb") end)
-      vim.api.nvim_win_call(window, function()
-        local current = vim.fn.winsaveview()
-        if current.topline < top.topline then
-          current.topline, current.topfill, current.skipcol = top.topline, top.topfill, top.skipcol
-          vim.fn.winrestview(current)
-        end
-      end)
-    end
-  end
-  local tabpage = vim.api.nvim_get_current_tabpage()
-  local shown = false
-  for window in pairs(views) do
-    if vim.api.nvim_win_is_valid(window)
-      and vim.api.nvim_win_get_buf(window) == document.buffer
-      and vim.api.nvim_win_get_tabpage(window) == tabpage then
-      shown = true
-      if follow then
-        position_end(window)
-      else
-        local height = vim.api.nvim_win_get_height(window) - (vim.wo[window].winbar ~= "" and 1 or 0)
-        -- Keep the prompt visible when the completed exchange exceeds the window.
-        local measured = vim.api.nvim_win_text_height(window, { start_row = first_row, end_row = last_row })
-        if measured.all <= height then
-          position_end(window)
-        else
-          vim.api.nvim_win_set_cursor(window, { first_row + 1, 0 })
-          vim.api.nvim_win_call(window, function()
-            local scrolloff = vim.wo[window].scrolloff
-            if scrolloff < 0 then scrolloff = vim.o.scrolloff end
-            local margin = math.min(scrolloff, math.floor((height - 1) / 2))
-            if margin > 0 then vim.cmd("normal! " .. margin .. "gj") end
-            local view = vim.fn.winsaveview()
-            view.topline, view.skipcol, view.topfill, view.leftcol = first_row + 1, 0, prompt_fill, 0
-            vim.fn.winrestview(view)
-          end)
-        end
-      end
-    end
-  end
-  -- Nobody saw the exchange finish, so its reveal runs when its tab page is shown again.
-  if not shown and not follow then self.deferred = exchange end
+  return { exchange = exchange, newest = newest, live = live == true, settled = settled == true,
+    first_row = first_row, last_row = last_row, prompt_fill = prompt_fill }
 end
 
 return Reveal

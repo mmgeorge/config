@@ -354,6 +354,9 @@ pub struct PortableSettings {
     /// Pins the opening prompt while scrolling, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_sticky_prompt: Option<bool>,
+    /// Automatic following at the bottom of a live transcript, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_scroll_timeline: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
@@ -455,6 +458,11 @@ impl PortableSettings {
                 self.show_sticky_prompt.is_some()
                     && self.show_sticky_prompt != previous.show_sticky_prompt,
             ),
+            (
+                "auto_scroll_timeline",
+                self.auto_scroll_timeline.is_some()
+                    && self.auto_scroll_timeline != previous.auto_scroll_timeline,
+            ),
             ("skill", self.skill != previous.skill),
             ("mcp", self.mcp != previous.mcp),
         ]
@@ -532,6 +540,9 @@ impl PortableSettings {
         }
         if overriding.show_sticky_prompt.is_some() {
             self.show_sticky_prompt = overriding.show_sticky_prompt;
+        }
+        if overriding.auto_scroll_timeline.is_some() {
+            self.auto_scroll_timeline = overriding.auto_scroll_timeline;
         }
         if overriding.approval_timeout.is_some() {
             self.approval_timeout = overriding.approval_timeout;

@@ -187,6 +187,7 @@ local M = {}
 ---@field show_transcript_guides? boolean
 ---@field show_exchange_timestamps? boolean
 ---@field show_sticky_prompt? boolean
+---@field auto_scroll_timeline? boolean
 ---@field plan_executor_enabled? boolean
 ---@field plan_executor_model? string
 ---@field plan_executor_effort? string

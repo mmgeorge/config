@@ -59,6 +59,7 @@ local configuration_field_description = {
   ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
   ["exchange-timestamps"] = "Show when each exchange started above its prompt.",
   ["sticky-prompt"] = "Keep the opening prompt visible when you scroll past it.",
+  ["auto-scroll-timeline"] = "Follow live output and reveal completed replies when the timeline is scrolled to the end.",
   ["tree-sitter-diff"] = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line.",
   ["diff-extractions"] = "Compare extracted code at its new helper in new Tree-sitter Status views. Expand the call to see the original.",
   ["hide-rename-references"] = "In new Tree-sitter Status views, highlight the declaration without repeating the rename at each reference in the same file.",
@@ -618,6 +619,8 @@ function M.open_scoped(state, host, resume_state, defaults)
         configure({ show_exchange_timestamps = not active.show_exchange_timestamps })
       elseif id == "sticky-prompt" then
         configure({ show_sticky_prompt = not active.show_sticky_prompt })
+      elseif id == "auto-scroll-timeline" then
+        configure({ auto_scroll_timeline = active.auto_scroll_timeline == false })
       elseif id == "tree-sitter-diff" or id == "diff-delimiters" or id == "diff-extractions" or id == "hide-rename-references" then
         local key = id:gsub("-", "_")
         configure({ [key] = not active[key] })
@@ -800,6 +803,9 @@ function M.open_scoped(state, host, resume_state, defaults)
             }),
             row("system", "sticky-prompt", "Display", "Sticky prompt", {
               field("sticky-prompt", "toggle", active.show_sticky_prompt ~= false, "Enabled"),
+            }),
+            row("system", "auto-scroll-timeline", "Display", "Auto-scroll at timeline end", {
+              field("auto-scroll-timeline", "toggle", active.auto_scroll_timeline ~= false, "Enabled"),
             }),
             row("system", "tree-sitter-diff", "Display", "Tree-sitter diff", {
               field("tree-sitter-diff", "toggle", active.tree_sitter_diff, "Enabled"),

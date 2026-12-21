@@ -320,9 +320,7 @@ local function submit(review, method, params, settle)
       and current.plan.historical_revision == review.plan.historical_revision and current or review
     local harness = session.harness
     local decision = method == rpc.active.plan_accept or method == rpc.active.plan_changes_request
-    -- A decision starts a new exchange like a composer submission does, so it resumes following
-    -- the transcript tail. Live follow is gated on composer focus, so the review hands focus
-    -- straight to the composer rather than through the transcript window.
+    -- A decision starts a new exchange, so resume following just as a prompt submission does.
     if not completed.owner.closed then close_review(completed, decision and harness.composer_win or nil) end
     if decision and harness.presentation and harness.presentation.follow_tail then harness.presentation.follow_tail() end
     -- The read presents any question the decision raised. An acceptance made while the task is

@@ -68,6 +68,6 @@ For running headings, tools, tool groups, checks, and child agent rows, Rust att
 
 ## Transcript window and pickers
 
-The editor follows new output while the reader stays at the tail and preserves the reading position when the reader moves away. Session selection and the session handling a callback can differ. A background reply therefore cannot decide which composer receives the next submission.
+Before committing the first patch or snapshot in an update, the editor checks which transcript windows show the bottom of the timeline. Only those windows follow live output or reveal a completed response. Checking before the text changes lets the editor distinguish new rows from a reader scrolling up, even when the prompt has focus. Session selection and the session handling a callback can differ. A background reply therefore cannot decide which composer receives the next submission.
 
 When switching sessions in place, Neovim prepares the target transcript in a hidden window. The current panes and picker stay visible until the target can replace them together. A superseded switch discards its hidden window. Leaving a session retains its buffers and draft for reuse. Deleting it releases its presentation, subscriptions and buffers.

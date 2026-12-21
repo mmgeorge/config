@@ -92,6 +92,7 @@ local function default_settings(provider, workspace, source)
     effort = active.effort or harness.effort or "default", service_tier = active.service_tier or "default",
     approval_mode = "ask", status_thoughts = true, show_token_usage = true, show_context_growth = false,
     show_transcript_guides = true, show_exchange_timestamps = true, show_sticky_prompt = true,
+    auto_scroll_timeline = true,
     session_tools = true, subagent_tools = true, lsp_tools = true, check_editing = false, tui_test = false,
     logging = config.options.log_level, shell = "system", approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
     access = require("forge.views.harness.access").policy({}), branch_prefix = config.options.branch_prefix or "",
@@ -165,10 +166,16 @@ function M.open(host, source, resume_state)
     local saving = false
     local function write(selected_scope, edit, completed)
       local desired = vim.deepcopy(snapshot.layers[selected_scope] or vim.empty_dict())
+      local previous_scroll = desired.auto_scroll_timeline
       edit(desired)
       if not next(desired) then desired = vim.empty_dict() end
       rpc.settings_update(nil, { scope = selected_scope, provider = provider, workspace = workspace,
         expected_revision = snapshot.revision, desired = desired }, function(_, save_failure)
+        -- Read the effective preference after a toggle or unset, including higher-priority overrides.
+        if not save_failure and state.source and state.source.presentation
+          and previous_scroll ~= desired.auto_scroll_timeline then
+          require("forge.views.harness.controller").synchronize_state(nil, state.source)
+        end
         if not current() then return end
         if save_failure then notifications.error(save_failure, "ForgeConfig") end
         target.refresh(function(loaded)

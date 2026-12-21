@@ -39,10 +39,12 @@ function M.open(options, callback)
   ---@class HarnessPresentation
   ---@field status_view HarnessStatusView
   ---@field sticky_prompt ForgeStickyPrompt
+  ---@field auto_scroll_timeline boolean
   ---@field can_interrupt_steering? boolean
   ---@field runtime_epoch? string Runtime epoch of the host session owner that holds the documents,
   ---  when `options.runtime_epoch` reports one.
   local owner = { document = identity, closed = false, syncing = false, pending = false, output = {},
+    auto_scroll_timeline = options.auto_scroll_timeline ~= false,
     session_id = options.session_id, host_generation = client.host_get_generation(), views = {},
     runtime_epoch = options.runtime_epoch and options.runtime_epoch() or nil,
     timeline_key = "main", timeline_view = {}, timeline_history = {}, epoch = 0 }
@@ -56,7 +58,7 @@ function M.open(options, callback)
     return owner.host_generation == client.host_get_generation()
       and (owner.runtime_epoch == nil or options.runtime_epoch() == owner.runtime_epoch)
   end
-  local response_reveal = require("forge.views.harness.response_reveal").new(options.composer_window)
+  local response_reveal = require("forge.views.harness.response_reveal").new(owner)
   local exchange_preview_update
   local function exchange_row(exchange_id)
     local transcript = owner.transcript
@@ -239,11 +241,28 @@ function M.open(options, callback)
   end
   -- Only an acknowledged profile can suppress a subsequent resize for that view.
   local acknowledged_width = {}
+  -- Neovim otherwise scrolls by the margin when new rows appear below the last-line cursor.
+  local function transcript_margin()
+    return owner.auto_scroll_timeline and 3 or 0
+  end
+
+  ---Apply the display preference to current splits and subsequent attachments.
+  ---@param enabled boolean
+  function owner.set_auto_scroll(enabled)
+    if owner.auto_scroll_timeline == enabled then return end
+    owner.auto_scroll_timeline = enabled
+    for window, view in pairs(owner.views) do
+      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == owner.transcript.buffer then
+        input.set_scrolloff(view, transcript_margin())
+      end
+    end
+  end
+
   local function view_for(window)
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= owner.transcript.buffer then return nil end
     local view = owner.views[window]
     if view then return view end
-    view = layout.open_transcript_view(owner.transcript, window)
+    view = layout.open_transcript_view(owner.transcript, window, transcript_margin())
     owner.views[window] = view
     local width = require("forge.width").capture(window)
     request({ operation = "open_view", document = identity, view = view.id, width = width }, function(_, failure)
@@ -377,6 +396,7 @@ function M.open(options, callback)
     expected_changedtick = transcript_tick, filetype = "ForgeHarness", notice = notice,
     before_commit = function()
       if transfer_timing and not transfer_timing.commit then transfer_timing.commit = perf.now() end
+      if owner.ready then response_reveal:capture() end
       if not owner.save_timeline then return end
       local saved = {}
       for _, window in ipairs(vim.fn.win_findbuf(options.transcript_buffer)) do
@@ -417,7 +437,6 @@ function M.open(options, callback)
     if owner.closed or options.composer_window == composer_window then return end
     assert(options.composer_window == nil, "presentation composer is already bound")
     options.composer_window, status_options.composer_window = composer_window, composer_window
-    response_reveal.composer_window = composer_window
     local status_view = owner.status_view
     status_view.release_geometry = require("forge.views.harness.layout").observe_composer(composer_window,
       function() status_view:resize() end)
@@ -425,7 +444,8 @@ function M.open(options, callback)
   end
   owner.selection = require("forge.document_commands").attach_selection(owner.transcript, { normalize = false })
   owner.transcript.fold_loading = {}
-  owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window, nil, requested and requested.view_id)
+  owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window,
+    transcript_margin(), requested and requested.view_id)
   owner.views[options.transcript_window] = owner.view
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
   owner.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(
@@ -458,7 +478,7 @@ function M.open(options, callback)
     owner.status_view:publish(opened.status)
     owner.ready = true
     schedule_steering_refresh(opened.activity_due_in_ms)
-    response_reveal:publish(owner.transcript, owner.views, true)
+    response_reveal:publish(true)
     owner.sticky_prompt.refresh()
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
     owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
@@ -655,7 +675,7 @@ function M.open(options, callback)
       cancel_refresh_timer()
       owner.sync()
     elseif owner.ready and not owner.syncing and not owner.applying and owner.transcript.status == "Applied" then
-      response_reveal:publish(owner.transcript, owner.views, exchange_preview_update ~= nil, owner.status_view:handoff())
+      response_reveal:publish(exchange_preview_update ~= nil, owner.status_view:handoff())
     end
   end
 
@@ -788,8 +808,7 @@ function M.open(options, callback)
         clamp_preview()
         owner.observe_sections()
         if options.on_update then options.on_update(speed_changed) end
-        response_reveal:publish(owner.transcript, owner.views,
-          exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
+        response_reveal:publish(exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
           owner.status_view:handoff())
         owner.sticky_prompt.refresh()
         for _, waiter in ipairs(waiters) do waiter() end
@@ -803,7 +822,7 @@ function M.open(options, callback)
         local snapshot = result.transcript or (type(result.snapshot) == "table" and result.snapshot or nil)
         local patches = result.patch or {}
         if not snapshot and #patches == 0 then
-          owner.transcript.before_commit()
+          if owner.save_timeline then owner.transcript.before_commit() end
           publish_status()
           complete()
           return

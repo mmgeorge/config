@@ -201,6 +201,8 @@ pub struct BrokerSnapshot {
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
+    /// Whether live transcript windows follow updates at the bottom.
+    pub auto_scroll_timeline: bool,
     pub check_editing: bool,
     /// Indicates whether reported tui-test commands are automatically approved.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

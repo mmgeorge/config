@@ -96,6 +96,12 @@ impl ConfigureSession {
         self
     }
 
+    /// Set whether live transcript windows follow updates at the bottom.
+    pub fn auto_scroll_timeline(mut self, enabled: bool) -> Self {
+        self.fields.auto_scroll_timeline = Some(enabled);
+        self
+    }
+
     /// Validate the complete patch before allowing it to enter the owner's queue.
     pub(crate) fn into_patch(
         self,
@@ -164,6 +170,7 @@ impl SessionConfigurationPatch {
             show_transcript_guides: _,
             show_exchange_timestamps: _,
             show_sticky_prompt: _,
+            auto_scroll_timeline: _,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -258,6 +265,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             show_transcript_guides,
             show_exchange_timestamps,
             show_sticky_prompt,
+            auto_scroll_timeline,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -288,6 +296,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && show_transcript_guides.is_none()
             && show_exchange_timestamps.is_none()
             && show_sticky_prompt.is_none()
+            && auto_scroll_timeline.is_none()
             && plan_executor_enabled.is_none()
             && plan_executor_model.is_none()
             && plan_executor_effort.is_none()
@@ -559,6 +568,12 @@ pub(crate) struct SettingsFields {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) show_sticky_prompt: Option<bool>,
+    /// Automatic following at the bottom of a live transcript.
+    #[serde(
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) auto_scroll_timeline: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
@@ -629,6 +644,7 @@ impl SettingsFields {
             .show_exchange_timestamps
             .or(self.show_exchange_timestamps);
         self.show_sticky_prompt = desired.show_sticky_prompt.or(self.show_sticky_prompt);
+        self.auto_scroll_timeline = desired.auto_scroll_timeline.or(self.auto_scroll_timeline);
     }
 }
 

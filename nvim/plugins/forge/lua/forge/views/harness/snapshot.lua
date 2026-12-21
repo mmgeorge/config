@@ -118,6 +118,10 @@ function HarnessSnapshot.apply(state, result)
   state.show_transcript_guides = result.show_transcript_guides ~= false
   state.show_exchange_timestamps = result.show_exchange_timestamps ~= false
   state.show_sticky_prompt = result.show_sticky_prompt ~= false
+  state.auto_scroll_timeline = result.auto_scroll_timeline ~= false
+  if state.presentation and state.presentation.set_auto_scroll then
+    state.presentation.set_auto_scroll(state.auto_scroll_timeline)
+  end
   if state.presentation and state.presentation.sticky_prompt then
     state.presentation.sticky_prompt.set_visible(state.show_sticky_prompt)
   end
