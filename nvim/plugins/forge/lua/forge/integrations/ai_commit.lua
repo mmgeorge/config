@@ -75,7 +75,7 @@ local function native_request(cwd, ref, ignored, callback, is_current, on_model)
   require("forge.integrations.commit_settings").request(nil, nil, function(...)
     local ok, failure = pcall(resolved, ...)
     if not ok then callback(nil, tostring(failure)) end
-  end)
+  end, { workspace = cwd })
   return function()
     if cancelled then return end
     cancelled = true

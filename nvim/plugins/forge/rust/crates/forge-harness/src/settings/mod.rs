@@ -21,3 +21,14 @@ pub use store::{
     ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
 };
 pub(crate) use store::{IntentCommit, SettingTarget, SettingsCache, WorkspaceSettings};
+
+/// Register the editor's global configuration directory before standalone or session reads.
+pub fn register_config_directory(
+    data_root: &std::path::Path,
+    global_dir: &std::path::Path,
+) -> crate::error::Result<()> {
+    use crate::error::Context;
+    let home = std::env::home_dir().context("missing home directory")?;
+    forge_harness_storage::config_file::Paths::register(data_root, global_dir, &home)?;
+    Ok(())
+}

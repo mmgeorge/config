@@ -217,7 +217,10 @@ impl BackgroundManager {
             match trace.entry(request.config.data_root.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry
-                    .insert(Arc::new(crate::trace::open(&request.config.data_root)?))
+                    .insert(Arc::new(crate::trace::open_workspace(
+                        &request.config.data_root,
+                        &request.context.workspace,
+                    )?))
                     .clone(),
             }
         };
@@ -599,6 +602,7 @@ impl BackgroundManager {
             new_session_name: new_session_name.map(str::to_owned),
             config_dir: None,
             permission_file: None,
+            legacy_permission_file: None,
             provider_launch_by_provider: Default::default(),
             goal_max_turns: 20,
         };

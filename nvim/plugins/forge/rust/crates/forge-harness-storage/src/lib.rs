@@ -30,6 +30,8 @@ pub mod owner;
 pub mod pending_messages;
 pub mod performance;
 pub mod plan;
+pub mod config_file;
+pub mod history_file;
 pub mod preferences;
 pub mod projection;
 pub mod question;

@@ -24,6 +24,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+toml_edit = { version = "0.23", features = ["serde"] }
 
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }

@@ -7,6 +7,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field on_dispose? fun() Release owned resources on every close, including silent close.
 ---@field owner? string Identity used to isolate resumed state.
 ---@field page_list ForgePickerPage[] Pages in display order.
+---@field move_category? fun(direction: integer) Switch the category displayed across all pages.
 ---@field page_navigation? "tabs" Optional horizontal category navigation.
 ---@field show_page_counter? boolean Reserve the right edge of the title for the current page and total.
 ---@field header_right? string
@@ -37,6 +38,9 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
 ---@field field_descriptions? boolean Show focused-field help. Defaults to true.
+---@field category_list? string[] Navigation labels displayed beside the settings body.
+---@field category_title? string Active category when its navigation column cannot fit.
+---@field category_index? integer Focused category within the navigation list.
 ---@field field_details_pane? boolean Place help beside the fields when both panes fit.
 ---@field field_description_height? integer Reserve this many rows for focused-field help, clipping overflow with an ellipsis.
 ---@field toggle_on_confirm? boolean Also toggle boolean fields with the confirm command.
@@ -48,7 +52,9 @@ local picker_filter = require("forge.views.picker.filter")
 
 --- Detached view state for re-entry into the same logical picker.
 ---@class ForgePickerResumeState
+---@field category_focused? boolean
 ---@field owner? string Originating picker owner.
+---@field category_index? integer Settings category retained when opening a child picker.
 ---@field page_id string Selected page identity.
 ---@field selected_index_by_page table<string, integer> Fallback row positions.
 ---@field selected_option_id_by_page table<string, string> Stable selected row identities.
@@ -58,6 +64,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field field_by_page table<string, table<string, string>> Field identities by page and row.
 
 ---@class ForgePickerState
+---@field category_focused boolean
 ---@field page_index integer
 ---@field selected_index_by_page table<string, integer>
 ---@field draft_by_page table<string, string|ForgePromptDraft>
@@ -103,6 +110,7 @@ function PickerState.new(spec)
     if page.search then query_by_page[page.id] = page.search.initial_query or "" end
   end
   local state = {
+    category_focused = spec.move_category ~= nil,
     page_index = math.max(1, math.min(#spec.page_list, spec.initial_page or 1)),
     selected_index_by_page = {},
     draft_by_page = draft_by_page,
@@ -176,7 +184,7 @@ end
 ---@return integer
 function PickerState.selected_index(state, spec)
   local page = PickerState.page(state, spec)
-  if page.read_only then return 0 end
+  if state.category_focused or page.read_only then return 0 end
   local count = math.max(1, #page.option_list)
   local selected = state.selected_index_by_page[page.id] or page.selected_index or 1
   selected = math.max(first_index(page), math.min(count, selected))
@@ -280,6 +288,7 @@ end
 ---@return ForgePickerResumeState
 function PickerState.capture(state, spec)
   local snapshot = {
+    category_focused = state.category_focused,
     owner = spec.owner,
     page_id = spec.page_list[state.page_index].id,
     selected_index_by_page = vim.deepcopy(state.selected_index_by_page),
@@ -310,6 +319,7 @@ end
 ---@param resume_state ForgePickerResumeState
 function PickerState.restore(state, spec, resume_state)
   if resume_state.owner ~= spec.owner then return end
+  state.category_focused = resume_state.category_focused == true
   for page_index, page in ipairs(spec.page_list) do
     local page_id = assert(page.id, "picker pages must be initialized before restoring navigation")
     if not spec.initial_page and page_id == resume_state.page_id then state.page_index = page_index end

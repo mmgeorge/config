@@ -45,14 +45,14 @@ def main [] {
     }
     assert equal (open --raw $legacy) $old_text
 
-    let definitions = open ($repo | path join '.forge' 'checks.json') | get checks
+    let definitions = open ($repo | path join '.forge' 'checks.toml') | get checks
     mkdir ($workspace | path join '.forge')
-    let config = $workspace | path join '.forge' 'checks.json'
+    let config = $workspace | path join '.forge' 'checks.toml'
     # The repository's file selector uses nightly rustfmt flags.
     let crate = $workspace | path join nvim rust forge
     mkdir $crate
     cp ($repo | path join nvim rust forge rust-toolchain.toml) $crate
-    {checks: $definitions} | to json | save $config
+    {checks: $definitions} | to toml | save $config
     let listed = invoke_ok check_definition_list {}
     assert equal ($listed.definitions | get name) ($definitions | get name)
     let formatter = invoke_ok check_definition_details {check: 'rust-format'}

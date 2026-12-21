@@ -11,7 +11,14 @@ local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
 local deferred = dofile("nvim/plugins/forge/tests/support/deferred.lua")
 local activity = dofile("nvim/plugins/forge/tests/support/activity.lua")
 
-local T = MiniTest.new_set({ hooks = isolation.hooks() })
+local T = MiniTest.new_set({ hooks = isolation.hooks({
+  pre_case = function()
+    -- Keep local configuration outside the view fixture.
+    local rpc = require("forge.rpc")
+    rpc.harper_settings = function(_, reply) reply({}) end
+    rpc.editor_preferences = function(_, reply) reply({}) end
+  end,
+}) })
 
 T["a second saved session view has resolvable transcript and composer URIs"] = function()
   local layout = require("forge.views.harness.layout")
@@ -794,7 +801,7 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   host:respond(rpc.active.input_get, { revision = 0, messages = {}, suspended = false })
   host:respond(rpc.active.input_apply, { revision = 1, suspended = false })
   local requests = host.requests
-  require("plugins.forge")[1].config(nil, {})
+  require("plugins.forge")[1].config(nil, { text_correction = { enabled = false } })
   local source = temp.file(".lua", { "local naïve = true", "return naïve" })
   vim.cmd.edit(vim.fn.fnameescape(source))
   local source_buffer = vim.api.nvim_get_current_buf()
@@ -1212,7 +1219,6 @@ local rpc = require("forge.rpc")
 local host = mock_client.new()
 local history = require("forge.views.harness.prompt_history")
 local picker = require("forge.views.picker")
-local settings = require("forge.views.harness.settings")
 local catalog = require("forge.views.harness.provider_catalog")
 local notifications = require("forge.infra.notifications")
 local original_configure = controller.configure
@@ -1222,6 +1228,9 @@ state.composer_buf, state.composer_win = composer, vim.api.nvim_get_current_win(
 dofile("nvim/plugins/forge/tests/support/activity.lua").set_busy(state, true)
 state.queue = {}
 local routed, configured = {}, {}
+controller.configure = function(params, completed)
+  configured[#configured + 1] = { params = params, completed = completed }
+end
 do
   stub(history, "record", function() end)
   local controls = {
@@ -1244,62 +1253,6 @@ do
     eq(buffer.text(composer), "")
     assert(#state.queue == 0, command .. " waited behind active work")
   end
-  host:respond(rpc.host_trace_status, { level = "none" })
-  host:respond(rpc.settings_get, { provider_features = {} })
-  host:handle(rpc.background_settings, function(request)
-    request:reply({ revision = 0, settings = request.spec.params.defaults })
-  end)
-  host:respond(rpc.active.provider_model_list, {})
-  controller.configure = function(params, completed)
-    configured[#configured + 1] = { params = params, completed = completed }
-  end
-  settings.open(state, { window_list = { state.composer_win }, control_win = state.composer_win })
-  local instance = picker._state_for_test()
-  local options = {}
-  for _, page in ipairs(instance.spec.page_list) do
-    for _, option in ipairs(page.option_list) do options[option.id] = option end
-  end
-  assert(options["automatic-checks"] == nil)
-  local markers = require("forge.views.picker.markers")
-  local temporary = vim.fn.tempname()
-  stub(markers, "path", function() return temporary end)
-  MiniTest.finally(function() pcall(vim.fn.delete, temporary .. ".disabled") end)
-  local preferences = require("forge.shared.diff_preferences")
-  eq(preferences.delimiters(), true)
-  instance.spec.on_field_action({ field = options["diff-delimiters"].fields[1] }, "toggle", 1)
-  eq(preferences.delimiters(), false)
-  instance.spec.on_field_action({ field = options["diff-delimiters"].fields[1] }, "toggle", 1)
-  eq(preferences.delimiters(), true)
-  eq(preferences.extractions(), true)
-  instance.spec.on_field_action({ field = options["diff-extractions"].fields[1] }, "toggle", 1)
-  eq(preferences.extractions(), false)
-  instance.spec.on_field_action({ field = options["diff-extractions"].fields[1] }, "toggle", 1)
-  eq(preferences.extractions(), true)
-  eq(preferences.hide_rename_references(), false)
-  instance.spec.on_field_action({ field = options["hide-rename-references"].fields[1] }, "toggle", 1)
-  eq(preferences.hide_rename_references(), true)
-  instance.spec.on_field_action({ field = options["hide-rename-references"].fields[1] }, "toggle", 1)
-  eq(preferences.hide_rename_references(), false)
-  instance.spec.on_field_action({ field = options["tree-sitter-diff"].fields[1] }, "toggle", 1)
-  eq(preferences.structural(), false)
-  instance.spec.on_field_action({ field = options["tree-sitter-diff"].fields[1] }, "toggle", 1)
-  eq(preferences.structural(), true)
-  instance.spec.on_field_action({ field = options["status-thoughts"].fields[1] }, "toggle", 1)
-  instance.spec.on_field_action({ field = options["shell"].fields[1] }, "change", 1)
-  assert(#configured == 2, "configuration picker blocked a second edit before acknowledgement")
-  assert(configured[1].params.status_thoughts ~= nil)
-  assert(configured[2].params.shell ~= nil)
-  assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true))
-  configured[1].completed(false)
-  assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true),
-    "configuration displayed pending status after an older completion")
-  state.session.shell = configured[2].params.shell
-  configured[2].completed(true)
-  instance.spec.on_field_action({ field = options["sticky-prompt"].fields[1] }, "toggle", 1)
-  eq(configured[3].params, { show_sticky_prompt = false })
-  configured[3].completed(true)
-  assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true))
-  picker.close()
   local requests_before_discovery = #host.requests
   state.model_provider, state.model_list = "mock", { { id = "test", reasoning = { "low", "medium", "high" } } }
   local delivered = false
@@ -3151,13 +3104,14 @@ T["transcript_message_guides"] = function()
     child.metadata.content_node = id
     return { parent, child }
   end
+  local wrapped = string.rep("word ", math.ceil(vim.api.nvim_win_get_width(window) / 5))
   local blocks = {
     block("expanded:prompt", { "First prompt", "", "End of prompt" }, "●", "ForgeHarnessPrompt"),
     block("steer", { "Short prompt" }, "●", "ForgeHarnessPrompt"),
-    block("response", { "First response", "This last line wraps onto a second screen row." }, "▸", "ForgeHarnessResponse"),
+    block("response", { "First response", wrapped }, "▸", "ForgeHarnessResponse"),
     block("nested", { "Nested response", "No top-level gutter" }, "●", "ForgeHarnessResponse", 4),
     block("prompt-preview", { "Prompt preview", "", "End of visible prompt" }, "▸", "ForgeHarnessPrompt", 2, true),
-    block("response-preview", { "Response preview", "This last line wraps onto a second screen row." },
+    block("response-preview", { "Response preview", wrapped },
       "▸", "ForgeHarnessResponse", 2, true),
   }
   for index = 1, 4 do blocks[index].metadata.transcript_exchange = "expanded" end
@@ -3238,8 +3192,8 @@ T["transcript_message_guides"] = function()
     eq(styles[row].foreground, response_guide_color, { fail_reason = "neutral gutter row " .. row })
   end
   eq(buffer.lines(transcript.buffer), { "First prompt", "", "End of prompt", "Short prompt",
-    "First response", "This last line wraps onto a second screen row.", "Nested response", "No top-level gutter",
-    "Prompt preview", "", "End of visible prompt", "Response preview", "This last line wraps onto a second screen row.",
+    "First response", wrapped, "Nested response", "No top-level gutter",
+    "Prompt preview", "", "End of visible prompt", "Response preview", wrapped,
     "Thinking", "Tools", "New tool output", "Checks (collapsed)", "Edits", "Modified file", "Checks", "Tests", " " })
 end
 
@@ -3658,14 +3612,18 @@ T["input_timeout"] = function()
   assert(timer:is_closing(), "picker timer leaked")
 end
 
-local function capability_settings()
+local function capability_settings(width)
+  -- Headless Neovim can retain its initial window dimensions after a resize.
+  stub(require("forge.views.picker.layout"), "host_bounds", function()
+    return { top = 0, left = 0, width = width, height = 36, right = width, bottom = 36 }
+  end)
   require("forge").setup({ harness = { provider = "mock" } })
   local client = mock_client.new()
   local picker = require("forge.views.picker")
   local rpc = require("forge.rpc")
   client:respond(rpc.host_trace_status, { level = "none" })
-  client:respond(rpc.settings_get, { provider_features = {} })
-  client:respond(rpc.active.provider_model_list, {})
+  client:respond(rpc.settings_get, { revision = 0, selected_provider = "mock", provider_features = {},
+    layers = { global = {}, user = {}, workspace = {} }, model_catalog = { models = {}, capability = {} } })
   client:handle(rpc.background_settings, function(request)
     request:reply({ revision = 0, settings = request.spec.params.defaults })
   end)
@@ -3678,7 +3636,7 @@ local function capability_settings()
     scene.buf = picker._state_for_test().buf
   end
   function scene.enter()
-    keymap.invoke("<S-Tab>", { buffer = scene.buf })
+    keymap.invoke("<C-Up>", { buffer = scene.buf })
     return client:take(rpc.active.provider_capabilities_get)
   end
   scene.open()
@@ -3701,8 +3659,8 @@ local function capability_report(label)
 end
 
 T["session capabilities explain restrictions without offering edits"] = function()
-  vim.o.columns = 54
-  local scene = capability_settings()
+  vim.o.columns, vim.o.lines = 54, 36
+  local scene = capability_settings(54)
   scene.enter():reply(capability_report("Cider"))
   wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing capability detail")
   assert(buffer.find_row(scene.buf, "Cider · 1.5"))
@@ -3711,15 +3669,16 @@ T["session capabilities explain restrictions without offering edits"] = function
   eq(keymap.find("<Space>", { buffer = scene.buf }), nil)
   keymap.invoke("<Down>", { buffer = scene.buf })
   assert(buffer.find_row(scene.buf, "◐ Limited"))
-  assert(buffer.text(scene.buf):gsub("%s+", " "):find("checkpoint required", 1, true))
+  local text = buffer.text(scene.buf)
+  assert(text:gsub("%s+", " "):find("checkpoint required", 1, true), text)
   eq(buffer.find_row(scene.buf, "Out of season"), nil)
-  keymap.invoke("<Tab>", { buffer = scene.buf })
+  keymap.invoke("<C-Down>", { buffer = scene.buf })
   assert(keymap.find("<CR>", { buffer = scene.buf }))
 end
 
 T["wide capabilities keep provider details beside the selected operation"] = function()
-  vim.o.columns = 160
-  local scene = capability_settings()
+  vim.o.columns, vim.o.lines = 160, 36
+  local scene = capability_settings(160)
   local report = capability_report("Bloom")
   local sort = report.capability[2]
   sort.method = "file_scan"
@@ -3728,20 +3687,26 @@ T["wide capabilities keep provider details beside the selected operation"] = fun
   wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing details")
   keymap.invoke("<Down>", { buffer = scene.buf })
   local text = buffer.text(scene.buf)
-  assert(text:match("Sort +◐ Limited +│"))
+  assert(text:match("Sort +◐ Limited +│"), text)
+  local detail_lines = {}
+  for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
+    local detail = line:match("│.-│(.*)$")
+    if detail then detail_lines[#detail_lines + 1] = vim.trim(detail) end
+  end
+  local details = table.concat(detail_lines, " "):gsub("%s+", " ")
   for _, phrase in ipairs({ "File scan", "Sort apples by size", "Reads the orchard index",
     "Forge reads local configuration", "checkpoint required" }) do
-    assert(text:find("│[^\n]*" .. phrase), phrase)
+    assert(details:find(phrase, 1, true), "Missing " .. phrase .. " in right pane\n" .. text)
   end
   eq(buffer.find_row(scene.buf, "Out of season"), nil)
 end
 
 T["capability refresh follows the selected operation when rows move"] = function()
-  local scene = capability_settings()
+  local scene = capability_settings(100)
   scene.enter():reply(capability_report("Bloom"))
   wait_until(function() return buffer.find_row(scene.buf, "Bloom") end, "missing capabilities")
   keymap.invoke("<Down>", { buffer = scene.buf })
-  keymap.invoke("<Tab>", { buffer = scene.buf })
+  keymap.invoke("<C-Down>", { buffer = scene.buf })
   local updated = capability_report("Summer")
   updated.capability[1], updated.capability[2] = updated.capability[2], updated.capability[1]
   scene.enter():reply(updated)
@@ -3754,7 +3719,7 @@ T["long capability details can scroll without changing operations"] = MiniTest.n
 })
 T["long capability details can scroll without changing operations"]["scrolls to the end"] = function(columns)
   vim.o.columns = columns
-  local scene = capability_settings()
+  local scene = capability_settings(100)
   local report = capability_report("Bloom")
   local notes = {}
   for index = 1, 60 do notes[index] = ("Stored fruit in bin %d requires cooling."):format(index) end
@@ -3829,7 +3794,7 @@ end
 
 T["a delayed capability reply cannot replace a new session's discovery error"] = function()
   local errors = notify.capture({ notifications = true })
-  local scene = capability_settings()
+  local scene = capability_settings(100)
   local previous = scene.enter()
   require("forge.views.picker").close(false)
   scene.session = { id = "market", provider = "other" }
@@ -3849,7 +3814,6 @@ local function timeout_editor(id)
   require("forge").setup({ harness = { provider = "mock" } })
   local picker = require("forge.views.picker")
   local settings = require("forge.views.harness.settings")
-  local controller = require("forge.views.harness.controller")
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win(), closed = function() end }
   local configured = { id = "timeout-settings", provider = "mock", approval_timeout = { amount = 10, unit = "m" } }
   local state = { session = configured }
@@ -3857,38 +3821,51 @@ local function timeout_editor(id)
   local rpc = require("forge.rpc")
   local client = mock_client.new()
   client:respond(rpc.host_trace_status, { level = "none" })
-  client:respond(rpc.settings_get, { provider_features = {} })
-  client:respond(rpc.active.provider_model_list, {})
+  local layer = { approval_timeout = { amount = 10, unit = "m" } }
+  client:handle(rpc.settings_get, function(request)
+    request:reply({ revision = timeout.count, selected_provider = "mock", provider_features = {},
+      layers = { global = {}, user = {}, workspace = layer }, model_catalog = { models = {}, capability = {} } })
+  end)
   client:handle(rpc.background_settings, function(request)
     request:reply({ revision = 0, settings = request.spec.params.defaults })
   end)
-  stub(controller, "configure", function(value, completed)
+  client:handle(rpc.settings_update, function(request)
+    local value = request.spec.params.desired
+    eq(request.spec.params.scope, "workspace")
     timeout.count = timeout.count + 1
     local function complete(applied)
-      if applied then for key, entry in pairs(value) do configured[key] = entry end end
-      completed(applied)
+      if applied then
+        layer = vim.deepcopy(value)
+        for key, entry in pairs(value) do configured[key] = entry end
+        request:reply({ revision = timeout.count })
+      else
+        request:fail("fixture write failure")
+      end
     end
     if timeout.defer then timeout.complete = complete else complete(true) end
   end)
   local function edit(id)
     local current = picker._state_for_test()
-    for page_index, page in ipairs(current.spec.page_list) do
-      for index, option in ipairs(page.option_list) do
-        if option.id == id then
-          assert(#option.fields == 1, "timeout uses separate amount and unit fields")
-          timeout.label = option.label
-          current.state.page_index = page_index
-          current.state.selected_index_by_page[page.id] = index
-          picker.update(current.spec)
-          keymap.invoke("<CR>", { buffer = current.buf })
-          return assert(current.field_editor)
-        end
+    local page = require("forge.views.picker.state").page(current.state, current.spec)
+    for index, option in ipairs(page.option_list) do
+      if option.id == id then
+        assert(#option.fields == 1, "timeout uses separate amount and unit fields")
+        timeout.label = option.label
+        current.state.selected_index_by_page[page.id] = index
+        picker.update(current.spec)
+        keymap.invoke("<CR>", { buffer = current.buf })
+        return assert(current.field_editor)
       end
     end
     error("missing timeout " .. id)
   end
   MiniTest.finally(function() pcall(picker.close, false) end)
   settings.open(state, host)
+  local bindings = { buffer = picker._state_for_test().buf }
+  keymap.invoke("<S-Tab>", bindings)
+  keymap.invoke("<Down>", bindings)
+  keymap.invoke("<Down>", bindings)
+  keymap.invoke("<CR>", bindings)
   function timeout.open()
     timeout.editor = edit(id)
   end

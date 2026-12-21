@@ -57,6 +57,13 @@ pub fn parse_permission_document(
 ) -> Result<PermissionDocument, PermissionDocumentError> {
     let document: PermissionDocument =
         serde_json::from_str(source).map_err(PermissionDocumentError::Decode)?;
+    validate_permission_document(document)
+}
+
+/// Validate decoded policy categories and patterns before compiling them.
+pub fn validate_permission_document(
+    document: PermissionDocument,
+) -> Result<PermissionDocument, PermissionDocumentError> {
     for (category, rule_map) in &document.permission {
         if !CATEGORY_LIST.contains(&category.as_str()) {
             return Err(PermissionDocumentError::UnsupportedCategory(

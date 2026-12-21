@@ -2,58 +2,27 @@ local rpc = require("forge.rpc")
 local M = {}
 local notifications = require("forge.infra.notifications")
 
----Provider preferences are global even when the picker belongs to a session.
+--- Load provider feature metadata and the settings in use by the host.
 ---@param current fun():boolean
 ---@param changed fun()
 function M.new(current, changed)
-  local rows, by_id = {}, {}
-  local busy, failure = false, nil
+  local rows = {}
+  local failure
   ---@class ForgeProviderFeatureController
   local controller = {}
 
   local function finish(problem)
     if not current() then return end
-    busy, failure = false, problem
+    failure = problem
     if problem then notifications.error(problem, "Provider settings") end
     changed()
   end
 
-  ---Read a fresh revision before a save because other tabs can update the same store.
-  local function read(callback)
-    busy = true
+  function controller.load()
     rpc.settings_get(nil, { provider_features_only = true }, function(result, problem)
       if not current() then return end
-      if problem then finish(problem) return end
-      rows, by_id = result.provider_features or {}, {}
-      for _, row in ipairs(rows) do
-        by_id[row.provider .. "." .. row.feature.id] = row
-      end
-      callback(result.revision)
-    end)
-  end
-
-  function controller.load()
-    read(function() finish() end)
-  end
-
-  function controller.toggle(id)
-    local previous = by_id[id]
-    if busy or not previous or not previous.feature.editable then return end
-    read(function(revision)
-      local row = by_id[id]
-      if not row or not row.feature.editable or row.saved ~= previous.saved then
-        finish("Provider settings changed in another window. Review the updated value and try again.")
-        return
-      end
-      local enabled = not row.saved
-      rpc.settings_update(nil, {
-        scope = "global", provider = row.provider, expected_revision = revision,
-        provider_settings = { features = { [row.feature.id] = enabled } },
-      }, function(_, problem)
-        if not current() then return end
-        if not problem then row.saved = enabled end
-        finish(problem)
-      end)
+      rows = not problem and result.provider_features or {}
+      finish(problem)
     end)
   end
 
@@ -69,7 +38,7 @@ function M.new(current, changed)
         id = id, label = feature.label, section = row.section,
         fields = { {
           id = id, kind = "toggle", value = row.saved,
-          description = feature.description, read_only = managed,
+          description = feature.description, read_only = managed, default = row.default,
           suffix = managed and " (managed)" or nil,
         } },
       }

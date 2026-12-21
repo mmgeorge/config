@@ -11,30 +11,6 @@ pub(super) async fn resolve(
     patch: &mut ProviderDefaults,
 ) -> Result<()> {
     let catalog = catalog(registry, provider, workspace, initial).await?;
-    if patch.model.is_some() || patch.effort.as_deref() == Some("default") {
-        let id = patch
-            .model
-            .as_deref()
-            .unwrap_or(&catalog.initial_model.model);
-        let selected = ProviderModel::resolve_model(&catalog.models, id)
-            .context("the selected model is unavailable")?;
-        let effort = patch.effort.as_deref().filter(|level| *level != "default");
-        if let Some(level) = effort {
-            ensure!(
-                selected
-                    .reasoning
-                    .iter()
-                    .any(|candidate| candidate == level),
-                "the selected reasoning effort is unavailable"
-            );
-        }
-        patch.effort = effort
-            .or_else(|| selected.default_effort())
-            .map(str::to_owned);
-        if patch.model.is_some() {
-            patch.model = Some(selected.id.clone());
-        }
-    }
     if let Some(selection) = &mut patch.ask_model
         && selection.model.is_some()
     {
@@ -49,6 +25,8 @@ pub(super) fn save(
     providers: forge_provider_api::registry::ProviderCatalog,
     settings: &mut crate::settings::SettingsStore,
     revision: u64,
+    scope: crate::settings::SettingScope,
+    workspace: &str,
     provider: &str,
     patch: &ProviderDefaults,
 ) -> Result<()> {
@@ -63,17 +41,10 @@ pub(super) fn save(
             );
         }
     }
-    for value in [&patch.model, &patch.effort, &patch.context_window]
-        .into_iter()
-        .flatten()
-    {
-        ensure!(
-            !value.trim().is_empty() && value.len() <= 256,
-            "invalid provider default"
-        );
-    }
-    settings.save_provider(
+    settings.save_scoped_provider(
         revision,
+        scope,
+        workspace,
         provider,
         &crate::settings::ProviderPreferences::from(patch),
     )?;
@@ -99,7 +70,7 @@ pub(super) fn workspace_adapter(
             kind,
             command: Vec::new(),
         });
-    let launch = registry.runtime.configured_provider_launch(launch);
+    let launch = registry.runtime.configured_provider_launch_for_workspace(launch, workspace)?;
     Ok(crate::provider::Provider::acquire(
         &registry.runtime.provider_instances,
         forge_provider_api::registry::ProviderPurpose::Discovery,

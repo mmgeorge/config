@@ -48,5 +48,7 @@ node_modules/
 /forge/permissions.json
 /forge/permissions.json.lock
 /forge/permissions.json.*.tmp
-/forge/spell/harper-rules.json.lock
-/forge/spell/harper-rules.json.tmp.*
+/forge/permissions.toml
+/forge/permissions.toml.lock
+/forge/permissions.toml.*.tmp
+/forge/config.toml.lock

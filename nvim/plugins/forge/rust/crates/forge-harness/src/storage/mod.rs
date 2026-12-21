@@ -308,7 +308,7 @@ impl SqliteStore {
         workspace: &str,
         provider: &str,
     ) -> Result<Option<HarnessPreference>> {
-        preferences::load_preference(&self.connection, workspace, provider).map_err(Into::into)
+        preferences::load_preference(&self.data_root, workspace, provider).map_err(Into::into)
     }
 
     /// Persist the last model controls selected for one provider and workspace.

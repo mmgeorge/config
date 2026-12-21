@@ -59,6 +59,50 @@ impl<'a> NativeServer<'a> {
 }
 use std::time::Duration;
 
+/// Exercise all three settings files, explicit false, inheritance and user-authored comments.
+#[test]
+fn scope_precedence_and_unset_preserve_sibling_tables() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = SettingsStore::open(root.path())?;
+    let workspace = root.path().join("example");
+    let path = workspace.to_str().unwrap();
+    std::fs::write(root.path().join("config.toml"), "[settings]\nstatus_thoughts = true\n")?;
+    let mut user = PortableSettings { status_thoughts: Some(false), ..Default::default() };
+    let rev = store.update(0, SettingScope::User, path, "", &user)?;
+    assert_eq!(store.get(path, "", "mock")?.desired.status_thoughts, Some(false));
+    let file = workspace.join(".forge/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    let original = "# preserved\n[worktree]\nbranch_prefix = 'sample/'\n";
+    std::fs::write(&file, original)?;
+    user.status_thoughts = Some(true);
+    let rev = store.update(rev, SettingScope::Workspace, path, "", &user)?;
+    assert_eq!(store.get(path, "", "mock")?.desired.status_thoughts, Some(true));
+    store.reset(rev, SettingScope::Workspace, path, "")?;
+    assert_eq!(store.get(path, "", "mock")?.desired.status_thoughts, Some(false));
+    assert_eq!(std::fs::read_to_string(file)?, original);
+    assert!(!root.path().join("settings.db").exists());
+    Ok(())
+}
+
+#[test]
+fn workspace_edits_preserve_unapproved_controls_without_enabling_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = SettingsStore::open(root.path())?;
+    let workspace = root.path().join("garden");
+    let path = workspace.to_str().unwrap();
+    let file = workspace.join(".forge/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap())?;
+    std::fs::write(&file, "[settings]\nlsp_tools = false\ncheck_editing = true\n")?;
+    let mut layer = store.get(path, "", "mock")?.desired;
+    assert_eq!(layer.lsp_tools, Some(false));
+    assert_eq!(layer.check_editing, None);
+    layer.status_thoughts = Some(true);
+    store.update(0, SettingScope::Workspace, path, "", &layer)?;
+    assert!(std::fs::read_to_string(file)?.contains("check_editing = true"));
+    assert_eq!(store.get(path, "", "mock")?.desired, layer);
+    Ok(())
+}
+
 /// Check that concurrent provider patches preserve unmodified preferences.
 #[test]
 fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
@@ -68,23 +112,23 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
     first
         .save_provider(
             0,
-            "fixture-gamma",
+            "commit",
             &provider_patch(Some("haiku"), Some(Some("low"))),
         )
         .unwrap();
     assert!(
         second
-            .save_provider(0, "fixture-gamma", &provider_patch(Some("other"), None))
+            .save_provider(0, "commit", &provider_patch(Some("other"), None))
             .is_err()
     );
     second
         .save_provider(
             1,
-            "fixture-gamma",
+            "commit",
             &provider_patch(None, Some(Some("high"))),
         )
         .unwrap();
-    let snapshot = first.get("workspace", "session", "fixture-gamma").unwrap();
+    let snapshot = first.get("workspace", "session", "commit").unwrap();
     assert_eq!(snapshot.revision, 2);
     assert_eq!(
         snapshot.provider.unwrap(),
@@ -98,11 +142,11 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
             .is_none()
     );
     first
-        .save_provider(2, "fixture-gamma", &provider_patch(None, Some(None)))
+        .save_provider(2, "commit", &provider_patch(None, Some(None)))
         .unwrap();
     assert_eq!(
         first
-            .get("workspace", "session", "fixture-gamma")
+            .get("workspace", "session", "commit")
             .unwrap()
             .provider
             .unwrap(),

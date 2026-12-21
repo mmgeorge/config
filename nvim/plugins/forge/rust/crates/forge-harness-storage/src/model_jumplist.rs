@@ -1,6 +1,6 @@
 use crate::ensure;
-use crate::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::Result;
+use crate::history_file::History;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
 
@@ -43,22 +43,8 @@ impl<'a> ModelJumplist<'a> {
 
     /// Read entries in navigation order, starting empty for a new provider.
     pub fn load(&self) -> Result<Vec<Entry>> {
-        self.read(&super::preferences::open(self.root)?)
-    }
-
-    fn read(&self, connection: &Connection) -> Result<Vec<Entry>> {
-        let payload: Option<String> = connection
-            .query_row(
-                "SELECT payload FROM host_preference WHERE name=?1",
-                [&self.name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(Vec::new());
-        };
-        let entries =
-            serde_json::from_str::<Vec<Entry>>(&payload).context("decode saved model jumplist")?;
+        let entries: Vec<Entry> = History::load(self.root)?.selections.remove(&self.name)
+            .map(serde_json::from_value).transpose()?.unwrap_or_default();
         validate(&entries)?;
         Ok(entries)
     }
@@ -66,18 +52,13 @@ impl<'a> ModelJumplist<'a> {
     /// Commit one editing operation without overwriting another editor's changes.
     pub fn replace(&self, change: Replacement) -> Result<Vec<Entry>> {
         validate(&change.entries)?;
-        let mut connection = super::preferences::open(self.root)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            self.read(&transaction)? == change.expected,
-            "the model jumplist changed in another editor"
-        );
-        transaction.execute(
-            "INSERT INTO host_preference(name,payload) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
-            params![self.name, serde_json::to_string(&change.entries)?],
-        )?;
-        transaction.commit()?;
-        Ok(change.entries)
+        History::update(self.root, |history| {
+            let current: Vec<Entry> = history.selections.remove(&self.name)
+                .map(serde_json::from_value).transpose()?.unwrap_or_default();
+            ensure!(current == change.expected, "the model jumplist changed in another editor");
+            history.selections.insert(self.name.clone(), serde_json::to_value(&change.entries)?);
+            Ok(change.entries)
+        })
     }
 }
 

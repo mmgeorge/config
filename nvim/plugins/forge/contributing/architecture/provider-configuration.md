@@ -4,13 +4,11 @@ Each [provider](providers.md) owns its configuration and discovers its native re
 
 ## Settings
 
-Global defaults and workspace preferences live in `settings.db`. The versioned history database holds session overrides and the configuration applied to each session. Changing defaults affects future sessions. Resuming a session restores its own selection, and a fork inherits an independent copy of the overrides.
+Harness merges the `[settings]` layer from the global, user and workspace TOML files in that order. It loads session overrides from the versioned history database and applies them to the inherited settings. Workspace values that govern access or tool behavior require matching locally approved values. A repository checkout cannot authorize those changes on its own.
 
-For a new conversation, a confirmed workspace choice wins when its revision equals or exceeds the global provider revision. A later global edit takes precedence until the workspace confirms another choice. An unconfirmed workspace record cannot override global defaults.
+The versioned state directory holds remembered provider and model choices in `history.toml`. Choices are shared across workspaces and model selections are keyed by provider. Resuming a session restores its saved selection. Utility model choices inherit through the configuration files.
 
-Configuration changes can span both databases. Writers lock history first to avoid deadlock. The session records pending settings work alongside the applied configuration. Recovery can finish that work after interruption because operation receipts distinguish a retry from a new write. Revision checks protect whole-layer replacements from stale edits.
-
-On session admission, Forge reads the selected workspace and provider's defaults, workspace choice, imported resources and launch overrides in one settings snapshot. A saved session supplies its own overrides from the row read with its lease. The host retains the decoded workspace snapshot and checks SQLite's settings change counter before reuse. A commit from another connection invalidates the cache, including changes to role preferences and exclusions that bypass the settings revision.
+Configuration edits lock the shared document and preserve unrelated TOML sections. The host stores imported resources, local preferences and configuration operation receipts in private storage. If an operation spans session state and settings, the committed session intent lets the host finish the settings write after interruption.
 
 Forge samples native launch switches when the host starts. The editor distinguishes saved switches from the running host's selection so a restart requirement remains visible.
 
@@ -32,7 +30,7 @@ Native open and resource edits share an admission boundary. A pending open retai
 
 ## Agent preferences
 
-The [role preference store](../../rust/crates/forge-harness/src/agent/preferences.rs) scopes explicit choices in `settings.db` to a provider and workspace. A definition's identity also includes its name and reported path. A save checks fresh discovery and rejects ambiguous names. Changing one preference leaves other fields intact. Resetting the last field restores inheritance. The editor offers only controls the adapter reports for that definition and filters thinking choices through the selected model's catalog.
+The [role preference store](../../rust/crates/forge-harness/src/agent/preferences.rs) scopes explicit choices in private storage to a provider and workspace. A definition's identity also includes its name and reported path. A save checks fresh discovery and rejects ambiguous names. Changing one preference leaves other fields intact. Resetting the last field restores inheritance. The editor offers only controls the adapter reports for that definition and filters thinking choices through the selected model's catalog.
 
 The native default, saved preference, confirmed setting and observed child execution are separate facts. A saved override can remain pending. Service tier, history and launch capacity stay with the provider.
 

@@ -27,6 +27,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
             provider_launch_by_provider: Default::default(),
             config_dir: None,
             data_root: temporary.path().join("data").to_string_lossy().into_owned(),
+            legacy_permission_file: None,
             permission_file: Some(
                 temporary
                     .path()
@@ -90,5 +91,41 @@ async fn opens_validates_and_atomically_replaces_the_permission_document()
         forge_harness::permissions::document::parse_permission_document(&persisted)?,
         document
     );
+    Ok(())
+}
+
+#[test]
+fn imports_json_policy_and_preserves_toml_comments_on_rule_edits() -> forge_harness::error::Result<()> {
+    use forge_harness::permissions::store::PermissionStore;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("permissions.toml");
+    let legacy = path.with_extension("json");
+    let json = r#"{"permission":{"read":{"fixture.txt":"deny"}}}"#;
+    std::fs::write(&legacy, json)?;
+
+    let mut store = PermissionStore::load(&path, root.path())?;
+    let (_, source) = store.open();
+    assert!(source.contains("deny"));
+    assert!(store.protects(&legacy));
+    store.save(&format!("# Fixture policy\n{source}"))?;
+    store.set_rule_list(&[("read".into(), "notes.txt".into(), PermissionDecision::Ask)])?;
+    let persisted = std::fs::read_to_string(path)?;
+    assert!(persisted.starts_with("# Fixture policy\n"));
+    assert!(persisted.contains("fixture.txt"));
+    assert!(persisted.contains("notes.txt"));
+    assert_eq!(std::fs::read_to_string(legacy)?, json);
+    Ok(())
+}
+
+#[test]
+fn invalid_legacy_policy_prevents_creating_an_empty_toml_policy() -> forge_harness::error::Result<()> {
+    use forge_harness::permissions::store::PermissionStore;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("permissions.toml");
+    std::fs::write(path.with_extension("json"), "{")?;
+    assert!(PermissionStore::load(&path, root.path()).is_err());
+    assert!(!path.exists());
     Ok(())
 }

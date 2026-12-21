@@ -1834,14 +1834,6 @@ function M.open(options)
   end })
   local opening = { operation = "open", document = document, workspace = options.workspace or vim.fn.getcwd() }
   local preferences = require("forge.shared.diff_preferences")
-  local structural, delimiters = preferences.structural(), preferences.delimiters()
-  local extractions = preferences.extractions()
-  local hide_references = preferences.hide_rename_references()
-  if structural or not delimiters or not extractions or hide_references then
-    opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
-      hide_delimiter_changes = not delimiters or nil, disable_extractions = not extractions or nil }
-    if hide_references then opening.diff_view.hide_rename_references = true end
-  end
   if options.comparison then
     opening.operation = "comparison"
     opening.reference, opening.worktree = options.comparison.reference, options.comparison.worktree == true
@@ -2047,7 +2039,11 @@ function M.open(options)
     end)
   end)
   end
-  if options.before_open then options.before_open(start_open) else start_open() end
+  preferences.load(options.workspace, function(settings)
+    if not state.active then return end
+    preferences.apply(opening, settings)
+    if options.before_open then options.before_open(start_open) else start_open() end
+  end)
   return state
 end
 

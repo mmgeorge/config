@@ -128,6 +128,7 @@ end
 ---@field hide_context? boolean
 ---@field is_current? fun(): boolean
 ---@field on_close? fun(resume?: ForgePickerResumeState, reason?: string)
+---@field edit_jumplist? boolean Offer the provider's saved model shortcuts.
 ---@field on_dispose? fun()
 ---@field on_confirm fun(config: {model: string, effort: string?, context_window: string|userdata, service_tier: string?}): boolean?
 
@@ -292,6 +293,28 @@ local function show(options, owner, pinned_id_set)
         end,
       },
     }
+    if options.edit_jumplist then
+      spec.action_list[#spec.action_list + 1] = {
+        command = "edit_jumplist", show_hint = true,
+        callback = function()
+          if not is_current() then return end
+          api.close(false)
+          require("forge.views.harness.model_jumplist").open({
+            host = options.host, provider = provider, model_list = source_model_list,
+            capability = options.capability, current_speed = options.current_speed,
+            current_context = options.selection and options.selection.context_window,
+            current_model = selected_model_id, is_current = options.is_current or function() return true end,
+            on_close = function()
+              if not options.is_current or options.is_current() then ModelPicker.open(options) end
+            end,
+            on_select = function(entry)
+              options.on_confirm({ model = entry.model, effort = entry.effort,
+                service_tier = entry.service_tier, context_window = entry.context_window or vim.NIL })
+            end,
+          })
+        end,
+      }
+    end
     return spec
   end
 

@@ -232,7 +232,7 @@ impl GenerationRuntime {
         let permission = Arc::new(provider::approval::PermissionCoordinator::new(Arc::new(
             std::sync::RwLock::new(permission_store),
         )));
-        let trace = Arc::new(crate::trace::open(&key.data_root)?);
+        let trace = Arc::new(crate::trace::open_workspace(&key.data_root, &key.workspace)?);
         let provider = provider::Provider::acquire(
             &providers,
             forge_provider_api::registry::ProviderPurpose::Generation,

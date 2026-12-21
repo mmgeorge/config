@@ -174,7 +174,7 @@ impl SessionResources {
         }
         // Tool isolation is reported independently of the delegation toggle.
         let native_agents = descriptor.capability.integration.native_delegation
-            && settings.subagent_tools.unwrap_or(false);
+            && settings.subagent_tools.unwrap_or(true);
         Ok(Self {
             native_agents,
             agent_overrides: if native_agents {

@@ -182,7 +182,7 @@ fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
         checks: forge_checks::config::SavedChecks::List(vec![definition]),
     };
     std::fs::write(
-        target.path().join(forge_checks::config::CHECK_CONFIG_PATH),
+        target.path().join(".forge/checks.json"),
         serde_json::to_vec(&config)?,
     )?;
     Ok(target)
@@ -764,14 +764,22 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     let fixture = tempfile::tempdir()?;
     let path = fixture.path().join(forge_checks::config::CHECK_CONFIG_PATH);
     std::fs::create_dir(fixture.path().join(".forge"))?;
-    let mut original = CheckFile::new(
-        Definition::for_builtin("keep", Builtin::RustNextest)?,
-        "remove",
-    )?;
-    original.other = Some(OtherSettings { setting: true });
-    original.checks[0].ignore = Some(false);
-    let source = serde_json::to_vec(&original)?;
-    let revision = forge_plan::digest(&source);
+    let source = br#"# Check definitions shared by all worktrees.
+
+# Keep this comment beside the check.
+[[checks]]
+name = 'keep'
+builtin = 'rust-nextest'
+
+[[checks]]
+name = 'remove'
+builtin = 'rust-nextest'
+
+[other]
+# Unrelated settings.
+setting = true
+"#;
+    let revision = forge_plan::digest(source);
     std::fs::write(&path, &source)?;
     let service = service();
     let opened = service.open_session(1, initialize(&fixture)?).await?;
@@ -782,7 +790,7 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
         (
             "remove",
             "stale",
-            Some(".forge/checks.json configuration changed"),
+            Some(".forge/checks.toml configuration changed"),
         ),
         ("missing", revision.as_str(), Some("unknown check")),
         ("remove", revision.as_str(), None),
@@ -804,11 +812,14 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
             result?;
         }
     }
-    original.checks.remove(1);
-    original.other = None;
-    original.checks[0].ignore = None;
-    let saved: CheckFile = serde_json::from_slice(&std::fs::read(&path)?)?;
-    assert_eq!(saved, original);
+    let saved = std::fs::read_to_string(&path)?;
+    assert!(saved.contains("# Keep this comment beside the check."));
+    assert!(saved.contains("name = 'keep'"));
+    assert!(saved.contains("# Unrelated settings."));
+    assert!(saved.contains("setting = true"));
+    let document = forge_checks::config::read_document(fixture.path())?;
+    let names: Vec<_> = document.checks.entries()?.iter().map(Definition::name).collect();
+    assert_eq!(names, ["keep"]);
     service.sessions.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
@@ -854,7 +865,7 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
         std::os::unix::fs::symlink(shared.path(), fixture.path().join(".forge"))?;
         let catalog = client.rpc(Some(session), toggle(false)).await?;
         assert!(!catalog.definitions[0].ignore);
-        assert_eq!(std::fs::read(&path)?, shared_config);
+        assert_eq!(std::fs::read(shared.path().join("checks.json"))?, shared_config);
     }
     client.release(session, &hold).await?;
     service.sessions.shutdown(Duration::from_secs(5)).await

@@ -23,6 +23,7 @@ end
 ---@field disabled_reason? string
 ---@field muted? boolean
 ---@field read_only? boolean Keep focus and help without accepting field actions.
+---@field default? boolean Built-in value, when supplied by the host.
 ---@field suffix? string Annotation following the rendered value.
 ---@field join_previous? boolean Share the previous field column while retaining separate focus.
 ---@field input? {kind: 'integer'|'text'|'choice', minimum?: number, maximum?: number, values?: string[], initial?: string} Input validation or ordered choices, defaulting to text.
@@ -37,7 +38,7 @@ function PickerField.text(field, active)
   end
   local value = field.kind == "toggle" and ((field.value and "● " or "○ ") .. (field.label or (field.value and "Enabled" or "Disabled")))
     or ((field.label and (field.label .. ": ") or "") .. text)
-  if field.kind == "choice" then return assert(PickerField.render(value, active)) end
+  if field.kind == "choice" then return assert(PickerField.render(value .. (field.suffix or ""), active)) end
   return "  " .. value .. (field.suffix or "") .. "  "
 end
 
@@ -52,8 +53,8 @@ function PickerField.columns(option, selected_id, active)
     local focused = active and field.id == (selected_id or option.fields[1].id)
     local value = PickerField.text(field, focused)
     if option.inline_fields then value = vim.trim(value) end
-    local group = (field.disabled_reason or field.muted) and "ForgePickerHint"
-      or focused and "ForgePickerSelected" or "ForgePickerOption"
+    local group = focused and "ForgePickerSelected"
+      or (field.disabled_reason or field.muted) and "ForgePickerHint" or "ForgePickerOption"
     if field.join_previous and #values > 1 then
       local column = #values
       local previous = segments[column][#segments[column]]

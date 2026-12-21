@@ -719,6 +719,7 @@ impl CheckToolScope {
         let directory = super::config::checks_directory(workspace)?;
         let sources = [
             workspace.join(CHECK_CONFIG_PATH),
+            workspace.join(".forge/checks.json"),
             workspace.join(".forge.json"),
         ];
         self.authorize(
@@ -882,9 +883,9 @@ impl ConfigurationEdit for ConfigureChecks {
             document.source_revision == self.expected_revision,
             "{CHECK_CONFIG_PATH} configuration changed since setup began"
         );
-        self.replacement(&document.checks, ignored)?;
-        let before = serde_json::to_string_pretty(&visible_checks(&document.checks, ignored)?)?;
-        let after = serde_json::to_string_pretty(&self.config)?;
+        let definitions = self.replacement(&document.checks, ignored)?;
+        let before = read_toml_source(directory)?;
+        let after = render_toml(&before, &document.checks, &definitions)?;
         let mut detail = String::from(
             "Approve these project check changes and managed helper updates. No checks will run.\n\n",
         );
@@ -961,6 +962,80 @@ impl ConfigurationEdit for ConfigureChecks {
         }
         super::explicit::validate_definitions(&replacement)?;
         Ok(replacement)
+    }
+}
+
+fn read_toml_source(directory: &Path) -> Result<String> {
+    let path = directory.join("checks.toml");
+    super::config::reject_links(directory, &path)?;
+    match std::fs::read_to_string(&path) {
+        Ok(source) => Ok(source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).context(format!("read {}", path.display())),
+    }
+}
+
+fn render_toml(
+    source: &str,
+    saved: &SavedChecks,
+    definitions: &[super::Definition],
+) -> Result<String> {
+    use toml_edit::{Array, DocumentMut, Item, Value};
+    if !source.is_empty() && matches!(saved, SavedChecks::List(entries) if entries == definitions) {
+        return Ok(source.to_owned());
+    }
+    let mut document: DocumentMut = source.parse()
+        .map_err(|error: toml_edit::TomlError| crate::HarnessError::Rejected(error.to_string()))?;
+    let existing = document.remove("checks").and_then(|item| item.into_array_of_tables().ok());
+    document["checks"] = if definitions.is_empty() {
+        Item::Value(Value::Array(Array::new()))
+    } else {
+        Item::ArrayOfTables(render_definitions(existing, saved.entries()?, definitions)?)
+    };
+    Ok(document.to_string())
+}
+
+fn render_definitions(
+    existing: Option<toml_edit::ArrayOfTables>,
+    saved: &[super::Definition],
+    definitions: &[super::Definition],
+) -> Result<toml_edit::ArrayOfTables> {
+    use toml_edit::{ArrayOfTables, Item, visit_mut::VisitMut};
+    let mut previous = existing.unwrap_or_default();
+    let position = previous.get(0).and_then(toml_edit::Table::position).unwrap_or(isize::MAX);
+    let mut replacement = ArrayOfTables::new();
+    for definition in definitions {
+        let index = previous.iter().position(|entry| {
+            entry.get("name").and_then(Item::as_str) == Some(definition.name())
+        });
+        let mut entry = if let Some(index) = index {
+            let mut table = previous.remove(index);
+            if !saved.contains(definition) {
+                let next = definition_table(definition)?;
+                forge_harness_storage::config_file::reconcile(&mut table, &next);
+            }
+            table
+        } else {
+            definition_table(definition)?
+        };
+        DefinitionPosition(position).visit_table_mut(&mut entry);
+        replacement.push(entry);
+    }
+    Ok(replacement)
+}
+
+fn definition_table(definition: &super::Definition) -> Result<toml_edit::Table> {
+    toml_edit::ser::to_document(definition)
+        .map(toml_edit::DocumentMut::into_table)
+        .map_err(|error| crate::HarnessError::Rejected(error.to_string()))
+}
+
+struct DefinitionPosition(isize);
+
+impl toml_edit::visit_mut::VisitMut for DefinitionPosition {
+    fn visit_table_mut(&mut self, table: &mut toml_edit::Table) {
+        table.set_position(self.0);
+        toml_edit::visit_mut::visit_table_mut(self, table);
     }
 }
 
@@ -1323,9 +1398,11 @@ impl CheckSupervisor {
             );
             helpers.push((destination, previous, helper.source.into_bytes()));
         }
-        let replacement = toml::to_string_pretty(&document)
-            .map_err(|error| crate::HarnessError::Rejected(error.to_string()))?
-            .into_bytes();
+        let replacement = render_toml(
+            &read_toml_source(&directory)?,
+            &original.checks,
+            document.checks.entries()?,
+        )?.into_bytes();
         ensure!(
             super::config::read_document_at(&self.workspace, &directory)? == original,
             "{CHECK_CONFIG_PATH} configuration changed during validation"

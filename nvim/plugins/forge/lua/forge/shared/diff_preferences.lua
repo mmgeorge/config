@@ -1,53 +1,31 @@
---- Editor-wide preferences sampled when opening a Status document.
-local markers = require("forge.views.picker.markers")
 local M = {}
 
-local function path()
-  return markers.path("display", "tree-sitter-diff")
+--- Load the same scopes before opening Status or a worktree dialog.
+function M.load(workspace, ready)
+  local paths = {
+    require("forge.infra.user_config").settings,
+    vim.fs.joinpath(vim.fn.expand("~"), ".forge", "config.toml"),
+    vim.fs.joinpath(workspace or vim.fn.getcwd(), ".forge", "config.toml"),
+  }
+  if not vim.iter(paths):any(function(path) return vim.uv.fs_stat(path) ~= nil end) then
+    return ready({})
+  end
+  require("forge.rpc").editor_preferences({ paths = paths }, function(settings, failure)
+    if failure then require("forge.infra.notifications").error(failure, "Forge config") end
+    ready(settings or {})
+  end)
 end
 
----@return boolean
-function M.extractions()
-  return vim.uv.fs_stat(markers.path("display", "diff-extractions") .. ".disabled") == nil
-end
-
----@param enabled boolean
----@return boolean
-function M.set_extractions(enabled)
-  return markers.set(markers.path("display", "diff-extractions"), "disabled", not enabled)
-end
-
----@return boolean
-function M.hide_rename_references()
-  return vim.uv.fs_stat(markers.path("display", "hide-rename-references") .. ".enabled") ~= nil
-end
-
----@param enabled boolean
----@return boolean
-function M.set_hide_rename_references(enabled)
-  return markers.set(markers.path("display", "hide-rename-references"), "enabled", enabled)
-end
-
----@return boolean
-function M.structural()
-  return vim.uv.fs_stat(path() .. ".disabled") == nil
-end
-
----@param enabled boolean
----@return boolean
-function M.set_structural(enabled)
-  return markers.set(path(), "disabled", not enabled)
-end
-
----@return boolean
-function M.delimiters()
-  return vim.uv.fs_stat(markers.path("display", "diff-delimiters") .. ".disabled") == nil
-end
-
----@param enabled boolean
----@return boolean
-function M.set_delimiters(enabled)
-  return markers.set(markers.path("display", "diff-delimiters"), "disabled", not enabled)
+function M.apply(opening, settings)
+  local structural = settings.tree_sitter_diff ~= false
+  local delimiters = settings.diff_delimiters ~= false
+  local extractions = settings.diff_extractions ~= false
+  local hide_references = settings.hide_rename_references == true
+  if structural or not delimiters or not extractions or hide_references then
+    opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
+      hide_delimiter_changes = not delimiters or nil, disable_extractions = not extractions or nil }
+    if hide_references then opening.diff_view.hide_rename_references = true end
+  end
 end
 
 return M

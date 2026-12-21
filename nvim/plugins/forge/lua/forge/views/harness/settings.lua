@@ -3,7 +3,6 @@ local M = {}
 local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local duration = require("forge.views.harness.duration")
-local worktree = require("forge.shared.worktree_preferences")
 local threshold = require("forge.views.harness.compaction_threshold")
 local model_options = require("forge.views.harness.model_options")
 local notifications = require("forge.infra.notifications")
@@ -26,12 +25,6 @@ local configuration_category_list = {
 local configuration_field_description = {
   ["branch-prefix"] = "Default prefix for new worktree branches. Repository settings override it. Leave blank for none.",
   ["tui-test"] = "Automatically approve tui-test commands, subject to saved denies.",
-  ["main-provider"] = "Provider for this chat. Switching starts a new chat or resumes one from that provider.",
-  ["main-model"] = "Used for chat, planning, and execution.",
-  ["jumplist"] = "Edit the model, thinking level, and speed the effort keys visit at each step.",
-  ["main-thinking"] = "How much reasoning the main model uses.",
-  ["main-speed"] = "Service tier for main-model requests.",
-  ["main-context"] = "Provider context window for the main model, separate from the automatic compaction threshold.",
   ["ask-override"] = "By default, Ask uses the main model used for planning. Enable Override to choose separate settings.",
   ["ask-model"] = "Model used for Ask requests when Override is enabled.",
   ["ask-thinking"] = "How much reasoning the Ask model uses.",
@@ -76,9 +69,8 @@ local configuration_field_description = {
 --- Partition settings into category pages, keeping only compound values in one row.
 ---@param row_list table[]
 ---@param provider_features ForgeProviderFeatureController
----@param capabilities? ForgePickerPage
 ---@return ForgePickerPage[]
-local function configuration_pages(row_list, provider_features, capabilities)
+local function configuration_pages(row_list, provider_features)
   local page_list, page_by_category = {}, {}
   for _, category in ipairs(configuration_category_list) do
     local page = {
@@ -94,7 +86,8 @@ local function configuration_pages(row_list, provider_features, capabilities)
     for _, source in ipairs(row.fields) do
       local field = vim.deepcopy(source)
       field.description = assert(field.description or configuration_field_description[field.id], "Configuration field requires a description: " .. field.id)
-      if field.join_previous then
+      if field.id == "readable-directories" or field.id == "writable-directories"
+        or field.id == "compact-threshold" or field.id == "background-threshold" then
         local previous = assert(page.option_list[#page.option_list], "Compound setting requires a preceding field")
         previous.fields[#previous.fields + 1] = field
       else
@@ -107,7 +100,6 @@ local function configuration_pages(row_list, provider_features, capabilities)
     end
   end
   provider_features.populate(page_by_category.providers)
-  if capabilities then page_list[#page_list + 1] = capabilities end
   return page_list
 end
 
@@ -428,27 +420,28 @@ end
 
 ---@param state ForgeHarnessPresentationState
 ---@param host table
----@param resume_state? ForgePickerResumeState State captured before a child editor opened.
----@param defaults? {current: fun(): boolean, configure: fun(params: table, completed: fun(applied: boolean)), models: fun(callback: fun(models: table[])), select_provider: fun(host: table)} Saved-defaults operations without a session.
-function M.open(state, host, resume_state, defaults)
+function M.open(state, host)
   if not state.session then return end
-  local session_id = state.session.id
+  require("forge.views.harness.global_settings").open(host, {
+    workspace = state.session.workspace or vim.fn.getcwd(), provider = state.session.provider,
+    session = state.session, state = state,
+  })
+end
+
+---@param state ForgeScopedSettingsState
+---@param host table
+---@param resume_state? ForgePickerResumeState State captured before a child editor opened.
+---@param defaults ForgeScopedSettings
+function M.open_scoped(state, host, resume_state, defaults)
+  local session_id = nil
   M._revision = (M._revision or 0) + 1
   local owner_revision = M._revision
   request(session_id, rpc.host_trace_status, {}, function(status)
-    if M._revision ~= owner_revision or not state.session or state.session.id ~= session_id then return end
+    if M._revision ~= owner_revision or not defaults.current() then return end
     local pending = false
     ---@type table<string, any>
     local active = vim.deepcopy(assert(state.session))
-    active.access = state.access_preference or active.access
-    active.status_thoughts = state.status_thoughts == true
-    active.show_token_usage = state.show_token_usage ~= false
-    active.show_context_growth = state.show_context_growth == true
-    active.show_transcript_guides = state.show_transcript_guides ~= false
-    active.show_exchange_timestamps = state.show_exchange_timestamps ~= false
-    active.show_sticky_prompt = state.show_sticky_prompt ~= false
-    local configuration_revision = 0
-    local cli = active.provider_label or active.provider
+    local category_index = resume_state and resume_state.category_index or 1
     local build_spec
     local commit_config
     local background_config
@@ -458,9 +451,14 @@ function M.open(state, host, resume_state, defaults)
     ---@type {model_list?: ForgeHarnessModel[], failure?: string}
     local main_catalog = {}
     local return_state = resume_state
+    local function capture()
+      local view = picker.capture_state()
+      if view then view.category_index = category_index end
+      return view
+    end
     --- Re-enter only after the owned child closes and the original session remains current.
     local function reopen()
-      if current() and not picker.is_open() then M.open(state, host, return_state, defaults) end
+      if current() and not picker.is_open() then M.open_scoped(state, host, return_state, defaults) end
     end
     ---@type ForgeAskModel
     local ask = vim.deepcopy(state.ask_model or {})
@@ -470,90 +468,22 @@ function M.open(state, host, resume_state, defaults)
     local access = require("forge.views.harness.access")
     local function configure(params, completed)
       if not current() then if completed then completed(false) end return end
-      if defaults then
-        pending = true
-        defaults.configure(params, function(applied)
-          if not current() then return end
-          pending = false
-          active = vim.deepcopy(state.session)
-          if completed then completed(applied) end
-          if picker.is_open("harness-config") then picker.update(build_spec()) end
-        end)
-        return
-      end
-      configuration_revision = configuration_revision + 1
-      local revision = configuration_revision
-      active = vim.tbl_extend("force", active, params)
-      local session = require("forge.session")
-      local previous = session.harness
-      session.activate_harness(state)
-      require("forge.views.harness.controller").configure(params, function(applied)
-        if not current() or revision ~= configuration_revision then
-          if completed then completed(false) end
-          return
-        end
-        active = vim.deepcopy(assert(state.session))
-        if applied and params.access then state.access_preference = vim.deepcopy(params.access) end
-        active.access = state.access_preference or active.access
-        active.status_thoughts = state.status_thoughts == true
-        active.show_token_usage = state.show_token_usage ~= false
-        active.show_context_growth = state.show_context_growth == true
-        active.show_transcript_guides = state.show_transcript_guides ~= false
-        active.show_exchange_timestamps = state.show_exchange_timestamps ~= false
-        active.show_sticky_prompt = state.show_sticky_prompt ~= false
-        -- The response can precede the session publication, so state.session may still hold an
-        -- older value. An applied configuration committed exactly the requested fields; access
-        -- alone is resolved against provider capability and is shown as the saved preference.
-        if applied then
-          for key, value in pairs(params) do
-            if key ~= "access" then active[key] = vim.deepcopy(value) end
-          end
-        end
+      pending = true
+      defaults.configure(params, function(applied)
+        if not current() then return end
+        pending = false
+        active = vim.deepcopy(state.session)
         if completed then completed(applied) end
-        if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
+        if picker.is_open("harness-config") then picker.update(build_spec()) end
       end)
-      session.activate_harness(previous)
-      if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
     end
     local function apply_access(policy, completed)
       configure({ access = policy }, completed)
     end
-    local function set_approval_mode(mode)
-      if defaults then configure({ approval_mode = mode }) return end
-      local previous_mode = active.approval_mode or "ask"
-      active.approval_mode, pending = mode, true
-      local session = require("forge.session")
-      local previous = session.harness
-      session.activate_harness(state)
-      require("forge.views.harness.controller").task_transition({
-        action = "permission", change = { kind = "set_approval", mode = mode },
-      }, nil, function(applied)
-        if not current() then return end
-        pending = false
-        active.approval_mode = applied and mode or previous_mode
-        if picker.is_open("harness-config") then picker.update(build_spec()) end
-      end)
-      session.activate_harness(previous)
-      if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
-    end
     local function configure_ask(selection, completed)
-      if defaults then
-        configure({ ask_model = selection }, function(applied)
-          ask = vim.deepcopy(state.ask_model)
-          if completed then completed(applied) end
-        end)
-        return
-      end
-      pending = true
-      require("forge.views.harness.ask_model").configure(state, selection, function(failure)
-        if not current() then return end
-        pending = false
-        if failure then notifications.error(failure, "Ask model")
-        else
-          ask = vim.deepcopy(state.ask_model)
-        end
-        if completed then completed(failure == nil) end
-        if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
+      configure({ ask_model = selection }, function(applied)
+        ask = vim.deepcopy(state.ask_model)
+        if completed then completed(applied) end
       end)
     end
     local function toggle(context, direction)
@@ -623,14 +553,14 @@ function M.open(state, host, resume_state, defaults)
         apply_access(policy)
         return
       elseif id == "readable-directories" or id == "writable-directories" then
-        return_state = picker.capture_state()
+        return_state = capture()
         picker.close(false)
         access.directories(state, apply_access, reopen,
           id == "readable-directories" and "read" or "write")
         return
       end
       if id == "approval-mode" then
-        set_approval_mode(cycle({ "ask", "deny", "allow" }, active.approval_mode or "ask", direction or 1))
+        configure({ approval_mode = cycle({ "ask", "deny", "allow" }, active.approval_mode or "ask", direction or 1) })
         return
       end
       if id == "shell" then
@@ -639,33 +569,15 @@ function M.open(state, host, resume_state, defaults)
         local position = active.shell == "nushell" and #values or 1
         configure({ shell = values[(position - 1 + (direction or 1)) % #values + 1] })
       elseif id == "tui-test" then
-        if state.tui_test_pending then return end
-        pending = true
-        require("forge.views.harness.controller").toggle_tui_test(state, function()
-          pending = false
-          if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
-        end)
+        configure({ tui_test = not active.tui_test })
       elseif id == "check-editing" then
-        if defaults then configure({ check_editing = not state.check_editing }) return end
-        pending = true
-        rpc.active.check_editing_set(session_id, { enabled = not state.check_editing }, function(result, failure)
-          if not current() then return end
-          pending = false
-          if failure then notifications.error(failure, "Harness checks")
-          else
-            state.check_editing = result.check_editing == true
-            if require("forge.session").harness == state then
-              require("forge.views.harness.controller").refresh_winbar()
-            end
-          end
-          if picker.is_open("harness-config") then picker.update(build_spec()) end
-        end)
+        configure({ check_editing = not active.check_editing })
       elseif id == "subagent-tools" then
-        configure({ subagent_tools = (active.subagent_tools == nil and state.subagent_tools or active.subagent_tools) ~= true })
+        configure({ subagent_tools = active.subagent_tools ~= true })
       elseif id == "lsp-tools" then
-        configure({ lsp_tools = (active.lsp_tools == nil and state.lsp_tools or active.lsp_tools) ~= true })
+        configure({ lsp_tools = active.lsp_tools ~= true })
       elseif id == "session-tools" then
-        configure({ session_tools = not (active.session_tools ~= false and (active.session_tools ~= nil or state.session_tools ~= false)) })
+        configure({ session_tools = active.session_tools == false })
       elseif id == "status-thoughts" then
         configure({ status_thoughts = active.status_thoughts ~= true })
       elseif id == "token-usage" then
@@ -678,90 +590,25 @@ function M.open(state, host, resume_state, defaults)
         configure({ show_exchange_timestamps = not active.show_exchange_timestamps })
       elseif id == "sticky-prompt" then
         configure({ show_sticky_prompt = not active.show_sticky_prompt })
-      elseif id == "tree-sitter-diff" then
-        local preferences = require("forge.shared.diff_preferences")
-        if preferences.set_structural(not preferences.structural()) then picker.update(build_spec()) end
-      elseif id == "diff-delimiters" then
-        local preferences = require("forge.shared.diff_preferences")
-        if preferences.set_delimiters(not preferences.delimiters()) then picker.update(build_spec()) end
-      elseif id == "diff-extractions" then
-        local preferences = require("forge.shared.diff_preferences")
-        if preferences.set_extractions(not preferences.extractions()) then picker.update(build_spec()) end
-      elseif id == "hide-rename-references" then
-        local preferences = require("forge.shared.diff_preferences")
-        if preferences.set_hide_rename_references(not preferences.hide_rename_references()) then picker.update(build_spec()) end
+      elseif id == "tree-sitter-diff" or id == "diff-delimiters" or id == "diff-extractions" or id == "hide-rename-references" then
+        local key = id:gsub("-", "_")
+        configure({ [key] = not active[key] })
       elseif id == "logging" then
-        return_state = picker.capture_state()
-        select_log_level(session_id, status, host, reopen)
+        local levels = { "none", "error", "warn", "info", "trace" }
+        configure({ logging = cycle(levels, active.logging or status.level:lower(), direction or 1) })
       end
     end
     current = function()
-      return M._revision == owner_revision and not state.switching_provider
-        and state.session ~= nil and state.session.id == session_id
-        and (not defaults or defaults.current())
+      return M._revision == owner_revision and defaults.current()
     end
     local provider_features = require("forge.views.harness.provider_features").new(current, function()
       if picker.is_open("harness-config") then picker.update(build_spec()) end
     end)
-    local capabilities
-    if not defaults then
-      capabilities = require("forge.views.harness.capability_picker").new(state, function()
-        return current() and picker.is_open("harness-config")
-      end, function() picker.update(build_spec()) end)
-    end
-    local function change_main(id, direction)
-      if id == "main-model" then
-        local models = main_catalog.model_list or {}
-        local values = vim.tbl_map(function(model) return model.id end, models)
-        local current_model = model_descriptor(active)
-        local selected = cycle(values, current_model and current_model.id, direction)
-        for _, model in ipairs(models) do
-          if model.id == selected then
-            local speeds = model_options.speeds(model, state.capability or {})
-            configure({ model = selected, effort = model_options.thinking(model, model.selected_reasoning),
-              context_window = model_options.context_id(model) or vim.NIL,
-              service_tier = vim.tbl_contains(speeds, active.service_tier or "default") and active.service_tier or "default" })
-            return
-          end
-        end
-      elseif id == "main-thinking" then
-        local model = model_descriptor(active)
-        local choices = model_options.reasoning_choices(model)
-        if not model or #choices == 0 then return end
-        configure({ model = defaults and model.id or nil,
-          effort = cycle(choices, model_options.thinking(model, active.effort or model.selected_reasoning), direction) })
-      elseif id == "main-context" then
-        local model = model_descriptor(active)
-        local choices = model_options.context_ids(model)
-        if #choices < 2 then return end
-        local selected = model_options.context_id(model, active.context_window)
-        configure({ context_window = model_options.cycle(choices, selected, direction) })
-      elseif id == "main-speed" then
-        local values = model_options.speeds(model_descriptor(active), state.capability or {})
-        configure({ service_tier = cycle(values, active.service_tier or "default", direction) })
-      end
-    end
+    local capabilities = state.source and require("forge.views.harness.capability_picker").new(state.source,
+      function() return current() and picker.is_open("harness-config") end,
+      function() picker.update(build_spec()) end)
     local function activate(id)
-      return_state = picker.capture_state()
-      if id == "jumplist" then
-        picker.close(false)
-        require("forge.views.harness.model_jumplist").open({
-          host = host, provider = active.provider, model_list = main_catalog.model_list or {},
-          capability = state.capability, current_speed = active.service_tier,
-          current_context = active.context_window,
-          current_model = active.model, is_current = current, on_close = reopen,
-          on_select = function(entry)
-            local model = model_options.find(main_catalog.model_list, entry.model)
-            configure({
-              model = entry.model,
-              effort = entry.effort,
-              service_tier = entry.service_tier,
-              context_window = entry.context_window or model_options.context_id(model, active.context_window) or vim.NIL,
-            }, reopen)
-          end,
-        })
-        return
-      end
+      return_state = capture()
       if id == "compact-threshold" then
         local policy = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
         threshold.open({ host = host, value = policy.threshold_tokens, on_close = reopen,
@@ -789,24 +636,7 @@ function M.open(state, host, resume_state, defaults)
           end })
         return
       end
-      if id == "main-model" then
-        picker.close(false)
-        require("forge.views.harness.model_picker").open({ host = host, model_list = main_catalog.model_list or {},
-          provider = active.provider, selection = active, is_current = current,
-          capability = state.capability, current_speed = active.service_tier,
-          on_close = reopen,
-          on_confirm = function(value)
-            picker.close(false)
-            configure(value, reopen)
-          end })
-      elseif id == "main-provider" then
-        if defaults then defaults.select_provider(host)
-        else require("forge.views.harness.controller").select_provider() end
-      elseif id:match("^main%-") then
-        change_main(id, 1)
-      else
-        toggle({ option = { id = id } }, 1)
-      end
+      toggle({ option = { id = id } }, 1)
     end
     build_spec = function()
       local policy = access.policy(active)
@@ -827,7 +657,6 @@ function M.open(state, host, resume_state, defaults)
       ---@return ForgePickerField
       local function field(id, kind, value, label, disabled, muted)
         return { id = id, kind = kind, value = value, label = label,
-          description = defaults and id == "main-provider" and "Default provider for new chats. Existing chats keep their provider." or nil,
           disabled_reason = disabled, muted = muted,
           input = id == "branch-prefix" and { kind = "text" }
             or kind == "input" and { kind = "choice", values = duration.choices(), initial = duration.selection(active[id]) } or nil }
@@ -851,30 +680,7 @@ function M.open(state, host, resume_state, defaults)
       local ask_selection = ask.model and ask or active
       local ask_fields = selection_fields("ask", ask_selection, ask_disabled)
       ask_fields[#ask_fields + 1] = field("ask-speed", "choice", ask_selection.service_tier or "default", "Speed", ask_disabled)
-      local main = selection_fields("main", active, catalog_disabled)
-      table.insert(main, 1, field("main-provider", "action", cli or "Unknown", "Provider"))
-      local main_model = model_descriptor(active)
-      local speeds = model_options.speeds(main_model, capability)
-      main[#main + 1] = field("main-speed", "choice", active.service_tier or "default", "Speed",
-        catalog_disabled or (#speeds == 1 and (active.service_tier or "default") == "default"
-          and "This model only supports default speed" or nil))
-      if main_model then
-        local choices = model_options.context_ids(main_model)
-        local context_id = model_options.context_id(main_model, active.context_window)
-        local label = model_options.context_label(main_model, context_id)
-        if #choices > 1 or label and label ~= context_id then
-          if #choices > 1 then
-            for _, choice in ipairs(choices) do
-              if choice ~= context_id and model_options.context_label(main_model, choice) == label then
-                label = ("%s (%s)"):format(label, context_id)
-                break
-              end
-            end
-          end
-          main[#main + 1] = field("main-context", "choice", label, "Context window",
-            #choices < 2 and "This model has a fixed context window." or nil)
-        end
-      end
+      local main = {}
       local compaction = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
       main[#main + 1] = field("auto-compact", "toggle", compaction.enabled, "Compact",
         not capability.native_compact and "Compaction is unavailable for this provider" or nil)
@@ -901,22 +707,11 @@ function M.open(state, host, resume_state, defaults)
       local function row(category, id, section, label, fields)
         return { category = category, id = id, section = section, label = label, fields = fields }
       end
-      return {
-        owner = "harness-config", title = defaults and "Global defaults" or "Settings", host = host,
-        size_ratio = 0.8, max_height = 30, width_ratio = 1, placement = "bottom",
-        page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
-        on_change = capabilities and capabilities.on_change,
-        keymaps = {
-          previous_field = "<C-Left>", next_field = "<C-Right>",
-        },
-        page_list = configuration_pages({
+      local category_pages = configuration_pages({
             row("worktree", "branch-prefix", "New worktrees", "Branch prefix", {
-              field("branch-prefix", "input", worktree.prefix(), nil),
+              field("branch-prefix", "input", active.branch_prefix or "", nil),
             }),
-            row("models", "main-model", "Main model", "Model", main),
-            row("models", "jumplist", "Main model", "Jumplist", {
-              field("jumplist", "action", "Edit…", nil, not capability.model_selection and "Model selection is unavailable" or catalog_disabled),
-            }),
+            row("workflow", "auto-compact", "Compaction", "Automatic compaction", main),
             row("models", "ask-override", "Ask model", "Override", {
               field("ask-override", "toggle", ask.model ~= nil, "Enabled",
                 not ask.model and (not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled) or nil),
@@ -938,8 +733,8 @@ function M.open(state, host, resume_state, defaults)
             row("permissions", "tool-mode", "Tools", "Mode", {
               field("approval-mode", "choice", ({ ask = "Ask", deny = "Deny", allow = "Approve" })[active.approval_mode] or "Ask", nil),
             }),
-            row("permissions", "tui-test", "Tools", "tui-test", defaults and {} or {
-              field("tui-test", "toggle", state.tui_test == true, nil),
+            row("permissions", "tui-test", "Tools", "tui-test", {
+              field("tui-test", "toggle", active.tui_test == true, nil),
             }),
             row("permissions", "approval-timeout", "Tools", "Approval timeout", {
               field("approval_timeout", "input", duration.render(active.approval_timeout), nil),
@@ -948,17 +743,17 @@ function M.open(state, host, resume_state, defaults)
               field("tool_timeout", "input", duration.render(active.tool_timeout), nil),
             }),
             row("permissions", "check-editing", "Checks", "Allow editing", {
-              field("check-editing", "toggle", state.check_editing == true, nil),
+              field("check-editing", "toggle", active.check_editing == true, nil),
             }),
             row("permissions", "sandbox", "Sandbox", "Sandbox", sandbox),
             row("tools", "subagent-tools", "Tools", "Subagents", (capability.integration or {}).native_delegation and {
-              field("subagent-tools", "toggle", (active.subagent_tools == nil and state.subagent_tools or active.subagent_tools) == true, "Enabled"),
+              field("subagent-tools", "toggle", active.subagent_tools == true, "Enabled"),
             } or {}),
             row("tools", "lsp-tools", "Tools", "LSP", {
-              field("lsp-tools", "toggle", (active.lsp_tools == nil and state.lsp_tools or active.lsp_tools) == true, "Enabled"),
+              field("lsp-tools", "toggle", active.lsp_tools == true, "Enabled"),
             }),
             row("tools", "session-tools", "Tools", "Session history", {
-              field("session-tools", "toggle", active.session_tools ~= false and (active.session_tools ~= nil or state.session_tools ~= false), "Enabled"),
+              field("session-tools", "toggle", active.session_tools == true, "Enabled"),
             }),
             row("system", "status-thoughts", "Display", "Thoughts", {
               field("status-thoughts", "toggle", active.status_thoughts == true, "Enabled"),
@@ -979,30 +774,98 @@ function M.open(state, host, resume_state, defaults)
               field("sticky-prompt", "toggle", active.show_sticky_prompt ~= false, "Enabled"),
             }),
             row("system", "tree-sitter-diff", "Display", "Tree-sitter diff", {
-              field("tree-sitter-diff", "toggle", require("forge.shared.diff_preferences").structural(), "Enabled"),
+              field("tree-sitter-diff", "toggle", active.tree_sitter_diff, "Enabled"),
             }),
             row("system", "diff-delimiters", "Display", "Highlight diff delimiters", {
-              field("diff-delimiters", "toggle", require("forge.shared.diff_preferences").delimiters(), "Enabled"),
+              field("diff-delimiters", "toggle", active.diff_delimiters, "Enabled"),
             }),
             row("system", "diff-extractions", "Display", "Detect extractions", {
-              field("diff-extractions", "toggle", require("forge.shared.diff_preferences").extractions(), "Enabled"),
+              field("diff-extractions", "toggle", active.diff_extractions, "Enabled"),
             }),
             row("system", "hide-rename-references", "Display", "Hide rename references", {
-              field("hide-rename-references", "toggle", require("forge.shared.diff_preferences").hide_rename_references(), "Enabled"),
+              field("hide-rename-references", "toggle", active.hide_rename_references, "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
-              field("logging", "action", status.level, "Level"),
+              field("logging", "choice", active.logging or status.level, "Level"),
             }),
-        }, provider_features, capabilities and capabilities.page()),
+      }, provider_features)
+      local category_titles = vim.tbl_map(function(category) return category.title end, configuration_category_list)
+      local page_list = {}
+      if capabilities then
+        category_pages[#category_pages + 1] = capabilities.page()
+        category_titles[#category_titles + 1] = "Capabilities"
+      end
+      local function change_category(direction)
+        category_index = (category_index - 1 + direction) % #category_titles + 1
+        if capabilities then capabilities.on_change({ page = category_pages[category_index] }) end
+        picker.update(build_spec())
+      end
+      local function model_provider(id)
+        if vim.startswith(id, "commit-") then return commit_config and commit_config:provider() end
+        if vim.startswith(id, "background-") then return background_config and background_config:provider() end
+      end
+      local category = category_pages[category_index]
+      for _, option in ipairs(category.field_navigation and category.option_list or {}) do
+        for _, field in ipairs(option.fields) do
+          local value = defaults.annotation(field, model_provider(field.id))
+          if category.id == "providers" and type(value) == "boolean" then field.value = value end
+        end
+      end
+      for index, scope in ipairs(defaults.scope_list) do
+        page_list[index] = vim.tbl_extend("force", category, {
+          id = scope, title = defaults.scope_label[scope],
+          category_title = category_titles[category_index],
+          category_list = category_titles, category_index = category_index,
+          action_list = {
+            { command = "category_previous", show_hint = true },
+            { command = "category_next", show_hint = true },
+            { command = "unset_setting", show_hint = true, callback = function(context)
+              if pending or not context.field or context.field.read_only then return end
+              pending = true
+              local started = defaults.unset(context.field.id, model_provider(context.field.id), function()
+                pending = false
+                if not current() then return end
+                active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
+                commit_config:reload()
+                background_config:reload()
+                if picker.is_open("harness-config") then picker.update(build_spec()) end
+              end)
+              if not started then pending = false end
+            end },
+          },
+        })
+      end
+      local function selected_scope(context)
+        if capabilities then capabilities.on_change({ page = category }) end
+        if context.page.id == defaults.scope() then return end
+        local scope = context.page.id
+        defaults.select_scope(scope)
+        active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
+        vim.schedule(function()
+          if not current() or defaults.scope() ~= scope or not picker.is_open("harness-config") then return end
+          commit_config:reload()
+          background_config:reload()
+          picker.update(build_spec())
+        end)
+      end
+      return {
+        owner = "harness-config", title = "Settings", host = host,
+        size_ratio = 0.8, max_height = 30, width_ratio = 1, placement = "bottom",
+        page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
+        initial_page = vim.fn.index(defaults.scope_list, defaults.scope()) + 1,
+        page_list = page_list, on_change = selected_scope,
+        move_category = change_category,
+        keymaps = { close = control_keys.close },
         on_field_submit = function(context, value, complete)
           if not current() then complete("This session is no longer active.") return end
           if pending then complete("Another setting is being saved. Try again.") return end
           local id = context.field.id
           if id == "branch-prefix" then
             local prefix = tostring(value)
-            local failure = worktree.save(prefix)
-            if not failure then context.field.value = prefix end
-            complete(failure)
+            if prefix:find("[%c%s]") then complete("Branch prefixes cannot contain whitespace.") return end
+            configure({ branch_prefix = prefix }, function(applied)
+              complete(not applied and "Could not save branch prefix." or nil)
+            end)
             return
           end
           local setting
@@ -1019,14 +882,18 @@ function M.open(state, host, resume_state, defaults)
         on_field_action = function(context, action, direction)
           if not current() or pending then return end
           local id = context.field.id
-          if context.page and context.page.id == "providers" then provider_features.toggle(id)
+          if category.id == "providers" then
+            pending = true
+            defaults.feature(id, not context.field.value, function()
+              pending = false
+              if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
+            end)
           elseif action == "activate" then activate(id)
           elseif id == "compact-threshold" then
             local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })
             policy.threshold_tokens = threshold.change(policy.threshold_tokens, direction,
               active.context_usage and active.context_usage.size)
             configure({ auto_compaction = policy })
-          elseif id:match("^main%-") then change_main(id, direction)
           else toggle({ option = { id = id } }, direction) end
         end,
       }
@@ -1038,23 +905,22 @@ function M.open(state, host, resume_state, defaults)
         if failure then notifications.error(failure, "Harness models") end
         if picker.is_open("harness-config") then picker.update(build_spec()) end
       end
-      if defaults then defaults.models(receive_models)
-      else
-        local session = require("forge.session")
-        local previous = session.harness
-        session.activate_harness(state)
-        require("forge.views.harness.provider_catalog").models(false, receive_models)
-        session.activate_harness(previous)
-      end
+      defaults.models(receive_models)
+    end
+    local function generation_target()
+      return { scope = defaults.scope(), workspace = defaults.workspace }
+    end
+    local function generation_saved(callback)
+      defaults.refresh(function() callback() end)
     end
     background_config = require("forge.views.harness.background_configuration").new({
-      session_id = session_id, host = host,
+      host = host, target = generation_target, persisted = generation_saved,
       current = current,
       changed = function() if background_config and picker.is_open("harness-config") then picker.update(build_spec()) end end,
       reopen = reopen,
     })
     commit_config = require("forge.views.harness.background_configuration").new({
-      purpose = "commit", session_id = session_id, host = host, current = current,
+      purpose = "commit", host = host, current = current, target = generation_target, persisted = generation_saved,
       changed = function() if commit_config and picker.is_open("harness-config") then picker.update(build_spec()) end end,
       reopen = reopen,
     })

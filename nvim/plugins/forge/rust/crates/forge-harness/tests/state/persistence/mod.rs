@@ -111,7 +111,7 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
         parse_permission_document(&fs::read_to_string(root.path().join("permissions.json"))?)?,
         permissions
     );
-    assert_eq!(pins.load("mock")?, vec!["chosen-model"]);
+    assert!(pins.load("mock")?.is_empty());
     Ok(())
 }
 
@@ -131,45 +131,35 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
         plan_compact: true,
         approval_timeout: Default::default(),
         tool_timeout: Default::default(),
-        confirmed_revision: None,
     };
     store.save_preference("workspace", "mock", &preference)?;
     let mut settings = forge_harness::settings::SettingsStore::open(root.path())?;
-    settings.save_provider(
-        0,
-        "mock",
-        &forge_harness::settings::ProviderPreferences::from(
-            &forge_harness::protocol::settings::ProviderDefaults {
-                model: Some("provider-default".into()),
-                effort: Some("medium".into()),
-                ..Default::default()
-            },
-        ),
-    )?;
-    let revision = settings.get("workspace", "session", "mock")?.revision;
+    let workspace = root.path().join("workspace");
+    let workspace = workspace.to_str().unwrap();
+    let revision = settings.get(workspace, "session", "mock")?.revision;
     settings.update(
         revision,
         forge_harness::settings::SettingScope::Workspace,
-        "workspace",
+        workspace,
         "session",
         &forge_harness::settings::PortableSettings {
             status_thoughts: Some(true),
             ..Default::default()
         },
     )?;
-    let captured = settings.get("workspace", "session", "mock")?;
+    let captured = settings.get(workspace, "session", "mock")?;
     drop(settings);
     drop(store);
     assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
     let fresh = SqliteStore::open(root.path())?;
     let reopened = forge_harness::settings::SettingsStore::open(root.path())?;
-    let after = reopened.get("workspace", "session", "mock")?;
+    let after = reopened.get(workspace, "session", "mock")?;
     assert_eq!(after.desired, captured.desired);
     assert_eq!(after.provider, captured.provider);
     assert_eq!(after.revision, captured.revision);
     assert_eq!(
         fresh.load_preference("workspace", "mock")?,
-        Some(preference)
+        None
     );
     Ok(())
 }
@@ -360,20 +350,12 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
 fn incompatible_settings_report_their_cause_without_reset() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = SettingsStore::open(root.path())?;
-    let obsolete = r#"{"format_version":4,"payload":{"status_thoughts":false}}"#;
-    let connection = rusqlite::Connection::open(root.path().join("settings.db"))?;
-    connection.execute(
-        "INSERT INTO persistent_setting_layer VALUES ('global','',?1)",
-        [obsolete],
-    )?;
+    let path = root.path().join("config.toml");
+    let invalid = "[settings]\nstatus_thoughts = 'invalid'";
+    std::fs::write(&path, invalid)?;
     let error = store.get("workspace", "session", "mock").unwrap_err();
-    assert!(error.to_string().contains("unsupported"), "{error}");
-    let saved: String = connection.query_row(
-        "SELECT payload FROM persistent_setting_layer WHERE scope='global'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(saved, obsolete);
+    assert!(error.to_string().contains("config.toml"), "{error}");
+    assert_eq!(std::fs::read_to_string(path)?, invalid);
     Ok(())
 }
 

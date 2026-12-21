@@ -681,11 +681,14 @@ fn opening_rename_requires_the_inherited_name_and_first_local_exchange() -> Resu
 
     let connection = database()?;
     connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+        "BEGIN;
+         INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
                               settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('child', '.', 'Parent', 5, 'source', 'mock', '{}', 0, 2, 2);
          INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
-         VALUES (2, 'child', 1, 3, 0, '.');",
+         VALUES (2, 'child', 1, 3, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (2);
+         COMMIT;",
     )?;
     let save = |expected, opening| {
         rename(&connection, "child", "Topic", Some(expected), Some(opening), 4)

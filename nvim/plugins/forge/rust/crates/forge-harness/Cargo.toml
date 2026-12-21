@@ -49,6 +49,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }
+toml_edit = { version = "0.23", features = ["serde"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 

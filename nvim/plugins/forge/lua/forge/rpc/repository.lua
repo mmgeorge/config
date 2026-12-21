@@ -419,6 +419,10 @@ M.text_initialize = bind("text.initialize")
 ---@type fun(params: ForgeRepoTextCorrect, callback: fun(result: ForgeRepoCorrection?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.text_correct = bind("text.correct")
 
+---@type fun(params: {directory: string, disable?: string}, callback: fun(result: table<string, boolean>?, failure: string?, detail: ForgeRpcError?)):integer?
+M.editor_preferences = bind("editor.preferences")
+M.harper_settings = bind("text.harper.settings")
+
 ---@type fun(params: ForgeRepoMarkdownRequest, callback: fun(result: ForgeMarkdownPreview?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.markdown_preview = bind("markdown.preview")
 

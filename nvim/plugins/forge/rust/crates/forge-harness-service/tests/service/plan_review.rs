@@ -46,7 +46,7 @@ async fn plan_submission_preserves_cargo_check_scopes() -> Result<()> {
     ]);
     std::fs::create_dir_all(state.path().join(".forge"))?;
     std::fs::write(
-        state.path().join(forge_checks::config::CHECK_CONFIG_PATH),
+        state.path().join(".forge/checks.json"),
         serde_json::to_vec(&document)?,
     )?;
     let mut test = forge_test::Test::new().state(state).await?;

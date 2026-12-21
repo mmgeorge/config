@@ -354,7 +354,18 @@ local function branch_picker(repository, window, alive, selected, title, confirm
 end
 
 local function branch_prefix(settings, prefix)
-  return settings.branch_prefix or prefix or require("forge.shared.worktree_preferences").prefix()
+  return settings.branch_prefix or prefix or config.options.branch_prefix or ""
+end
+
+local function with_preferences(workspace, ready)
+  require("forge.shared.diff_preferences").load(workspace, function(preferences)
+    rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+      if repository and preferences.branch_prefix ~= nil then
+        repository.worktree = vim.tbl_extend("force", { branch_prefix = preferences.branch_prefix }, repository.worktree or {})
+      end
+      ready(repository, failure)
+    end)
+  end)
 end
 
 local function initial_prefix(repository, settings)
@@ -368,7 +379,7 @@ end
 ---@param prompt string
 function M.for_issue(workspace, number, title, prompt)
   if not available() then return end
-  rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+  with_preferences(workspace, function(repository, failure)
     if not repository then return notifications.error(failure or "Missing worktree list", "ForgeStatus") end
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
@@ -413,7 +424,7 @@ end
 ---@param start fun(create_branch:fun(name:string, handoff:ForgeWorktreeHandoff))
 function M.from_current(workspace, start)
   if not available() then return end
-  rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+  with_preferences(workspace, function(repository, failure)
     if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
@@ -562,7 +573,10 @@ function M.pick(action, info, window, alive)
     if not alive() or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= buffer then return end
     if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
     ---@cast repository ForgeWorktreeList
-    if action == "new" then choose_base(repository, prefix, window, alive)
+    if action == "new" then
+      require("forge.shared.diff_preferences").load(info.workspace, function(preferences)
+        if alive() then choose_base(repository, preferences.branch_prefix or prefix, window, alive) end
+      end)
     elseif action == "branch" then choose_branch(repository, window, alive)
     else
       require("forge.startup_log").write("worktree.list", { elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })

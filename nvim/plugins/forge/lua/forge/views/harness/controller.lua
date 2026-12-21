@@ -3322,6 +3322,7 @@ function M.select_model(on_confirm)
       capability = state.capability, current_speed = selected.service_tier,
       is_current = is_current,
       current_model = selected.model, selection = selected,
+        edit_jumplist = true,
       on_confirm = on_confirm,
     })
   end

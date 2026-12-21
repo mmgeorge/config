@@ -1182,7 +1182,7 @@ impl BrokerObserver {
             ask_model,
             access_preference: access_preference.unwrap_or_else(|| session.access.clone()),
             access_abbreviation: session.access.abbreviation().into(),
-            subagent_tools: settings.subagent_tools.unwrap_or(false)
+            subagent_tools: settings.subagent_tools.unwrap_or(true)
                 && metadata.capability.integration.native_delegation,
             lsp_tools: self.lsp.enabled(&source_session.id),
             session_tools: settings.session_tools.unwrap_or(true),

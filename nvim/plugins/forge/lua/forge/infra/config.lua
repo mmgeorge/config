@@ -293,7 +293,7 @@ local M = {}
 ---@type ForgeConfig
 M.defaults = {
   harper = { enabled = true, cmd = { 'harper-ls', '--stdio' },
-    disabled_rules = require("forge.text.harper_rules").default_path, settings = {
+    disabled_rules = require("forge.infra.user_config").settings, settings = {
     dialect = 'American', diagnosticSeverity = 'hint',
     -- Largest exact JSON integer avoids Harper's small default document cutoff.
     maxFileLength = 9007199254740991,

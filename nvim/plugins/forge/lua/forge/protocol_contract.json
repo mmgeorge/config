@@ -432,6 +432,18 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "text.harper.settings": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "editor.preferences": {
+      "session_context": "none",
+      "readiness": "host",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "agent.profile.get": {
       "session_context": "optional",
       "readiness": "runtime",

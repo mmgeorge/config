@@ -2,27 +2,26 @@ use crate::protocol::settings;
 use forge_provider_api::{registration::ProviderFeature, registry::ProviderCatalog};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Capture native switches once per host, including for adapters created lazily.
 #[derive(Default, Deserialize)]
 pub(crate) struct ProviderFeatures(BTreeMap<String, BTreeMap<String, bool>>);
 
 impl ProviderFeatures {
-    /// Read one committed process-switch snapshot from an attached or standalone preferences handle.
-    pub(crate) fn read(connection: &rusqlite::Connection) -> crate::error::Result<(u64, Self)> {
-        use crate::error::Context;
-        let (revision, payload) = connection.query_row(
-            "SELECT revision,
-                (SELECT json_group_object(identity, json_extract(payload, '$.features'))
-                 FROM persistent_setting_layer WHERE scope='provider' AND json_type(payload, '$.features') IS NOT NULL)
-             FROM setting_revision WHERE id=1",
-            [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        Ok((
-            revision,
-            serde_json::from_str(&payload).context("decode provider features")?,
-        ))
+    /// Resolve switches for the workspace before launching its provider.
+    pub(crate) fn read_workspace(root: &Path, workspace: &str) -> crate::error::Result<(u64, Self)> {
+        use forge_harness_storage::preferences::Records;
+        let mut features = Self::default();
+        for (scope, identity) in [("global", ""), ("user", ""), ("workspace", workspace)] {
+            let layer = super::store::read_layer(root, scope, identity)?;
+            for (provider, settings) in layer.provider_settings {
+                if let Some(switches) = settings.features.flatten() {
+                    features.0.entry(provider).or_default().extend(switches);
+                }
+            }
+        }
+        Ok((Records::load(root)?.revision, features))
     }
 
     fn enabled(&self, provider: &str, feature: &ProviderFeature) -> bool {
@@ -69,6 +68,7 @@ impl ProviderFeatures {
                         description: feature.description.to_owned(),
                         editable: feature.configure.is_some(),
                     },
+                    default: feature.enabled,
                     saved: self.enabled(id, feature),
                     running: running.enabled(id, feature),
                 });

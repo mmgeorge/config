@@ -143,12 +143,13 @@ pub(crate) fn check_service(
     if !names.is_empty() {
         std::fs::create_dir_all(root.path().join(".forge"))?;
         std::fs::write(
-            root.path().join(forge_checks::config::CHECK_CONFIG_PATH),
+            root.path().join(".forge/checks.json"),
             definitions(&names)?,
         )?;
     } else {
         let legacy = root.path().join(".forge.json");
         if !legacy.try_exists()?
+            && !root.path().join(".forge/checks.json").try_exists()?
             && !root
                 .path()
                 .join(forge_checks::config::CHECK_CONFIG_PATH)

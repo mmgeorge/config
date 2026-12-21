@@ -875,6 +875,10 @@ local function move_page(instance, delta)
 end
 
 local function move_selection(instance, delta)
+  if instance.state.category_focused then
+    instance.spec.move_category(delta)
+    return
+  end
   if picker_state.page(instance.state, instance.spec).read_only then return end
   picker_state.move(instance.state, instance.spec, delta)
   render_view(instance)
@@ -962,6 +966,23 @@ install_action_keymaps = function(instance, buf, preserve, input_only)
   end
 end
 
+local function focus_categories(instance, focused)
+  instance.state.category_focused = focused
+  clear_modal_keymaps(instance)
+  render_view(instance)
+  install_keymaps(instance)
+end
+
+local function move_field(instance, direction)
+  local option = picker_state.selected_option(instance.state, instance.spec)
+  if instance.spec.move_category and (not option or #option.fields < 2) then
+    move_page(instance, direction)
+    return
+  end
+  picker_state.move_field(instance.state, instance.spec, direction)
+  render_view(instance)
+end
+
 install_keymaps = function(instance)
   local set = command_set.new()
   local page = picker_state.page(instance.state, instance.spec)
@@ -981,7 +1002,9 @@ install_keymaps = function(instance)
     command_set.register(set, "previous", function() move_selection(instance, -1) end)
     command_set.register(set, "next", function() move_selection(instance, 1) end)
   end
-  if not page.read_only and not page.inspect_only then
+  if instance.state.category_focused then
+    command_set.register(set, "select", function() focus_categories(instance, false) end)
+  elseif not page.read_only and not page.inspect_only then
     command_set.register(set, "select", function() confirm(instance, false) end)
     command_set.register(set, "feedback", function() confirm(instance, true) end)
   end
@@ -1004,12 +1027,21 @@ install_keymaps = function(instance)
     command_set.register(set, "focus_input", function() focus_input(instance) end)
   end
   command_set.register(set, "close", function() Picker.close(true, "user") end)
+  if instance.spec.move_category then
+    command_set.register(set, "category_back", function()
+      if instance.state.category_focused then Picker.close(true, "user") return end
+      focus_categories(instance, true)
+    end)
+    for _, entry in ipairs({ { "category_previous", -1 }, { "category_next", 1 } }) do
+      command_set.register(set, entry[1], function()
+        instance.state.category_focused = false
+        instance.spec.move_category(entry[2])
+      end)
+    end
+  end
   if page.field_navigation then
     for _, entry in ipairs({ { "next_field", 1 }, { "previous_field", -1 } }) do
-      command_set.register(set, entry[1], function()
-        picker_state.move_field(instance.state, instance.spec, entry[2])
-        render_view(instance)
-      end)
+      command_set.register(set, entry[1], function() move_field(instance, entry[2]) end)
     end
     command_set.register(set, "previous_value", function() field_action(instance, "change", -1) end)
     command_set.register(set, "next_value", function() field_action(instance, "change", 1) end)
@@ -1021,7 +1053,8 @@ install_keymaps = function(instance)
       preserve_mapping(instance, instance.buf, key)
     end
   end
-  local confirm_description = page.confirm_description or (page.toggle_on_confirm and "Toggle, edit, or open the selected setting")
+  local confirm_description = instance.state.category_focused and "Enter the selected category"
+    or page.confirm_description or (page.toggle_on_confirm and "Toggle, edit, or open the selected setting")
   keymaps.setup_view_keymaps(instance.buf, "picker", set, {
     keymaps = navigation_keys, descriptions = { select = confirm_description },
   })

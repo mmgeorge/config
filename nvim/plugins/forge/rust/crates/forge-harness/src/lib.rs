@@ -30,6 +30,8 @@ pub mod goal;
 pub(crate) mod input;
 /// Host-side conversion for formulas in generated Markdown documents.
 pub mod markdown_math;
+/// Global Harper linter configuration.
+pub mod harper_settings;
 pub mod permissions;
 pub mod plan;
 pub(crate) mod process;

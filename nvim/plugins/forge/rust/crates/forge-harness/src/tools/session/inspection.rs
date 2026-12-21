@@ -160,7 +160,6 @@ struct Locations<'a> {
     documentation: Option<PathBuf>,
     permissions: &'a str,
     sessions_database: PathBuf,
-    settings_database: PathBuf,
     project_checks: PathBuf,
     session_log: String,
 }
@@ -713,8 +712,8 @@ impl HarnessInspectionScope {
         settings.automatic_checks = Some(settings.automatic_checks_enabled());
         settings.check_timing.get_or_insert_default();
         settings.check_editing.get_or_insert(false);
-        settings.lsp_tools.get_or_insert(false);
-        settings.subagent_tools.get_or_insert(false);
+        settings.lsp_tools.get_or_insert(true);
+        settings.subagent_tools.get_or_insert(true);
         let input_timeouts = InputTimeouts {
             approval_timeout: session.approval_timeout,
             tool_timeout: settings.tool_timeout.unwrap_or(session.tool_timeout),
@@ -728,7 +727,6 @@ impl HarnessInspectionScope {
                 .map(|root| root.join("contributing/README.md")),
             permissions: &self.permission_path,
             sessions_database: crate::storage::state::database(&self.data_root),
-            settings_database: self.data_root.join("settings.db"),
             project_checks: Path::new(&session.workspace).join(crate::checks::CHECK_CONFIG_PATH),
             session_log: self.trace.session_status(&session.id).path,
         };

@@ -174,6 +174,8 @@ impl SettingsReply {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Layers {
     pub global: PortableSettings,
+    #[serde(default)]
+    pub user: PortableSettings,
     pub workspace: PortableSettings,
     pub session: PortableSettings,
 }
@@ -232,6 +234,7 @@ pub struct ProviderFeature {
     pub provider: String,
     pub section: String,
     pub feature: Feature,
+    pub default: bool,
     pub saved: bool,
     pub running: bool,
 }

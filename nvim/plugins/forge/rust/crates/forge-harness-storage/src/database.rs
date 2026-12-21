@@ -43,26 +43,14 @@ pub struct HistoryConnection {
 }
 
 impl HistoryConnection {
+    /// Resolve the data root owning this version's state lease.
+    pub fn data_root(&self) -> &Path {
+        self._lease.directory().ancestors().nth(2).expect("version under state")
+    }
+
     /// Open only this executable's history version, leaving older hosts undisturbed.
     pub fn open(root: &Path) -> Result<Self, DatabaseError> {
-        Self::open_attaching(root, super::preferences::attach)
-    }
-
-    /// Open history as the main database with settings attached writable after it.
-    ///
-    /// Only the settings store writes both databases in one transaction; attachment order makes
-    /// its transactions lock history before settings, as every history transaction does.
-    pub fn open_settings_writer(root: &Path) -> Result<Self, DatabaseError> {
-        Self::open_attaching(root, super::preferences::attach_writable)
-    }
-
-    /// Validate or initialize current history before attaching preferences.
-    pub(crate) fn open_attaching(
-        root: &Path,
-        attach: fn(&Connection, &Path) -> crate::Result<()>,
-    ) -> Result<Self, DatabaseError> {
         let (connection, lease) = open_writable(root)?;
-        attach(&connection, root).map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
             _lease: lease,
@@ -77,7 +65,6 @@ impl HistoryConnection {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
         super::schema::validate_current(&connection).map_err(DatabaseError::Initialization)?;
-        super::preferences::attach(&connection, root).map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
             _lease: lease,

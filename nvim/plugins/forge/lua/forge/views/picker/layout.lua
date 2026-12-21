@@ -228,6 +228,9 @@ function PickerLayout.build(page, selected_index, width, options)
   local content_range = {}
   local content_span_list, content_focus_line = {}, nil
   local usable_width = math.max(20, width - 4)
+  if page.category_title and width < 60 then
+    append(lines, wrap(page.category_title, usable_width, "  "))
+  end
   if page.subtitle and page.subtitle ~= "" then
     append(lines, wrap(page.subtitle, usable_width, "  "))
     lines[#lines + 1] = ""
@@ -246,9 +249,11 @@ function PickerLayout.build(page, selected_index, width, options)
   local content_end = #lines
   if #(page.content_list or {}) > 0 and #page.option_list > 0 then lines[#lines + 1] = "" end
 
+  local category_width = page.category_list and width >= 60 and 14 or 0
+  local center_width = width - category_width
   local divider, details
-  if page.field_details_pane and width >= 104 then
-    divider = math.floor(width * 0.55)
+  if page.field_details_pane and (width >= 104 or category_width > 0) then
+    divider = math.floor(center_width * (category_width > 0 and 0.59 or 0.55))
     usable_width = divider - 2
   end
   local column_width = {}
@@ -366,7 +371,7 @@ function PickerLayout.build(page, selected_index, width, options)
   local selected = page.option_list[selected_index]
   local description_lines = {}
   if page.inspect_only and selected then
-    local detail_width = divider and width - divider - 3 or usable_width
+    local detail_width = divider and center_width - divider - 3 or usable_width
     if divider then
       details = wrap(selected.label, detail_width, "  ")
       details[#details + 1] = ""
@@ -498,11 +503,16 @@ function PickerLayout.build(page, selected_index, width, options)
       if candidate.id == selected_id then field = candidate break end
     end
     local description = options.field_message or field and (field.disabled_reason or field.description)
+    if not options.field_message and page.category_list and field and field.disabled_reason and field.description then
+      description = field.disabled_reason .. "\n\n" .. field.description
+    end
     if divider then
-      local detail_width = width - divider - 3
+      local detail_width = center_width - divider - 3
       details = wrap(option and option.label or "", detail_width, "  ")
       details[#details + 1] = ""
-      append(details, wrap(description or "", detail_width, "  "))
+      for _, paragraph in ipairs(vim.split(description or "", "\n", { plain = true })) do
+        append(details, wrap(paragraph, detail_width, "  "))
+      end
     elseif description or page.field_description_height then
       lines[#lines + 1] = ""
       local first = #lines + 1
@@ -528,6 +538,9 @@ function PickerLayout.build(page, selected_index, width, options)
     header_height = page.read_only and body_end or header_height,
     divider = divider,
     details = details,
+    category_width = category_width,
+    category_list = page.category_list,
+    category_index = page.category_index,
     body_end = body_end,
     option_range = page.read_only and {} or option_range,
     primary_range = primary_range,
@@ -544,6 +557,38 @@ function PickerLayout.build(page, selected_index, width, options)
     search_start = search_start,
     input_start = input_start,
   }
+end
+
+local function prepend_categories(projected, frame, header_height, body_rows)
+  local prefixes = {}
+  for index = 1, body_rows do
+    local row = header_height + index
+    local label = frame.category_list[index] or ""
+    local padding = string.rep(" ", math.max(0, frame.category_width - 2 - vim.fn.strdisplaywidth(label)))
+    local prefix = " " .. label .. padding .. "│"
+    prefixes[row] = #prefix
+    projected.lines[row] = prefix .. projected.lines[row]
+  end
+  for _, span in ipairs(projected.content_span_list) do
+    local offset = prefixes[span.line] or 0
+    span.first, span.last = span.first + offset, span.last + offset
+  end
+  for _, range in pairs(projected.primary_range) do
+    local offset = prefixes[range.first] or 0
+    if range.key_start then range.key_start, range.key_end = range.key_start + offset, range.key_end + offset end
+    for _, span in ipairs(range.spans or {}) do
+      span.first, span.last = span.first + offset, span.last + offset
+      if span.edit_start then span.edit_start = span.edit_start + offset end
+    end
+  end
+  for index = 1, body_rows do
+    local row = header_height + index
+    local spans = projected.content_span_list
+    spans[#spans + 1] = {
+      line = row, first = 0, last = prefixes[row],
+      group = index == frame.category_index and "ForgePickerSelected" or "ForgePickerHint",
+    }
+  end
 end
 
 ---@param frame table
@@ -682,6 +727,9 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
         }
       end
     end
+  end
+  if (frame.category_width or 0) > 0 then
+    prepend_categories(projected, frame, visible_header_height, fill_height and capacity or body_rows)
   end
   projected.viewport_top = top
   projected.option_offset = option_offset

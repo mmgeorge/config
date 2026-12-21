@@ -33,7 +33,7 @@ pub(super) struct ResourceSelection {
 impl From<&crate::settings::PortableSettings> for ResourceSelection {
     fn from(settings: &crate::settings::PortableSettings) -> Self {
         Self {
-            native_agents: settings.subagent_tools.unwrap_or(false),
+            native_agents: settings.subagent_tools.unwrap_or(true),
             skill: settings.skill.clone(),
             mcp: settings.mcp.clone(),
         }
@@ -647,8 +647,7 @@ impl HarnessBroker {
         if selected.context_window != self.session.context_window {
             selected.context_usage = None;
         }
-        // Only correct an unchanged workspace mirror. A newer edit or a different saved
-        // session's choice must never become this workspace's default on resume.
+        // Correct a remembered choice only if it still matches the model we tried to open.
         if !selected.background
             && selected.purpose == crate::session::SessionPurpose::Conversation
             && (selected.model != inherited.model || selected.effort != inherited.effort)
@@ -714,7 +713,7 @@ impl HarnessBroker {
             )?;
             self.lsp.set_enabled(
                 &self.session.id,
-                snapshot.desired.lsp_tools.unwrap_or(false),
+                snapshot.desired.lsp_tools.unwrap_or(true),
             );
             self.observer.status_thoughts.store(
                 snapshot.desired.status_thoughts.unwrap_or(true),
@@ -1155,12 +1154,15 @@ impl HarnessBroker {
                 .context(ConfigurationRejection::AccessPolicyInvalid)?;
             configured.access = self.capability.resolve_access(access.clone());
         }
-        let update_model_preference =
-            requested_model.is_some() || requested_effort.is_some() || context_changed;
+        let update_model_preference = requested_model.is_some()
+            || requested_effort.is_some()
+            || context_changed
+            || params.service_tier.is_some();
         let reconciled = Arc::new(std::sync::atomic::AtomicBool::new(
             resource_selection.is_none(),
         ));
         Ok(Box::new(ConfigurationCandidate {
+            update_model_preference,
             authority,
             params,
             configured,
@@ -1177,7 +1179,6 @@ impl HarnessBroker {
                     self.provider.descriptor().clone(),
                 )
             }),
-            update_model_preference,
             resource_selection,
             reconciled,
             uncertainty: None,
@@ -1429,16 +1430,9 @@ impl HarnessBroker {
                 changed = true;
             }
         }
-        // A session's model, thinking, context, speed, or executor choice is the default of its
-        // workspace and provider, recorded in the workspace preference below. The global provider
-        // defaults change only through an explicit defaults edit, so a choice made in one
-        // workspace never reaches another workspace's new sessions.
-        let confirms_model_default = candidate.params.settings_revision.is_none()
-            && (candidate.update_model_preference
-                || candidate.params.service_tier.is_some()
-                || candidate.params.plan_executor_enabled.is_some()
-                || candidate.params.plan_executor_model.is_some()
-                || candidate.params.plan_executor_effort.is_some());
+        // Remember deliberate main model choices independently of configuration edits.
+        let remember_model = candidate.params.settings_revision.is_none()
+            && candidate.update_model_preference;
         let provider_setting = if candidate.params.settings_revision.is_none() {
             candidate
                 .question_model
@@ -1492,7 +1486,6 @@ impl HarnessBroker {
                         configured,
                         lsp_tools,
                         status_thoughts,
-                        update_model_preference,
                         ..
                     } = *candidate;
                     // Prepare and persist the configured session before it replaces the owned one, so a
@@ -1505,21 +1498,15 @@ impl HarnessBroker {
                             self.permission_coordinator.approval_timeout(&session.id)?;
                         session.acquire_lease(&self.client_id)?;
                         session.updated_at_ms = self.clock.now_ms();
-                        let prior_preference = self
-                            .store
-                            .load_preference(&session.workspace, &session.provider)?;
-                        let preference = if session.background {
-                            None
-                        } else {
-                            let mut preference = preference_for_session(
+                        let preference = if remember_model && !session.background {
+                            let prior_preference = self.store
+                                .load_preference(&session.workspace, &session.provider)?;
+                            Some(preference_for_session(
                                 &session,
                                 prior_preference,
-                                update_model_preference,
-                            );
-                            if confirms_model_default {
-                                preference.confirmed_revision = Some(intent_revision);
-                            }
-                            Some(preference)
+                            ))
+                        } else {
+                            None
                         };
                         crate::storage::database::retry_while_busy(commit_deadline, || {
                             self.store.commit_configuration_intent(
@@ -2001,7 +1988,6 @@ impl HarnessBroker {
                 self.session = previous;
                 return Err(error);
             }
-            self.save_preference(false)?;
             if self.session.approval_mode != previous.approval_mode {
                 self.permission_coordinator.apply_approval_mode(
                     &crate::provider::ThreadOwner::root(&self.session.id),
@@ -2356,14 +2342,15 @@ mod owned_tests {
         Ok(())
     }
 
-    /// A failed settings COMMIT retains the host intent and replays it exactly once.
+    /// A failed settings file write retains the host intent and replays it exactly once.
     #[tokio::test]
     async fn configuration_commit_failure_recovers_after_host_write() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
         let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         let settings = crate::settings::SettingsStore::open(data.path())?;
-        settings.execute_test_sql("CREATE TABLE preferences.configuration_test_parent(id INTEGER PRIMARY KEY); CREATE TABLE preferences.configuration_test_child(id INTEGER REFERENCES configuration_test_parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER preferences.configuration_test_fail AFTER INSERT ON setting_operation BEGIN INSERT INTO configuration_test_child VALUES(1); END;")?;
+        let lock = data.path().join("config.toml.lock");
+        std::fs::create_dir(&lock)?;
         let preparation = broker.prepare_configuration(SettingsFields {
             approval_mode: Some(crate::session::ApprovalMode::Allow),
             automatic_checks: Some(true),
@@ -2392,7 +2379,7 @@ mod owned_tests {
                 .save_owned_session(&broker.session, &broker.client_id)
                 .is_err()
         );
-        settings.execute_test_sql("DROP TRIGGER preferences.configuration_test_fail;")?;
+        std::fs::remove_dir(lock)?;
         assert!(broker.recover_pending_configuration()?);
         let snapshot = settings.get(
             &broker.session.workspace,

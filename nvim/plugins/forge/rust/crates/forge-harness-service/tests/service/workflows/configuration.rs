@@ -594,22 +594,19 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
         }
     });
     let host = crate::service_with(&providers);
-    host.initialize_services(1, initialize(&root)?).await?;
+    let request = initialize(&root)?;
+    forge_harness_storage::history_file::History::update(
+        std::path::Path::new(&request.data_root),
+        |history| {
+            history.providers.insert("mock".into(), serde_json::json!({
+                "model": "fixture-model",
+                "effort": "xhigh"
+            }));
+            Ok(())
+        },
+    )?;
+    host.initialize_services(1, request).await?;
     let mut client = Client::new(&host);
-    use forge_harness::protocol::settings::{ProviderDefaults, UpdateSettings};
-    client
-        .rpc(
-            None,
-            UpdateSettings::provider(
-                "mock",
-                0,
-                ProviderDefaults {
-                    effort: Some("xhigh".into()),
-                    ..ProviderDefaults::default()
-                },
-            ),
-        )
-        .await?;
     providers.session(native);
     let (session, _) = client.open_session(&root).await?;
     assert_eq!(current_effort(&mut client, &session).await?, "xhigh");

@@ -1,7 +1,7 @@
-use crate::ensure;
+use crate::history_file::History;
 use crate::{Context, Result};
-use rusqlite::Connection;
-use rusqlite::OptionalExtension;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -22,24 +22,23 @@ impl SessionListPreference {
 
     /// Load this picker's saved session identities.
     pub fn load(self, root: &Path) -> Result<BTreeSet<String>> {
-        Ok(host_get(root, self.key())?.unwrap_or_default())
+        Ok(History::load(root)?.selections.remove(self.key())
+            .map(serde_json::from_value).transpose()?.unwrap_or_default())
     }
 
     /// Update one identity without losing another editor's changes.
     pub fn set(self, root: &Path, session_id: &str, included: bool) -> Result<()> {
-        let mut connection = open(root)?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut selection: BTreeSet<String> =
-            host_get_on(&transaction, self.key())?.unwrap_or_default();
-        if included {
-            selection.insert(session_id.to_owned());
-        } else {
-            selection.remove(session_id);
-        }
-        host_set_on(&transaction, self.key(), &selection)?;
-        transaction.commit()?;
-        Ok(())
+        History::update(root, |history| {
+            let mut selection: BTreeSet<String> = history.selections.remove(self.key())
+                .map(serde_json::from_value).transpose()?.unwrap_or_default();
+            if included {
+                selection.insert(session_id.to_owned());
+            } else {
+                selection.remove(session_id);
+            }
+            history.selections.insert(self.key().into(), serde_json::to_value(selection)?);
+            Ok(())
+        })
     }
 }
 
@@ -75,382 +74,129 @@ impl WorkspaceExclusion {
         excluded: bool,
     ) -> Result<BTreeSet<String>> {
         let key = self.key(workspace);
-        let mut connection = open(root)?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut selection: BTreeSet<String> = host_get_on(&transaction, &key)?.unwrap_or_default();
+        let mut transaction = Records::edit(root)?;
+        let mut selection: BTreeSet<String> = transaction.get(&key)?.unwrap_or_default();
         if excluded {
             selection.insert(id.to_owned());
         } else {
             selection.remove(id);
         }
-        host_set_on(&transaction, &key, &selection)?;
+        transaction.set(&key, &selection)?;
         transaction.commit()?;
         Ok(selection)
     }
 }
 
-const VERSION: i64 = 2;
-const SCHEMA: &str = "
-CREATE TABLE setting_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
-INSERT INTO setting_revision VALUES (1,0);
-CREATE TABLE persistent_setting_layer (scope TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(scope,identity));
-CREATE TABLE setting_catalog (id INTEGER PRIMARY KEY CHECK(id=1), root TEXT NOT NULL);
-CREATE TABLE setting_operation (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT NOT NULL);
-CREATE TABLE setting_resource (id TEXT PRIMARY KEY, scope TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL);
-CREATE TABLE preference_record(workspace TEXT NOT NULL,backend TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(workspace,backend));
-CREATE TABLE model_pin(backend TEXT NOT NULL,model TEXT NOT NULL,PRIMARY KEY(backend,model));
-CREATE TABLE preference_operation(id TEXT PRIMARY KEY);
-CREATE TABLE host_preference(name TEXT PRIMARY KEY,payload TEXT NOT NULL);";
-
-/// Create canonical settings only when no earlier schema is present.
-pub(super) fn initialize(root: &Path) -> Result<()> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "canonical settings initialization owns this connection"
-    )]
-    let mut connection = Connection::open(root.join("settings.db"))?;
-    let version =
-        connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if version == VERSION {
-        return validate(&connection);
-    }
-    let count: i64 = connection.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        version == 0 && count == 0,
-        "settings initialization refuses existing schema {version}"
-    );
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    let transaction = connection.transaction()?;
-    transaction.execute_batch(SCHEMA)?;
-    transaction.pragma_update(None, "user_version", VERSION)?;
-    transaction.commit()?;
-    validate(&connection)
+/// Private resource identities and recovery receipts. Never load these from a checkout.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Records {
+    pub revision: u64,
+    pub catalog: Option<PathBuf>,
+    pub operations: BTreeMap<String, (String, String)>,
+    pub resources: BTreeMap<String, (String, String, String)>,
+    pub host: BTreeMap<String, serde_json::Value>,
 }
 
-/// Reject incompatible or incomplete settings before reading a saved choice.
-pub fn validate(connection: &Connection) -> Result<()> {
-    let version =
-        connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    ensure!(
-        version == VERSION,
-        "unsupported settings schema {version}; expected {VERSION}"
-    );
-    for query in [
-        "SELECT id,revision FROM setting_revision WHERE id=1",
-        "SELECT scope,identity,payload FROM persistent_setting_layer LIMIT 0",
-        "SELECT id,root FROM setting_catalog LIMIT 0",
-        "SELECT id,session_id,payload FROM setting_operation LIMIT 0",
-        "SELECT id,scope,identity,payload FROM setting_resource LIMIT 0",
-        "SELECT workspace,backend,payload FROM preference_record LIMIT 0",
-        "SELECT backend,model FROM model_pin LIMIT 0",
-        "SELECT id FROM preference_operation LIMIT 0",
-        "SELECT name,payload FROM host_preference LIMIT 0",
-    ] {
-        connection
-            .prepare(query)
-            .context("incomplete settings schema")?;
-    }
-    connection.query_row(
-        "SELECT revision FROM setting_revision WHERE id=1",
-        [],
-        |row| row.get::<_, i64>(0),
-    )?;
-    validate_structure(connection)?;
-    Ok(())
+pub struct Editor {
+    pub records: Records,
+    path: PathBuf,
+    _writer: std::fs::File,
 }
 
-/// Reject altered constraints as well as missing columns before accepting settings.
-fn validate_structure(connection: &Connection) -> Result<()> {
-    static EXPECTED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    let expected = EXPECTED.get_or_init(|| {
-        #[expect(clippy::disallowed_methods, reason = "derive settings validation from its compiled schema without opening user state")]
-        let reference = Connection::open_in_memory().expect("in-memory settings connection must open");
-        reference.execute_batch(SCHEMA).expect("compiled settings schema must initialize");
-        schema_objects(&reference).expect("compiled settings schema must be readable")
-    });
-    let actual = schema_objects(connection)?;
-    ensure!(
-        expected.iter().all(|required| actual.contains(required)),
-        "incompatible settings schema structure; saved settings have been preserved"
-    );
-    Ok(())
-}
-
-/// Read canonical table definitions without decoding user choices.
-fn schema_objects(connection: &Connection) -> Result<Vec<(String, String)>> {
-    Ok(connection.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?.split_whitespace().collect::<String>())))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// Open persistent choices without importing a retired representation.
-pub fn open(root: &Path) -> Result<Connection> {
-    super::layout::prepare(root)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "canonical persistent settings open through this boundary"
-    )]
-    let connection = Connection::open_with_flags(
-        root.join("settings.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    validate(&connection)?;
-    Ok(connection)
-}
-
-/// Read a typed host preference without opening disposable history.
-pub fn host_get<Value: serde::de::DeserializeOwned>(
-    root: &Path,
-    name: &str,
-) -> Result<Option<Value>> {
-    host_get_on(&open(root)?, name)
-}
-
-/// Read the Forge configuration directory on the caller's connection.
-pub fn catalog_root(connection: &Connection) -> Result<Option<std::path::PathBuf>> {
-    Ok(connection
-        .query_row("SELECT root FROM setting_catalog WHERE id=1", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()?
-        .map(std::path::PathBuf::from))
-}
-
-/// Read a preference on the caller's connection or transaction.
-pub fn host_get_on<Value: serde::de::DeserializeOwned>(
-    connection: &Connection,
-    name: &str,
-) -> Result<Option<Value>> {
-    let payload: Option<String> = connection
-        .query_row(
-            "SELECT payload FROM host_preference WHERE name=?1",
-            [name],
-            |row| row.get(0),
-        )
-        .optional()?;
-    payload
-        .map(|payload| {
-            serde_json::from_str(&payload)
-                .with_context(|| format!("decode saved {name} preference"))
-        })
-        .transpose()
-}
-
-/// Persist a typed host preference atomically without opening disposable history.
-pub fn host_set<Value: serde::Serialize>(root: &Path, name: &str, value: &Value) -> Result<()> {
-    host_set_on(&open(root)?, name, value)
-}
-
-/// Remove a saved host preference so its source default takes effect.
-pub fn host_remove(root: &Path, name: &str) -> Result<()> {
-    open(root)?.execute("DELETE FROM host_preference WHERE name=?1", [name])?;
-    Ok(())
-}
-
-/// Write a preference within the caller's transaction when supplied.
-pub fn host_set_on<Value: serde::Serialize>(
-    connection: &Connection,
-    name: &str,
-    value: &Value,
-) -> Result<()> {
-    connection.execute("INSERT INTO host_preference VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", rusqlite::params![name, serde_json::to_string(value)?])?;
-    Ok(())
-}
-
-/// Attach canonical preferences read-only for history transactions that read a user choice.
-///
-/// SQLite's `BEGIN IMMEDIATE` takes the write lock of every writable attached database in
-/// attachment order. A writable attachment would make every history write also lock the
-/// settings database that every other host's settings writer locks, and opposite lock orders
-/// between hosts then wait each other out until the busy timeout fails both.
-pub(super) fn attach(connection: &Connection, root: &Path) -> Result<()> {
-    drop(open(root)?);
-    connection.execute(
-        "ATTACH DATABASE ?1 AS preferences",
-        [read_only_uri(&root.join("settings.db"))],
-    )?;
-    Ok(())
-}
-
-/// Attach canonical preferences writable after the history main database.
-///
-/// The settings store writes both databases in one transaction. Opening history as the main
-/// database gives it index 0, so SQLite locks history before settings, the same order as every
-/// history transaction.
-pub fn attach_writable(connection: &Connection, root: &Path) -> Result<()> {
-    drop(open(root)?);
-    connection.execute(
-        "ATTACH DATABASE ?1 AS preferences",
-        [root.join("settings.db").to_string_lossy().as_ref()],
-    )?;
-    connection.pragma_update(Some("preferences"), "synchronous", "FULL")?;
-    Ok(())
-}
-
-/// Build a read-only SQLite URI for `path`, escaping the characters URI syntax reserves.
-fn read_only_uri(path: &Path) -> String {
-    let path = dunce::simplified(path).to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(path.len());
-    for character in path.chars() {
-        match character {
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3f"),
-            '#' => encoded.push_str("%23"),
-            character => encoded.push(character),
+impl Records {
+    pub fn load(root: &Path) -> Result<Self> {
+        match std::fs::read(root.join("resources.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
         }
     }
-    let authority = if encoded.starts_with('/') {
-        "file://"
-    } else if encoded.as_bytes().get(1) == Some(&b':') {
-        "file:///"
-    } else {
-        "file:"
-    };
-    format!("{authority}{encoded}?mode=ro")
+
+    pub fn edit(root: &Path) -> Result<Editor> {
+        super::layout::prepare(root)?;
+        let writer = crate::state::exclusive_file_lock(&root.join("resources.lock"), "resources")?;
+        Ok(Editor { records: Self::load(root)?, path: root.join("resources.json"), _writer: writer })
+    }
+
+    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        Ok(self.host.get(key).cloned().map(serde_json::from_value).transpose()?)
+    }
 }
 
-/// Persistent model preferences retain their own format outside session history.
-const PREFERENCE_FORMAT_VERSION: u32 = 44;
+impl Editor {
+    pub fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        self.records.get(key)
+    }
 
+    pub fn set(&mut self, key: &str, value: &impl serde::Serialize) -> Result<()> {
+        self.records.host.insert(key.into(), serde_json::to_value(value)?);
+        Ok(())
+    }
+
+    pub fn commit(self) -> Result<()> {
+        crate::config_file::publish(&self.path, &serde_json::to_vec(&self.records)?)
+    }
+}
+
+pub fn host_get<T: serde::de::DeserializeOwned>(root: &Path, key: &str) -> Result<Option<T>> {
+    Records::load(root)?.get(key)
+}
+
+pub fn host_set(root: &Path, key: &str, value: &impl serde::Serialize) -> Result<()> {
+    let mut editor = Records::edit(root)?;
+    editor.set(key, value)?;
+    editor.commit()
+}
+
+pub fn host_remove(root: &Path, key: &str) -> Result<()> {
+    let mut editor = Records::edit(root)?;
+    editor.records.host.remove(key);
+    editor.commit()
+}
+
+/// Load only model choices. Access policy and workflow belong to the session or config files.
 pub fn load_preference<T: serde::de::DeserializeOwned>(
-    connection: &Connection,
-    workspace: &str,
+    root: &Path,
+    _workspace: &str,
     provider: &str,
 ) -> Result<Option<T>> {
-    let raw: Option<String> = connection.query_row(
-        "SELECT payload FROM preferences.preference_record WHERE workspace = ?1 AND backend = ?2",
-        rusqlite::params![workspace, provider],
-        |row| row.get(0),
-    ).optional()?;
-    decode_preference(raw.as_deref())
+    Ok(History::load(root)?.providers.remove(provider)
+        .map(serde_json::from_value).transpose()?)
 }
 
-/// Decode the same workspace preference envelope for a batched settings reader.
-pub fn decode_preference<T: serde::de::DeserializeOwned>(raw: Option<&str>) -> Result<Option<T>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    #[derive(serde::Deserialize)]
-    struct Header {
-        format_version: u32,
-    }
-    let header: Header =
-        forge_protocol::codec::from_str(raw).context("decode Harness storage payload")?;
-    crate::ensure!(
-        header.format_version == PREFERENCE_FORMAT_VERSION,
-        "unsupported saved workspace preference format"
-    );
-    let saved: SavedPreference<T> =
-        forge_protocol::codec::from_str(raw).context("decode saved workspace preference")?;
-    Ok(Some(saved.preference))
-}
-
-fn preference_object<'de, D, T>(input: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    struct Object<T>(std::marker::PhantomData<T>);
-
-    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a saved workspace preference object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+fn choice(preference: &impl serde::Serialize) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(preference)?;
+    let fields = value.as_object_mut().context("expected model preferences")?;
+    fields.retain(|key, _| matches!(key.as_str(), "model" | "effort" | "service_tier" | "model_setting"));
+    // TOML represents unset model controls by omitting the field.
+    if let Some(models) = fields.get_mut("model_setting").and_then(serde_json::Value::as_object_mut) {
+        for model in models.values_mut() {
+            model.as_object_mut().context("expected model controls")?
+                .retain(|_, control| !control.is_null());
         }
     }
-
-    input.deserialize_map(Object(std::marker::PhantomData))
+    Ok(value)
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-struct SavedPreference<Preference> {
-    format_version: u32,
-    #[serde(
-        deserialize_with = "preference_object",
-        bound(deserialize = "Preference: serde::Deserialize<'de>")
-    )]
-    preference: Preference,
-}
-
-fn write_preference(
-    connection: &Connection,
-    workspace: &str,
-    provider: &str,
-    preference: &impl serde::Serialize,
-) -> Result<()> {
-    let payload = encode_preference(preference)?;
-    connection.execute(
-        "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3) \
-         ON CONFLICT(workspace, backend) DO UPDATE SET payload=excluded.payload",
-        rusqlite::params![workspace, provider, payload],
-    )?;
-    Ok(())
-}
-
-/// Seed a workspace choice without overwriting a preference saved by another owner.
-pub fn seed_preference(
-    root: &Path,
-    workspace: &str,
-    provider: &str,
-    preference: &impl serde::Serialize,
-) -> Result<()> {
-    let payload = encode_preference(preference)?;
-    open(root)?.execute(
-        "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3)
-         ON CONFLICT(workspace, backend) DO NOTHING",
-        rusqlite::params![workspace, provider, payload],
-    )?;
-    Ok(())
-}
-
-fn encode_preference(preference: &impl serde::Serialize) -> Result<String> {
-    forge_protocol::codec::to_string(&SavedPreference {
-        format_version: PREFERENCE_FORMAT_VERSION,
-        preference,
+pub fn seed_preference(root: &Path, _workspace: &str, provider: &str, preference: &impl serde::Serialize) -> Result<()> {
+    History::update(root, |history| {
+        history.providers.entry(provider.into()).or_insert(choice(preference)?);
+        Ok(())
     })
-    .context("encode Harness storage payload")
 }
 
-/// History attaches settings read-only, so a workspace selection uses the settings writer.
-pub fn save_preference(
-    root: &Path,
-    workspace: &str,
-    provider: &str,
-    preference: &impl serde::Serialize,
-) -> Result<()> {
-    write_preference(&open(root)?, workspace, provider, preference)
+pub fn save_preference(root: &Path, _workspace: &str, provider: &str, preference: &impl serde::Serialize) -> Result<()> {
+    History::update(root, |history| {
+        history.providers.insert(provider.into(), choice(preference)?);
+        Ok(())
+    })
 }
 
-/// Store the recovered selection and its idempotent replay receipt atomically.
-pub fn apply_configuration(
-    root: &Path,
-    operation_id: &str,
-    workspace: &str,
-    provider: &str,
-    preference: &impl serde::Serialize,
-) -> Result<()> {
-    let mut connection = open(root)?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if transaction.execute(
-        "INSERT OR IGNORE INTO preference_operation(id) VALUES(?1)",
-        [operation_id],
-    )? != 0
-    {
-        write_preference(&transaction, workspace, provider, preference)?;
-    }
-    transaction.commit()?;
-    Ok(())
+pub fn apply_configuration(root: &Path, operation_id: &str, _workspace: &str, provider: &str, preference: &impl serde::Serialize) -> Result<()> {
+    History::update(root, |history| {
+        if history.applied.insert(operation_id.into()) {
+            history.providers.insert(provider.into(), choice(preference)?);
+        }
+        Ok(())
+    })
 }

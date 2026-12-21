@@ -44,8 +44,8 @@ include = ["../.github/instructions/"]
 
 Each `include` entry names a directory of Copilot-native instructions. Forge
 resolves relative entries from the real config file, including through a
-linked `.forge` directory. A picker toggle writes to `settings.db`, not the
-TOML. Worktrees can share discovery roots without sharing exclusions.
+linked `.forge` directory. A picker toggle saves a private workspace preference
+and leaves the TOML file intact. Worktrees can share discovery roots without sharing exclusions.
 
 ## Harness inspection
 
@@ -164,7 +164,7 @@ If Antigravity ends a prompt immediately after a denied tool call, Forge sends t
 
 Antigravity reports configured MCP servers through its CLI. It does not report live readiness or a skill list.
 
-The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db` and permission rules in place. It moves incompatible settings databases and older provider selection, logging, and JSON subagent files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
+The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It also clears remembered model and provider choices with the versioned state directory. TOML configuration and permission rules survive a history clear. Forge leaves the retired `settings.db` on disk and starts with TOML settings and built-in defaults. Reapply old preferences in `:ForgeConfig`.
 
 Use `harness_session_exchange_list` to follow the conversation or
 `harness_session_search` to find an exchange by prompt text. Then open its messages
@@ -1399,7 +1399,7 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
-Forge defaults to `$XDG_CONFIG_HOME/forge/permissions.json`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside Neovim's config directory. If the new file is absent, Forge continues using an existing `forge/permissions.json` inside Neovim's config directory. To switch locations, close all Forge sessions before moving the existing file.
+Forge stores global permission rules in `$XDG_CONFIG_HOME/forge/permissions.toml`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside Neovim's config directory. On first use it imports an existing sibling `permissions.json`, or the legacy `forge/permissions.json` inside Neovim’s config directory. Forge reports an invalid source policy before writing the new document.
 
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
 Harness applies the final selection after 400 ms without another step, so stepping
@@ -1557,14 +1557,11 @@ Codes with writes enabled, such as `rxwxax`, use salmon. Codes with writes off, 
 `rxax`, use green.
 Enabled sandbox status precedes the model.
 Opening Harness waits for the session snapshot before showing permission and model
-fields. New sessions reuse the last confirmed default model for that workspace and
-provider while refreshing the catalog in the background. Without a cached model,
-the field shows `resolving model` until the provider responds. A model, thinking,
-context, or speed change made in a session becomes the default of that session's
-workspace and provider once Harness applies it; it never changes the defaults of
-other workspaces. Editing the global defaults with `:ForgeConfig` outside a session
-is newer than every earlier workspace choice, so the next new session in any
-workspace starts from it until a session there confirms another choice.
+fields. New sessions reuse the last confirmed model for the selected provider while
+refreshing its catalog in the background. Without a cached model, the field
+shows `resolving model` until the provider responds. A model, thinking, context
+or speed change applies to the current session once the provider confirms it.
+Forge remembers the selection for new sessions across workspaces.
 The model field reads `<speed icon> <model> <thinking>`: Fast uses a gray outlined
 lightning glyph (`󱐌`), Ultrafast a filled glyph (`󱐋`) in YOLO's neon red, and Standard no icon.
 Forge keeps a saved model and thinking level while the provider still offers them.
@@ -1575,8 +1572,7 @@ model, Forge reports that the provider has none available. Models without
 configurable levels omit Thinking. The displayed selection is what Forge requests.
 The provider may route the request internally.
 
-Under `/config → Models → Jumplist`, press Enter to add the first entry through the
-`/model` picker. If a model offers multiple speeds, press Tab to focus **Speed**
+Open **Jumplist** in the `/model` picker to edit the provider’s saved combinations. If a model offers multiple speeds, press Tab to focus **Speed**
 and use Left or Right to choose a tier. Enter saves the selected speed with the row.
 Select a row and press `B` to insert before it, `A` to insert after
 it, or `J` to delete it. Each provider shares its list across sessions.
@@ -1920,7 +1916,7 @@ session. Main can start checks while children work. A queued or running check
 never blocks a new child. If a child changes the files under test, ask Main
 to rerun the affected checks.
 
-In `/config`, **Capabilities → Main tool isolation** reports who can keep
+In `/capabilities`, **Main tool isolation** reports who can keep
 tools such as `check_run` and `plan_complete` exclusive to Main. **Native**
 means the provider enforces the restriction. Forge can also enforce it when
 the provider identifies child calls. Delegation remains available even when
@@ -2105,7 +2101,7 @@ aside of the same origin. `/btw` uses the same fork selection as `/fork`.
 | --- | --- | --- |
 | `:ForgeHarness` | None | Focus the open Harness, or open it in a new tab |
 | `:ForgeHarnessNew` | Optional prompt file and optional context | Create a fresh Harness session. With a prompt file, open a new tab and send the file as the first message |
-| `:ForgeConfig` | None | Edit the current session from its panes, or global defaults elsewhere without opening a session |
+| `:ForgeConfig` | None | Edit Global, User or Workspace preferences without opening a session |
 | `:ForgeHarnessLog` | Optional logging level, `open`, or `clear` | Open the active session's log, select its recording threshold, or clear its files |
 | `:ForgePermissions` | None | Edit the Harness permissions document |
 
@@ -2874,32 +2870,47 @@ references the agent can inspect with tools. Finish pending source checks before
 submitting. If the composer changes while a submit key waits for a preceding
 paste, Forge keeps the newer draft and shows a notice.
 
-`/config` includes an **LSP** toggle under **Tools**. It enables the
+`/config` includes **LSP** and **Subagents** toggles under **Tools**. Both default to on for new sessions. Subagent availability depends on provider support. The LSP toggle enables the
 [LSP tools](lsp-tools.md) for code exploration and permission-checked symbol,
 file, and directory renames. It also adds LSP guidance after the
 Harness system prompt. Enabling the setting does not start language servers or
 change interactive plan navigation.
 
-`/config` opens the current session's configuration. `:ForgeConfig` uses that same
-session when invoked from its transcript or composer; elsewhere it edits global
-defaults without creating or changing a session. New sessions inherit those defaults.
-Changes made on the **Permissions** tab of a session's `/config` apply only to that
-session, as `/write`, `/ask`, and the other permission commands do: access scopes, extra
-directories, sandbox settings, Mode, and both timeouts. The tab shows the session's
-effective values. A running session never follows a change another editor makes to the
-defaults; only sessions started afterwards begin from it.
+`/config` and `:ForgeConfig` always open the configuration picker on **Global**.
+The editable scopes are listed from lowest to highest priority.
 
-The **Settings** picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
-**Providers**, **System** and **Worktree**. Sessions also have a **Capabilities**
-tab. The picker opens at full width at the bottom of the host,
-using 80% of its height up to 30 rows including the border and footer.
-Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
-Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.
-Press `?` for the full key help. The right pane describes the selected setting.
-Narrow windows show help below the list. The picker keeps your selection through
-resizing, updates, and returns from child editors.
+- **Global** uses `$XDG_CONFIG_HOME/forge/config.toml`. Without an explicit
+  `XDG_CONFIG_HOME`, Forge places `forge/` beside Neovim’s config directory.
+- **User** uses `~/.forge/config.toml`.
+- **Workspace** uses `.forge/config.toml` in the workspace root.
 
-Open **Capabilities** in a session's `/config` or use `/capabilities` to inspect
+Put scoped preferences under `[settings]` in each file. For example, add
+`show_context_growth = true` to show context growth for the scope. Forge starts
+with built-in defaults and applies each configured value in priority order.
+Existing conversations retain their session overrides. Workspace settings that
+grant access or enable restricted tools require local approval. A workspace
+setting can disable those grants without approval. Scoped logging preferences
+take effect when the trace writer next opens.
+
+The picker opens with **Models** highlighted. Use Up and Down to change
+categories, then press Enter to focus the settings list. Up and Down now move
+between settings. Left and Right cycle through values. On rows with multiple
+fields, Tab moves to the next field and Shift-Tab moves to the previous one.
+Esc returns to categories. Press Esc again to close the picker.
+
+Use `[` and `]` to switch scopes. Tab and Shift-Tab also switch scopes from
+the category list or a single-field row. Ctrl-Up and Ctrl-Down jump directly
+to the previous or next category’s settings.
+
+The right pane shows the selected setting’s description, default value and
+inheritance chain. Values inherited from another scope name that scope.
+`(overridden)` means a higher-priority scope
+supplies the effective value, even if both scopes specify the same value.
+Editing a field saves an explicit value in the current scope. Press `d` to
+remove it and restore inheritance. Some fields, such as access policy and
+compaction, inherit as a group. Press `?` for the picker’s key bindings.
+
+Use `/capabilities` to inspect
 the current session. Both views are read-only. The heading identifies the
 provider and shows its version and connection type when available. **Provider
 defaults** describes support before a connection opens. **Current session**
@@ -2914,25 +2925,22 @@ restrictions. **◐ Workaround** identifies another way Forge supplies a feature
 such as scanning files. A dash marks an unavailable operation. The label tells
 you whether it is unsupported, disabled or unverified.
 For example, a provider may send approval requests for only some commands.
-Select the row to see the restriction and when a change takes effect. Return
-to the tab to refresh the report. Global defaults have no session to inspect.
+Select the row to see the restriction and when a change takes effect. Reopen the report to refresh the current session’s capabilities.
 
-**Providers** shows global settings for Codex CLI, Copilot CLI, Claude Code and
+**Providers** shows settings for Codex CLI, Copilot CLI, Claude Code and
 Antigravity. Select a row marked `(managed)` to see why Forge controls it. Space and
 Enter leave that value unchanged. **Background compaction** lets Codex summarize
 older context while it continues working. This experimental switch is independent
-of the **Compact** switch and threshold under **Models**. When a saved choice
+of the automatic compaction controls under **Workflow**. When a saved choice
 differs from the running provider configuration, a red reminder appears below the
 tabs. Restart the Forge host to apply the change, or toggle back to undo it.
 
-**Models** contains Main, Ask, Utility, and Background model sections. Utility selects a
-provider from the full provider list and offers Model, Thinking, and Speed controls. Its
-choices are global and do not reconfigure the current chat. Speed choices follow the
-selected provider and model. Main and Utility keep Speed visible when only the default
-tier is available. Main and Background each start with a **Provider** field that decides
-which models the section lists. Activating
-Main's Provider opens the same picker as `/provider`. From an empty chat, selecting a
-different provider opens a new chat immediately. If the current chat has exchanges,
+**Models** contains Ask, Utility and Background model settings. These inherit
+through the three configuration scopes. Use `/model` to change the main model,
+reasoning, speed or context window. Use `/provider` to switch the main provider.
+Forge remembers those choices in `history.toml`.
+
+From an empty chat, selecting a different provider opens a new chat immediately. If the current chat has exchanges,
 choose **Fork to *provider*** (a fresh conversation on that provider seeded with a handoff
 of this chat, whose timeline shows this chat's exchanges above its own), **New chat**, or **Resume session…** after selecting the provider. Only
 Fork to *provider* requires the current tab to be idle: finish or cancel running or queued
@@ -2946,15 +2954,12 @@ other opening failures, Forge reports the reason and keeps your current chat
 and saved default. Forge also reports a failure to save the default if the chat
 opens successfully.
 
-Background's Provider cycles with Left/Right among providers that
-support Background sessions and leaves the chat unchanged. **Main model → Context window**
-shows the provider's context size when known. Use Left/Right to choose a tier on
-models that offer multiple windows, such as supported Copilot CLI models. A tier
-without a reported size shows its name. This setting does not change automatic
-compaction. Main and Background include their own Compact toggle and threshold:
-64k, 128k, 256k, or 512k. Once the provider
-reports the main model's context window, the Main threshold offers only values below it.
-A Background settings failure disables only the Background rows.
+Background’s **Provider** cycles among providers that support Background
+sessions. Its **Compact** setting and threshold apply to Background sessions.
+The main conversation’s compaction controls are under **Workflow**. Use the
+**Context** field in `/model` to choose a context window tier when the provider
+offers several. The context window and automatic compaction threshold are
+independent settings.
 Inline discussion composers opened with `A` show **Read-only** on the left
 when writes are off and the selected model and thinking level on the right.
 The thread header identifies the source. Use `/model`, `/effort`, or `/skills`
@@ -2966,7 +2971,7 @@ conversation through its latest usable committed checkpoint, or starts fresh on
 the same provider if there is no usable checkpoint. Without an originating
 chat, the composer starts with the workspace settings for `/new`. Use
 `/provider` before the first send to choose another provider. In a new
-standalone prompt, `/config` edits global defaults for that provider. Replies and
+standalone prompt, `/config` opens the same scope picker. Replies and
 forks keep the provider that owns their conversation.
 Sent discussions appear in `/sessions` under names based on where they started,
 whether or not Forge copied a conversation. Status uses `diff@parquet.ts:2-3`.
@@ -2980,10 +2985,11 @@ their names.
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,
 and Execution timeout.
-Ask is the default; Mode changes the same current-session policy as `/ask`, `/deny`,
-and `/allow`. The status suffixes are `dx` for Deny and `ax` for Approve; `rx`
-is a read-access label. **Checks** contains Allow editing, also controlled by
-`/checks edit on/off`.
+Ask is the default. Changing Mode in `/config` saves the policy to the selected
+scope. Use `/ask`, `/deny`, or `/allow` to change the current session. The status
+suffixes are `dx` for Deny and `ax` for Approve. The `rx` suffix labels read
+access. **Checks** contains Allow editing, which `/checks edit on/off` controls
+for the current session.
 The **Sandbox** subsection contains the sandbox toggle and Windows sandbox mode.
 Their descriptions follow the selected value, explaining isolation, setup requirements,
 and provider limits. Forge currently exposes native OS sandboxing only for Codex.
@@ -3095,7 +3101,7 @@ choose a thinking level, or pass the level after the family name in `/model`.
 
 Press `p` in the model picker to pin or unpin the highlighted model without
 selecting it. Pins are shared per provider. Both `/model` and **Model** in
-`/config` show pinned models first and mark them with a pin icon in the unlabeled
+`/config` utility model pickers show pinned models first and mark them with a pin icon in the unlabeled
 column before **Model**.
 
 The model picker's **Context** value uses the provider's explicit context limit.
@@ -3137,7 +3143,7 @@ Restart recovery suspends unfinished delivery and reconciles provider evidence;
 it does not automatically duplicate an uncertain send.
 
 `/checks` opens project checks. `Space` toggles whether agents can use the
-selected check and saves the worktree preference in `settings.db`. `●` means available and
+selected check and saves the worktree preference in Forge’s private preferences. `●` means available and
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
 Press `Enter` on a check to open its saved JSON definition.

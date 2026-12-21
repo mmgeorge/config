@@ -6,17 +6,18 @@ if not home or home == "" then home = vim.fs.dirname(vim.fn.stdpath("config")) e
 M.root = vim.fs.normalize(vim.fn.fnamemodify(vim.fs.joinpath(home, "forge"), ":p"))
 M.spell = vim.fs.joinpath(M.root, "spell")
 
---- Select the existing policy before the host creates a new default document.
+M.settings = vim.fs.joinpath(M.root, "config.toml")
+
+--- Locate the global policy for the editor and host.
 ---@return string
 function M.permission_file()
-  local current = vim.fs.joinpath(M.root, "permissions.json")
-  local _, _, code = vim.uv.fs_stat(current)
-  if code ~= "ENOENT" then return current end
-  local previous = vim.fs.joinpath(vim.fn.stdpath("config"), "forge", "permissions.json")
-  local _, _, previous_code = vim.uv.fs_stat(previous)
-  -- Let the host report inaccessible policies instead of resetting their rules.
-  if previous_code ~= "ENOENT" then return previous end
-  return current
+  return vim.fs.joinpath(M.root, "permissions.toml")
+end
+
+--- Locate the policy used before Forge adopted a shared config directory.
+---@return string
+function M.legacy_permission_file()
+  return vim.fs.joinpath(vim.fn.stdpath("config"), "forge", "permissions.json")
 end
 
 --- Create only Forge's own spelling directory on the first write.

@@ -12,7 +12,7 @@ const MARKER: &str = "{\"layout\":\"harness-settings-and-versioned-state\"}\n";
 const RESET_NOTICE: &str = "Forge cleared the retired Harness history.";
 const RETAINED_RESET_NOTICE: &str = "Forge cleared the retired Harness history. Older settings formats were retained in retired-settings under the Harness data directory. Review those files to restore their choices.";
 const RETIRED_SETTINGS_DIRECTORY: &str = "retired-settings";
-const CURRENT_SETTING_FILES: &[&str] = &["permissions.json"];
+const CURRENT_SETTING_FILES: &[&str] = &["permissions.json", "permissions.toml", "config.toml", "config-paths.json", "resources.json"];
 const SETTINGS_DATABASE_FILES: &[&str] = &[
     "settings.db",
     "settings.db-wal",
@@ -122,7 +122,6 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
                 fs::read_to_string(pending)? == root.to_string_lossy(),
                 "Harness reset record belongs to another root"
             );
-            super::preferences::initialize(root)?;
             fs::remove_file(pending)?;
         }
         return Ok(false);
@@ -159,7 +158,6 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
         }
         let retired = (journals.preflight)()?;
         owners.inspect_excluding(root, Some(RETIRED_SETTINGS_DIRECTORY))?;
-        let keep_database = owners.settings_are_compatible(root);
         fs::write(pending, root.to_string_lossy().as_bytes())?;
         fs::OpenOptions::new()
             .write(true)
@@ -167,7 +165,7 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
             .sync_all()?;
         // Put settings outside the deletion set before discarding retired state.
         owners.close_databases();
-        retain_retired_settings(root, &retained, keep_database)?;
+        retain_retired_settings(root, &retained)?;
         for journal in retired {
             (journals.remove)(&journal)?;
         }
@@ -178,11 +176,8 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
                 file_name_matches(name, RETIRED_SETTINGS_DIRECTORY)
                     || CURRENT_SETTING_FILES
                         .iter()
+                        .chain(SETTINGS_DATABASE_FILES)
                         .any(|file| file_name_matches(name, file))
-                    || (keep_database
-                        && SETTINGS_DATABASE_FILES
-                            .iter()
-                            .any(|file| file_name_matches(name, file)))
             }) {
                 continue;
             }
@@ -197,8 +192,6 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
         drop(owners);
     }
 
-    // Publish settings before disposable storage opens, so logging can diagnose history failures.
-    super::preferences::initialize(root)?;
     if resetting {
         let notice = if root.join(RETIRED_SETTINGS_DIRECTORY).try_exists()? {
             RETAINED_RESET_NOTICE
@@ -254,11 +247,9 @@ fn plain_settings_file(path: &Path) -> Result<bool> {
     }
 }
 
-/// Move incompatible settings and SQLite sidecars together under the interrupted-reset record.
-fn retain_retired_settings(root: &Path, retained: &Path, keep_database: bool) -> Result<()> {
-    let names = RETIRED_SETTING_FILES
-        .iter()
-        .chain(SETTINGS_DATABASE_FILES.iter().filter(|_| !keep_database));
+/// Retain retired configuration files without opening the old settings database.
+fn retain_retired_settings(root: &Path, retained: &Path) -> Result<()> {
+    let names = RETIRED_SETTING_FILES;
     let mut moves = Vec::new();
     for name in names {
         let source = root.join(name);
@@ -361,20 +352,6 @@ fn legacy(root: &Path) -> Result<bool> {
             return Ok(true);
         }
     }
-    let settings = root.join("settings.db");
-    if plain_settings_file(&settings)? {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "layout detection reads the retired settings header without modifying it"
-        )]
-        let connection = rusqlite::Connection::open_with_flags(
-            settings,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        return Ok(connection
-            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?
-            == 1);
-    }
     Ok(false)
 }
 
@@ -426,6 +403,8 @@ impl CleanupOwnership {
                     format!("live Harness owner blocks cleanup: {}", path.display())
                 })?;
                 self.leases.push(owner);
+            } else if path.file_name().is_some_and(|name| name == "settings.db") {
+                continue;
             } else if path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -454,19 +433,6 @@ impl CleanupOwnership {
         Ok(())
     }
 
-    /// Validate current settings under the same exclusive connection used for cleanup preflight.
-    fn settings_are_compatible(&self, root: &Path) -> bool {
-        self.databases.iter().any(|(path, connection)| {
-            path.parent() == Some(root)
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| file_name_matches(name, "settings.db"))
-                && super::preferences::validate(connection).is_ok()
-        })
-    }
-
-    /// Close database handles before unlinking while retaining independent ownership leases.
     pub(super) fn close_databases(&mut self) {
         self.databases.clear();
     }
@@ -571,6 +537,7 @@ mod tests {
         drop(previous);
         let permissions = root.path().join("permissions.json");
         fs::write(&permissions, r#"{"rules":["fixture"]}"#)?;
+        fs::create_dir(root.path().join("state-locks"))?;
         let history = root.path().join("objects");
         fs::create_dir(&history)?;
         fs::write(history.join("retired-object"), "discard")?;
@@ -579,10 +546,7 @@ mod tests {
         assert!(clear_legacy(root.path())?);
         assert!(!history.exists());
         assert_eq!(fs::read_to_string(permissions)?, r#"{"rules":["fixture"]}"#);
-        let retained = root
-            .path()
-            .join(RETIRED_SETTINGS_DIRECTORY)
-            .join("settings.db");
+        let retained = settings;
         #[expect(
             clippy::disallowed_methods,
             reason = "read the retained retired database without normalizing it"
@@ -598,7 +562,7 @@ mod tests {
         )?;
         assert_eq!(payload, "saved preference");
         drop(previous);
-        super::super::preferences::open(root.path())?;
+        prepare(root.path())?;
         assert!(!super::super::state::directory(root.path()).exists());
         assert!(!clear_legacy(root.path())?);
         assert!(retained.is_file());
@@ -644,7 +608,7 @@ mod tests {
         fs::remove_file(root.path().join("unknown"))?;
         prepare(root.path())?;
         fs::write(root.path().join("settings.db"), "corrupt")?;
-        assert!(super::super::preferences::open(root.path()).is_err());
+        prepare(root.path())?;
         assert_eq!(
             fs::read_to_string(root.path().join("settings.db"))?,
             "corrupt"

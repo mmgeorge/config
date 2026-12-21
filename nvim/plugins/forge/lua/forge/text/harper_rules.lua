@@ -1,4 +1,5 @@
 local M = {}
+local rpc = require("forge.rpc")
 local user_config = require("forge.infra.user_config")
 ---@class ForgeHarperRuleRequest
 ---@field rule string
@@ -8,7 +9,7 @@ local pending = {}
 local sequence = 0
 
 --- User rule overrides shared by every project.
-M.default_path = vim.fs.joinpath(user_config.spell, "harper-rules.json")
+M.default_path = user_config.settings
 
 --- Identify a rule name supplied by Harper, never by diagnostic message text.
 ---@param rule any
@@ -19,9 +20,13 @@ end
 
 --- Load disabled rules without replacing live settings on malformed or unreadable files.
 ---@param path string|false
----@param callback fun(rules?: table<string, false>, failure?: string)
+---@param callback fun(rules?: table<string, boolean>, failure?: string)
 function M.load(path, callback)
   if path == false then callback({}) return end
+  if path == M.default_path then
+    rpc.harper_settings({ directory = user_config.root }, callback)
+    return
+  end
   vim.uv.fs_open(path, "r", 438, function(open_error, descriptor)
     if open_error then
       vim.schedule(function()
@@ -154,8 +159,15 @@ end
 function M.disable(path, rule, callback)
   if path == false then callback("Configure harper.disabled_rules to persist disabled rules") return end
   if not M.valid_rule(rule) then callback("Harper diagnostic has no valid rule identifier") return end
-  local failure = user_config.prepare_spell_file(path, M.default_path)
-  if failure then callback(failure) return end
+  if path == M.default_path then
+    local conflict = unsaved(vim.fs.normalize(vim.fn.resolve(path)))
+    if conflict then callback(conflict) return end
+    rpc.harper_settings({ directory = user_config.root, disable = rule }, function(_, failure)
+      if not failure then vim.cmd("checktime") end
+      callback(failure)
+    end)
+    return
+  end
   path = vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(path, ":p")))
   if pending[path] then
     pending[path][#pending[path] + 1] = { rule = rule, callback = callback }

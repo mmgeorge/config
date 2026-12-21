@@ -35,7 +35,7 @@ function M.name_branch(workspace, prompt, ready, restore)
     rpc.repository_generation({
       operation = "worktree_branch", workspace = workspace, generation = config, prompt = prompt,
     }, named)
-  end)
+  end, workspace)
 end
 
 ---@param state ForgeHarnessPresentationState

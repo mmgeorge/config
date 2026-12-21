@@ -100,25 +100,22 @@ disable that rule across projects and editor restarts. Forge uses Harper's diagn
 `code`, not its message text, and omits the action when the rule cannot be identified.
 The existing **Ignore Harper error** action remains separate and ignores an occurrence.
 
-Disabled rules live in `$XDG_CONFIG_HOME/forge/spell/harper-rules.json`, a
-version-controlled JSON object mapping rule names to `false`. For example, disabling
-repeated-word warnings saves this setting:
+Forge saves disabled rules in the global `$XDG_CONFIG_HOME/forge/config.toml`. For
+example, disabling repeated-word warnings adds this entry.
 
-```json
-{
-  "RepeatedWords": false
-}
+```toml
+[harper.linters]
+RepeatedWords = false
 ```
 
-These overrides take precedence over `harper.settings.linters`. Remove a rule's entry
-and save the file in Neovim to restore its configured/default behavior. Every running
-Harper client receives the new settings and rechecks unsaved text. A newly started
-client loads the same file. Other rules and automatic spelling correction remain unchanged.
+These overrides take precedence over `harper.settings.linters`. Remove an entry
+and save the file in Neovim to restore the rule's configured behavior. Running
+Harper clients receive the updated rules and recheck unsaved text. New clients
+load the same configuration.
 
-Set `harper.disabled_rules` to another file path, or `false` to disable persistence
-and hide the global rule action. Forge creates the default directory on first write. For a custom path, create the parent directory first. A missing file
-means no overrides. Invalid JSON, unsupported values, unsaved edits to the settings
-buffer, and write failures are reported without applying a new live configuration.
-Rule writes are serialized and use a temporary file plus an exclusive `.lock` file.
-If an editor crashes while writing, remove the leftover lock only after confirming
-no writer is active. Saving a rule does not create a Git commit.
+Set `harper.disabled_rules` to a custom JSON file path, or to `false` to disable
+persistence and hide the global rule action. Create the parent directory for a
+custom path before saving rules. Forge creates the global directory on first
+write. It reports malformed files, unsaved buffer edits and write failures
+without applying new rules. It serializes edits under a file lock and publishes
+each write by renaming a temporary file.

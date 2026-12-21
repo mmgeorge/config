@@ -91,6 +91,8 @@ pub struct SessionSnapshot {
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
+    /// Whether the host exposes language server tools to this session.
+    pub lsp_tools: bool,
     /// Visibility of token counts inherited from defaults.
     pub show_token_usage: Option<bool>,
 }

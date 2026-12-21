@@ -9,7 +9,7 @@ boundary between exchanges.
 
 ## Explicit checks
 
-Configure `.forge/checks.json` at the workspace root with a `checks` list. Each definition names one
+Configure `.forge/checks.toml` at the workspace root with a `checks` list. Each definition names one
 `command` or `builtin`. Command definitions list literal argv for each supported
 operation and selector. Forge captures stdout, stderr, and exit status. A
 repository command does not need to implement a Forge event protocol.
@@ -93,18 +93,17 @@ command outcome. `docs/checks.md` uses one invocation JSON object per line, in
 execution order. Submission validates configuration and selector shape without
 starting commands.
 
-If `.forge/checks.json` is missing, Forge reads `checks` from the root
-`.forge.json`. A saved check edit writes the dedicated file and leaves
-`.forge.json` untouched. To move the checks manually, copy the `checks` list
-into `.forge/checks.json` and leave unrelated root settings in place. If both
-files exist, the dedicated file takes precedence, even if its list is empty.
-An invalid dedicated file produces an error rather than falling back.
+Forge reads `.forge/checks.toml` first. If it is absent, Forge tries
+`.forge/checks.json`, then the `checks` key in the root `.forge.json`.
+An explicit empty list in the first available file takes precedence over
+later files. Forge reports invalid configuration at the selected file.
+Saving a check edit writes the TOML file and leaves the JSON sources intact.
 
 Worktrees can link a shared `.forge` directory. `check_definition_edit` can
 publish definitions and managed helpers to that directory when the resolved
 destination is writable. In review mode, Forge shows the shared directory
 before writing. The edit affects every worktree that uses the directory.
-`checks.json` and managed helper paths inside `.forge` must not be links.
+`checks.toml` and managed helper paths inside `.forge` must not be links.
 
 For WebGIS, place the shared `.forge` directory beside the bare Git directory,
 in the same parent as `screenshots`. WezTerm links both directories when it
@@ -112,7 +111,7 @@ creates a worktree. It does not add links to existing worktrees.
 
 An old `checks` object does not prevent the session from opening. Checks tools
 report `checks_format_outdated` until you recreate the definitions as a list
-in `.forge/checks.json`.
+in `.forge/checks.toml`.
 
 ## Checks during Implement
 
@@ -155,22 +154,21 @@ independently of the check's directory. Forge runs the steps in order for
 every executed selection. A step that fails stops the check before its main
 runner starts. Setup output appears in the check log.
 
-```json
-{
-  "name": "core-vitest",
-  "directory": "packages/core-packages/core",
-  "builtin": "vitest",
-  "before": [
-    {"argv": ["pnpm", "turbo", "run", "@arcgis/core#build-test-deps"]}
-  ]
-}
+```toml
+[[checks]]
+name = "core-vitest"
+directory = "packages/core-packages/core"
+builtin = "vitest"
+
+[[checks.before]]
+argv = ["pnpm", "turbo", "run", "@arcgis/core#build-test-deps"]
 ```
 
 Press `Space` on a `/checks` row to hide or restore a check in the agent
 catalog, plan selection, and execution. Forge saves the preference for this
-worktree in `settings.db`. It does not edit `.forge/checks.json` or require
-`/checks edit on`. The picker still lists ignored checks. Already-admitted
-runs continue unchanged. Legacy `ignore` fields in check definitions have
+worktree in Forge’s private preferences. This toggle is available with
+`/checks edit off` and leaves `.forge/checks.toml` intact. The picker still lists
+ignored checks. Already-admitted runs retain their definitions. Legacy `ignore` fields in check definitions have
 no effect.
 
 The status area shows all running checks in the session, followed by checks
@@ -182,16 +180,24 @@ Parallel compilation can already be working on another package.
 
 File selectors show an indented path bullet below the check in live status. Both status and plan review show the full path when it fits. On narrower views, `…/` marks omitted leading directories so the filename and as many parent directories as possible stay visible. This does not change the path used for execution.
 
-```json
-{
-  "checks": [
-    {"name":"types","command":{"type":"typecheck","check":{"select":[
-      {"type":"all","argv":["cargo","check","--workspace"]},
-      {"type":"package","argv":["cargo","check","-p","{package}"]}
-    ]}}},
-    {"name":"tests","builtin":"rust-nextest"}
-  ]
-}
+```toml
+[[checks]]
+name = "types"
+
+[checks.command]
+type = "typecheck"
+
+[[checks.command.check.select]]
+type = "all"
+argv = ["cargo", "check", "--workspace"]
+
+[[checks.command.check.select]]
+type = "package"
+argv = ["cargo", "check", "-p", "{package}"]
+
+[[checks]]
+name = "tests"
+builtin = "rust-nextest"
 ```
 
 `typecheck` and `lint` use `check`. `format` uses `check` and can also declare
@@ -218,14 +224,38 @@ no-match failures. A CLI-only check's exit code does not establish case counts.
 
 These definitions target a binary and two workspace checks in a nested project.
 
-```json
-{
-  "checks": [
-    {"name":"rust-build","directory":"nvim/plugins/forge/rust","builtin":"rust-build","cargo":{"cargo_profile":"dev","locked":true,"bin":"forge"}},
-    {"name":"rust-check","directory":"nvim/plugins/forge/rust","builtin":"rust-check","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}},
-    {"name":"rust-lint","directory":"nvim/plugins/forge/rust","builtin":"rust-clippy","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}}
-  ]
-}
+```toml
+[[checks]]
+name = "rust-build"
+directory = "nvim/plugins/forge/rust"
+builtin = "rust-build"
+
+[checks.cargo]
+cargo_profile = "dev"
+locked = true
+bin = "forge"
+
+[[checks]]
+name = "rust-check"
+directory = "nvim/plugins/forge/rust"
+builtin = "rust-check"
+
+[checks.cargo]
+cargo_profile = "dev"
+locked = true
+workspace = true
+all_targets = true
+
+[[checks]]
+name = "rust-lint"
+directory = "nvim/plugins/forge/rust"
+builtin = "rust-clippy"
+
+[checks.cargo]
+cargo_profile = "dev"
+locked = true
+workspace = true
+all_targets = true
 ```
 
 Use `run` with `all` for the binary build. A build with `workspace: true`
@@ -241,25 +271,22 @@ Use `cargo.exclude` with workspace scope to omit members and `cargo.targets`
 to select target groups. For example, these checks lint libraries and binaries
 outside the parser package and format two named members.
 
-```json
-{
-  "checks": [
-    {
-      "name": "notes-lint",
-      "builtin": "rust-clippy",
-      "cargo": {
-        "workspace": true,
-        "exclude": ["vendor-parser"],
-        "targets": ["lib", "bins"]
-      }
-    },
-    {
-      "name": "notes-format",
-      "builtin": "rust-format",
-      "cargo": { "packages": ["notes-core", "notes-cli"] }
-    }
-  ]
-}
+```toml
+[[checks]]
+name = "notes-lint"
+builtin = "rust-clippy"
+
+[checks.cargo]
+workspace = true
+exclude = ["vendor-parser"]
+targets = ["lib", "bins"]
+
+[[checks]]
+name = "notes-format"
+builtin = "rust-format"
+
+[checks.cargo]
+packages = ["notes-core", "notes-cli"]
 ```
 
 Build, check and Clippy also accept a nonempty `packages` list in place of
@@ -322,10 +349,13 @@ package-scoped-nextest = true
 
 The `vitest` builtin runs the package's installed Vitest 5 through `pnpm exec`.
 Set `directory` to the pnpm package containing the Vitest configuration. For
-example, add this definition to WebGIS's shared `.forge/checks.json`:
+example, add this definition to WebGIS's shared `.forge/checks.toml`:
 
-```json
-{"name":"core-vitest","directory":"packages/core-packages/core","builtin":"vitest"}
+```toml
+[[checks]]
+name = "core-vitest"
+directory = "packages/core-packages/core"
+builtin = "vitest"
 ```
 
 The builtin supports `run` with `all`, `file`, `filter`, or `case`. Use

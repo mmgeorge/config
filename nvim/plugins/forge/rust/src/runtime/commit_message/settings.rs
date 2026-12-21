@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::error::{Context, Result, ensure};
-use forge_harness::settings::{BackgroundPreferences as Preferences, SettingsStore};
+use forge_harness::settings::{BackgroundPreferences as Preferences, SettingScope, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 /// Select independently saved model settings for persistent or isolated generation.
@@ -73,6 +73,9 @@ pub(crate) struct SettingsRequest {
     #[serde(default)]
     purpose: Purpose,
     data_root: PathBuf,
+    global_config_dir: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    scope: Option<SettingScope>,
     defaults: Preferences,
     expected_revision: Option<u64>,
     settings: Option<Preferences>,
@@ -85,43 +88,61 @@ pub(crate) struct SettingsSnapshot {
 }
 
 fn apply(request: SettingsRequest) -> Result<SettingsSnapshot> {
+    use forge_harness::workspace::{WorkspaceKind, resolve};
     validate(&request.defaults, request.purpose)?;
     let mut store = SettingsStore::open(&request.data_root)?;
-    let mut snapshot = store.get("", "", request.purpose.key())?;
-    if let Some(settings) = request.settings {
-        validate(&settings, request.purpose)?;
-        store.save_provider(
-            request
-                .expected_revision
-                .context("Background settings require an expected revision")?,
-            request.purpose.key(),
-            &forge_harness::settings::ProviderPreferences::background(settings),
-        )?;
-        snapshot = store.get("", "", request.purpose.key())?;
+    if let Some(directory) = &request.global_config_dir {
+        forge_harness::settings::register_config_directory(&request.data_root, directory)?;
     }
-    if snapshot.provider.is_none() && matches!(request.purpose, Purpose::Commit) {
-        snapshot.provider = store.get("", "", "background")?.provider;
-    }
+    let workspace = match request.workspace {
+        Some(path) => match resolve(&path)? {
+            WorkspaceKind::Git(root) | WorkspaceKind::Untracked(root) => root,
+        },
+        None => PathBuf::new(),
+    };
+    let workspace = workspace.to_string_lossy();
+    let scope = request.scope.unwrap_or(SettingScope::Workspace);
+    let mut snapshot = store.through_scope(&workspace, scope, request.purpose.key())?;
     let mut settings = request.defaults;
-    if let Some(provider) = snapshot.provider {
-        let saved: Preferences = provider.background_settings()?;
-        validate(&saved, request.purpose)?;
-        settings.auto_compaction = saved.auto_compaction;
-        settings.provider = saved.provider.or(settings.provider);
-        settings.models.extend(saved.models);
+    let mut provider = snapshot.provider;
+    if provider.is_none() && matches!(request.purpose, Purpose::Commit) {
+        provider = snapshot.desired.provider_settings.remove("background");
+    }
+    if let Some(provider) = provider {
+        provider.apply_background(&mut settings)?;
+        validate(&settings, request.purpose)?;
     }
     if settings.provider.is_none() {
         settings.provider = forge_providers::catalog()
             .background_default_id()
             .map(|provider| provider.as_str().to_owned());
     }
-    Ok(SettingsSnapshot {
-        revision: snapshot.revision,
-        settings,
-    })
+    let revision = if let Some(selected) = request.settings {
+        validate(&selected, request.purpose)?;
+        let scope = request.scope.unwrap_or(SettingScope::Global);
+        ensure!(
+            scope != SettingScope::Session
+                && (scope != SettingScope::Workspace || !workspace.is_empty()),
+            "utility settings require a configuration file scope"
+        );
+        let patch = forge_harness::settings::ProviderPreferences::background(
+            selected.clone(), request.scope.map(|_| &settings),
+        );
+        patch.clone().apply_background(&mut settings)?;
+        store.save_scoped_provider(
+            request.expected_revision.context("Background settings require an expected revision")?,
+            scope,
+            &workspace,
+            request.purpose.key(),
+            &patch,
+        )?
+    } else {
+        snapshot.revision
+    };
+    Ok(SettingsSnapshot { revision, settings })
 }
 
-/// Read or atomically save global Background preferences without acquiring a conversation lease.
+/// Read effective or save scoped utility model preferences.
 pub(crate) async fn dispatch(request: SettingsRequest) -> Result<SettingsSnapshot> {
     tokio::task::spawn_blocking(move || apply(request)).await?
 }
@@ -141,6 +162,9 @@ mod tests {
         SettingsRequest {
             purpose: Purpose::Background,
             data_root: data_root.to_owned(),
+            global_config_dir: None,
+            workspace: None,
+            scope: None,
             defaults,
             settings,
             expected_revision,
@@ -164,6 +188,25 @@ mod tests {
             provider: None,
             models: BTreeMap::from([("codex".into(), choice("gpt-6-luna", Some("low")))]),
         }
+    }
+
+    #[test]
+    fn utility_changes_only_override_the_selected_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut chosen = defaults();
+        chosen.auto_compaction.enabled = false;
+        let mut edit = request(directory.path(), defaults(), Some(chosen), Some(0));
+        edit.scope = Some(SettingScope::User);
+        apply(edit).unwrap();
+        let mut global = defaults();
+        global.models.get_mut("codex").unwrap().model = "orchard".into();
+        apply(request(directory.path(), defaults(), Some(global), Some(1))).unwrap();
+        let mut read = request(directory.path(), defaults(), None, None);
+        let user = apply(request(directory.path(), defaults(), None, None)).unwrap();
+        assert_eq!(user.settings.models["codex"].model, "orchard");
+        assert!(!user.settings.auto_compaction.enabled);
+        read.scope = Some(SettingScope::Global);
+        assert!(apply(read).unwrap().settings.auto_compaction.enabled);
     }
 
     /// Commit selections seed from earlier preferences and then save independently.

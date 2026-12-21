@@ -6,7 +6,8 @@ local notifications = require("forge.infra.notifications")
 ---Resolve the same saved Utility selection as commit generation, including its provider.
 ---@param current fun(): boolean
 ---@param callback fun(generation?: ForgeTextGenerationConfig, failure?: string)
-function M.utility_config(current, callback)
+---@param workspace? string
+function M.utility_config(current, callback, workspace)
   local settings = require("forge.integrations.commit_settings")
   settings.request(nil, nil, function(snapshot, failure)
     if not current() then return end
@@ -14,7 +15,7 @@ function M.utility_config(current, callback)
     local ok, selection = pcall(settings.selection, snapshot)
     if not ok then callback(nil, tostring(selection)) return end
     client.generation_config(callback, selection)
-  end)
+  end, { workspace = workspace })
 end
 
 ---Discard an automatic result if Stop or undo removed its prompt.
@@ -92,7 +93,7 @@ function M.rename(state, name, opening_exchange_id, refresh)
     rpc.active.document(session_id, {
       operation = "session_name", generation = config, opening_exchange_id = opening_exchange_id,
     }, receive)
-  end)
+  end, active.workspace)
 end
 
 return M

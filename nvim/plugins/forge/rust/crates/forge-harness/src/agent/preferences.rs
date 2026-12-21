@@ -94,13 +94,8 @@ pub(crate) fn catalog(
         *counts.entry(role.name.clone()).or_insert(0usize) += 1;
     }
     let key = key(workspace, provider);
-    let mut connection = preferences::open(root)?;
-    let transaction = connection.transaction_with_behavior(if change.is_some() {
-        rusqlite::TransactionBehavior::Immediate
-    } else {
-        rusqlite::TransactionBehavior::Deferred
-    })?;
-    let mut saved: Overrides = preferences::host_get_on(&transaction, &key)?.unwrap_or_default();
+    let mut transaction = preferences::Records::edit(root)?;
+    let mut saved: Overrides = transaction.get(&key)?.unwrap_or_default();
     let mut sources = Vec::new();
     let mut requested = change;
     let mut changed = false;
@@ -158,9 +153,9 @@ pub(crate) fn catalog(
         "agent definition changed during selection"
     );
     if changed {
-        preferences::host_set_on(&transaction, &key, &saved)?;
+        transaction.set(&key, &saved)?;
+        transaction.commit()?;
     }
-    transaction.commit()?;
     Ok(Catalog {
         capabilities: Discovery { discovery },
         sources,

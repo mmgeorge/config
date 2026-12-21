@@ -459,6 +459,8 @@ pub(crate) enum RoutedMethod {
     MarkdownSourceStyle,
     TextInitialize,
     TextCorrect,
+    EditorPreferences,
+    HarperSettings,
     Github(github_routes::GithubRoute),
     SessionInitialize,
     SessionDocument,
@@ -515,6 +517,8 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "markdown.source_style" => Ok(RoutedMethod::MarkdownSourceStyle),
         "text.initialize" => Ok(RoutedMethod::TextInitialize),
         "text.correct" => Ok(RoutedMethod::TextCorrect),
+        "editor.preferences" => Ok(RoutedMethod::EditorPreferences),
+        "text.harper.settings" => Ok(RoutedMethod::HarperSettings),
         "github.actor.get" => Ok(RoutedMethod::Github(github_routes::GithubRoute::ActorGet)),
         "github.notification.action" => Ok(RoutedMethod::Github(
             github_routes::GithubRoute::NotificationAction,
@@ -762,6 +766,20 @@ impl HostRouter {
             RoutedMethod::TextInitialize => {
                 let params: forge_spelling::contract::InitializeRequest = request.take_params()?;
                 let result = self.host.text.initialize(params).await?;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::EditorPreferences => {
+                #[derive(serde::Deserialize)]
+                struct Request { paths: Vec<std::path::PathBuf> }
+                let params: Request = request.take_params()?;
+                let result = tokio::task::spawn_blocking(move ||
+                    forge_harness::settings::PortableSettings::editor_preferences(params.paths)
+                ).await??;
+                send_completed_result(sink, request.id, result).await?;
+            }
+            RoutedMethod::HarperSettings => {
+                let params: forge_harness::harper_settings::Request = request.take_params()?;
+                let result = tokio::task::spawn_blocking(move || params.apply()).await??;
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::TextCorrect => {

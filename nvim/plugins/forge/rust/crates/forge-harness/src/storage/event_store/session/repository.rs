@@ -728,7 +728,7 @@ impl SqliteStore {
             return Ok(false);
         }
         let mut connection =
-            crate::storage::database::HistoryConnection::open_settings_writer(&self.data_root)?;
+            crate::storage::database::HistoryConnection::open(&self.data_root)?;
         configuration::recover_effect(&mut connection, &self.data_root, id)
     }
 

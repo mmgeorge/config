@@ -8,7 +8,7 @@ use super::*;
 fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut connection = crate::storage::database::in_memory()?;
-    preferences::attach_writable(&connection, root.path())?;
+    crate::storage::layout::prepare(root.path())?;
     let mut source = fixture_session("source", "/workspace");
     let transaction = connection.transaction()?;
     session::create(
@@ -38,31 +38,29 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
             session_tools: Some(true),
             ..PortableSettings::default()
         }),
-        provider_setting: Some(crate::settings::ProviderPreferences::tuning(
-            None,
-            Some(Some("high".into())),
-        )),
+        provider_setting: Some(crate::settings::ProviderPreferences::question(crate::settings::AskModel {
+            model: Some("secondary".into()), effort: None, service_tier: None,
+        })),
     };
     let transaction = connection.transaction()?;
     commit_effect(&transaction, &source, intent.clone(), None)?;
     transaction.commit()?;
 
-    let revision_before = revision(&connection)?;
+    let revision_before = preferences::Records::load(root.path())?.revision;
     // Simulate a restart after the settings half commits and before history acknowledges it.
     SettingsStore::recover_configuration_with_session_layer(
         &mut connection,
+        root.path(),
         &intent,
         Some(patch_overrides),
     )?;
-    assert_eq!(revision(&connection)?, revision_before + 2);
+    assert_eq!(preferences::Records::load(root.path())?.revision, revision_before + 2);
     let mut conflicting = intent.clone();
-    conflicting.provider_setting = Some(crate::settings::ProviderPreferences::tuning(
-        None,
-        Some(Some("low".into())),
-    ));
+    conflicting.provider_setting = Some(crate::settings::ProviderPreferences::default());
     assert!(
         SettingsStore::recover_configuration_with_session_layer(
             &mut connection,
+            root.path(),
             &conflicting,
             Some(patch_overrides),
         )
@@ -70,7 +68,7 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
     );
     assert!(recover_effect(&mut connection, root.path(), &source.id)?);
     assert!(!recover_effect(&mut connection, root.path(), &source.id,)?);
-    assert_eq!(revision(&connection)?, revision_before + 2);
+    assert_eq!(preferences::Records::load(root.path())?.revision, revision_before + 2);
     assert!(pending_effect(&connection, &source.id)?.is_none());
 
     let row = session::get(&connection, &source.id)?.context("source row should exist")?;
@@ -102,12 +100,4 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
     assert!(session::settings_application(&connection, &child.id)?.is_none());
     assert!(pending_effect(&connection, &child.id)?.is_none());
     Ok(())
-}
-
-fn revision(connection: &Connection) -> Result<i64> {
-    Ok(connection.query_row(
-        "SELECT revision FROM preferences.setting_revision",
-        [],
-        |row| row.get(0),
-    )?)
 }

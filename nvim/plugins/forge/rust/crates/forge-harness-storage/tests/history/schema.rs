@@ -294,7 +294,7 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     assert!(report.removed.contains(&older_directory));
     assert!(!older_directory.exists());
     assert!(state::database(root).is_file());
-    assert!(root.join("settings.db").is_file());
+    assert!(!root.join("settings.db").exists());
     assert_eq!(
         preferences::host_get::<String>(root, "shared-setting")?.as_deref(),
         Some("retained")

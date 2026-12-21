@@ -128,6 +128,7 @@ pub(super) fn recover_effect(
     );
     SettingsStore::recover_configuration_with_session_layer(
         connection,
+        data_root,
         &effect.intent,
         Some(patch_overrides),
     )?;

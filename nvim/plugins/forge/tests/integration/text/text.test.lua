@@ -26,7 +26,7 @@ T["personal spelling files share the user directory and start empty"] = function
   local rules = require("forge.text.harper_rules")
   local spell = vim.fs.joinpath(home, "forge", "spell")
   eq(words.default_path, vim.fs.joinpath(spell, "en-US.txt"))
-  eq(rules.default_path, vim.fs.joinpath(spell, "harper-rules.json"))
+  eq(rules.default_path, vim.fs.joinpath(home, "forge", "config.toml"))
   eq(vim.fn.filereadable(words.programming_path), 1)
   local done, failure
   words.load(words.default_path, function(terms, err) done, failure = terms, err end)
@@ -39,29 +39,19 @@ T["personal spelling files share the user directory and start empty"] = function
   wait_until(function() return done end, "dictionary write stalled")
   eq(failure, nil)
   eq(vim.trim(table.concat(vim.fn.readfile(words.default_path), "\n")), "seagrass")
-  done = false
-  rules.disable(rules.default_path, "GardenRule", function(err) done, failure = true, err end)
-  wait_until(function() return done end, "rule write stalled")
-  eq(failure, nil)
-  eq(vim.json.decode(table.concat(vim.fn.readfile(rules.default_path))), { GardenRule = false })
 end
 
-T["shared permissions take precedence without losing an existing profile"] = function()
+T["global permissions and legacy import paths are separate"] = function()
   local home = temp.directory("policy")
   local editor = vim.fs.joinpath(home, "editor")
   stub(vim.env, "XDG_CONFIG_HOME", home)
   local stdpath = vim.fn.stdpath
   stub(vim.fn, "stdpath", function(kind) return kind == "config" and editor or stdpath(kind) end)
   local config = require("forge.infra.user_config")
-  local current = vim.fs.joinpath(home, "forge", "permissions.json")
+  local current = vim.fs.joinpath(home, "forge", "permissions.toml")
   local previous = vim.fs.joinpath(editor, "forge", "permissions.json")
   eq(config.permission_file(), current)
-  vim.fn.mkdir(vim.fs.dirname(previous), "p")
-  vim.fn.writefile({ "{}" }, previous)
-  eq(config.permission_file(), previous)
-  vim.fn.mkdir(vim.fs.dirname(current), "p")
-  vim.fn.writefile({ "{}" }, current)
-  eq(config.permission_file(), current)
+  eq(config.legacy_permission_file(), previous)
 end
 
 T["harper_rules"] = function()
@@ -211,7 +201,7 @@ T["harper_scopes"] = function()
   end
   do
     harper_server.install()
-    require('forge').setup({text_correction={enabled=false},harper={enabled=true,cmd={vim.v.progpath}}})
+    require('forge').setup({text_correction={enabled=false},harper={enabled=true,cmd={vim.v.progpath},disabled_rules=false}})
   end
   prepare({'local code = "This is the the sentence."','-- Café 😀. This is the the sentence.'},'lua')
   expect_row(1)

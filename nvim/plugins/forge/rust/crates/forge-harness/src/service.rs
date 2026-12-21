@@ -200,6 +200,7 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
         background: false,
         config_dir: None,
         permission_file: None,
+        legacy_permission_file: None,
         workspace: root.display().to_string(),
         data_root: root.join("data").display().to_string(),
         client_id: client_id.to_owned(),
@@ -427,11 +428,12 @@ impl SessionRuntime {
         if let Some(selected) = selection {
             let provider = selected.provider.as_str();
             self.providers.select(provider)?;
-            crate::storage::preferences::host_set(root, "provider", &provider)?;
+            forge_harness_storage::history_file::History::update(root, |history| {
+                history.provider = Some(provider.into());
+                Ok(())
+            })?;
         }
-        Ok(crate::storage::preferences::host_get::<String>(
-            root, "provider",
-        )?)
+        Ok(forge_harness_storage::history_file::History::load(root)?.provider)
     }
 
     /// Snapshot live plan caches without opening sessions or acquiring broker locks.
@@ -464,6 +466,11 @@ impl SessionRuntime {
         request_id: Option<u64>,
     ) -> Result<String> {
         let _activity = self.admit().await?;
+        let workspace = match crate::workspace::resolve(Path::new(workspace))? {
+            crate::workspace::WorkspaceKind::Git(path)
+            | crate::workspace::WorkspaceKind::Untracked(path) => path,
+        };
+        let workspace = workspace.to_string_lossy();
         let registry = self.registry.lock().await.clone();
         if let Some(registry) = registry.filter(|registry| {
             let root = Path::new(&registry.initialize.data_root);
@@ -473,14 +480,17 @@ impl SessionRuntime {
                     .zip(dunce::canonicalize(&config.data_root).ok())
                     .is_some_and(|(left, right)| left == right)
         }) {
-            config.provider = registry.runtime.configured_provider_launch(config.provider);
+            config.provider = registry.runtime.configured_provider_launch_for_workspace(
+                config.provider,
+                &workspace,
+            )?;
         } else {
-            let preferences = forge_harness_storage::preferences::open(&config.data_root)?;
-            let (_, features) = crate::settings::ProviderFeatures::read(&preferences)?;
+            let (_, features) =
+                crate::settings::ProviderFeatures::read_workspace(&config.data_root, &workspace)?;
             features.apply(self.providers, &mut config.provider);
         }
         self.generation
-            .generate(&config, workspace, purpose, input, cancellation, request_id)
+            .generate(&config, &workspace, purpose, input, cancellation, request_id)
             .await
     }
 
@@ -1138,6 +1148,14 @@ impl SessionRuntime {
         mode: InitializationMode,
     ) -> Result<InitializationReply> {
         crate::storage::layout::prepare(PathBuf::from(&initialize.data_root).as_path())?;
+        if let Some(path) = initialize.permission_file.as_deref().map(Path::new)
+            && path.file_name().is_some_and(|name| name == "permissions.toml")
+        {
+            crate::settings::register_config_directory(
+                Path::new(&initialize.data_root),
+                path.parent().context("missing Forge config directory")?,
+            )?;
+        }
         let startup_started = std::time::Instant::now();
         let mut startup_timing = StartupPhases::default();
         let mut harness = self.registry.lock().await;

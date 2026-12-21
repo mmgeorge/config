@@ -10,7 +10,14 @@ local temp = dofile("nvim/plugins/forge/tests/support/temp.lua")
 local github_image = dofile("nvim/plugins/forge/tests/support/github_image.lua")
 local eq = MiniTest.expect.equality
 
-local T = MiniTest.new_set({ hooks = isolation.hooks() })
+local T = MiniTest.new_set({ hooks = isolation.hooks({
+  pre_case = function()
+    -- Keep local configuration outside the view fixture.
+    local rpc = require("forge.rpc")
+    rpc.harper_settings = function(_, reply) reply({}) end
+    rpc.editor_preferences = function(_, reply) reply({}) end
+  end,
+}) })
 
 T["model_jumplist"] = function()
   local rpc = require("forge.rpc")
@@ -1225,224 +1232,163 @@ T["ordinary_picker_keeps_existing_behavior"] = function()
   eq(vim.o.guicursor, cursor)
 end
 
-local function open_settings(models)
-  vim.o.columns, vim.o.lines = 110, 38
+local function open_scoped_settings()
+  -- Headless Neovim can retain its initial window dimensions after a resize.
+  stub(require("forge.views.picker.layout"), "host_bounds", function()
+    return { top = 0, left = 0, width = 130, height = 38, right = 130, bottom = 38 }
+  end)
+  vim.o.columns, vim.o.lines = 130, 38
+  local directory = temp.directory("scoped settings")
+  vim.fn.mkdir(vim.fs.joinpath(directory, ".git"))
+  local original = vim.fn.getcwd()
   local picker = setup_picker()
-  local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").install()
-  local controller = require("forge.views.harness.controller")
-  local settings = require("forge.views.harness.settings")
-  local background = require("forge.integrations.background_settings")
   local rpc = require("forge.rpc")
-  local state = { session = {
-    id = "navigation-session", provider = "fixture_alpha", model = "first", effort = "low", workspace = vim.fn.getcwd(),
-  }, capability = { model_selection = true, effort_selection = true, native_compact = true, os_sandbox = true } }
-  local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
-  if models then state.session.model, state.session.effort = "default", "default" end
-  local preferences = { provider = "fixture_alpha", auto_compaction = { enabled = true, threshold_tokens = 128000 },
-    models = { fixture_alpha = { model = "first", thinking = "low" } } }
   local mock = mock_client.new()
-  mock:respond(rpc.host_trace_status, { level = "none", path = vim.fn.tempname() })
-  mock:respond(rpc.settings_get, { provider_features = {} })
-  mock:respond(rpc.active.provider_model_list, models or {
-    { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
-    { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
-      context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
-  })
-  mock:handle(rpc.provider_model_jumplist_get, function(request)
-    eq(request.spec.params.provider, "fixture_alpha")
-    request:reply({ { model = "second", effort = "high", service_tier = "default", context_window = "large" } })
+  local layers = { global = { branch_prefix = "team/" }, user = {}, workspace = { branch_prefix = "orchard/" } }
+  stub(require("forge.client"), "generation_config", function(callback)
+    callback({ data_root = directory })
   end)
-  mock:handle(rpc.provider_model_pin_list, function(request)
-    eq(request.spec.params.provider, "fixture_alpha")
-    request:reply({ "second" })
+  local revision = 3
+  local models = { { id = "atlas", reasoning = { "low", "high" }, default_reasoning = "low" } }
+  mock:respond(rpc.host_trace_status, { level = "none" })
+  mock:respond(rpc.provider_model_pin_list, {})
+  mock:handle(rpc.settings_get, function(request)
+    request:reply({ revision = revision, layers = layers, selected_provider = "fixture_alpha",
+      provider_features = {}, model_catalog = { capability = { model_selection = true }, models = models } })
   end)
-  mock:handle(rpc.active.agent_model_list, function(request)
-    assert(request.spec.params.provider == "fixture_alpha", "Background catalog ignored the saved provider")
-    request:reply({ capability = {}, models = {
-      { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
-      { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
-    } })
+  mock:handle(rpc.settings_update, function(request)
+    local params = request.spec.params
+    eq(params.expected_revision, revision)
+    layers[params.scope] = vim.deepcopy(params.desired)
+    revision = revision + 1
+    request:reply({ revision = revision })
   end)
-  mock:handle(rpc.active.configure, function(request)
-    state.ask_model = vim.deepcopy(request.spec.params.ask_model)
-    request:reply({ ask_model = state.ask_model })
+  mock:handle(rpc.background_settings, function(request)
+    local params = request.spec.params
+    local settings = params.settings or {
+      provider = "fixture_alpha", auto_compaction = { enabled = true, threshold_tokens = 128000 },
+      models = { fixture_alpha = { model = "atlas", thinking = "low" } },
+    }
+    request:reply({ revision = revision, settings = settings })
   end)
-  local pending = {}
-  stub(controller, "configure", function(params, completed)
-    local session_id = state.session.id
-    pending.request = params
-    pending.configure = function()
-      if state.session.id ~= session_id then completed(false) return end
-      state.session = vim.tbl_extend("force", state.session, params)
-      completed(true)
-    end
-  end)
-  stub(background, "request", function(_, changed, callback)
-    if changed then
-      pending.background = function()
-        preferences = changed
-        callback({ revision = 1, settings = preferences })
+  local win = vim.api.nvim_get_current_win()
+  vim.cmd.lcd(vim.fn.fnameescape(directory))
+  MiniTest.finally(function() pcall(vim.cmd.lcd, vim.fn.fnameescape(original)) end)
+  require("forge.views.harness.global_settings").open({ window_list = { win }, control_win = win })
+  local function press(key)
+    keymap.invoke(key, { buffer = picker._state_for_test().buf })
+  end
+  return picker, layers, press
+end
+
+T["escape clears the setting highlight before closing settings"] = function()
+  local picker, _, press = open_scoped_settings()
+  local instance = picker._state_for_test()
+  local function highlights()
+    local selected = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(instance.buf, -1, 0, -1, { details = true })) do
+      if mark[4].hl_group == "ForgePickerSelected" then
+        local line = buffer.line(instance.buf, mark[2] + 1)
+        selected[#selected + 1] = vim.trim(line:sub(mark[3] + 1, mark[4].end_col))
       end
-    else callback({ revision = 0, settings = preferences }) end
-  end)
-  settings.open(state, host)
-  return picker, pending, state
+    end
+    return selected
+  end
+  local categories = highlights()
+  eq(#categories, 1)
+  assert(categories[1]:find("Models", 1, true))
+  press("<CR>")
+  eq(#highlights(), 2)
+  press("<Esc>")
+  eq(highlights(), categories)
+  press("<Esc>")
+  eq(picker.is_open(), false)
 end
 
-T["settings_resolve_catalog_order_before_pins_and_submit_the_visible_level"] = function()
-  local picker, pending, state = open_settings({
-    { id = "auto", is_default = true },
-    { id = "atlas", label = "Atlas 2", reasoning = { "default", "low", "medium" }, default_reasoning = "medium" },
-    { id = "second" },
-  })
-  local function press(key) keymap.invoke(key, { buffer = picker._state_for_test().buf }) end
-  local text = buffer.text(picker._state_for_test().buf)
-  eq(text:find("Atlas 2", 1, true) ~= nil, true)
-  eq(text:find("medium", 1, true) ~= nil, true)
-  select_field("main-model")
-  press("<CR>")
-  local instance = picker._state_for_test()
-  eq(#instance.spec.page_list[1].option_list, 2)
-  eq(require("forge.views.picker.state").selected_option(instance.state, instance.spec).id, "atlas")
+T["horizontal arrows edit only the focused setting"] = function()
+  local _, layers, press = open_scoped_settings()
+  press("<Down>")
+  press("<Down>")
   press("<Right>")
-  local updated = picker._state_for_test()
-  local row = require("forge.views.picker.state").selected_option(updated.state, updated.spec)
-  eq(vim.trim(row.columns[2]), "← low →")
+  eq(layers.global.access, nil)
   press("<CR>")
-  pending.configure()
-  eq({ state.session.model, state.session.effort }, { "atlas", "low" })
+  press("<Down>")
+  press("<Right>")
+  eq(layers.global.access.write_access, "full")
+  press("<Left>")
+  eq(layers.global.access.write_access, "workspace")
 end
 
-T["models_without_thinking_omit_main_and_inherited_ask_controls"] = function()
-  local picker, pending, state = open_settings({
-    { id = "second", is_default = true, reasoning = { "default" } },
-    { id = "first", reasoning = { "low" } },
-  })
-  MiniTest.expect.error(function() select_field("main-thinking") end, "missing field")
-  MiniTest.expect.error(function() select_field("ask-thinking") end, "missing field")
-  select_field("main-model")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  pending.configure()
-  eq(state.session.model, "second")
-  eq(pending.request.effort, nil)
-end
-
-T["settings_header_shows_each_category_and_highlights_the_current_one"] = function()
-  local picker = open_settings()
+T["settings navigation keeps categories, rows and fields separate"] = function()
+  local picker, _, press = open_scoped_settings()
   local instance = picker._state_for_test()
-  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System · Worktree · Capabilities"
-  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Models" })
-  keymap.invoke("<Tab>", { buffer = instance.buf })
-  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Workflow" })
+  local state = require("forge.views.picker.state")
+  local function focus()
+    local page = state.page(instance.state, instance.spec)
+    local field = state.selected_field(instance.state, instance.spec)
+    return { page.category_title, field and field.id }
+  end
+  eq(focus(), { "Models" })
+  press("<Down>")
+  eq(focus(), { "Workflow" })
+  press("<Down>")
+  press("<CR>")
+  eq(focus(), { "Permissions", "read-access" })
+  press("<Tab>")
+  eq(focus(), { "Permissions", "readable-directories" })
+  press("<S-Tab>")
+  eq(focus(), { "Permissions", "read-access" })
+  press("<Down>")
+  eq(focus(), { "Permissions", "write-access" })
+  press("<Esc>")
+  eq(focus(), { "Permissions" })
+  press("<Up>")
+  eq(focus(), { "Workflow" })
 end
 
-T["worktree prefix survives reopening settings"] = function()
-  local directory = temp.directory("preferences")
-  local stdpath = vim.fn.stdpath
-  stub(vim.fn, "stdpath", function(kind) return kind == "state" and directory or stdpath(kind) end)
-  local picker = open_settings()
-  select_field("branch-prefix")
+T["settings tabs select scopes while categories stay beside the settings"] = function()
+  local picker, _, press = open_scoped_settings()
   local instance = picker._state_for_test()
-  keymap.invoke("<CR>", { buffer = instance.buf })
-  local editor = assert(instance.field_editor)
-  vim.api.nvim_buf_set_lines(editor.buffer, 0, -1, false, { "orchard/" })
-  keymap.invoke("<CR>", { buffer = editor.buffer })
-  eq(require("forge.shared.worktree_preferences").prefix(), "orchard/")
+  eq(vim.tbl_map(function(page) return page.title end, instance.spec.page_list), { "Global", "User", "Workspace" })
+  eq(instance.state.page_index, 1)
+  assert(buffer.find_row(instance.buf, "Utility model"))
+  eq(buffer.find_row(instance.buf, "(default)"), nil)
+  eq(buffer.find_row(instance.buf, "Main model"), nil)
+  press("<C-Up>")
+  local text = buffer.text(instance.buf)
+  assert(text:find("Worktree", 1, true) and text:find("team/ (overridden)", 1, true), text)
+  assert(text:match("Workspace%s+orchard/"), text)
+  press("<Tab>")
+  wait_until(function() return buffer.find_row(instance.buf, "team/ (overridden)") end, "User scope did not inherit Global")
 end
 
-T["jumplist_restores_focus_and_applies_all_model_options"] = function()
-  local picker, pending, state = open_settings()
+T["unsetting a workspace value restores inheritance without changing global settings"] = function()
+  local picker, layers, press = open_scoped_settings()
+  press("<C-Up>")
+  press("<S-Tab>")
+  local instance = picker._state_for_test()
+  wait_until(function() return buffer.find_row(instance.buf, "orchard/") end, "Workspace scope did not open")
+  press("d")
+  eq(layers.workspace.branch_prefix, nil)
+  eq(layers.global.branch_prefix, "team/")
+  assert(buffer.find_row(instance.buf, "team/ (global)"))
+end
+
+T["utility model settings request the current scope"] = function()
+  local picker, _, press = open_scoped_settings()
+  press("<CR>")
   local picker_state = require("forge.views.picker.state")
-  select_field("jumplist")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  eq(picker._state_for_test().spec.page_list[1].id, "jumplist")
-  keymap.invoke("<Esc>", { buffer = picker._state_for_test().buf })
-  local restored = picker._state_for_test()
-  eq(picker_state.selected_field(restored.state, restored.spec).id, "jumplist")
-  keymap.invoke("<CR>", { buffer = restored.buf })
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  assert(pending.configure and not picker.is_open(), "jumplist selection did not configure the session")
-  pending.configure()
-  eq({ state.session.model, state.session.effort, state.session.service_tier, state.session.context_window },
-    { "second", "high", "default", "large" })
-end
-
-T["saved_model_pins_load_before_selection_and_return_to_field"] = function()
-  local picker, pending = open_settings()
-  local picker_state = require("forge.views.picker.state")
-  select_field("main-model")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  assert(not picker.is_open("harness-config"), "main selector did not open")
-  local first_model = picker._state_for_test().spec.page_list[1].option_list[1]
-  eq({ first_model.pinned, first_model.columns[1] }, { true, "second" },
-    { fail_reason = "opening the model picker from settings must show saved pins on a cold cache" })
-  local list = picker._state_for_test().buf
-  eq(buffer.find_row(list, "^ second", { pattern = true }) ~= nil, true)
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  assert(pending.configure and not picker.is_open(), "model completion was not deferred")
-  pending.configure()
   local instance = picker._state_for_test()
-  eq(instance.spec.page_list[instance.state.page_index].id, "models")
-  eq(picker_state.selected_field(instance.state, instance.spec).id, "main-model")
-end
-
-T["cancel_ask_model_returns_to_ask_field"] = function()
-  local picker = open_settings()
-  local picker_state = require("forge.views.picker.state")
-  select_field("ask-override")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  select_field("ask-model")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  picker.close(true)
-  local instance = picker._state_for_test()
-  eq(picker_state.selected_field(instance.state, instance.spec).id, "ask-model")
-end
-
-T["background_model_returns_to_same_field_after_save"] = function()
-  local picker, pending = open_settings()
-  local picker_state = require("forge.views.picker.state")
-  select_field("background-model")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  assert(pending.background and not picker.is_open())
-  pending.background()
-  local instance = picker._state_for_test()
+  local page = picker_state.page(instance.state, instance.spec)
+  for index, option in ipairs(page.option_list) do
+    if option.id == "background-model" then instance.state.selected_index_by_page[page.id] = index end
+  end
+  picker.update(instance.spec)
+  press("<CR>")
+  press("<CR>")
+  instance = picker._state_for_test()
   eq(picker_state.selected_field(instance.state, instance.spec).id, "background-model")
-end
-
-T["directory_editor_returns_to_permissions_field"] = function()
-  local picker = open_settings()
-  local picker_state = require("forge.views.picker.state")
-  select_field("readable-directories")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  eq(vim.bo.buftype, "acwrite", { fail_reason = "directories did not open an editable buffer" })
-  keymap.invoke("q")
-  local instance = picker._state_for_test()
-  eq(instance.spec.page_list[instance.state.page_index].id, "permissions")
-  eq(picker_state.selected_field(instance.state, instance.spec).id, "readable-directories")
-end
-
-T["late_model_response_preserves_navigation"] = function()
-  local picker, pending = open_settings()
-  select_field("main-thinking")
-  keymap.invoke("<Right>", { buffer = picker._state_for_test().buf })
-  keymap.invoke("]", { buffer = picker._state_for_test().buf })
-  pending.configure()
-  local instance = picker._state_for_test()
-  eq(instance.spec.page_list[instance.state.page_index].id, "workflow", { fail_reason = "late redraw restored old navigation" })
-end
-
-T["superseded_session_response_leaves_new_picker_open"] = function()
-  local picker, pending, state = open_settings()
-  select_field("main-model")
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
-  state.session = { id = "new-session", provider = "fixture_alpha", model = "first" }
-  picker.open({ owner = "new-owner", page_list = { { id = "new", option_list = {} } } })
-  pending.configure()
-  assert(picker.is_open("new-owner"), "old session callback replaced the new picker")
 end
 
 T["popup_parity"] = function()

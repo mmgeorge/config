@@ -1,11 +1,11 @@
 # Agent LSP tools
 
-Enable **LSP tools** in `/config` to expose eleven read-only tools and two rename tools to root and child
-agents. Semantic commands require `workspace: { path, language }`, where `path`
+**LSP tools** in `/config` defaults to on for new sessions and exposes eleven read-only
+tools and two rename tools to eligible root and child agents. Semantic commands require `workspace: { path, language }`, where `path`
 is a project directory relative to the session repository and `language` is
 `rust`, `typescript` (including JavaScript), or `lua`. Every request uses one LSP.
 `lsp_workspace_list` lists project directories and language keys without starting servers; `lsp_source_symbols`
-searches parsed source without an LSP. The setting defaults to off. Disabling it revokes agent requests without
+searches parsed source without an LSP. Disabling the setting revokes agent requests without
 stopping editor servers or disabling plan navigation.
 
 Configure servers in Neovim. Forge uses enabled configurations and reuses a matching

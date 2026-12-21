@@ -1,6 +1,6 @@
 use super::document::{
     PermissionDecision, PermissionDocument, default_permission_document, parse_permission_document,
-    serialize_permission_document, set_permission_rule,
+    serialize_permission_document, set_permission_rule, validate_permission_document,
 };
 use super::matcher::CompiledPermissionDocument;
 use crate::error::{Context, Result};
@@ -18,34 +18,43 @@ use std::sync::Arc;
 pub struct PermissionStore {
     path: PathBuf,
     workspace: PathBuf,
+    legacy: Option<PathBuf>,
     source: String,
     compiled: Arc<CompiledPermissionDocument>,
 }
 
 impl PermissionStore {
     pub fn load(path: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let workspace = workspace.into();
+        Self::load_with_legacy(path.into(), workspace.into(), None)
+    }
+
+    /// Open the selected policy, importing the legacy JSON document only on first use.
+    pub(crate) fn load_with_legacy(
+        path: PathBuf,
+        workspace: PathBuf,
+        legacy: Option<PathBuf>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create permission directory {}", parent.display()))?;
         }
-        let document = {
+        let (document, source) = {
             let _writer = permission_writer_lock(&path)?;
-            match read_disk_document(&path)? {
-                Some(document) => document,
+            match read_policy(&path)? {
+                Some(policy) => policy,
                 None => {
-                    let document = default_permission_document();
-                    atomic_write(&path, &serialize_permission_document(&document)?)?;
-                    document
+                    let document = initial_policy(&path, legacy.as_deref())?;
+                    let source = encode_policy(&path, &document)?;
+                    atomic_write(&path, &source)?;
+                    (document, source)
                 }
             }
         };
-        let source = serialize_permission_document(&document)?;
         let compiled = Arc::new(CompiledPermissionDocument::compile(document, &workspace));
         Ok(Self {
             path,
             workspace,
+            legacy,
             source,
             compiled,
         })
@@ -62,10 +71,12 @@ impl PermissionStore {
     ///
     /// A replacement is the user's complete intended policy, so it does not merge with disk.
     pub fn save(&mut self, source: &str) -> Result<()> {
-        let document = parse_permission_document(source)?;
+        let document = decode_policy(&self.path, source)?;
         let _writer = permission_writer_lock(&self.path)?;
-        let disk = read_disk_document(&self.path)?;
-        self.commit(document, disk)
+        read_policy(&self.path)?;
+        atomic_write(&self.path, source)?;
+        self.install(document, source.to_owned());
+        Ok(())
     }
 
     /// Refresh the evaluator before deciding whether a request needs approval.
@@ -73,7 +84,8 @@ impl PermissionStore {
         let source = fs::read_to_string(&self.path)
             .with_context(|| format!("read permission document {}", self.path.display()))?;
         if source != self.source {
-            self.observe(parse_permission_document(&source)?)?;
+            let document = decode_policy(&self.path, &source)?;
+            self.install(document, source);
         }
         Ok(())
     }
@@ -84,25 +96,24 @@ impl PermissionStore {
         Ok(self.compiled())
     }
 
-    /// Adopt the shared rules when another writer changes the document.
-    fn observe(&mut self, document: PermissionDocument) -> Result<()> {
-        if self.compiled.document != document {
-            let source = serialize_permission_document(&document)?;
-            self.install(document, source);
-        }
-        Ok(())
-    }
-
-    /// Install `document` in memory and on disk while the caller holds the writer lock.
-    fn commit(
+    /// Merge each rule while retaining TOML formatting and unrelated comments.
+    fn commit_rules(
         &mut self,
-        document: PermissionDocument,
-        disk: Option<PermissionDocument>,
+        rules: &[(String, String, PermissionDecision)],
+        disk: Option<(PermissionDocument, String)>,
     ) -> Result<()> {
-        let source = serialize_permission_document(&document)?;
-        let disk_matches = disk.as_ref() == Some(&document)
-            && fs::read_to_string(&self.path).ok().as_deref() == Some(source.as_str());
-        if !disk_matches {
+        let (mut document, original) = disk.unwrap_or_else(|| {
+            (self.compiled.document.clone(), self.source.clone())
+        });
+        for (category, pattern, decision) in rules {
+            set_permission_rule(&mut document, category, pattern, *decision)?;
+        }
+        let source = if is_toml(&self.path) {
+            patch_toml_rules(&original, rules)?
+        } else {
+            serialize_permission_document(&document)?
+        };
+        if source != original || !self.path.try_exists()? {
             atomic_write(&self.path, &source)?;
         }
         self.install(document, source);
@@ -122,8 +133,8 @@ impl PermissionStore {
         save_directory_grants: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let _writer = permission_writer_lock(&self.path)?;
-        let disk = read_disk_document(&self.path)?.context("permission policy was removed")?;
-        self.observe(disk.clone())?;
+        let (disk, source) = read_policy(&self.path)?.context("permission policy was removed")?;
+        self.install(disk.clone(), source.clone());
         admit(self)?;
         save_directory_grants()?;
         if rules.iter().all(|(category, pattern, decision)| {
@@ -134,22 +145,7 @@ impl PermissionStore {
         }) {
             return Ok(());
         }
-        self.commit_rules(rules, Some(disk))
-    }
-
-    /// Apply the selected rule edits to the document read under the writer lock.
-    fn commit_rules(
-        &mut self,
-        rules: &[(String, String, PermissionDecision)],
-        disk: Option<PermissionDocument>,
-    ) -> Result<()> {
-        let mut document = disk
-            .clone()
-            .unwrap_or_else(|| self.compiled.document.clone());
-        for (category, pattern, decision) in rules {
-            set_permission_rule(&mut document, category, pattern, *decision)?;
-        }
-        self.commit(document, disk)
+        self.commit_rules(rules, Some((disk, source)))
     }
 
     /// Update the in-memory policy without rewriting the document read from disk.
@@ -170,7 +166,7 @@ impl PermissionStore {
         rule_list: &[(String, String, PermissionDecision)],
     ) -> Result<()> {
         let _writer = permission_writer_lock(&self.path)?;
-        let disk = read_disk_document(&self.path)?;
+        let disk = read_policy(&self.path)?;
         self.commit_rules(rule_list, disk)
     }
 
@@ -179,16 +175,11 @@ impl PermissionStore {
     }
 
     pub fn protects(&self, path: &Path) -> bool {
-        let path = path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let protected = self
-            .path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        path == protected
+        let key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let candidate = key(path);
+        candidate == key(&self.path)
+            || (is_toml(&self.path) && candidate == key(&self.path.with_extension("json")))
+            || self.legacy.as_deref().is_some_and(|legacy| candidate == key(legacy))
     }
 
     pub fn protects_command_in(&self, command: &str, shell: super::shell::CommandShell) -> bool {
@@ -219,7 +210,7 @@ impl PermissionStore {
 /// is swapped by rename and a lock on a renamed-away inode would exclude nobody.
 fn permission_writer_lock(path: &Path) -> Result<fs::File> {
     crate::storage::exclusive_file_lock(
-        &path.with_extension("json.lock"),
+        &path.with_added_extension("lock"),
         "permission document writer",
     )
     .map_err(crate::HarnessError::from)
@@ -229,7 +220,7 @@ fn permission_writer_lock(path: &Path) -> Result<fs::File> {
 ///
 /// An invalid document is an error rather than an absent one, so a hand-edited file with a
 /// mistake is reported and never overwritten by a merge.
-fn read_disk_document(path: &Path) -> Result<Option<PermissionDocument>> {
+fn read_policy(path: &Path) -> Result<Option<(PermissionDocument, String)>> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -238,15 +229,15 @@ fn read_disk_document(path: &Path) -> Result<Option<PermissionDocument>> {
                 .with_context(|| format!("read permission document {}", path.display()));
         }
     };
-    parse_permission_document(&source)
-        .map(Some)
+    decode_policy(path, &source)
+        .map(|document| Some((document, source)))
         .with_context(|| format!("validate permission document {}", path.display()))
 }
 
 /// Replace the document with one rename, so a concurrent reader sees either the old or the new
 /// document and never a missing file. Both platforms' `rename` replace an existing destination.
 fn atomic_write(path: &Path, source: &str) -> Result<()> {
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let temporary = path.with_added_extension(format!("{}.tmp", std::process::id()));
     let write_temporary = || -> std::io::Result<()> {
         let mut file = fs::File::create(&temporary)?;
         std::io::Write::write_all(&mut file, source.as_bytes())?;
@@ -267,4 +258,71 @@ fn atomic_write(path: &Path, source: &str) -> Result<()> {
             .with_context(|| format!("replace permission document {}", path.display()));
     }
     Ok(())
+}
+
+fn initial_policy(path: &Path, legacy: Option<&Path>) -> Result<PermissionDocument> {
+    if !is_toml(path) {
+        return Ok(default_permission_document());
+    }
+    let sibling = path.with_extension("json");
+    for legacy in std::iter::once(sibling.as_path()).chain(legacy) {
+        if let Some((document, _)) = read_policy(legacy)? {
+            return Ok(document);
+        }
+    }
+    Ok(default_permission_document())
+}
+
+fn is_toml(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "toml")
+}
+
+fn decode_policy(path: &Path, source: &str) -> Result<PermissionDocument> {
+    if is_toml(path) {
+        let document = toml_edit::de::from_str(source).map_err(toml_failure)?;
+        return Ok(validate_permission_document(document)?);
+    }
+    Ok(parse_permission_document(source)?)
+}
+
+fn encode_policy(path: &Path, document: &PermissionDocument) -> Result<String> {
+    if is_toml(path) {
+        return toml_edit::ser::to_string_pretty(document).map_err(toml_failure);
+    }
+    Ok(serialize_permission_document(document)?)
+}
+
+fn patch_toml_rules(
+    original: &str,
+    rules: &[(String, String, PermissionDecision)],
+) -> Result<String> {
+    use toml_edit::{DocumentMut, Item, Table};
+    let mut parsed: DocumentMut = original.parse().map_err(toml_failure)?;
+    let permission = parsed["permission"].as_table_like_mut().context("missing permission table")?;
+    for (category, pattern, decision) in rules {
+        if permission.get(category).is_none() {
+            permission.insert(category, Item::Table(Table::new()));
+        }
+        let category = permission.get_mut(category).and_then(Item::as_table_like_mut)
+            .context("invalid permission category table")?;
+        let decision = match decision {
+            PermissionDecision::Allow => "allow",
+            PermissionDecision::Ask => "ask",
+            PermissionDecision::Deny => "deny",
+        };
+        if let Some(current) = category.get_mut(pattern.trim()).and_then(Item::as_value_mut) {
+            if current.as_str() != Some(decision) {
+                let decor = current.decor().clone();
+                *current = decision.into();
+                *current.decor_mut() = decor;
+            }
+        } else {
+            category.insert(pattern.trim(), toml_edit::value(decision));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn toml_failure(error: impl std::fmt::Display) -> crate::HarnessError {
+    crate::HarnessError::Rejected(format!("permission TOML: {error}"))
 }

@@ -9,7 +9,14 @@ local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
 local git_repository = dofile("nvim/plugins/forge/tests/support/git_repository.lua")
 
-local T = MiniTest.new_set({ hooks = isolation.hooks() })
+local T = MiniTest.new_set({ hooks = isolation.hooks({
+  pre_case = function()
+    -- Keep local configuration outside the view fixture.
+    local rpc = require("forge.rpc")
+    rpc.harper_settings = function(_, reply) reply({}) end
+    rpc.editor_preferences = function(_, reply) reply({}) end
+  end,
+}) })
 local eq = MiniTest.expect.equality
 
 T["ok_opens_status_from_an_editor_buffer"] = function()
@@ -3152,10 +3159,9 @@ end
 
 T["Status requests neutral delimiters independently of Tree-sitter"] = function()
   local preferences = require("forge.shared.diff_preferences")
-  stub(preferences, "structural", function() return false end)
-  stub(preferences, "delimiters", function() return false end)
-  stub(preferences, "extractions", function() return false end)
-  stub(preferences, "hide_rename_references", function() return false end)
+  stub(preferences, "load", function(_, done)
+    done({ tree_sitter_diff = false, diff_delimiters = false, diff_extractions = false })
+  end)
   local _, _, _, host = review_status("unstaged", nil, true)
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
   eq((opening.spec.params.diff_view or {}).hide_delimiter_changes, true)
@@ -3165,9 +3171,7 @@ end
 
 T["Status queues the rename toggle and preserves subsequent cursor movement"] = function()
   local preferences = require("forge.shared.diff_preferences")
-  stub(preferences, "structural", function() return true end)
-  stub(preferences, "hide_rename_references", function() return true end)
-  stub(preferences, "set_hide_rename_references", function() error("unexpected default change") end)
+  stub(preferences, "load", function(_, done) done({ hide_rename_references = true }) end)
   local lines = { "const finalPickup = 1", "return finalPickup" }
   local state, take, go, host = review_status("unstaged", lines, true)
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
@@ -3193,8 +3197,7 @@ end
 
 T["Tree-sitter binding changes only the active Status view"] = function()
   local preferences = require("forge.shared.diff_preferences")
-  stub(preferences, "structural", function() return true end)
-  stub(preferences, "set_structural", function() error("unexpected default change") end)
+  stub(preferences, "load", function(_, done) done({ tree_sitter_diff = true }) end)
   local state, take = review_status("unstaged", nil, true)
   keymap.invoke("<leader>u")
   local request = take("diff_view")
@@ -3415,6 +3418,14 @@ local function linked_status_worktree()
 end
 
 local function worktree_picker(use_terminal)
+  -- Headless Neovim can retain its initial window dimensions after a resize.
+  local layout = require("forge.views.picker.layout")
+  local host_bounds = layout.host_bounds
+  stub(layout, "host_bounds", function(windows)
+    local bounds = host_bounds(windows)
+    bounds.width, bounds.right = 150, bounds.left + 150
+    return bounds
+  end)
   vim.o.columns, vim.o.lines = 150, 46
   local timers = dofile("nvim/plugins/forge/tests/support/deferred.lua").install({ 100 })
   local directory = temp.directory("picker-state")

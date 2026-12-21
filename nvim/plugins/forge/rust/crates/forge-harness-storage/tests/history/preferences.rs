@@ -1,7 +1,7 @@
 use forge_harness_storage::Result;
 use forge_harness_storage::{
     model_jumplist::{Entry, ModelJumplist, Replacement},
-    preferences::{WorkspaceExclusion, host_set},
+    preferences::WorkspaceExclusion,
 };
 use forge_provider_api::ServiceTier;
 use serde::Serialize;
@@ -68,7 +68,10 @@ fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
         service_tier: None,
         context_window: None,
     };
-    host_set(root.path(), "model_jumplist/mock", &[legacy()])?;
+    forge_harness_storage::history_file::History::update(root.path(), |history| {
+        history.selections.insert("model_jumplist/mock".into(), serde_json::to_value([legacy()])?);
+        Ok(())
+    })?;
     let original = list.load()?;
     let standard = Shortcut {
         service_tier: Some(ServiceTier::Standard),

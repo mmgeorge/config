@@ -557,7 +557,10 @@ async fn settings(
     )?;
     if method == RuntimeMethod::SettingsGet {
         if query.provider_features_only {
-            let (revision, saved) = settings.provider_features()?;
+            let (revision, saved) = crate::settings::ProviderFeatures::read_workspace(
+                Path::new(&registry.initialize.data_root),
+                &workspace,
+            )?;
             let features = saved.rows(
                 registry.runtime.providers,
                 &registry.runtime.provider_features,
@@ -637,15 +640,20 @@ async fn settings(
                         "provider defaults do not accept a session"
                     );
                     ensure!(
-                        matches!(update.scope, SettingScope::Global),
-                        "provider defaults require global scope"
+                        !matches!(update.scope, SettingScope::Session),
+                        "provider defaults require a configuration file scope"
                     );
-                    if defaults.model.is_some()
-                        || defaults.effort.as_deref() == Some("default")
-                        || defaults
-                            .ask_model
-                            .as_ref()
-                            .is_some_and(|selection| selection.model.is_some())
+                    ensure!(
+                        defaults.model.is_none()
+                            && defaults.effort.is_none()
+                            && defaults.context_window.is_none()
+                            && defaults.service_tier.is_none(),
+                        "use /model to change the main model, reasoning, speed, or context"
+                    );
+                    if defaults
+                        .ask_model
+                        .as_ref()
+                        .is_some_and(|selection| selection.model.is_some())
                     {
                         let snapshot = registry
                             .runtime
@@ -670,6 +678,8 @@ async fn settings(
                         registry.runtime.providers,
                         &mut settings,
                         update.expected_revision,
+                        update.scope,
+                        &workspace,
                         provider,
                         &defaults,
                     )?;

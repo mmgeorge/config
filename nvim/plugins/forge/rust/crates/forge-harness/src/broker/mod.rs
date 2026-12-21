@@ -155,6 +155,8 @@ pub struct InitializeRequest {
     pub data_root: String,
     #[serde(default)]
     pub permission_file: Option<String>,
+    #[serde(default)]
+    pub legacy_permission_file: Option<String>,
     pub workspace: String,
     pub client_id: String,
     #[serde(alias = "backend")]
@@ -1830,15 +1832,16 @@ impl BrokerRuntime {
                 path.to_string_lossy().into_owned()
             }
         };
-        let trace = Arc::new(crate::trace::open(&data_root)?);
+        let trace = Arc::new(crate::trace::open_workspace(&data_root, &workspace)?);
         let permission_file = request
             .permission_file
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| data_root.join("permissions.json"));
-        let permission_store = Arc::new(RwLock::new(PermissionStore::load(
+        let permission_store = Arc::new(RwLock::new(PermissionStore::load_with_legacy(
             permission_file,
-            &workspace,
+            PathBuf::from(&workspace),
+            request.legacy_permission_file.as_deref().map(PathBuf::from),
         )?));
         let permission_coordinator =
             Arc::new(PermissionCoordinator::new(Arc::clone(&permission_store)));
@@ -1856,7 +1859,7 @@ impl BrokerRuntime {
             diff,
             syntax,
             workspace_kind,
-            provider_features: settings_cache.provider_features()?,
+            provider_features: crate::settings::ProviderFeatures::read_workspace(&data_root, &workspace)?.1,
             settings_cache,
             provider_launch_by_id,
             provider_runtimes: Default::default(),
@@ -1965,6 +1968,25 @@ impl BrokerRuntime {
     pub(crate) fn configured_provider_launch(&self, mut launch: ProviderLaunch) -> ProviderLaunch {
         self.provider_features.apply(self.providers, &mut launch);
         launch
+    }
+
+    /// Use the captured host switches in its workspace and resolve switches for other workspaces.
+    pub(crate) fn configured_provider_launch_for_workspace(
+        &self,
+        launch: ProviderLaunch,
+        workspace: &str,
+    ) -> Result<ProviderLaunch> {
+        let current = match self.workspace_kind() {
+            WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => path,
+        };
+        if current == Path::new(workspace) {
+            return Ok(self.configured_provider_launch(launch));
+        }
+        let (_, features) =
+            crate::settings::ProviderFeatures::read_workspace(&self.data_root, workspace)?;
+        let mut launch = launch;
+        features.apply(self.providers, &mut launch);
+        Ok(launch)
     }
 
     /// Get the adapter and preserve its shared execution lifetime for later session opens.
@@ -2513,7 +2535,7 @@ impl HarnessBroker {
         if seed_preference {
             self.provider.seed_startup_preference(
                 &self.session,
-                &preference_for_session(&self.session, None, true),
+                &preference_for_session(&self.session, None),
             )?;
         }
         Ok(())
@@ -3126,7 +3148,7 @@ impl HarnessBroker {
                 &data_root,
                 &session.workspace,
                 &session.provider,
-                &preference_for_session(&session, None, true),
+                &preference_for_session(&session, None),
             )?;
         }
         let provider_runtime = runtime.provider_runtime(&request.provider, Some(&session.id))?;
@@ -3177,7 +3199,7 @@ impl HarnessBroker {
         startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         runtime
             .lsp
-            .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(false));
+            .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
         let presentation = presentation.unwrap_or_else(|| {
             Arc::new(std::sync::Mutex::new(SessionPresentation::with_clock(
                 session.id.clone(),
@@ -9064,18 +9086,6 @@ impl HarnessBroker {
         Ok(())
     }
 
-    fn save_preference(&mut self, update_model_preference: bool) -> Result<()> {
-        if self.session.background {
-            return Ok(());
-        }
-        let previous = self
-            .store
-            .load_preference(&self.session.workspace, &self.session.provider)?;
-        let preference = preference_for_session(&self.session, previous, update_model_preference);
-        self.store
-            .save_preference(&self.session.workspace, &self.session.provider, &preference)
-    }
-
     pub(crate) fn release_lease(&mut self) -> Result<()> {
         self.store
             .release_session_lease(&self.session.id, &self.client_id)
@@ -9168,49 +9178,36 @@ fn native_turn_address(observation: &HarnessEvent) -> Option<crate::provider::Tu
 fn preference_for_session(
     session: &HarnessSession,
     previous: Option<HarnessPreference>,
-    update_model_preference: bool,
 ) -> HarnessPreference {
-    let confirmed_revision = previous
-        .as_ref()
-        .and_then(|preference| preference.confirmed_revision);
-    let (model, effort, model_setting) = match previous {
-        Some(previous) if !update_model_preference => {
-            (previous.model, previous.effort, previous.model_setting)
-        }
-        previous => {
-            let mut model_setting = previous
-                .map(|preference| preference.model_setting)
-                .unwrap_or_default();
-            // A session that never saw the catalog keeps the label an earlier selection learned.
-            let label = session.model_label.clone().or_else(|| {
-                model_setting
-                    .get(&session.model)
-                    .and_then(|setting| setting.label.clone())
-            });
-            model_setting.insert(
-                session.model.clone(),
-                ModelSetting {
-                    reasoning: (session.effort != "default").then(|| session.effort.clone()),
-                    context_window: session.context_window.clone(),
-                    label,
-                },
-            );
-            (session.model.clone(), session.effort.clone(), model_setting)
-        }
-    };
+    let mut model_setting = previous
+        .map(|preference| preference.model_setting)
+        .unwrap_or_default();
+    // Keep a catalog label learned by an earlier session if this one has none.
+    let label = session.model_label.clone().or_else(|| {
+        model_setting
+            .get(&session.model)
+            .and_then(|setting| setting.label.clone())
+    });
+    model_setting.insert(
+        session.model.clone(),
+        ModelSetting {
+            reasoning: (session.effort != "default").then(|| session.effort.clone()),
+            context_window: session.context_window.clone(),
+            label,
+        },
+    );
     HarnessPreference {
         access: session.access.clone(),
         shell: session.shell,
 
-        model,
-        effort,
+        model: session.model.clone(),
+        effort: session.effort.clone(),
         model_setting,
         service_tier: session.service_tier,
         plan_executor: session.plan_executor.clone(),
         plan_compact: session.plan_compact,
         approval_timeout: session.approval_timeout,
         tool_timeout: session.tool_timeout,
-        confirmed_revision,
     }
 }
 
