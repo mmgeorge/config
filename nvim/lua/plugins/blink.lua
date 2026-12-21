@@ -88,7 +88,6 @@ end
 return {
   {
     'saghen/blink.cmp',
-    -- optional: provides snippets for the snippet source
     dependencies = {
       'ribru17/blink-cmp-spell'
     },
@@ -143,8 +142,6 @@ return {
       },
 
       appearance = {
-        -- 'mono' (default) for 'Nerd Font Mono' or 'normal' for 'Nerd Font'
-        -- Adjusts spacing to ensure icons are aligned
         nerd_font_variant = 'mono'
       },
 
@@ -171,7 +168,6 @@ return {
         },
       },
 
-      -- (Default) Only show the documentation popup when manually triggered
       completion = {
         trigger = {
           prefetch_on_insert = false
@@ -210,8 +206,6 @@ return {
         enabled = false
       },
 
-      -- Default list of enabled providers defined so that you can extend it
-      -- elsewhere in your config, without redefining it, due to `opts_extend`
       sources = {
         default = { 'lsp', 'path', 'custom_snippets', 'forge_reviewers', 'github_issues', 'spell', 'harness_commands', 'harness_files' },
         per_filetype = {
@@ -280,8 +274,6 @@ return {
             module = 'blink-cmp-spell',
             opts = {
               use_cmp_spell_storting = true,
-              -- EXAMPLE: Only enable source in `@spell` captures, and disable it
-              -- in `@nospell` captures.
               enable_in_context = function()
                 local cursor = vim.api.nvim_win_get_cursor(0)
                 return require("forge.text.prose").syntax(0, cursor[1] - 1, math.max(0, cursor[2] - 1)) == true

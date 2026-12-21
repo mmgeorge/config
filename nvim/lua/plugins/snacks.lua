@@ -137,11 +137,6 @@ return {
       {
         "ot",
         function()
-          -- Can use -- at then end to pass flags, eg:
-          -- [token] -- -g=*.el    only el files
-          -- [token] -- -ig=*.el   ignore case, only el
-          -- [token] -- -ig=!*.el  ignore case, not el files
-          -- -F search exact
           Snacks.picker.grep({
             finder = "grep",
             format = "file",
@@ -392,9 +387,6 @@ return {
           -- input window
           input = {
             keys = {
-              -- to close the picker on ESC instead of going to normal mode,
-              -- add the following keymap to your config
-              -- ["<Esc>"] = { "close", mode = { "n", "i" } },
               ["/"] = "toggle_focus",
               ["<C-Down>"] = { "history_forward", mode = { "i", "n" } },
               ["<C-Up>"] = { "history_back", mode = { "i", "n" } },

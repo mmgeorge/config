@@ -2883,7 +2883,7 @@ T["a global shortcut installed after BranchDiff opens can share its local prefix
       eq(vim.fn.maparg(key, mode, false, true).nowait, 1)
     end
   end
-  require("plugins.github")[1].init()
+  require("github_commands").setup()
   local opened_from
   stub(package.loaded, "github.pickers", { reviews = function() opened_from = vim.api.nvim_get_current_buf() end })
   go("A.txt")

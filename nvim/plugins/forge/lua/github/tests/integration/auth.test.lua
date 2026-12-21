@@ -19,7 +19,7 @@ local function open(hosts)
       return true
     end,
   })
-  require("plugins.github")[1].init()
+  require("github_commands").setup()
   vim.cmd.GithubAuth()
   job.buffer = vim.api.nvim_get_current_buf()
   return job

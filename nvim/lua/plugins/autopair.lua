@@ -50,7 +50,6 @@ return {
         hopout = true,
         multi = false,
       }
-      --Config goes here
     },
   },
 }

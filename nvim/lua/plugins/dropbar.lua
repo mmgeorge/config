@@ -9,7 +9,6 @@ local custom_path = {
     symbols[#symbols].name_hl = "DropBarFileName"
     if vim.bo[buff].modified then
       symbols[#symbols].name = symbols[#symbols].name .. "*"
-      -- symbols[#symbols].name_hl = "DiffAdded"
     end
     return symbols
   end,
@@ -53,8 +52,6 @@ return {
           return {
             custom_path,
             utils.source.fallback {
-              -- sources.lsp,
-              -- sources.treesitter,
             },
           }
         end,
@@ -74,8 +71,6 @@ return {
               or vim.bo[buf].ft == 'ForgeHarnessInput'
               or vim.bo[buf].ft:find('snacks')
               or vim.bo[buf].ft == 'NeogitStatus'
-          -- Winbar will completely disappear if we do this:
-          -- or vim.b[buf].snacks_previewed
           then
             return false
           end

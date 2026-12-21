@@ -10,7 +10,6 @@ return {
       vim.filetype.add({ extension = { wgslx = "wgslx" } })
       vim.treesitter.language.register("glsl", { "frag", "vert" })
       vim.treesitter.language.register("wgsl", { "wgslx" })
-      vim.treesitter.language.register("markdown", "octo")
 
       local parsers = {
         "rust",

@@ -1,16 +1,13 @@
--- test
 
 return {
   {
     'akinsho/git-conflict.nvim',
     config = function()
       require "git-conflict".setup({
-        -- disable buffer local mapping created by this plugin
         default_mappings = false,
       })
     end,
   },
-  -- foo
   {
     "NeogitOrg/neogit",
     commit = "0f48491ae0046796841aaa97d439267982fe72db",
@@ -27,23 +24,15 @@ return {
         disable_context_highlighting = true,
         process_spinner = true,
         disable_signs = true,
-        -- Changes what mode the Commit Editor starts in. `true` will leave nvim in normal mode,
-        -- `false` will change nvim to insert mode, and `"auto"` will change nvim to insert mode
-        -- IF the commit message is empty, otherwise leaving it in
         disable_insert_on_commit = true,
         filewatcher = {
           interval = 1000,
           enabled = true,
         },
-        -- "ascii"   is the graph the git CLI generates
-        -- "unicode" is the graph like https://github.com/rbong/vim-flog
         graph_style = "unicode",
         initial_branch_name = "matt9222/",
-        -- Persist the values of switches/options within and across sessions
         remember_settings = true,
-        -- Scope persisted settings on a per-project basis
         use_per_project_settings = true,
-        -- Table of settings to never persist. Uses format "Filetype--cli-value"
         ignored_settings = {
           "NeogitPushPopup--force-with-lease",
           "NeogitPushPopup--force",
@@ -52,18 +41,10 @@ return {
           "NeogitRevertPopup--no-edit",
         },
         auto_refresh = true,
-        -- Value used for `--sort` option for `git branch` command
-        -- By default, branches will be sorted by commit date descending
-        -- Flag description: https://git-scm.com/docs/git-branch#Documentation/git-branch.txt---sortltkeygt
-        -- Sorting keys: https://git-scm.com/docs/git-for-each-ref#_options
         sort_branches = "-committerdate",
-        -- Change the default way of opening neogit
         kind = "tab",
-        -- Disable line numbers and relative line numbers
         disable_line_numbers = true,
-        -- The time after which an output console is shown for slow running commands
         console_timeout = 2000,
-        -- Automatically show console if a command takes more than console_timeout milliseconds
         auto_show_console = true,
         auto_close_console = true,
         status = {
@@ -157,7 +138,6 @@ return {
             ["<LeftMouse>"] = "MouseClick",
             ["<2-LeftMouse>"] = "NOP",
           },
-          -- Setting any of these to `false` will disable the mapping.
           popup = {
             ["?"] = "HelpPopup",
             ["od"] = "DiffPopup",
@@ -204,7 +184,6 @@ return {
           },
         },
         sections = {
-          -- Reverting/Cherry Picking
           sequencer = {
             folded = false,
             hidden = false,

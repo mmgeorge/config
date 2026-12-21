@@ -45,6 +45,7 @@ require("lazy").setup("plugins", {
   }
 })
 
+require("github_commands").setup()
 require("vim_options")
 require("keymap");
 require("diagnostics");

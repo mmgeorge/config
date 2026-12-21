@@ -16,10 +16,14 @@ Both platforms install missing CLI tools and Cargo applications, including
   For first-time sign-in, run `nu --no-config-file setup.nu github`. See the
   [Windows guide](setup/windows/README.md) for `--desktop` and `--apply-powertoys-config`.
 - **macOS** requires Homebrew and a working Rust toolchain. Setup adds Microsoft's
-  Homebrew tap when `tui-test` is missing. The [Karabiner configuration](os/macos/karabiner-config)
-  and [Kanata setup](kanata/README.md) remain separate.
+  Homebrew tap when `tui-test` is missing. See [Kanata setup](kanata/README.md)
+  for keyboard configuration.
 
 ## Where things live
+
+[`backups/`](backups/) holds the [Karabiner project](backups/karabiner/),
+[Obsidian Vim settings](backups/obsidian/.obsidian.vimrc), and an empty
+[Surfingkeys file](backups/surfingkeys/.surfingkeys.js).
 
 `setup.nu` runs the machine setup in `setup/`. Use `nu --no-config-file setup.nu kanata --check`
 to validate the keyboard layout separately. The layout files live in `kanata/`.

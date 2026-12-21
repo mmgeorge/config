@@ -114,9 +114,6 @@ vim.keymap.set({ 'x' }, '{', 'qqc{}<Esc>Pq', { nowait = true, silent = false })
 
 vim.keymap.set({ 'n' }, 'zz', 'zf', { nowait = true, silent = false }) -- Add spell check word
 
--- Spellcheck
-vim.keymap.set({ 'n' }, 'Sa', 'zg', { nowait = true, silent = false }) -- Add spell check word
-
 -- Commands
 k.keymap_leader({ 'x', 'n' }, 'u', "\"+y") -- Copy to clipboard
 k.keymap_leader({ 'x', 'n' }, 'U', "\"+Y") -- Copy to clipboard
