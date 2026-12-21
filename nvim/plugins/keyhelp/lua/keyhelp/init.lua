@@ -3,6 +3,7 @@ local mappings = require("keyhelp.mappings")
 local window = require("keyhelp.window")
 local M = {}
 local rows = mappings.layouts.qwerty
+local dock = "bottom"
 local labels = {}
 local delay = 200
 local active
@@ -10,7 +11,7 @@ local active
 local function context(mode)
   local buf = api.nvim_get_current_buf()
   return { rows = rows, source = api.nvim_get_current_win(), maps = mappings.collect(buf, mode, labels),
-    mode = mode, source_buf = buf, labels = labels }
+    mode = mode, source_buf = buf, labels = labels, dock = dock }
 end
 
 function M.open()
@@ -70,6 +71,8 @@ end
 
 function M.setup(opts)
   opts = opts or {}
+  dock = opts.dock or "bottom"
+  assert(dock == "bottom" or dock == "bottom-right", "Keyhelp dock must be bottom or bottom-right")
   rows = mappings.layout(opts.layout or "qwerty")
   labels = opts.labels or {}
   delay = opts.delay or 200

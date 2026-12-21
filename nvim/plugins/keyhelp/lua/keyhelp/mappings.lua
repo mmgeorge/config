@@ -102,7 +102,7 @@ function M.collect(buf, mode, action_labels)
   return result
 end
 
-local function first_key(rest)
+function M.first_key(rest)
   local first = vim.fn.keytrans(rest):match("^<[^>]+>")
   if first then
     local key = vim.keycode(first)
@@ -131,11 +131,11 @@ local function on_grid(sequence, base, roots, leader)
   if vim.startswith(rest, leader) and #rest > #leader then
     rest = rest:sub(#leader + 1)
   else
-    local key = first_key(rest)
+    local key = M.first_key(rest)
     if roots[key] then rest = rest:sub(#key + 1) end
   end
   while rest ~= "" do
-    local key = first_key(rest)
+    local key = M.first_key(rest)
     if not base[key] then return false end
     rest = rest:sub(#key + 1)
   end
@@ -162,10 +162,10 @@ function M.split_layout(maps, rows)
       if vim.startswith(sequence, leader) and #sequence > #leader then
         name = "Leader " .. vim.fn.keytrans(sequence:sub(#leader + 1))
       end
-      special[#special+1] = name:gsub("^<([^>]+)>$", "%1") .. " " .. (entry.label or entry.desc)
+      special[#special+1] = { key = name:gsub("^<([^>]+)>$", "%1"), label = entry.label or entry.desc }
     end
   end
-  table.sort(special)
+  table.sort(special, function(a, b) return a.key < b.key end)
   return grid, special
 end
 
@@ -174,7 +174,7 @@ function M.children(maps, prefix)
   for seq, entry in pairs(maps) do
     if #seq > #prefix and vim.startswith(seq, prefix) then
       local rest = seq:sub(#prefix + 1)
-      local key = first_key(rest)
+      local key = M.first_key(rest)
       local item = choices[key] or {}
       choices[key] = item
       if key == rest then

@@ -136,6 +136,12 @@ return {
       vim.api.nvim_set_hl(0, "TabLineSel", { fg = colors.black, bg = colors.white })
       vim.api.nvim_set_hl(0, "TabLineFill", { fg = colors.white })
 
+      -- Keyhelp bottom dock
+      vim.api.nvim_set_hl(0, "KeyhelpSection", { fg = colors.white, bold = true })
+      vim.api.nvim_set_hl(0, "KeyhelpSelected", { fg = colors.salmon, bold = true })
+      vim.api.nvim_set_hl(0, "KeyhelpKey", { fg = colors.yellow, bold = true })
+      vim.api.nvim_set_hl(0, "KeyhelpHint", { fg = colors.gray })
+
       -- Selection
       vim.api.nvim_set_hl(0, "SnacksPickerSearch", { bg = colors.visual })
       vim.api.nvim_set_hl(0, "SnacksPickerPickWinCurrent", { bg = colors.visual })

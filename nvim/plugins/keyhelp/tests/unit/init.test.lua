@@ -68,7 +68,53 @@ T["counted commands use the action name and preserve explicit descriptions"] = f
   eq(normal.f.desc, "Advance")
 end
 
-T["global help shows local overrides, nested Leader and shifted actions"] = function()
+T["bottom dock fills the editor and groups keyboard rows by hand"] = function()
+  vim.cmd.enew()
+  require("keyhelp").setup({ layout = "apt3" })
+  keymap.invoke("?")
+  local config = vim.api.nvim_win_get_config(0)
+  eq(config.width, vim.o.columns - 2)
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  eq(config.border, { "─", "─", "─", " ", " ", " ", " ", " " })
+  eq(config.title[1][2], "KeyhelpSection")
+  eq(config.title[3][2], "KeyhelpSelected")
+  eq(config.footer[1][2], "KeyhelpHint")
+  eq(#lines, 13)
+  eq(lines[1], "")
+  eq(lines[7], "")
+  eq(lines[13], "")
+  for _, line in ipairs(lines) do
+    if line ~= "" then eq(vim.fn.strdisplaywidth(line), config.width) end
+  end
+  assert(lines[2]:match("^  w  .*  r  .*  c  "))
+  assert(lines[8]:match("^  q  .*  j  .*  z  "))
+  keymap.invoke("<Esc>")
+end
+
+T["bottom title follows chord and shift changes without moving the keyboard"] = function()
+  vim.cmd.enew()
+  vim.keymap.set("n", "fgR", function() end, { buffer = true, desc = "Review" })
+  require("keyhelp").setup()
+  keymap.invoke("?")
+  local initial = vim.api.nvim_win_get_config(0)
+  local function check_title(key, prefix)
+    keymap.invoke(key)
+    local config = vim.api.nvim_win_get_config(0)
+    local title = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, config.title))
+    eq(vim.startswith(title, "  Normal " .. prefix .. "─"), true)
+    eq(vim.fn.strdisplaywidth(title), initial.width)
+    eq(config.height, initial.height)
+  end
+  check_title("f", "› f ")
+  check_title("g", "› f › g ")
+  check_title("<F2>", "› f › g ⇧ ")
+  check_title("<BS>", "› f ⇧ ")
+  check_title("<F2>", "› f ")
+  check_title("<BS>", "")
+  keymap.invoke("<Esc>")
+end
+
+T["bottom-right dock shows local overrides, nested Leader and shifted actions"] = function()
   local help = require("keyhelp")
   vim.cmd.enew()
   local source = vim.api.nvim_get_current_win()
@@ -82,7 +128,7 @@ T["global help shows local overrides, nested Leader and shifted actions"] = func
   bind("<leader>gR", "Review changes")
   bind("<C-s>", "Submit draft")
   bind("<M-s>", "Edit queued")
-  help.setup({ layout = "apt3", labels = { ["Local action"] = "Local" } })
+  help.setup({ layout = "apt3", dock = "bottom-right", labels = { ["Local action"] = "Local" } })
   eq(keymap.get("?").buffer, 0)
   keymap.invoke("?")
   eq(vim.bo.filetype, "Keyhelp")
@@ -124,7 +170,7 @@ T["Tab cycles source buffer modes on the selected layer"] = function()
   for _, mode in ipairs({ "i", "x", "o", "n" }) do
     keymap.invoke("<Tab>")
     eq(vim.trim(vim.api.nvim_win_get_config(0).title[1][1]), modes[mode])
-    assert(buffer.find_row(0, "w " .. modes[mode] .. " action"))
+    assert(buffer.find_row(0, "w  " .. modes[mode] .. " action"))
   end
   keymap.invoke("<Esc>")
 end
@@ -143,10 +189,10 @@ T["Spc gathers off-layout bindings and shows their complete chords"] = function(
   keymap.invoke("?")
   eq(buffer.find_row(0, "Start Group"), nil)
   keymap.invoke("<Left>")
-  assert(buffer.find_row(0, "( Start Group"))
-  assert(buffer.find_row(0, ") End Group"))
-  assert(buffer.find_row(0, "C-_ Split Group"))
-  assert(buffer.find_row(0, "Leader g1 Group One"))
+  assert(buffer.find_row(0, "(  Start Group"))
+  assert(buffer.find_row(0, ")  End Group"))
+  assert(buffer.find_row(0, "C-_  Split Group"))
+  assert(buffer.find_row(0, "Leader g1  Group One"))
   eq(buffer.find_row(0, "Grid Action"), nil)
   keymap.invoke("<Right>")
   eq(buffer.find_row(0, "Start Group"), nil)
@@ -186,9 +232,10 @@ T["automatic preview retains focus and replays the shifted Leader command once"]
     for _, win in ipairs(vim.api.nvim_list_wins()) do
       local buf = vim.api.nvim_win_get_buf(win)
       if vim.bo[buf].filetype == "Keyhelp" then
+        eq(vim.api.nvim_win_get_width(win), vim.o.columns - 2)
         eq(vim.api.nvim_win_get_config(win).footer, nil)
         eq(vim.api.nvim_get_current_win(), source)
-        seen = buffer.find_row(buf, "R Run review")
+        seen = buffer.find_row(buf, "R  Run review")
       end
     end
     return table.remove(input, 1)

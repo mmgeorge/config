@@ -91,6 +91,6 @@ return {
     main = "keyhelp",
     -- Install prefix triggers after the editor's own mappings are defined.
     event = "VimEnter",
-    opts = { layout = "apt3", delay = 200, labels = labels },
+    opts = { layout = "apt3", dock = "bottom", delay = 200, labels = labels },
   },
 }

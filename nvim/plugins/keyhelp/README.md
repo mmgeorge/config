@@ -1,12 +1,16 @@
 # Keyhelp
 
-Press `?` in Normal mode to open Keyhelp at the bottom right. This global
+Press `?` in Normal mode to open Keyhelp along the bottom edge. This global
 mapping replaces backward search. Insert mode still accepts a literal question
 mark. Keyhelp reads the active buffer's mappings and shows local actions in
 preference to global ones. Other plugins can bind their own buffer-local `?`.
 
-Each group of five keys corresponds to one hand on one keyboard row. Dim keys
-have no mapping on this layer. A `›` at the right edge marks the start of a
+Set `opts.dock` to choose the position and arrangement for both Keyhelp and chord previews.
+
+- `"bottom"` (default) spans the editor. The three columns show the top, home and bottom keyboard rows. The left hand appears above the divider and the right hand below it.
+- `"bottom-right"` uses a compact 40-cell panel. Its two columns show the left and right hands, with a section for each keyboard row.
+
+Dim keys have no mapping on this layer. A `›` at the right edge marks the start of a
 chord. Press that key in Keyhelp to see the next keys.
 
 | Key | In Keyhelp |
@@ -38,6 +42,7 @@ This changes the display order only.
 
 ```lua
 opts = {
+  dock = "bottom",
   layout = { "wgdfbqluoy", "rsthkjneai", "cmpvxz;,./" },
   delay = 200,
 },
