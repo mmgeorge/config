@@ -1,4 +1,4 @@
-Update-TypeData -PrependPath D:\config\windows\Types.ps1xml  
+Update-TypeData -PrependPath (Join-Path $PSScriptRoot 'Types.ps1xml')
 
 Register-ArgumentCompleter -Native -CommandName winget -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)

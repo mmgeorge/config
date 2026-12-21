@@ -1,27 +1,20 @@
+# Machine setup
 
-Configuration and setup files!
-
-## Windows setup
-
-```powershell
-./windows/setup.ps1 -DryRun
-```
-
-Apply the setup after reviewing the preview:
-
-```powershell
-./windows/setup.ps1
-```
-
-## macOS CLI setup
-
-With Homebrew, Nushell and a working Rust toolchain installed, run the preview
-from the repository root. Setup uses Homebrew for CLI packages and adds
-Microsoft's tap when `tui-test` is missing. It runs `install-rust` to install
-missing Cargo tools, including `cargo-nextest`.
+Install Nushell first. Run the preview from the repository root on Windows
+or macOS, then run the second command to apply the changes.
 
 ```nu
-nu --no-config-file nushell/install-dependencies.nu --preview
-nu --no-config-file nushell/install-dependencies.nu
+nu --no-config-file setup.nu --preview
+nu --no-config-file setup.nu
 ```
+
+Both platforms install missing CLI tools and Cargo applications, including
+`cargo-nextest`.
+
+- **Windows** requires PowerShell 7 and WinGet. Setup also configures Rust,
+  GitHub, user paths, fonts, PowerToys and Kanata. See the
+  [Windows guide](os/windows/README.md) for `--desktop` and `--apply-powertoys-config`.
+- **macOS** requires Homebrew and a working Rust toolchain. Setup adds Microsoft's
+  Homebrew tap when `tui-test` is missing. The [Karabiner configuration](os/macos/karabiner-config)
+  and [Kanata setup](kanata/README.md) remain separate.
 

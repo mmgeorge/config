@@ -70,7 +70,7 @@ def main [--token-writer: path, --preview] {
       print 'GitHub login: gh missing (install)'
     }
     let writer = if $token_writer == null {
-      $env.FILE_PWD | path join '..' 'windows' 'set-github-token.ps1'
+      $env.FILE_PWD | path join '..' 'os' 'windows' 'set-github-token.ps1'
     } else { $token_writer }
     for name in ['GITHUB_PERSONAL_ACCESS_TOKEN' 'GH_ENTERPRISE_AGENT_TOKEN'] {
       let status = (^pwsh -NoProfile -NonInteractive -File $writer -Name $name -Check | complete)

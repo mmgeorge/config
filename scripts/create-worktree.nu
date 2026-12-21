@@ -16,10 +16,6 @@ def start-development-shell [working_directory: string] {
   if ($working_directory | path exists) {
     cd $working_directory
   }
-  # if $nu.os-info.name == 'windows' {
-  #   let launcher = $env.FILE_PWD | path join '..' 'windows' 'nudevcmd.bat' | path expand
-  #   exec $launcher
-  # }
   exec nu
 }
 

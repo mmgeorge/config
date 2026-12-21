@@ -73,31 +73,39 @@ def install-package-dependencies [--preview] {
     return
   }
   if $nu.os-info.name == 'windows' {
-    mut package = []
-    for dependency in $missing {
-      let installed = (^winget list --id $dependency.winget --exact --source winget --accept-source-agreements --disable-interactivity | complete)
-      if $installed.exit_code == 0 {
-        print ($dependency.name + ': installed (skip)')
-        continue
-      }
-      if $installed.exit_code not-in [-1978335212 2316632084] {
-        error make {msg: $'Cannot check ($dependency.name): ($installed.stdout)($installed.stderr)'}
-      }
-      $package = ($package | append $dependency.winget)
-      print ($dependency.name + ': missing (install)')
-    }
-    if ($package | is-empty) {
-      return
-    }
-    if $preview { return }
-    ^winget install ...$package --exact --source winget --silent --no-upgrade --accept-source-agreements --accept-package-agreements --disable-interactivity
-  } else {
-    for dependency in $missing { print ($dependency.name + ': missing (install)') }
-    if $preview { return }
-    ^brew install ...$missing.brew
+    install-winget $missing --preview=$preview
+    return
   }
+  for dependency in $missing { print ($dependency.name + ': missing (install)') }
+  if $preview { return }
+  ^brew install ...$missing.brew
   if $env.LAST_EXIT_CODE != 0 {
-    error make {msg: 'Dependency batch installation failed. Check the package manager output and rerun to install remaining dependencies.'}
+    error make {msg: 'Homebrew installation failed. Check the output and rerun setup.'}
+  }
+}
+
+# Check WinGet registrations for applications that have no command on PATH.
+export def install-winget [missing: list<record>, --preview] {
+  mut package = []
+  for dependency in $missing {
+    let installed = (^winget list --id $dependency.winget --exact --source winget --accept-source-agreements --disable-interactivity | complete)
+    if $installed.exit_code == 0 {
+      print ($dependency.name + ': installed (skip)')
+      continue
+    }
+    if $installed.exit_code not-in [-1978335212 2316632084] {
+      error make {msg: $'Cannot check ($dependency.name): ($installed.stdout)($installed.stderr)'}
+    }
+    $package = ($package | append $dependency.winget)
+    print ($dependency.name + ': missing (install)')
+  }
+  if ($package | is-empty) {
+    return
+  }
+  if $preview { return }
+  ^winget install ...$package --exact --source winget --silent --no-upgrade --accept-source-agreements --accept-package-agreements --disable-interactivity
+  if $env.LAST_EXIT_CODE != 0 {
+    error make {msg: 'WinGet installation failed. Check the output and rerun setup.'}
   }
 }
 
