@@ -2273,6 +2273,10 @@ that follow and returns the first removed exchange's prompt to the composer when
 The latest exchange is available for browsing. **Before first exchange** rolls back the
 whole conversation when the provider supports it.
 
+The **Restore checkpoint** confirmation lists files excluded from either checkpoint,
+including files Forge could not read because another process locked them.
+Restore leaves these paths untouched. Choose **More warnings** to see additional entries.
+
 The file restore preview warns if the selected checkpoints include changes
 outside reported edits or if Forge cannot verify the full range. Review these
 warnings alongside any later edits or HEAD changes before choosing **Restore anyway**.

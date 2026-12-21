@@ -126,7 +126,7 @@ impl ObjectStore {
     }
 
     /// Reads current bytes to EOF once and publishes only deviations from the Git baseline.
-    /// Exclude files containing NUL in the first 8 KiB during the existing read.
+    /// Exclude locked sources and files containing NUL in the first 8 KiB.
     /// Concurrent edits disable reuse rather than failing the capture.
     pub(crate) fn capture_file(
         &self,
@@ -135,7 +135,9 @@ impl ObjectStore {
         baseline: Option<&BaseFile>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<FileCapture>> {
-        let stamp = source_stamp(source)?;
+        let Some(stamp) = capture_stamp(source)? else {
+            return Ok(None);
+        };
         let cache_key = (source.to_owned(), baseline.cloned());
         if let Some(captured) = self
             .shared
@@ -151,7 +153,10 @@ impl ObjectStore {
                 stamp: Some(stamp),
             }));
         }
-        let mut input = fs::File::open(source)?;
+        let mut input = match fs::File::open(source) {
+            Err(error) if source_locked(&error) => return Ok(None),
+            result => result?,
+        };
         let opened = handle_stamp(&input)?;
         let mut temporary = tempfile::NamedTempFile::new_in(&self.shared.root)?;
         let mut digest = Sha256::new();
@@ -163,6 +168,7 @@ impl ObjectStore {
                 Ok(0) => break,
                 Ok(length) => length,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if source_locked(&error) => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
             let probe = length.min(8192 - sniffed);
@@ -475,7 +481,9 @@ pub(crate) fn source_stamp_from_metadata(
     }
     #[cfg(not(unix))]
     {
-        let stamp = source_stamp(path)?;
+        let Some(stamp) = capture_stamp(path)? else {
+            return Ok(None);
+        };
         let mut metadata_stamp = stamp.clone();
         #[cfg(windows)]
         {
@@ -517,6 +525,28 @@ pub fn handle_stamp(file: &fs::File) -> Result<FileStamp> {
         ));
     }
     Ok(stamp)
+}
+
+fn capture_stamp(path: &Path) -> Result<Option<FileStamp>> {
+    match source_stamp(path) {
+        Err(crate::CheckpointError::Io(error)) if source_locked(&error) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn source_locked(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        error.raw_os_error().is_some_and(|code| {
+            code == ERROR_LOCK_VIOLATION.0 as i32 || code == ERROR_SHARING_VIOLATION.0 as i32
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, length: u64) -> Result<String> {

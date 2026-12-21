@@ -8,7 +8,9 @@ With Git checkpoints enabled, Harness captures a baseline before tools can edit 
 
 The [repository service](git-repositories.md) identifies changed paths. Each checkpoint references a Git tree plus overrides for local content, deletions, file modes and checkout conversions. The initial baseline includes pre-existing staged and unstaged work. Capture observes files individually, so edits concurrent with capture can fall into the next checkpoint.
 
-Unchanged file stamps let capture reuse earlier content. Staged-only files can reuse Git blobs, whose line endings may differ from the checkout. Unstaged and untracked changes generally require the working bytes. Forge records exclusions such as LFS paths and special files so their absence from the snapshot never implies deletion.
+Unchanged file stamps let capture reuse earlier content. Staged-only files can reuse Git blobs, whose line endings may differ from the checkout. Unstaged and untracked changes generally require the working bytes. When a Windows sharing or byte-range lock prevents reading a source file, Forge records the path alongside other exclusions such as binary files, LFS paths and special files. Later captures can retry that path. Object store failures still stop capture.
+
+Restore leaves out paths excluded by either checkpoint so a missing snapshot entry never implies deletion. The restore confirmation lists each excluded path once using the existing warning pages.
 
 ## Tool barrier
 

@@ -279,6 +279,55 @@ impl CheckpointWorkspace {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn locked_sources_do_not_block_capture_or_become_deletions() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    let ledger = root.join("ledger.txt");
+    let notes = root.join("notes.txt");
+    fs::write(&ledger, "pending")?;
+    fs::write(&notes, "draft")?;
+    let locked = fs::File::options().read(true).write(true).open(&ledger)?;
+    locked.lock()?;
+    let exclusive = fs::File::options().read(true).share_mode(0).open(&notes)?;
+    let before = workspace.capture(1).await;
+    assert!(before.excluded.contains("ledger.txt"));
+    assert!(before.excluded.contains("notes.txt"));
+    drop((locked, exclusive));
+
+    let after = workspace.capture(2).await;
+    assert_eq!(after.read(&workspace.store, "ledger.txt")?, Some(b"pending".to_vec()));
+    assert_eq!(after.read(&workspace.store, "notes.txt")?, Some(b"draft".to_vec()));
+    assert!(after.changed_paths(&before)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_lists_each_exclusion_once_across_both_checkpoints() -> Result<()> {
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    fs::write(root.join("sample.bin"), [0])?;
+    fs::write(root.join("first.txt"), [0])?;
+    let before = workspace.capture(1).await;
+    fs::write(root.join("first.txt"), "text")?;
+    fs::write(root.join("last.txt"), [0])?;
+    fs::write(root.join("tracked.txt"), "updated")?;
+    let after = workspace.capture(2).await;
+
+    let preview = RestorePreview::prepare(&workspace.store, root, &after, &before)?;
+    assert_eq!(preview.path.len(), 1);
+    assert_eq!(preview.path[0].path, "tracked.txt");
+    assert_eq!(preview.warning, [
+        "Excluded from restore: first.txt",
+        "Excluded from restore: last.txt",
+        "Excluded from restore: sample.bin",
+    ]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn ignored_edits_reuse_the_original_checkpoint_timestamp() {
     let workspace = CheckpointWorkspace::new();

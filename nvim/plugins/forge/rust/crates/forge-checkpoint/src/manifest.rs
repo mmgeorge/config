@@ -50,7 +50,7 @@ pub struct CheckpointRecord {
     pub deleted: Vec<String>,
     /// Non-default checkout conversion sampled for baseline paths.
     pub checkout: BTreeMap<String, CheckoutRule>,
-    /// LFS paths, binary files detected during raw capture, and special files.
+    /// LFS paths, binary files detected during raw capture, locked sources and special files.
     #[serde(default)]
     pub excluded: BTreeSet<String>,
     /// Time at which capture completed.

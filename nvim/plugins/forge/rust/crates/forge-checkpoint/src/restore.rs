@@ -150,6 +150,9 @@ impl RestorePreview {
                 after: new,
             });
         }
+        for relative in expected.excluded.union(&target.excluded) {
+            warning.push(format!("Excluded from restore: {relative}"));
+        }
         order_paths(&mut path);
         Ok(Self {
             id: uuid::Uuid::new_v4().to_string(),
