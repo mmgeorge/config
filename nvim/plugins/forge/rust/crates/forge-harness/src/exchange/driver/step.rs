@@ -430,7 +430,7 @@ impl ExchangeDriver {
                     self.commit_explicit_stop(env, state, queued, step).await;
                     return;
                 }
-                *command = Some(ActiveCommand::start(queued, services));
+                *command = Some(ActiveCommand::start(queued, services, foreground.is_some()));
             }
         }
     }

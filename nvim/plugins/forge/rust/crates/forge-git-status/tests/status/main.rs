@@ -5,6 +5,38 @@ mod restore_index;
 mod worktree;
 
 #[tokio::test]
+async fn untracked_lua_table_shows_added_rows_on_first_demand() {
+    let (directory, service, _, _) = fixture().await;
+    let entry = "  { crop = \"corn\", soil = \"clay\" },\n";
+    let source = format!("return {{\n{}}}\n", entry.repeat(726));
+    fs::write(directory.path().join("garden.lua"), source).unwrap();
+    let snapshot = service
+        .open(DocumentId("garden".into()), directory.path().to_owned())
+        .await
+        .unwrap();
+    let record = file(&snapshot, "garden.lua", None);
+    let target = forge_git_status::protocol::CountTarget {
+        id: record.id,
+        generation: record.generation,
+    };
+    let counts = service.line_counts(&snapshot.document, vec![target]).await.unwrap();
+    assert_eq!(counts[0].stats, StatusStatistics::Exact { added: 728, deleted: 0 });
+    service.demand(input(&snapshot, "garden.lua", 1, "demand")).await.unwrap();
+    assert!(rows(&body(&service, &snapshot, record).await).contains(&entry.trim_end()));
+
+    service.change_diff_view(input(&snapshot, "garden.lua", 2, "toggle_adds")).await.unwrap();
+    let filtered = service.snapshot(&snapshot.document).await.unwrap();
+    let mut sequence = 3;
+    while service.demand(input(&filtered, "garden.lua", sequence, "demand")).await.unwrap().more {
+        sequence += 1;
+    }
+    assert_eq!(rows(&body(&service, &filtered, record).await), ["Additions are hidden"]);
+
+    service.change_diff_view(input(&filtered, "garden.lua", sequence + 1, "toggle_adds")).await.unwrap();
+    assert!(rows(&body(&service, &filtered, record).await).contains(&entry.trim_end()));
+}
+
+#[tokio::test]
 async fn rust_extraction_round_trips_both_hunks_and_rejects_stale_toggles() {
     use forge_git::test_support::{git, stage_and_commit};
     let (directory, service, _, _) = fixture().await;

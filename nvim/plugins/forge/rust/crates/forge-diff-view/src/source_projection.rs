@@ -985,7 +985,7 @@ impl SourceDiffProjection {
             if block.is_empty() && !self.more() {
                 block.push(BufferBlock {
                     id: BlockId(format!("{prefix}:empty")),
-                    text: BufferText::from_rows(["No source changes"])?,
+                    text: BufferText::from_rows([self.empty_full_message()])?,
                     metadata: BlockMetadata::default(),
                 });
             }
@@ -1263,6 +1263,22 @@ impl SourceDiffProjection {
             });
         }
         Ok(block)
+    }
+
+    fn empty_full_message(&self) -> &'static str {
+        let hunks = self.diff.hunks();
+        if hunks.is_empty() {
+            return "No source changes";
+        }
+        if let Some(filters) = self.options.filters {
+            if filters.adds && hunks.iter().all(|hunk| hunk.old_lines.is_empty()) {
+                return "Additions are hidden";
+            }
+            if filters.deletes && hunks.iter().all(|hunk| hunk.new_lines.is_empty()) {
+                return "Deletions are hidden";
+            }
+        }
+        "No changes match the current view"
     }
 
     /// Get the retained prefix eligible for a direct append on the next demand.

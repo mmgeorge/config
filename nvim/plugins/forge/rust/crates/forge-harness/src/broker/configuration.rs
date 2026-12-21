@@ -1943,6 +1943,24 @@ impl HarnessBroker {
         }
     }
 
+    /// Persist check editing before the next invocation captures its tools.
+    pub(crate) fn set_check_editing(&self, enabled: bool) -> Result<()> {
+        let mut settings = crate::settings::SettingsStore::open(&self.data_root)?;
+        settings.patch(
+            crate::settings::SettingTarget {
+                scope: crate::settings::SettingScope::Session,
+                workspace: &self.session.workspace,
+                session: &self.session.id,
+            },
+            &crate::settings::PortableSettings {
+                check_editing: Some(enabled),
+                ..Default::default()
+            },
+        )?;
+        self.observer.check_editing.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
     /// Resolve caller policy intent inside the owner before choosing affected execution.
     pub(crate) fn owner_permission_patch(
         &self,

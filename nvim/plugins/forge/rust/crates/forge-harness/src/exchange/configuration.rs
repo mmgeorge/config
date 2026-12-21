@@ -53,11 +53,13 @@ fn commit_configuration(
     };
     match change {
         ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled }) => {
-            services
-                .observer
+            broker
                 .set_check_editing(*enabled)
                 .map_err(ConfigurationCommitError::Settings)?;
-            Ok(ConfigurationOutcome::CheckEditing { enabled: *enabled })
+            Ok(ConfigurationOutcome::CheckEditing {
+                enabled: *enabled,
+                resume_failed: false,
+            })
         }
         ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
             let enabled = services

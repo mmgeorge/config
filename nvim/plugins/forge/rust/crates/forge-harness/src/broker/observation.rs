@@ -479,27 +479,6 @@ impl BrokerObserver {
         })
     }
 
-    /// Persists conversation-scoped check editing without starting or interrupting a turn.
-    pub(crate) fn set_check_editing(&self, enabled: bool) -> Result<()> {
-        let session = crate::storage::HistoryReader::current(&self.data_root)?
-            .load_session(&self.session_id)?
-            .context("observed session is missing")?;
-        let mut settings = crate::settings::SettingsStore::open(&self.data_root)?;
-        settings.patch(
-            crate::settings::SettingTarget {
-                scope: crate::settings::SettingScope::Session,
-                workspace: &session.workspace,
-                session: &session.id,
-            },
-            &crate::settings::PortableSettings {
-                check_editing: Some(enabled),
-                ..Default::default()
-            },
-        )?;
-        self.check_editing.store(enabled, Ordering::Release);
-        Ok(())
-    }
-
     /// Reverse the persisted tui-test setting using the session owner's current selection.
     pub(crate) fn toggle_tui_test(&self) -> Result<bool> {
         let session = crate::storage::HistoryReader::current(&self.data_root)?

@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::exchange::command::{
-    CheckPreferencesUpdate, Command, CommandId, CommandRequest, ConfigurationChange, InputControl,
-    InputTimeoutConfiguration, PermissionChange,
+    CheckPreferencesUpdate, Command, CommandId, CommandOutcome, CommandRequest, ConfigurationChange,
+    InputControl, InputTimeoutConfiguration, PermissionChange,
 };
 
 /// Select a supported transport spelling before entering the typed configuration path.
@@ -44,7 +44,7 @@ impl ConfigurationRoute {
     }
 }
 
-/// Recognize local policy routes whose effects require no native restart.
+/// Recognize session policy routes handled by the configuration owner.
 pub(super) fn handles(request: &Request) -> bool {
     ConfigurationRoute::decode(request).is_some()
 }
@@ -151,6 +151,11 @@ pub(super) async fn apply(
         )
         .await;
     let response = match result {
+        Ok(result) if result.outcome.configuration_resume_failed() => Response::failure(
+            request.id,
+            CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE,
+            CommandOutcome::CONFIGURATION_RESUME_FAILURE,
+        ),
         Ok(result) => {
             Response::success(request.id, controller.command_response(&command, &result)?)?
         }

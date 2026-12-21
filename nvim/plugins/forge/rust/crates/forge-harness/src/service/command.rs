@@ -199,7 +199,7 @@ impl SessionController {
                 command_id: result.id.as_str(),
                 outcome: &result.outcome,
             },
-            CommandOutcome::Configured(ConfigurationOutcome::CheckEditing { enabled }) => {
+            CommandOutcome::Configured(ConfigurationOutcome::CheckEditing { enabled, .. }) => {
                 CommandReplyBody::CheckEditing {
                     check_editing: *enabled,
                 }

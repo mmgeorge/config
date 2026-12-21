@@ -166,13 +166,14 @@ impl NativeCommandRun {
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::ExecutionPolicy { .. },
             )) => (NativeWork::Permission, true),
+            Command::ConfigureSession(ConfigurationChange::Permission(
+                PermissionChange::SetCheckEditing { enabled },
+            )) => (NativeWork::CheckEditing(*enabled), true),
             Command::CompactContext(_) => {
                 (NativeWork::Compaction(ContextCompactionRun::new()), true)
             }
             Command::ConfigureSession(
-                ConfigurationChange::Permission(
-                    PermissionChange::SetCheckEditing { .. } | PermissionChange::ToggleTuiTest,
-                )
+                ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             )
@@ -253,7 +254,9 @@ impl NativeCommandRun {
             NativeCommandStage::Work => match &mut self.work {
                 NativeWork::Settings(run) => NativeCommandEvent::Settings(run.next().await),
                 NativeWork::Compaction(run) => NativeCommandEvent::Compaction(run.next().await),
-                NativeWork::Permission | NativeWork::SteeringInterrupt { .. } => {
+                NativeWork::Permission
+                | NativeWork::CheckEditing(_)
+                | NativeWork::SteeringInterrupt { .. } => {
                     unreachable!("permission intent resolves before its native work stage")
                 }
             },
@@ -348,6 +351,16 @@ impl NativeCommandRun {
                     }
                     return self.begin_collection(
                         StopIntent::SteeringInterrupt,
+                        foreground,
+                        services,
+                    );
+                }
+                if matches!(self.work, NativeWork::CheckEditing(_)) {
+                    self.settled_change = true;
+                    return self.begin_collection(
+                        StopIntent::Reconfigure {
+                            checks: super::transition::CheckCollectionPolicy::Preserve,
+                        },
                         foreground,
                         services,
                     );
@@ -553,6 +566,15 @@ impl NativeCommandRun {
                         });
                     }
                     NativeWork::Settings(run) => run.collected(),
+                    NativeWork::CheckEditing(enabled) => {
+                        if !can_commit {
+                            return Err(OperationFailure::StorageUncommitted);
+                        }
+                        broker
+                            .set_check_editing(*enabled)
+                            .map_err(OperationFailure::Domain)?;
+                        return self.prepare_completion(broker, Vec::new());
+                    }
                     NativeWork::Compaction(run) => run.collected(),
                     NativeWork::Permission => {
                         unreachable!("permission intent resolves before collection")
@@ -769,6 +791,12 @@ impl NativeCommandRun {
                                     disposition: outcome,
                                 })
                             }
+                            Command::ConfigureSession(ConfigurationChange::Permission(
+                                PermissionChange::SetCheckEditing { enabled },
+                            )) => CommandOutcome::Configured(ConfigurationOutcome::CheckEditing {
+                                enabled: *enabled,
+                                resume_failed: outcome == InvocationDisposition::RESUME_FAILED,
+                            }),
                             Command::CompactContext(_) => {
                                 let NativeWork::Compaction(run) = &self.work else {
                                     unreachable!(
@@ -788,10 +816,7 @@ impl NativeCommandRun {
                                 }
                             }
                             Command::ConfigureSession(
-                                ConfigurationChange::Permission(
-                                    PermissionChange::SetCheckEditing { .. }
-                                    | PermissionChange::ToggleTuiTest,
-                                )
+                                ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
                                 | ConfigurationChange::CheckPreferences(_)
                                 | ConfigurationChange::InputTimeouts(_),
                             )
@@ -824,7 +849,8 @@ impl NativeCommandRun {
 
     /// Identify commands whose settings have committed before the replacement is scheduled.
     fn settings_committed_before_replacement(&self) -> bool {
-        matches!(self.work, NativeWork::Settings(_)) || self.write_scope_change
+        matches!(self.work, NativeWork::Settings(_) | NativeWork::CheckEditing(_))
+            || self.write_scope_change
     }
 
     /// Return drafts that could not have reached either invocation to the explicit input queue.
@@ -1037,7 +1063,9 @@ impl NativeCommandRun {
                 }
             }
             NativeWork::Compaction(run) => run.retain(&mut transition),
-            NativeWork::Permission | NativeWork::SteeringInterrupt { .. } => {}
+            NativeWork::Permission
+            | NativeWork::CheckEditing(_)
+            | NativeWork::SteeringInterrupt { .. } => {}
         }
         (self.command, transition)
     }
@@ -1140,6 +1168,7 @@ enum NativeWork {
         inputs: Vec<InputId>,
     },
     Settings(Box<SettingsRun>),
+    CheckEditing(bool),
     Permission,
     Compaction(ContextCompactionRun),
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum ConfigurationChange {
     /// Commit validated model, resource, and host settings under owner-selected transition policy.
     Settings(Box<super::SessionConfigurationPatch>),
-    /// Commit host tool permissions without interrupting native execution.
+    /// Apply a permission change under the owner's selected transition policy.
     Permission(PermissionChange),
     /// Commit automatic-check admission policy without changing recorded check outcomes.
     CheckPreferences(CheckPreferencesUpdate),
@@ -265,7 +265,11 @@ pub(crate) enum ConfigurationOutcome {
         ask_model: Option<crate::settings::AskModel>,
     },
     /// Effective session permission after applying the explicit selection.
-    CheckEditing { enabled: bool },
+    CheckEditing {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_failed: bool,
+    },
     /// Effective tui-test permission after toggling.
     TuiTest { enabled: bool },
     /// Root execution policy committed and any required replacement was retained by the owner.

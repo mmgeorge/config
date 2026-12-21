@@ -944,6 +944,9 @@ impl CommandOutcome {
                     ..
                 } | ConfigurationOutcome::ExecutionPolicy {
                     disposition: InvocationDisposition::RESUME_FAILED
+                } | ConfigurationOutcome::CheckEditing {
+                    resume_failed: true,
+                    ..
                 }
             )
         )

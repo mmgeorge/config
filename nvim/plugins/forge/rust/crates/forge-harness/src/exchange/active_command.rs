@@ -73,22 +73,36 @@ impl ActiveCommand {
     }
 
     /// Install the domain stage after the command's active revision commits.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(
+        command: QueuedCommand,
+        services: &OwnerServices,
+        has_foreground: bool,
+    ) -> Self {
         match &command.record.request.command {
             Command::Rollback(_) => Self::Rollback(Box::new(RollbackRun::start(command, services))),
             Command::Task(_) | Command::ContinueWorkflow(_) => {
                 Self::Task(Box::new(TaskCommandRun::start(command, services)))
             }
             Command::Input(_) => Self::Input(InputCommandRun::start(command, services)),
+            Command::ConfigureSession(ConfigurationChange::Permission(
+                PermissionChange::SetCheckEditing { enabled },
+            )) => {
+                let current = services
+                    .observer
+                    .check_editing
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if !has_foreground || *enabled == current {
+                    return Self::Configuration(command);
+                }
+                Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))
+            }
             Command::CompactContext(_)
             | Command::ConfigureSession(
                 ConfigurationChange::Settings(_)
                 | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }),
             ) => Self::NativeCommand(Box::new(NativeCommandRun::start(command, services))),
             Command::ConfigureSession(
-                ConfigurationChange::Permission(
-                    PermissionChange::SetCheckEditing { .. } | PermissionChange::ToggleTuiTest,
-                )
+                ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             ) => Self::Configuration(command),
