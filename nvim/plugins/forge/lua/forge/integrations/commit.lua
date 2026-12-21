@@ -23,6 +23,18 @@ local session = require("forge.session")
 local git_write = require("forge.git.write")
 local perf = require("forge.infra.perf")
 
+---Keep the subject in normal text and style file headings like Forge Status.
+---@param buf integer
+function M.setup_message(buf)
+  vim.bo[buf].filetype = "gitcommit"
+  if vim.b[buf].current_syntax == "gitcommit" then
+    vim.api.nvim_buf_call(buf, function()
+      vim.cmd("syntax clear gitcommitSummary gitcommitHeader")
+      vim.cmd([[syntax match ForgeStatusHeader /\%(^# \)\@<=Changes .*:$/ contained containedin=gitcommitComment,gitcommitSelected,gitcommitDiscarded]])
+    end)
+  end
+end
+
 ---@class ForgeCommitTrace
 ---@field started integer
 ---@field id string
@@ -187,7 +199,7 @@ function M.editor(target, client_addr, merging)
   vim.fn.bufload(buf)
   vim.bo[buf].buftype = ""
   vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "gitcommit"
+  M.setup_message(buf)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].modifiable = true
 

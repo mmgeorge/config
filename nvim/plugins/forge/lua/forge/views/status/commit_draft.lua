@@ -70,7 +70,7 @@ function M.open(win, workspace, merge, files, submit)
   vim.b[buf].forge_commit_buffer = true
   vim.b[buf].ai_commit_generated = not merge
   vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].filetype = "gitcommit"
+  require("forge.integrations.commit").setup_message(buf)
   local ai = require("forge.integrations.ai_commit")
   local finished = false
   local function finish(send)

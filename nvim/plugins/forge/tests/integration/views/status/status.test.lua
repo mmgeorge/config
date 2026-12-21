@@ -2006,6 +2006,7 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
   MiniTest.finally(function() pcall(release) end)
   local origin = vim.api.nvim_get_current_buf()
   local directory = string.rep("a", vim.api.nvim_win_get_width(0))
+  vim.cmd("syntax enable")
   require("forge.views.status.commit_draft").open(vim.api.nvim_get_current_win(), workspace, nil, {
     { section = "staged", path = "tracked.txt", change = "modified", untracked = false,
       header = { { text = "Modified", capture = "ForgeStatusFileModified" } } },
@@ -2021,6 +2022,8 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
     "# modified:   tracked.txt", "# new file:   …/notes.txt" })
   local marks = vim.api.nvim_buf_get_extmarks(0, -1, { 3, 2 }, { 3, 2 }, { details = true })
   eq(marks[1][4].hl_group, "ForgeStatusFileModified")
+  eq(vim.fn.synIDattr(vim.fn.synIDtrans(vim.fn.synID(1, 1, 1)), "name"), "gitcommitFirstLine")
+  eq(vim.fn.synIDattr(vim.fn.synID(3, 3, 1), "name"), "ForgeStatusHeader")
   keymap.invoke("<C-c><C-c>")
   eq(submitted, "manual subject")
   eq(vim.api.nvim_get_current_buf(), origin)
