@@ -2005,15 +2005,22 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
   local release = generation.ensure(workspace, {}, function(result) about = result.message end)
   MiniTest.finally(function() pcall(release) end)
   local origin = vim.api.nvim_get_current_buf()
+  local directory = string.rep("a", vim.api.nvim_win_get_width(0))
   require("forge.views.status.commit_draft").open(vim.api.nvim_get_current_win(), workspace, nil, {
-    { section = "staged", path = "tracked.txt", change = "modified", untracked = false },
+    { section = "staged", path = "tracked.txt", change = "modified", untracked = false,
+      header = { { text = "Modified", capture = "ForgeStatusFileModified" } } },
+    { section = "staged", path = directory .. "/notes.txt", change = "added", untracked = false,
+      header = { { text = "New", capture = "ForgeStatusFileNew" } } },
   }, function(message) submitted = message end)
   eq(#pending, 1)
   eq(buffer.line(0, 1):find("Generating with fixture-model", 1, true) ~= nil, true)
   keymap.feed("imanual subject<Esc>")
   pending[1]({ state = "ready", message = "generated subject" })
   eq(about, "generated subject")
-  eq(buffer.lines(0), { "manual subject", "", "# Changes to be committed:", "#\tmodified:   tracked.txt" })
+  eq(buffer.lines(0), { "manual subject", "", "# Changes to be committed:",
+    "# modified:   tracked.txt", "# new file:   …/notes.txt" })
+  local marks = vim.api.nvim_buf_get_extmarks(0, -1, { 3, 2 }, { 3, 2 }, { details = true })
+  eq(marks[1][4].hl_group, "ForgeStatusFileModified")
   keymap.invoke("<C-c><C-c>")
   eq(submitted, "manual subject")
   eq(vim.api.nvim_get_current_buf(), origin)

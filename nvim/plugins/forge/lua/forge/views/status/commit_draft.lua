@@ -1,13 +1,16 @@
 local M = {}
+local display_text = require("forge.render.display_text")
 local footer_namespace = vim.api.nvim_create_namespace("forge.commit_draft.footer")
 local section_heading = {
   staged = "# Changes to be committed:",
   unstaged = "# Changes not staged for commit:",
 }
 
+---@param buf integer
+---@param width integer
 ---@param files ForgeStatusFileRecord[]
----@return string[]
-local function status_footer(files)
+---@return integer?
+local function append_footer(buf, width, files)
   local sections = { staged = {}, unstaged = {} }
   for _, file in ipairs(files) do
     local section = sections[file.untracked and "unstaged" or file.section]
@@ -17,18 +20,31 @@ local function status_footer(files)
       if (change == "renamed" or change == "copied") and type(file.origin) == "string" then
         path = file.origin .. " -> " .. path
       end
-      section[#section + 1] = ("#\t%-12s%s"):format(change .. ":", path)
+      section[#section + 1] = { change = change, path = path, group = file.header[1].capture }
     end
   end
-  local footer = {}
+  local footer, highlights = { "" }, {}
   for _, name in ipairs({ "staged", "unstaged" }) do
     if #sections[name] > 0 then
-      if #footer > 0 then footer[#footer + 1] = "#" end
+      if #footer > 1 then footer[#footer + 1] = "#" end
       footer[#footer + 1] = section_heading[name]
-      vim.list_extend(footer, sections[name])
+      for _, entry in ipairs(sections[name]) do
+        local prefix = ("# %-12s"):format(entry.change .. ":")
+        local path = display_text.clip_path_tail(entry.path:gsub("\t", "\\t"), width - #prefix)
+        footer[#footer + 1] = prefix .. path
+        highlights[#footer] = { group = entry.group, length = #entry.change, start = #prefix }
+      end
     end
   end
-  return footer
+  if #footer == 1 then return end
+  local first = vim.api.nvim_buf_line_count(buf)
+  vim.api.nvim_buf_set_lines(buf, first, first, false, footer)
+  for index, label in pairs(highlights) do
+    local row = first + index - 1
+    vim.api.nvim_buf_set_extmark(buf, footer_namespace, row, 2, { end_col = 2 + label.length, hl_group = label.group })
+    vim.api.nvim_buf_set_extmark(buf, footer_namespace, row, label.start, { end_col = #footer[index], hl_group = "ForgeStatusPath" })
+  end
+  return vim.api.nvim_buf_set_extmark(buf, footer_namespace, first + 1, 0, { right_gravity = true })
 end
 
 ---Open an editor-local draft without acquiring a Git write reservation.
@@ -47,16 +63,10 @@ function M.open(win, workspace, merge, files, submit)
       lines = vim.fn.readfile(merge.message_path)
     elseif code ~= "ENOENT" then error(failure) end
   end
-  local footer = status_footer(files)
-  if #footer > 0 then lines[#lines + 1] = "" end
-  local message_end = #lines
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(buf, "Commit://" .. buf .. "/COMMIT_EDITMSG")
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.list_extend(lines, footer))
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   local footer_mark
-  if #footer > 0 then
-    footer_mark = vim.api.nvim_buf_set_extmark(buf, footer_namespace, message_end, 0, { right_gravity = true })
-  end
   vim.b[buf].forge_commit_buffer = true
   vim.b[buf].ai_commit_generated = not merge
   vim.bo[buf].bufhidden = "wipe"
@@ -93,6 +103,7 @@ function M.open(win, workspace, merge, files, submit)
     end
   end })
   vim.api.nvim_win_set_buf(win, buf)
+  footer_mark = append_footer(buf, require("forge.width").capture(win).columns, files)
   vim.wo[win].winbar = hints
   if not merge then ai.populate_commit_buffer_when_ready(buf, workspace) end
 end
