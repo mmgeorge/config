@@ -105,3 +105,7 @@ macro_rules! ensure {
 }
 
 pub(crate) use {bail, ensure, rejected};
+    Toml(#[from] toml::de::Error),
+    #[error("{0}")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("{0}")]

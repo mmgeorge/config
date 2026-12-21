@@ -1,7 +1,7 @@
 use native.nu windows-info
 use ../dependencies.nu install-winget
 
-const snapshot = path self ../../powertoys/backup
+const snapshot = path self ../../backups/powertoys/backup
 const excluded_files = [
   'updatestate.json' 'last_version_run.json' 'settings-telemetry.json' 'log_settings.json'
   'oobe_settings.json' 'app-zone-history.json' 'editor-parameters.json'

@@ -8,7 +8,7 @@ use std::{
 };
 
 /// Workspace-relative path for check definitions.
-pub const CHECK_CONFIG_PATH: &str = ".forge/checks.json";
+pub const CHECK_CONFIG_PATH: &str = ".forge/checks.toml";
 
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -622,6 +622,17 @@ pub fn read_document(workspace: &Path) -> Result<CheckDocument> {
 
 /// Load checks from a selected configuration directory, falling back to workspace settings.
 pub fn read_document_at(workspace: &Path, directory: &Path) -> Result<CheckDocument> {
+    if let Some(bytes) = read_source(directory, "checks.toml")? {
+        let table: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)
+            .context("invalid .forge/checks.toml")?;
+        // Keep the same per-definition validation and diagnostics for both formats.
+        let encoded = serde_json::to_vec(&table)?;
+        let source: CheckSource = serde_json::from_slice(&encoded)?;
+        return Ok(CheckDocument {
+            source_revision: digest(&bytes),
+            checks: source.checks.map_or(SavedChecks::Missing, SavedChecks::decode),
+        });
+    }
     let dedicated = read_json_document(directory, "checks.json")
         .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?;
     let legacy = if dedicated.is_none() {
@@ -687,6 +698,15 @@ pub fn helper_destination(directory: &Path, name: &str) -> Result<PathBuf> {
 
 /// Read a JSON object from a regular file, treating only a missing file as absent.
 fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
+    let Some(source) = read_source(workspace, relative)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(&source)
+        .with_context(|| format!("invalid {relative}: must contain an object"))?;
+    Ok(Some(source))
+}
+
+fn read_source(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     let path = workspace.join(relative);
     reject_links(workspace, &path)?;
     let metadata = match std::fs::symlink_metadata(&path) {
@@ -696,8 +716,6 @@ fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>
     };
     ensure!(metadata.is_file(), "{relative} must be a regular file");
     let source = std::fs::read(&path).with_context(|| format!("read {relative}"))?;
-    serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(&source)
-        .with_context(|| format!("invalid {relative}: must contain an object"))?;
     Ok(Some(source))
 }
 

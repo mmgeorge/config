@@ -126,7 +126,7 @@ available after PATH refresh, open a new terminal and rerun setup.
 ## PowerToys
 
 The main setup script calls `setup/windows/powertoys.nu`, which installs PowerToys only
-when missing. Its default snapshot is `powertoys/backup`.
+when missing. Its default snapshot is `backups/powertoys/backup`.
 It validates the snapshot's JSON and checksums before installing or restoring.
 Matching settings are skipped. Existing differing settings are preserved by
 default, while an unconfigured installation receives the saved settings.

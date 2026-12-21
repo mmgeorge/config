@@ -474,7 +474,7 @@ impl CheckToolScope {
                     .iter()
                     .map(|helper| super::config::helper_destination(&directory, &helper.path))
                     .collect::<std::result::Result<Vec<_>, forge_checks::CheckError>>()?;
-                let target_list = std::iter::once(directory.join("checks.json"))
+                let target_list = std::iter::once(directory.join("checks.toml"))
                     .chain(destinations)
                     .map(
                         |path| crate::permissions::matcher::PermissionTarget::Write {
@@ -1262,7 +1262,7 @@ impl CheckSupervisor {
         validate_directory()?;
         let config_lock = crate::workspace_lock::lock_check_config(&directory)?;
         validate_directory()?;
-        let destination = directory.join("checks.json");
+        let destination = directory.join("checks.toml");
         let original = super::config::read_document_at(&self.workspace, &directory)?;
         let expected_revision = match &edit {
             DefinitionEdit::Replace { request, .. } => &request.expected_revision,
@@ -1323,7 +1323,9 @@ impl CheckSupervisor {
             );
             helpers.push((destination, previous, helper.source.into_bytes()));
         }
-        let replacement = serde_json::to_vec_pretty(&document)?;
+        let replacement = toml::to_string_pretty(&document)
+            .map_err(|error| crate::HarnessError::Rejected(error.to_string()))?
+            .into_bytes();
         ensure!(
             super::config::read_document_at(&self.workspace, &directory)? == original,
             "{CHECK_CONFIG_PATH} configuration changed during validation"

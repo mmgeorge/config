@@ -22,7 +22,7 @@ pub(super) fn read_definition(
     let root = workspace.path();
     std::fs::create_dir(root.join(".forge"))?;
     std::fs::write(
-        root.join(forge_checks::config::CHECK_CONFIG_PATH),
+        root.join(".forge/checks.json"),
         check_file(vec![check])?,
     )?;
     let document = forge_checks::config::read_document(root)?;
@@ -41,14 +41,16 @@ fn check_document_prefers_dedicated_file_over_legacy_settings() -> forge_checks:
 
     std::fs::create_dir(root.join(".forge"))?;
     let path = root.join(forge_checks::config::CHECK_CONFIG_PATH);
-    std::fs::write(&path, check_file::<Definition>(vec![])?)?;
+    std::fs::write(&path, "[[checks]]\nname='unit'\nbuiltin='rust-nextest'")?;
+    assert_eq!(load()?[0].name(), "unit");
+    std::fs::write(&path, "checks = []")?;
     assert!(load()?.is_empty());
     std::fs::write(&path, "{")?;
     assert!(
         load()
             .unwrap_err()
             .to_string()
-            .contains(".forge/checks.json")
+            .contains(".forge/checks.toml")
     );
     Ok(())
 }

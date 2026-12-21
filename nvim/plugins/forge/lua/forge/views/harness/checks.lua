@@ -60,7 +60,8 @@ local function present(value) return type(value) == "table" or type(value) == "s
 ---@param name string
 ---@return {path: string, line: integer, column: integer}?
 local function definition_location(workspace, name)
-  local path = ".forge/checks.json"
+  local path = ".forge/checks.toml"
+  if vim.fn.filereadable(vim.fs.joinpath(workspace, path)) ~= 1 then path = ".forge/checks.json" end
   if vim.fn.filereadable(vim.fs.joinpath(workspace, path)) ~= 1 then path = ".forge.json" end
   local filename = vim.fs.joinpath(workspace, path)
   local buffer = vim.fn.bufnr(filename)
@@ -75,6 +76,14 @@ local function definition_location(workspace, name)
     return nil
   end
 
+  if path == ".forge/checks.toml" then
+    for row, line in ipairs(lines) do
+      local column, value = line:match([=[^%s*name%s*=%s*()["']([^"']+)["']]=])
+      if value == name then return { path = path, line = row, column = column } end
+    end
+    notifications.warn(("Check %q was not found in %s."):format(name, path), "Harness checks")
+    return nil
+  end
   local text = table.concat(lines, "\n")
   local strings = vim.regex([[\v"([^"\\]|\\.)*"]])
   local offset = 0
@@ -177,7 +186,7 @@ function Checks.open(state, host)
     local configured = type(result.snapshot) == "table" and result.snapshot.config or nil
     if type(configured) ~= "table" then return nil, "Invalid checks response: missing configuration" end
     if type(configured.version) == "number" then
-      return nil, "Checks schema mismatch: rebuild and restart Forge, then check .forge/checks.json."
+      return nil, "Checks schema mismatch: rebuild and restart Forge, then check .forge/checks.toml."
     end
     local source = {}
     for id, specification in pairs(configured) do

@@ -22,7 +22,8 @@ Both platforms install missing CLI tools and Cargo applications, including
 ## Where things live
 
 [`backups/`](backups/) holds the [Karabiner project](backups/karabiner/),
-[Obsidian Vim settings](backups/obsidian/.obsidian.vimrc), and an empty
+[Obsidian Vim settings](backups/obsidian/.obsidian.vimrc),
+the [PowerToys snapshot](backups/powertoys/backup/), and an empty
 [Surfingkeys file](backups/surfingkeys/.surfingkeys.js).
 
 `setup.nu` runs the machine setup in `setup/`. Use `nu --no-config-file setup.nu kanata --check`
