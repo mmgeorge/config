@@ -2,7 +2,8 @@ local M = {}
 local client = require("forge.client")
 local command_set = require("forge.shared.view_command_set")
 local input = require("forge.input")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
 local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local replica = require("forge.buffer")
@@ -242,8 +243,8 @@ function M.attach(view, window, retry)
   view.input = layout.open_transcript_view(view.transcript, window)
   view.selection = require("forge.document_commands").attach_selection(view.transcript, { normalize = false })
   view.commands = commands(view, retry)
-  keymaps.setup_view_keymaps(buffer, "harness", view.commands)
-  local hint = keymaps.view_hint_entries("harness", view.commands, view, "saved_status")[1]
+  keymap_setup.setup_view_keymaps(buffer, "harness", view.commands)
+  local hint = keymap_setup.view_hint_entries("harness", view.commands, view, "saved_status")[1]
   local status = "Read-only · Saved transcript"
   if hint then
     local key = hint.key:gsub("^<([Cc])%-(.)>$", function(modifier, letter)
@@ -251,7 +252,7 @@ function M.attach(view, window, retry)
     end)
     status = status .. " (" .. key .. " " .. hint.label .. ")"
   end
-  keymaps.apply_view_winbar(window, "",
+  winbar.apply(window, "",
     { { text = status, group = "ForgeTimelineStatus" } })
   view.winbar = vim.wo[window].winbar
   view.quit = function()

@@ -1,6 +1,7 @@
-local control_keys = require("forge.shared.command_specs").controls
-local keymaps = require("forge.shared.keymaps")
-local specs = require("forge.shared.command_specs")
+local control_keys = require("forge.shared.keymaps").controls
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
+local specs = require("forge.shared.keymaps")
 local buffer = require("forge.buffer")
 local gutter = require("forge.gutter")
 local removals = require("forge.inline_removals")
@@ -316,7 +317,7 @@ function M.attach(session, options)
   local keys = options.keymaps
   local gap_open
   if options.expand_gap then
-    gap_open = keymaps.gap_open_key("status", "open", keys)
+    gap_open = keymap_setup.gap_open_key("status", "open", keys)
     if not handler.open and gap_open then
       keys = vim.tbl_extend("force", keys or {}, { open = gap_open })
       handler.open = function() end
@@ -340,7 +341,7 @@ function M.attach(session, options)
       end
     end
   end
-  local bindings = keymaps.bind_commands(session.buffer, "status", specs.specs, callbacks,
+  local bindings = keymap_setup.bind_commands(session.buffer, "status", specs.specs, callbacks,
     { view = options.view, keymaps = keys, pass_key = true })
   owner.binding, owner.mapping = bindings.binding, bindings.mapping
   function owner.sync_editing()
@@ -393,7 +394,7 @@ function M.attach(session, options)
         local title, narrow_title = options.title, options.narrow_title
         if type(title) == "function" then title = title() end
         if type(narrow_title) == "function" then narrow_title = narrow_title() end
-        local value = keymaps.render_view_winbar(vim.api.nvim_win_get_width(window), title or "", nil, nil, narrow_title)
+        local value = winbar.render(vim.api.nvim_win_get_width(window), title or "", nil, nil, narrow_title)
         if value ~= previous.value then
           previous.value = value
           vim.wo[window].winbar = value

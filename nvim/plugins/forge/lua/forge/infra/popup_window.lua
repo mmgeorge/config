@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 ---@type boolean? Suppresses repository refresh while a popup returns to its origin.
 M.restoring_origin = nil

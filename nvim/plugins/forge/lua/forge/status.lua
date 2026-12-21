@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.status_render")
@@ -31,7 +31,7 @@ end
 ---@field workspace? string
 ---@field window? integer
 ---@field started_at? integer Monotonic command-entry time in nanoseconds.
----@field keymaps? table<string, string|false>
+---@field keymaps? table<string, ForgeKeymap>
 ---@field filetype? string
 ---@field name? string
 ---@field bind? boolean

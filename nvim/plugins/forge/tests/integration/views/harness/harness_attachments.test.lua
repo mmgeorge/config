@@ -20,7 +20,7 @@ T["submit_leaves_insert_mode"] = function()
   host:respond(rpc.active.input_get, { revision = 0, messages = {}, suspended = false, execution_busy = false })
   host:defer(rpc.active.input_apply)
   require("forge.views.harness.input_state").attach(state, function() end)
-  require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
+  require("forge.shared.keymap_setup").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
 
   -- The ! flag prevents feedkeys from forcing Escape when its typeahead runs out.
   local stalled = false

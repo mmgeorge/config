@@ -1,4 +1,4 @@
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 
 local M = {}
 
@@ -58,7 +58,7 @@ function M.attach(buffer, is_current, cancel, announce, withdraw)
     local mode = vim.api.nvim_get_mode().mode
     if mode ~= "n" and mode ~= "i" then return end
     local configured = false
-    for _, binding in ipairs(keymaps.view_keys_for("harness", "cancel")) do
+    for _, binding in ipairs(keymap_setup.view_keys_for("harness", "cancel")) do
       if vim.api.nvim_replace_termcodes(binding, true, false, true) == interrupt then configured = true break end
     end
     if not configured then return end

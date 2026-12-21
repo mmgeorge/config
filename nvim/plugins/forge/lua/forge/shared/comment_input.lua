@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 local popup = require("forge.infra.popup_window")
 local prompt = require("forge.shared.prompt")
@@ -181,7 +181,7 @@ function M.open(target, question, save, harness, options)
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = function() finish(true) end })
   local confirm_label = options.confirm_label or options.plain and "Save GitHub review draft"
     or options.session_model and "Request changes" or "Save plan feedback"
-  for _, key in ipairs(require("forge.shared.keymaps").view_keys_for(options.save_view or "plan_review", options.save_action or "save")) do
+  for _, key in ipairs(require("forge.shared.keymap_setup").view_keys_for(options.save_view or "plan_review", options.save_action or "save")) do
     vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf,
       desc = discussion and "Send discussion prompt and close" or confirm_label })
   end

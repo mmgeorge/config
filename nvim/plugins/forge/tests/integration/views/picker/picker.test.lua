@@ -714,6 +714,37 @@ T["search_jump_updates_preview_and_empty_results_clear_viewport"] = function()
     { fail_reason = "an empty result set should reset the presentation view to its title content" })
 end
 
+T["picker toggles take precedence over global leader shortcuts"] = function()
+  local leader = vim.g.mapleader
+  vim.g.mapleader = " "
+  MiniTest.finally(function() vim.g.mapleader = leader end)
+  require("forge").setup({ harness = { provider = "mock" } })
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  picker.open({
+    owner = "display", title = "Display",
+    page_list = { { id = "layout", title = "Layout", field_navigation = true, option_list = {
+      { id = "grid", label = "Grid", fields = { { id = "visible", kind = "toggle", value = false } } },
+    } } },
+  })
+  eq(keymap.get("<Space>", { buffer = picker._state_for_test().buf }).nowait, 1)
+end
+
+T["picker aliases wait only for explicit or local prefixes"] = function()
+  require("forge").setup({ harness = { provider = "mock" } })
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  picker.open({
+    owner = "palette", title = "Palette",
+    keymaps = { next = { { "v", nowait = false }, "w", "x" }, previous = "ww" },
+    page_list = { { id = "colors", title = "Colors", option_list = { { id = "red", label = "Red" } } } },
+  })
+  local options = { buffer = picker._state_for_test().buf }
+  eq(keymap.get("v", options).nowait, 0)
+  eq(keymap.get("w", options).nowait, 0)
+  eq(keymap.get("x", options).nowait, 1)
+end
+
 T["field_input"] = function()
   vim.o.columns, vim.o.lines = 76, 32
   require("forge").setup({ harness = { provider = "mock" } })
@@ -1598,7 +1629,7 @@ T["prompt_picker_restores_active_draft"] = function()
     open_choices()
     keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
     check_restored()
-    local submit_key = require("forge.shared.keymaps").view_keys_for("picker", "submit_input")[1]
+    local submit_key = require("forge.shared.keymap_setup").view_keys_for("picker", "submit_input")[1]
     keymap.invoke(submit_key, { buffer = editor.buffer })
     wait_until(function() return submitted ~= nil end, "the restored picker did not publish its draft")
     eq(submitted, draft)

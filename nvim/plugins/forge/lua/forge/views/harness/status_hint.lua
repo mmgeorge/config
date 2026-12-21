@@ -1,5 +1,5 @@
 local M = {}
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 local display_text = require("forge.render.display_text")
 
 ---@class HarnessStatusContext
@@ -68,7 +68,7 @@ function M.compose(snapshot, context, commands, width)
   local questions_drawn = false
   local function hints(surface)
     local text = {}
-    for _, entry in ipairs(keymaps.view_hint_entries("harness", commands, context, surface)) do
+    for _, entry in ipairs(keymap_setup.view_hint_entries("harness", commands, context, surface)) do
       text[#text + 1] = entry.key .. " " .. entry.label
     end
     return table.concat(text, " · ")

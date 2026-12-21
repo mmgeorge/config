@@ -772,7 +772,7 @@ function M.begin_new(name, open_mode, reuse_empty_tab, operation)
   -- The tab and its focused composer are drawn before the host creates the session, which can take
   -- seconds. Keys typed there meanwhile belong to that composer, so it takes the session's
   -- mappings now; a submit before the session exists keeps the draft and says why.
-  require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller().composer_command_set())
+  require("forge.shared.keymap_setup").setup_view_keymaps(state.composer_buf, "harness", controller().composer_command_set())
   local pending = { state = state, source_state = source_state, source_window = source_window, child_name = name, original_buffer = original_buffer,
     operation = operation }
   vim.defer_fn(function()

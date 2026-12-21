@@ -1,6 +1,7 @@
 local M = {}
 local commands = require("forge.shared.view_command_set")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
 local markdown = require("forge.render.markdown_preview")
 local popup = require("forge.infra.popup_window")
 
@@ -73,14 +74,14 @@ function M.open(request, host, path)
     { enabled = function() return rendered end, bind_while_disabled = true })
   commands.register(command_set, "request_changes", function() decide("deny_once") end)
   commands.register(command_set, "close", function() popup.close(window) end)
-  keymaps.setup_view_keymaps(buffer, group, command_set)
+  keymap_setup.setup_view_keymaps(buffer, group, command_set)
   local function show(lines)
     vim.bo[buffer].modifiable = true
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
     vim.bo[buffer].modifiable = false
   end
   show({ "Rendering report…" })
-  keymaps.apply_view_winbar(window, path)
+  winbar.apply(window, path)
   markdown.request(preview_id, target.detail, require("forge.width").capture(window), function(result, failure)
     if active ~= review or not vim.api.nvim_win_is_valid(window) then return end
     if not result then
@@ -90,7 +91,7 @@ function M.open(request, host, path)
     show(result.block.text)
     markdown.paint(result, buffer, namespace, 0)
     rendered = true
-    keymaps.apply_view_winbar(window, path)
+    winbar.apply(window, path)
   end)
 end
 

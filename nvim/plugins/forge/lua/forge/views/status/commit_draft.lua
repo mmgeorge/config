@@ -81,7 +81,7 @@ function M.open(win, workspace, merge, files, submit)
     end
     if message then submit(message) end
   end
-  local hints = require("forge.shared.keymaps").bind_commit(buf, "queue commit",
+  local hints = require("forge.shared.keymap_setup").bind_commit(buf, "queue commit",
     function() vim.cmd("stopinsert") finish(true) end,
     function() vim.cmd("stopinsert") finish(false) end,
     function() ai.populate_commit_buffer_when_ready(buf, workspace, true) end)

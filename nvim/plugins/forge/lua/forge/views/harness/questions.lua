@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = {}
 
@@ -174,7 +174,7 @@ local function stage_answer(state, question, action, attachments)
     if failure then drafts.failure = failure end
     if not state.session or state.session.id ~= session_id or state.question_answer_state ~= drafts then return end
     if failure then
-      local reopen_key = require("forge.shared.keymaps").view_keys_for("harness", "reopen_question")[1]
+      local reopen_key = require("forge.shared.keymap_setup").view_keys_for("harness", "reopen_question")[1]
       require("forge.infra.notifications").error(failure .. (reopen_key and (" · " .. reopen_key .. " reopen") or ""),
         "Harness questions")
       refresh_picker(state)

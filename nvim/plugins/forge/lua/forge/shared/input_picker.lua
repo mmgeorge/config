@@ -1,8 +1,8 @@
 local popup = require("forge.infra.popup_window")
 local filter = require("forge.views.picker.filter")
 local markers = require("forge.views.picker.markers")
-local keymaps = require("forge.shared.keymaps")
-local specs = require("forge.shared.command_specs").view_specs.input_picker
+local keymap_setup = require("forge.shared.keymap_setup")
+local specs = require("forge.shared.keymaps").view_specs.input_picker
 local namespace = vim.api.nvim_create_namespace("ForgeInputPicker")
 
 ---@class ForgeInputChoice
@@ -43,7 +43,7 @@ local InputPicker = {}
 InputPicker.__index = InputPicker
 
 local function hint(id)
-  return keymaps.view_keys_for("input_picker", id)[1] or ""
+  return keymap_setup.view_keys_for("input_picker", id)[1] or ""
 end
 
 ---@param options ForgeInputPickerOptions
@@ -113,7 +113,7 @@ function InputPicker.open(options)
       end, 120)
     end
   end
-  keymaps.bind_commands(buffer, "input_picker", specs, actions)
+  keymap_setup.bind_commands(buffer, "input_picker", specs, actions)
   vim.api.nvim_create_autocmd("WinLeave", {
     buffer = buffer, callback = vim.schedule_wrap(function()
       if vim.api.nvim_get_current_win() == window then return end

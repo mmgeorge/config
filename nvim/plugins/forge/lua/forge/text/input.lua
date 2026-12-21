@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 local context = require("forge.text.context")
 local transaction = require("forge.text.transaction")

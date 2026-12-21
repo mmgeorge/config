@@ -2871,6 +2871,8 @@ T["ok opens Status from BranchDiff and returns to the same Status tab"] = functi
   local branch_buffer = vim.api.nvim_get_current_buf()
   go("A.txt")
   eq(keymap.get("o").nowait, 0, { fail_reason = "o must allow the next key of the global ok mapping" })
+  eq(keymap.get("<CR>").nowait, 1)
+  eq(keymap.get(".").nowait, 1)
   keymap.feed("ok")
   local status_tab = vim.api.nvim_get_current_tabpage()
   MiniTest.expect.no_equality(status_tab, branch_tab)

@@ -56,7 +56,7 @@ local function selected_base(bases, default_branch)
 end
 
 local function open_failure(path, failure)
-  local key = require("forge.shared.keymaps").view_keys_for("status", "worktree_open")[1]
+  local key = require("forge.shared.keymap_setup").view_keys_for("status", "worktree_open")[1]
   local action = key and ("Run :ForgeWorktreeOpen or press " .. key .. " in ForgeStatus to retry.")
     or "Run :ForgeWorktreeOpen to retry."
   notifications.error(("Could not open %s\n%s\n%s"):format(path, failure, action), "ForgeStatus")

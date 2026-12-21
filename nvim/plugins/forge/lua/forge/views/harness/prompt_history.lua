@@ -4,7 +4,7 @@ local M = {}
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 local attachment = require("forge.views.harness.attachment")
 
 ---@return ForgeHarnessPresentationState
@@ -288,7 +288,7 @@ function M.attach(buf)
   local namespace = vim.api.nvim_create_namespace("ForgeHarnessPromptHistory" .. buf)
   local navigation_keys = {}
   for _, command in ipairs({ "history_previous", "history_next" }) do
-    for _, key in ipairs(keymaps.view_keys_for("harness", command)) do
+    for _, key in ipairs(keymap_setup.view_keys_for("harness", command)) do
       navigation_keys[vim.keycode(key)] = true
     end
   end

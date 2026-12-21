@@ -1,11 +1,12 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 
 local client = require("forge.client")
 local rpc = require("forge.rpc")
 local command_set = require("forge.shared.view_command_set")
 local config = require("forge.infra.config")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
 local notifications = require("forge.infra.notifications")
 local diagnostic = require("forge.views.harness.diagnostic")
 local perf = require("forge.infra.perf")
@@ -234,7 +235,7 @@ local function picker_host(state)
   local current = vim.api.nvim_get_current_win()
   local control_win = vim.tbl_contains(window_list, current) and current or state.composer_win or state.transcript_win
   local actions = {}
-  for _, key in ipairs(keymaps.view_keys_for("harness", "cancel")) do
+  for _, key in ipairs(keymap_setup.view_keys_for("harness", "cancel")) do
     actions[#actions + 1] = {
       key = key, modes = { "n", "i" }, desc = "Cancel Harness task", input = true, label = "cancel",
       callback = function()
@@ -407,11 +408,11 @@ local function status_text()
   local segment_list = {}
   local function append_status(text, group)
     if not text or text == "" then return end
-    if #segment_list > 0 then segment_list[#segment_list + 1] = keymaps.winbar_separator end
+    if #segment_list > 0 then segment_list[#segment_list + 1] = winbar.separator end
     segment_list[#segment_list + 1] = { text = text, group = group }
   end
   local function append_model(text, service_tier)
-    if #segment_list > 0 then segment_list[#segment_list + 1] = keymaps.winbar_separator end
+    if #segment_list > 0 then segment_list[#segment_list + 1] = winbar.separator end
     vim.list_extend(segment_list, require("forge.render.harness.model_status").segments(text, service_tier))
   end
   if yolo then append_status("YOLO", "ForgeHarnessYoloIndicator") end
@@ -461,19 +462,19 @@ local function write_winbar(state)
   local right_status = context_status.segment(active_session and active_session.context_usage, policy or nil) or {}
   local speed = active_session and state.presentation and state.presentation.exchange_speed
   if speed then
-    if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
+    if #right_status > 0 then table.insert(right_status, 1, winbar.separator) end
     table.insert(right_status, 1, { text = speed, group = "ForgeStatusHint" })
   end
   local artifact_count = active_session and #(state.artifact or {}) or 0
   if artifact_count > 0 then
-    if #right_status > 0 then table.insert(right_status, 1, keymaps.winbar_separator) end
+    if #right_status > 0 then table.insert(right_status, 1, winbar.separator) end
     table.insert(right_status, 1, {
       text = ("%d %s"):format(artifact_count, artifact_count == 1 and "artifact" or "artifacts"),
       group = "ForgeStatusLabel",
     })
   end
-  for _, hint in ipairs(keymaps.view_hint_entries("harness", state.command_set, state, "queue_edit")) do
-    if #right_status > 0 then right_status[#right_status + 1] = keymaps.winbar_separator end
+  for _, hint in ipairs(keymap_setup.view_hint_entries("harness", state.command_set, state, "queue_edit")) do
+    if #right_status > 0 then right_status[#right_status + 1] = winbar.separator end
     right_status[#right_status + 1] = { text = hint.key, group = "ForgeStatusHintKey" }
     right_status[#right_status + 1] = { text = " " .. hint.label, group = "ForgeStatusHint" }
   end
@@ -482,7 +483,7 @@ local function write_winbar(state)
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
   local status = status_text()
   for attached in pairs(window) do
-    keymaps.apply_view_winbar(attached, "", status, right_status)
+    winbar.apply(attached, "", status, right_status)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
@@ -547,7 +548,7 @@ function M.paused_queue_hint(state)
   end
   local suspended = state.input and state.input.suspended and #queue > 0
   if not (suspended or held_by_failure) then return nil end
-  local key = require("forge.shared.keymaps").view_keys_for("harness", "retry_input")[1]
+  local key = require("forge.shared.keymap_setup").view_keys_for("harness", "retry_input")[1]
   if not key then return "" end
   return key .. (retry_index and " retry" or " resume")
 end
@@ -1254,7 +1255,7 @@ function M.hold_while_typing(state, kind, present)
     origin = { win = vim.api.nvim_get_current_win(), mode = vim.fn.mode(1) } }
   held_popup_list[#held_popup_list + 1] = entry
   table.sort(held_popup_list, function(left, right) return held_popup_order[left.kind] < held_popup_order[right.kind] end)
-  local key = keymaps.view_keys_for("harness", "reopen_question")[1]
+  local key = keymap_setup.view_keys_for("harness", "reopen_question")[1]
   notifications.info(held_popup_label[kind] .. " waiting" .. (key and (" · " .. key) or ""), "ForgeHarness",
     held_notice_id(entry))
   return true
@@ -1676,7 +1677,7 @@ function M.open_rename_session()
   end
   local session_id, epoch = state.session.id, state.runtime_epoch
   require("forge.infra.popup_window").incremental_input({
-    title = "Rename session", default = "", confirm_keys = keymaps.view_keys_for("harness", "submit"),
+    title = "Rename session", default = "", confirm_keys = keymap_setup.view_keys_for("harness", "submit"),
   }, function(name)
     if name == nil or not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch then return end
     M.with_state(state, function() M.rename_session(name) end)
@@ -3963,11 +3964,11 @@ end
 function M.attach_transcript(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
   local state = harness_state()
-  for _, key in ipairs(keymaps.view_keys_for("harness", "open_timeline")) do
+  for _, key in ipairs(keymap_setup.view_keys_for("harness", "open_timeline")) do
     pcall(vim.keymap.del, "n", key, { buffer = buf })
   end
   state.command_set = M.command_set()
-  keymaps.setup_view_keymaps(buf, "harness", M.command_set("transcript"))
+  keymap_setup.setup_view_keymaps(buf, "harness", M.command_set("transcript"))
 end
 
 ---Share session commands without overriding native editing with transcript-only actions.

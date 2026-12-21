@@ -417,7 +417,7 @@ function M.staging(state, draft, entries)
         text = "[submitting] " .. text
       end
     elseif entry.error then
-      local keys = require("forge.shared.keymaps").view_keys_for("harness", "retry_input")
+      local keys = require("forge.shared.keymap_setup").view_keys_for("harness", "retry_input")
       local retry = keys[1] and (" " .. keys[1] .. " retry") or ""
       failure_notice = keys[1] and (keys[1] .. " retry · " .. entry.error) or entry.error
       text = "[" .. (entry.draft_state or entry.delivery) .. "]" .. retry .. " " .. text .. " — " .. entry.error

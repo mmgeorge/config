@@ -1,7 +1,7 @@
 local M = {}
 local ask_model = require("forge.views.harness.ask_model")
 local display_text = require("forge.render.display_text")
-local keymaps = require("forge.shared.keymaps")
+local winbar = require("forge.shared.winbar")
 local model_options = require("forge.views.harness.model_options")
 local model_status = require("forge.render.harness.model_status")
 local prompt = require("forge.shared.prompt")
@@ -166,7 +166,7 @@ function M.status(state, progress, catalog)
   local status = model_status.segments(description, progress.service_tier)
   local function append(text, group)
     if text == "" then return end
-    status[#status + 1] = keymaps.winbar_separator
+    status[#status + 1] = winbar.separator
     status[#status + 1] = { text = text, group = group }
   end
   local activity = progress.activity
@@ -179,7 +179,7 @@ function M.status(state, progress, catalog)
   if type(progress.thought) == "table" then
     local thought = thought_segments(progress.thought)
     if #thought > 0 then
-      status[#status + 1] = keymaps.winbar_separator
+      status[#status + 1] = winbar.separator
       vim.list_extend(status, thought)
     end
   end

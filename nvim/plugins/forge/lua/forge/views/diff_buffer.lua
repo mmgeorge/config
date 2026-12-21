@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 --- Owns the standalone diff:// buffer view: a real, navigable buffer that previews one file's
 --- unified diff, plus the gutter visual-line yank overlay and the cursor normalization that keeps
 --- the caret off the inline gutter virtual text in both diff and status buffers.

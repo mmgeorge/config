@@ -49,7 +49,11 @@
 ---@field branch_prefix? string
 ---@field declaration_line_width? integer preferred declaration formatting width, default 80; zero uses one column
 
----@alias ForgeKeymap string|string[]|false
+---@class ForgeKeyBinding
+---@field [1] string Left-hand side of the mapping.
+---@field nowait? boolean Set false to allow longer global shortcuts.
+
+---@alias ForgeKeymap string|ForgeKeyBinding|(string|ForgeKeyBinding)[]|false
 
 ---@class ForgeFormKeymapConfig
 ---@field save ForgeKeymap
@@ -217,8 +221,8 @@
 ---@field close ForgeKeymap
 
 ---@class ForgeKeymapConfig
----@field github table<string, string|string[]|false>
----@field input_picker table<string, string|string[]|false>
+---@field github table<string, ForgeKeymap>
+---@field input_picker table<string, ForgeKeymap>
 ---@field diff ForgeDiffKeymapConfig
 ---@field form ForgeFormKeymapConfig
 ---@field status ForgeStatusKeymapConfig
@@ -339,12 +343,12 @@ M.defaults = {
     providers = {},
   },
   picker = {
-    choice_keys = require("forge.shared.command_specs").controls.choice_keys,
-    session_keys = require("forge.shared.command_specs").controls.session_keys,
+    choice_keys = require("forge.shared.keymaps").controls.choice_keys,
+    session_keys = require("forge.shared.keymaps").controls.session_keys,
     max_height = 24,
     input_height = 3,
   },
-  keymaps = require("forge.shared.command_specs").defaults,
+  keymaps = require("forge.shared.keymaps").defaults,
 }
 
 ---@type ForgeConfig

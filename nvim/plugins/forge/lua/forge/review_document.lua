@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 local rpc = require("forge.rpc")
 local buffer = require("forge.buffer")
@@ -877,7 +877,7 @@ function M.step_walkthrough(state, forward)
   local notifications = require("forge.infra.notifications")
   local index = require("forge.review_walkthrough").target(state, forward)
   if not index then
-    local key = require("forge.shared.keymaps").view_keys_for("review", "walkthrough_generate")[1]
+    local key = require("forge.shared.keymap_setup").view_keys_for("review", "walkthrough_generate")[1]
     local message = state.walkthrough and state.walkthrough.stale
       and "The walkthrough describes an earlier commit of this pull request."
       or "This pull request has no walkthrough."
@@ -1359,7 +1359,7 @@ function M.open_final_comment(state)
       end
     end, revision) then failed(state, "The review draft is unavailable. Reopen the final comment before saving.") end
   end
-  for _, key in ipairs(require("forge.shared.keymaps").view_keys_for("review", "sync")) do
+  for _, key in ipairs(require("forge.shared.keymap_setup").view_keys_for("review", "sync")) do
     vim.keymap.set({ "n", "i" }, key, save, { buffer = buf, desc = "Save final review comment locally" })
   end
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = save })

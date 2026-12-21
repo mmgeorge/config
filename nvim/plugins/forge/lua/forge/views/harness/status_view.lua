@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 ---@class HarnessStatusOptions
 ---@field transcript table
 ---@field transcript_window integer

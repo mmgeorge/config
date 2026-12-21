@@ -218,7 +218,7 @@ function M.open(options)
     if #rows == 0 then rows[1] = { id = "add", label = "+ Add first entry" }
     else
       local function action(command, callback, show_hint)
-        local spec = require("forge.shared.command_specs").view_spec_by_id.picker[command]
+        local spec = require("forge.shared.keymaps").view_spec_by_id.picker[command]
         actions[#actions + 1] = { command = command, label = spec.label, desc = spec.desc, show_hint = show_hint, callback = function(context)
           if not current() or not context.option then return end
           selected = context.option.value

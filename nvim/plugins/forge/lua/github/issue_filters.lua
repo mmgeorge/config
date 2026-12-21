@@ -132,7 +132,7 @@ function M.new(host, refresh)
       if markers.set(path, "disabled", false) then previous = true end
       close()
     end
-    local keys = require("forge.shared.keymaps").view_keys_for("form", "save")
+    local keys = require("forge.shared.keymap_setup").view_keys_for("form", "save")
     for _, key in ipairs(keys) do
       vim.keymap.set({ "n", "i" }, key, save, { buffer = buffer, desc = "Save issue filters" })
     end

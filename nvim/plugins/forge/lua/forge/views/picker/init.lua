@@ -1,10 +1,10 @@
 local Picker = {}
 
 local command_set = require("forge.shared.view_command_set")
-local command_specs = require("forge.shared.command_specs")
+local keymaps = require("forge.shared.keymaps")
 local config = require("forge.infra.config")
 local input = require("forge.views.picker.input")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 local layout = require("forge.views.picker.layout")
 local notifications = require("forge.infra.notifications")
 local popup_window = require("forge.infra.popup_window")
@@ -37,8 +37,8 @@ local settle_namespace = vim.api.nvim_create_namespace("ForgePickerInputSettle")
 local input_settle = nil
 
 local function settle_pass_keys(instance)
-  local pass_keys = { [vim.keycode(command_specs.controls.cancel)] = true }
-  for _, key in ipairs(keymaps.view_keys_for("picker", "close", instance.spec.keymaps)) do
+  local pass_keys = { [vim.keycode(keymaps.controls.cancel)] = true }
+  for _, key in ipairs(keymap_setup.view_keys_for("picker", "close", instance.spec.keymaps)) do
     pass_keys[vim.keycode(key)] = true
   end
   for _, action in ipairs(instance.spec.action_list or {}) do
@@ -127,7 +127,11 @@ local function valid_window(win)
 end
 
 local function picker_keys(instance, command)
-  return keymaps.view_keys_for("picker", command, instance.spec.keymaps)
+  return keymap_setup.view_keys_for("picker", command, instance.spec.keymaps)
+end
+
+local function picker_bindings(instance, command)
+  return keymap_setup.view_bindings_for("picker", command, instance.spec.keymaps)
 end
 
 local function close_field_editor(instance)
@@ -307,7 +311,7 @@ local function multiple_fields(instance)
 end
 
 local function settings_hints(instance, page, add)
-  local specs = command_specs.view_spec_by_id.picker
+  local specs = keymaps.view_spec_by_id.picker
   local function hint(command, label, pinned)
     add(picker_keys(instance, command)[1], label or specs[command].label, pinned)
   end
@@ -333,7 +337,7 @@ function Picker._border_footer(instance, page, width)
   if instance.input_visible and not instance.options_focused then
     hints = input_hints(instance)
   else
-    local specs = command_specs.view_spec_by_id.picker
+    local specs = keymaps.view_spec_by_id.picker
     if instance.spec.move_category then settings_hints(instance, page, add) end
     if instance.spec.show_close_hint then add(picker_keys(instance, "close")[1], specs.close.label) end
     local actions = action_list(instance, false)
@@ -490,10 +494,10 @@ function Picker._navigation_keys(instance)
     end
   end
   for _, command in ipairs({ "page_previous", "page_next" }) do
-    for _, key in ipairs(picker_keys(instance, command)) do
-      local encoded = vim.api.nvim_replace_termcodes(key, true, true, true)
+    for _, binding in ipairs(picker_bindings(instance, command)) do
+      local encoded = vim.api.nvim_replace_termcodes(binding[1], true, true, true)
       if not reserved[encoded] then
-        result[command][#result[command] + 1] = key
+        result[command][#result[command] + 1] = binding
         reserved[encoded] = true
       end
     end
@@ -712,6 +716,13 @@ local function open_input(instance, kind)
     prompt.attach(instance.input_buf, target)
     if type(draft) == "table" then attachment.restore(instance.input_buf, draft.attachments, draft.placement) end
   end
+  local function bind_input(command, modes, callback, description)
+    for _, binding in ipairs(picker_bindings(instance, command)) do
+      vim.keymap.set(modes, binding[1], callback, {
+        buffer = instance.input_buf, silent = true, nowait = binding.nowait ~= false, desc = description,
+      })
+    end
+  end
   local function return_to_options()
     if page.question_input and input.text(instance.input_buf) == "" then close_input(instance) end
     focus_picker(instance)
@@ -721,56 +732,20 @@ local function open_input(instance, kind)
     end
   end
   if page.question_input then
-    for _, key in ipairs(picker_keys(instance, "return_to_options")) do
-      vim.keymap.set("n", key, return_to_options,
-        { buffer = instance.input_buf, silent = true, nowait = true, desc = "Return to options" })
-    end
-    for _, command in ipairs({ "comment_answer", "ask_option" }) do
-      if command ~= "ask_option" or page.question_input.allow_ask then
-        for _, key in ipairs(picker_keys(instance, command)) do
-          vim.keymap.set("n", key, function()
-            open_input(instance, command == "ask_option" and "ask" or "feedback")
-          end, { buffer = instance.input_buf, silent = true, nowait = true, desc = command == "ask_option" and "Ask about option" or "Answer with instructions" })
-        end
-      end
+    bind_input("return_to_options", "n", return_to_options, "Return to options")
+    bind_input("comment_answer", "n", function() open_input(instance, "feedback") end, "Answer with instructions")
+    if page.question_input.allow_ask then
+      bind_input("ask_option", "n", function() open_input(instance, "ask") end, "Ask about option")
     end
   end
-  for _, key in ipairs(picker_keys(instance, "submit_input")) do
-    vim.keymap.set({ "n", "i" }, key, function() submit_input(instance) end, {
-      buffer = instance.input_buf,
-      silent = true,
-      nowait = true,
-      desc = "Submit picker input",
-    })
-  end
-  for _, key in ipairs(picker_keys(instance, "focus_input")) do
-    vim.keymap.set("n", key, return_to_options, {
-      buffer = instance.input_buf,
-      silent = true,
-      nowait = true,
-      desc = "Return to picker options",
-    })
-  end
-  for _, key in ipairs(picker_keys(instance, "feedback")) do
-    vim.keymap.set({ "n", "i" }, key, function()
-      after_input_mapping(instance, return_to_options)
-    end, {
-      buffer = instance.input_buf,
-      silent = true,
-      nowait = true,
-      desc = "Return to picker options",
-    })
-  end
-  for _, key in ipairs(picker_keys(instance, "clear_input")) do
-    vim.keymap.set({ "n", "i" }, key, function()
-      after_input_mapping(instance, function() clear_input(instance) end)
-    end, {
-      buffer = instance.input_buf,
-      silent = true,
-      nowait = true,
-      desc = "Clear and close picker input",
-    })
-  end
+  bind_input("submit_input", { "n", "i" }, function() submit_input(instance) end, "Submit picker input")
+  bind_input("focus_input", "n", return_to_options, "Return to picker options")
+  bind_input("feedback", { "n", "i" }, function()
+    after_input_mapping(instance, return_to_options)
+  end, "Return to picker options")
+  bind_input("clear_input", { "n", "i" }, function()
+    after_input_mapping(instance, function() clear_input(instance) end)
+  end, "Clear and close picker input")
   install_action_keymaps(instance, instance.input_buf, false, true)
   focus_input(instance, true)
 end
@@ -972,9 +947,14 @@ end
 ---@param input_only? boolean
 install_action_keymaps = function(instance, buf, preserve, input_only)
   for _, action in ipairs(action_list(instance, input_only)) do
-    local command = action.command and command_specs.view_spec_by_id.picker[action.command]
-    local keys = action.callback and (action.command and picker_keys(instance, action.command) or { action.key }) or {}
-    for _, key in ipairs(keys) do
+    local command = action.command and keymaps.view_spec_by_id.picker[action.command]
+    local bindings = {}
+    if action.callback then
+      if action.command then bindings = picker_bindings(instance, action.command)
+      elseif action.key then bindings = { { action.key } } end
+    end
+    for _, binding in ipairs(bindings) do
+      local key = binding[1]
       if input_only or not (instance.page_key_set and instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)]) then
         if preserve then preserve_mapping(instance, buf, key) end
         vim.keymap.set(action.modes or (command and command.modes) or "n", key, function()
@@ -983,7 +963,7 @@ install_action_keymaps = function(instance, buf, preserve, input_only)
         end, {
           buffer = buf,
           silent = true,
-          nowait = true,
+          nowait = binding.nowait ~= false,
           desc = action.desc or (command and command.desc) or action.id or "Picker action",
         })
       end
@@ -1067,19 +1047,19 @@ install_keymaps = function(instance)
   end
   local navigation_keys = #instance.spec.page_list > 1 and Picker._navigation_keys(instance) or instance.spec.keymaps
   for _, command_id in ipairs(set.order) do
-    for _, key in ipairs(keymaps.view_keys_for("picker", command_id, navigation_keys)) do
+    for _, key in ipairs(keymap_setup.view_keys_for("picker", command_id, navigation_keys)) do
       preserve_mapping(instance, instance.buf, key)
     end
   end
   local confirm_description = instance.state.category_focused and "Enter the selected category"
     or page.confirm_description or (page.toggle_on_confirm and "Toggle, edit, or open the selected setting")
-  keymaps.setup_view_keymaps(instance.buf, "picker", set, {
+  keymap_setup.setup_view_keymaps(instance.buf, "picker", set, {
     keymaps = navigation_keys, descriptions = { select = confirm_description },
   })
   instance.page_key_set = {}
   if #instance.spec.page_list > 1 then
     for _, command in ipairs({ "page_previous", "page_next" }) do
-      local keys = keymaps.view_keys_for("picker", command, navigation_keys)
+      local keys = keymap_setup.view_keys_for("picker", command, navigation_keys)
       for _, key in ipairs(keys) do
         instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)] = true
       end
@@ -1094,29 +1074,21 @@ end
 ---@param instance table
 local function install_search_keymaps(instance)
   local buf = instance.search_buf
-  for _, key in ipairs(picker_keys(instance, "previous")) do
-    vim.keymap.set("n", key, function() move_selection(instance, -1) end,
-      { buffer = buf, silent = true, nowait = true, desc = "Select previous picker option" })
-    if key == "<Up>" then
-      vim.keymap.set("i", key, function() move_selection(instance, -1) end,
-        { buffer = buf, silent = true, nowait = true, desc = "Select previous picker option" })
+  for _, entry in ipairs({ { "previous", -1, "<Up>" }, { "next", 1, "<Down>" } }) do
+    local command, direction, arrow = unpack(entry)
+    for _, binding in ipairs(picker_bindings(instance, command)) do
+      local modes = binding[1] == arrow and { "n", "i" } or "n"
+      vim.keymap.set(modes, binding[1], function() move_selection(instance, direction) end,
+        { buffer = buf, silent = true, nowait = binding.nowait ~= false, desc = "Select " .. command .. " picker option" })
     end
   end
-  for _, key in ipairs(picker_keys(instance, "next")) do
-    vim.keymap.set("n", key, function() move_selection(instance, 1) end,
-      { buffer = buf, silent = true, nowait = true, desc = "Select next picker option" })
-    if key == "<Down>" then
-      vim.keymap.set("i", key, function() move_selection(instance, 1) end,
-        { buffer = buf, silent = true, nowait = true, desc = "Select next picker option" })
-    end
+  for _, binding in ipairs(picker_bindings(instance, "select")) do
+    vim.keymap.set({ "n", "i" }, binding[1], function() confirm(instance, false) end,
+      { buffer = buf, silent = true, nowait = binding.nowait ~= false, desc = "Confirm picker option" })
   end
-  for _, key in ipairs(picker_keys(instance, "select")) do
-    vim.keymap.set({ "n", "i" }, key, function() confirm(instance, false) end,
-      { buffer = buf, silent = true, nowait = true, desc = "Confirm picker option" })
-  end
-  for _, key in ipairs(picker_keys(instance, "close")) do
-    vim.keymap.set("n", key, function() Picker.close(true, "user") end,
-      { buffer = buf, silent = true, nowait = true, desc = "Close picker" })
+  for _, binding in ipairs(picker_bindings(instance, "close")) do
+    vim.keymap.set("n", binding[1], function() Picker.close(true, "user") end,
+      { buffer = buf, silent = true, nowait = binding.nowait ~= false, desc = "Close picker" })
   end
   install_option_keymaps(instance, buf, false)
   install_action_keymaps(instance, buf, false)
@@ -1124,11 +1096,11 @@ local function install_search_keymaps(instance)
     local navigation_keys = Picker._navigation_keys(instance)
     for _, entry in ipairs({ { "page_previous", -1 }, { "page_next", 1 } }) do
       local command, direction = entry[1], entry[2]
-      for _, key in ipairs(navigation_keys[command]) do
-        local encoded = vim.keycode(key)
+      for _, binding in ipairs(navigation_keys[command]) do
+        local encoded = vim.keycode(binding[1])
         if encoded == vim.keycode("<Tab>") or encoded == vim.keycode("<S-Tab>") then
-          vim.keymap.set({ "n", "i" }, key, function() move_page(instance, direction) end,
-            { buffer = buf, silent = true, nowait = true, desc = command_specs.view_spec_by_id.picker[command].desc })
+          vim.keymap.set({ "n", "i" }, binding[1], function() move_page(instance, direction) end,
+            { buffer = buf, silent = true, nowait = binding.nowait ~= false, desc = keymaps.view_spec_by_id.picker[command].desc })
         end
       end
     end

@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 local namespace = vim.api.nvim_create_namespace("ForgeAcceptedCompletion")
 local delete_completion = "<Plug>(ForgeDeleteAcceptedCompletion)"

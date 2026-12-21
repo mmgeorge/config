@@ -2,8 +2,8 @@
 -- projects the same fields without creating a second editable document.
 local M = {}
 local namespace = vim.api.nvim_create_namespace("GithubSidebar")
-local keymaps = require("forge.shared.keymaps")
-local specs = require("forge.shared.command_specs")
+local keymap_setup = require("forge.shared.keymap_setup")
+local specs = require("forge.shared.keymaps")
 
 local function visible(window, buffer)
   return window and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
@@ -82,14 +82,14 @@ local function open(document, width)
       restore(document, side)
     end
   end })
-  keymaps.bind_commands(buffer, "github", specs.view_specs.github, {
+  keymap_setup.bind_commands(buffer, "github", specs.view_specs.github, {
     choose = function() require("github.field_editor").pick(document) end,
     next_field = actions.next_field, previous_field = actions.previous_field,
     sync = not document.mode and save or nil, refresh = in_main(actions.refresh), close = in_main(actions.close),
     browse = in_main(actions.browse), review = actions.review and in_main(actions.review),
   })
   if document.mode then
-    keymaps.bind_commands(buffer, "review", specs.specs, { sync = save }, { view = "pr" })
+    keymap_setup.bind_commands(buffer, "review", specs.specs, { sync = save }, { view = "pr" })
   end
   return side
 end

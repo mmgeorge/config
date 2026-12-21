@@ -71,7 +71,7 @@
 ---         -- or false to DISABLE that binding.
 ---         status = {                            -- ForgeStatus / PR / branch-diff / diff views
 ---           discard = "X",                      -- rebind one command
----           open = { "<cr>", "o" },             -- bind multiple keys
+---           open = { "<CR>", { "o", nowait = false } }, -- allow longer shortcuts starting with o
 ---           walkthrough = false,                -- disable a binding
 ---         },
 ---         review = {                            -- batched PR review mode (its own key group)
@@ -89,7 +89,7 @@
 --- Keymap model — two groups by MODE, not per view. The status-family views
 --- (status / pr / diff / branch-diff) share one consistent vocabulary from
 --- `keymaps.status`; review mode redefines keys and has its own `keymaps.review`.
---- Which commands appear in which view is data in shared/command_specs.lua (the
+--- Which commands appear in which view is data in shared/keymaps.lua (the
 --- `views` field), and global `?` help lists the live bindings per view.
 --- Defaults:
 ---   status:  close=q  refresh=R  toggle=<Tab>  collapse_parent=N

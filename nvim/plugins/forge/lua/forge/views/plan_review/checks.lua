@@ -1,8 +1,8 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local M = {}
 local picker = require("forge.views.picker")
 local field = require("forge.views.picker.field")
-local actions = require("forge.shared.command_specs").plan_check_actions
+local actions = require("forge.shared.keymaps").plan_check_actions
 
 ---@class ForgePlanCheckOption
 ---@field id string

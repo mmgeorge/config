@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local FieldInput = {}
 
 local popup_window = require("forge.infra.popup_window")

@@ -1,10 +1,11 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local session = require("forge.session")
 local command_set = require("forge.shared.view_command_set")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
 local notifications = require("forge.infra.notifications")
 local popup = require("forge.infra.popup_window")
 local perf = require("forge.infra.perf")
@@ -153,7 +154,7 @@ local function refresh_winbar(review)
   if count and count > 0 then
     right_status = { { text = ("%d %s requested"):format(count, count == 1 and "change" or "changes"), group = "ForgeStatusHint" } }
   end
-  keymaps.apply_view_winbar(review.win, "PlanReview", detail, right_status)
+  winbar.apply(review.win, "PlanReview", detail, right_status)
 end
 
 local function adopt_revision(review, result)
@@ -631,8 +632,8 @@ function M.open(plan, options)
   session.harness.plan_review = review
   local loading_commands = command_set.new()
   command_set.register(loading_commands, "close", function() close_review(review) end)
-  keymaps.setup_view_keymaps(native_buffer, "plan_review", loading_commands)
-  keymaps.apply_view_winbar(window, "PlanReview", "Loading review")
+  keymap_setup.setup_view_keymaps(native_buffer, "plan_review", loading_commands)
+  winbar.apply(window, "PlanReview", "Loading review")
   review.owner = require("forge.views.plan_review.document").attach({ plan = plan, session_id = review.session_id,
     harness = session.harness,
     on_change_request_count = function() refresh_winbar(review) end,
@@ -655,7 +656,7 @@ function M.open(plan, options)
     review.public_only = owner.public_only
     local set = commands(review)
     review.command_set = set
-    keymaps.setup_view_keymaps(native_buffer, "plan_review", set)
+    keymap_setup.setup_view_keymaps(native_buffer, "plan_review", set)
     refresh_winbar(review)
   end)
 end

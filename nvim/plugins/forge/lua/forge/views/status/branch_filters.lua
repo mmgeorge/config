@@ -1,8 +1,8 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local markers = require("forge.views.picker.markers")
 local notifications = require("forge.infra.notifications")
 local popup = require("forge.infra.popup_window")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 
 local M = {}
 
@@ -81,7 +81,7 @@ function M.load(root, refresh)
       close()
       if previous then refresh() end
     end
-    local keys = keymaps.view_keys_for("form", "save")
+    local keys = keymap_setup.view_keys_for("form", "save")
     for _, key in ipairs(keys) do
       vim.keymap.set({ "n", "i" }, key, save, { buffer = buffer, desc = "Save branch filters" })
     end

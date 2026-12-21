@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local Checks = {}
 local client = require("forge.client")
 local rpc = require("forge.rpc")

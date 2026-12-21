@@ -1,7 +1,8 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 local editable = require("forge.editable")
 local field_renderer = require("forge.views.picker.field")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
+local winbar = require("forge.shared.winbar")
 local command_set = require("forge.shared.view_command_set")
 local notifications = require("forge.infra.notifications")
 
@@ -94,7 +95,7 @@ function Form:refresh()
   end
   vim.bo[self.buffer].modifiable = editing == true
   vim.bo[self.buffer].modified = not vim.deep_equal(values, self.baseline)
-  keymaps.apply_view_winbar(self.window, self.options.title,
+  winbar.apply(self.window, self.options.title,
     self.pending and "Saving…" or (vim.bo[self.buffer].modified and "Unsaved" or ""))
 end
 
@@ -202,7 +203,7 @@ end
 function Form:close()
   if self.pending then notifications.error("Wait for the profile save to finish", self.options.title) return end
   if self:dirty() then
-    local reload = table.concat(keymaps.view_keys_for("form", "reload"), "/")
+    local reload = table.concat(keymap_setup.view_keys_for("form", "reload"), "/")
     notifications.error("Unsaved changes. Save with :write or reload with " .. reload .. " before closing", self.options.title)
     return
   end
@@ -238,7 +239,7 @@ function Form.open(options)
     { "reload", function() self:reload() end }, { "close", function() self:close() end } }) do
     command_set.register(self.commands, command[1], command[2])
   end
-  keymaps.setup_view_keymaps(self.buffer, "form", self.commands)
+  keymap_setup.setup_view_keymaps(self.buffer, "form", self.commands)
   self.group = vim.api.nvim_create_augroup("ForgeForm" .. self.buffer, { clear = true })
   vim.api.nvim_create_autocmd("BufWriteCmd", { group = self.group, buffer = self.buffer, callback = function() self:save() end })
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufEnter", "BufWinEnter", "InsertEnter", "InsertLeave", "TextChanged", "TextChangedI" }, {

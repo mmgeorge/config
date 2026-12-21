@@ -137,7 +137,7 @@ end
 T["effort_keys_commit_only_the_latest_complete_jumplist_choice"] = function()
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
-  local keymaps = require("forge.shared.keymaps")
+  local keymap_setup = require("forge.shared.keymap_setup")
   local rpc = require("forge.rpc")
   local changes = {}
   local host = mock_client.new()
@@ -147,7 +147,7 @@ T["effort_keys_commit_only_the_latest_complete_jumplist_choice"] = function()
   end)
   host:handle(rpc.active.configure, function(request) changes[#changes + 1] = request.spec.params end)
   local header
-  stub(keymaps, "apply_view_winbar", function(_, _, segments)
+  stub(require("forge.shared.winbar"), "apply", function(_, _, segments)
     header = table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
   end)
   state.command_set = controller.command_set()
@@ -160,14 +160,14 @@ T["effort_keys_commit_only_the_latest_complete_jumplist_choice"] = function()
     { id = "astra", reasoning = { "high", "xhigh" }, default_reasoning = "high", service_tiers = { "fast" },
       default_context_window = "small", context_window = { { id = "small" }, { id = "large" } } } }
   local composer = buffer.scratch()
-  keymaps.setup_view_keymaps(composer, "harness", state.command_set)
+  keymap_setup.setup_view_keymaps(composer, "harness", state.command_set)
   local timers = {}
   local original = vim.defer_fn
   stub(vim, "defer_fn", function(callback, delay)
     if delay ~= 400 then return original(callback, delay) end
     timers[#timers + 1] = callback
   end)
-  local key = keymaps.view_keys_for("harness", "effort_up")[1]
+  local key = keymap_setup.view_keys_for("harness", "effort_up")[1]
   keymap.invoke(key, { buffer = composer })
   keymap.invoke(key, { buffer = composer })
   keymap.invoke(key, { buffer = composer })
@@ -567,11 +567,11 @@ T["at_completion_paths_delete_as_one_edit_with_backspace_or_opt_in_binding"] = f
   vim.api.nvim_set_current_buf(composer)
   vim.opt.backspace = { "indent", "eol", "start" }
   local commands = require("forge.views.harness.controller").composer_command_set()
-  local keymaps = require("forge.shared.keymaps")
-  keymaps.setup_view_keymaps(composer, "harness", commands)
+  local keymap_setup = require("forge.shared.keymap_setup")
+  keymap_setup.setup_view_keymaps(composer, "harness", commands)
   eq(keymap.find("q", { buffer = composer }), nil)
   stub(require("forge.infra.config").options.keymaps.harness, "delete_completed_path", "q")
-  keymaps.setup_view_keymaps(composer, "harness", commands)
+  keymap_setup.setup_view_keymaps(composer, "harness", commands)
   local source = require("forge.views.harness.completion.file_source").new()
   local path = "source/café menu.é"
   local label = "@" .. path
@@ -2574,7 +2574,7 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   local approval_page = picker_state.page(picker_instance.state,picker_instance.spec)
   assert(approval_page.content_list[1].text == "Agent parser-review · Fixture Alpha",
     "approval must identify its requesting child")
-  local interrupt_key = require("forge.shared.keymaps").view_keys_for("harness","cancel")[1]
+  local interrupt_key = require("forge.shared.keymap_setup").view_keys_for("harness","cancel")[1]
   keymap.invoke(interrupt_key)
   eq(child_request[#child_request].params.approval_id, "child-approval")
   eq(child_request[#child_request].params.answer_list[1].choice_id, "cancel")
@@ -2632,7 +2632,7 @@ T["queue_key_enqueues_a_follow_up_while_waiting"] = function()
   state.active_wait, state.selected_agent_run_id = {}, "child"
   state.queue = {}
   buffer.set(state.composer_buf, { "explicit follow-up" })
-  require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
+  require("forge.shared.keymap_setup").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
   keymap.invoke("<C-q>", { mode = "i" })
   -- The queue key acts one scheduled step later, after any paste that preceded it.
   wait_until(function() return mock.submitted ~= nil end, "queue key did not act", { timeout_ms = 1000 })

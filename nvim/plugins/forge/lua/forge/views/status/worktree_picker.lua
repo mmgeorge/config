@@ -142,7 +142,7 @@ local function confirm_delete(name, checkout, alternative, changes, deleting_bra
     else
       label = name and "worktree only" or "delete worktree"
       if name then
-        extra = { key = require("forge.shared.command_specs").confirm.both, label = "and branch",
+        extra = { key = require("forge.shared.keymaps").confirm.both, label = "and branch",
           callback = function() accept(true) end }
       end
       if alternative then

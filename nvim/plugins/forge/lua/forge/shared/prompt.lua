@@ -1,7 +1,7 @@
 local rpc = require("forge.rpc")
 local attachment = require("forge.views.harness.attachment")
 local commands = require("forge.shared.view_command_set")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 local notifications = require("forge.infra.notifications")
 local model_options = require("forge.views.harness.model_options")
 
@@ -490,7 +490,7 @@ local function register_controls(editor)
     commands.register(set, "skills", function() open_profile_skills(editor) end)
   end
   if not (target.session and target.session.session) or target.composer then return end
-  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+  for _, spec in ipairs(require("forge.shared.keymaps").prompt_specs) do
     local method = spec.prompt_picker
     if method and not commands.action(set, spec.id) then
       commands.register(set, spec.id, function()
@@ -523,7 +523,7 @@ function M.attach(buffer, target, command_set)
   attachment.attach(buffer, target.resize or function() end)
   require("forge.text").attach(buffer, { kind = "prompt", root = M.workspace(editor) })
   register_controls(editor)
-  keymaps.setup_view_keymaps(buffer, "harness", editor.commands)
+  keymap_setup.setup_view_keymaps(buffer, "harness", editor.commands)
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = function()
     if owner_by_buffer[buffer] == editor then owner_by_buffer[buffer] = nil end
   end })
@@ -562,7 +562,7 @@ end
 function M.supports_command(editor, label)
   if editor.target.composer then return true end
   label = label:match("^(/model)%s") or label:match("^(/effort)%s") or label
-  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+  for _, spec in ipairs(require("forge.shared.keymaps").prompt_specs) do
     if spec.prompt_slash == label and commands.action(editor.commands, spec.id) then return true end
   end
   return label == "/fast" or label == "/ultrafast"
@@ -627,7 +627,7 @@ function M.dispatch_command(editor, parsed)
     toggle_speed(editor, line:sub(2))
     return true
   end
-  for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
+  for _, spec in ipairs(require("forge.shared.keymaps").prompt_specs) do
     if spec.prompt_slash == line and commands.action(editor.commands, spec.id) then
       clear()
       return commands.dispatch(editor.commands, spec.id, {})

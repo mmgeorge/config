@@ -1,6 +1,6 @@
 local M = {}
 local popup_window = require("forge.infra.popup_window")
-local keys = require("forge.shared.command_specs").confirm
+local keys = require("forge.shared.keymaps").confirm
 local namespace = vim.api.nvim_create_namespace("ForgeConfirm")
 
 ---@class ForgeConfirmOptions

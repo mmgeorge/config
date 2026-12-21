@@ -1,4 +1,4 @@
-local control_keys = require("forge.shared.command_specs").controls
+local control_keys = require("forge.shared.keymaps").controls
 --- Commit flow for Forge, modelled on Neogit.
 ---
 --- Forge's commit action runs `git commit` as a job with a headless "fake editor" wired to
@@ -229,7 +229,7 @@ function M.editor(target, client_addr, merging)
   end
   leave_autocmd = vim.api.nvim_create_autocmd("VimLeavePre", { once = true, callback = function() finish(true) end })
 
-  local hints = require("forge.shared.keymaps").bind_commit(buf, st.amend and "amend" or "commit",
+  local hints = require("forge.shared.keymap_setup").bind_commit(buf, st.amend and "amend" or "commit",
     function() finish(false) end, function() finish(true) end, function()
     if finished then return end
     require("forge.integrations.ai_commit").populate_commit_buffer_when_ready(buf, st.root or vim.fn.getcwd(), true, st.amend and "latest_commit" or nil)

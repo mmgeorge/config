@@ -2,8 +2,8 @@ local editable = require("forge.editable")
 local picker = require("github.field_picker")
 local projects = require("github.projects")
 local sidebar = require("github.sidebar")
-local keymaps = require("forge.shared.keymaps")
-local specs = require("forge.shared.command_specs")
+local keymap_setup = require("forge.shared.keymap_setup")
+local specs = require("forge.shared.keymaps")
 local M = {}
 local namespace = vim.api.nvim_create_namespace("ForgeGithubFields")
 ---@type table<integer, GithubFieldDocument>
@@ -620,7 +620,7 @@ function M.bind(document, actions)
   document.field_actions = vim.tbl_extend("keep", actions, {
     sync = function() require("forge.review_document").save(document) end,
   })
-  local bindings = keymaps.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
+  local bindings = keymap_setup.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
   return bindings
 end
 

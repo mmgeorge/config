@@ -2,7 +2,7 @@ local Approval = {}
 
 local config = require("forge.infra.config")
 local picker = require("forge.views.picker")
-local keymaps = require("forge.shared.keymaps")
+local keymap_setup = require("forge.shared.keymap_setup")
 local perf = require("forge.infra.perf")
 local command_detail = require("forge.views.harness.command_detail")
 local check_review = require("forge.views.harness.check_review")
@@ -124,7 +124,7 @@ end
 ---@return ForgeApprovalPickerSpec
 local function build_spec(instance)
   local request, host = instance.request, instance.host
-  local interrupt_keys = keymaps.view_keys_for("harness", "cancel")
+  local interrupt_keys = keymap_setup.view_keys_for("harness", "cancel")
   local actions = {}
   for _, action in ipairs({ { "scroll_previous", -1 }, { "scroll_next", 1 } }) do
     actions[#actions + 1] = {

@@ -128,7 +128,7 @@ function M.new(view, result, render)
       if not detail or detail.status ~= "ok" then
         local reason = detail and detail.status == "missing" and "Saved transcript detail is unavailable"
           or "Saved transcript detail changed"
-        local key = require("forge.shared.keymaps").view_keys_for("harness", "retry_saved")[1]
+        local key = require("forge.shared.keymap_setup").view_keys_for("harness", "retry_saved")[1]
         if key then reason = reason .. " · " .. key .. " refresh saved transcript" end
         notifications.warn(reason, "Saved transcript")
         return
