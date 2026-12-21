@@ -3,13 +3,14 @@ local mappings = require("keyhelp.mappings")
 local window = require("keyhelp.window")
 local M = {}
 local rows = mappings.layouts.qwerty
+local labels = {}
 local delay = 200
 local active
 
 local function context(mode)
   local buf = api.nvim_get_current_buf()
-  return { rows = rows, source = api.nvim_get_current_win(), maps = mappings.collect(buf, mode),
-    mode = mode == "x" and "Visual" or "Normal" }
+  return { rows = rows, source = api.nvim_get_current_win(), maps = mappings.collect(buf, mode, labels),
+    mode = mode, source_buf = buf, labels = labels }
 end
 
 function M.open()
@@ -70,6 +71,7 @@ end
 function M.setup(opts)
   opts = opts or {}
   rows = mappings.layout(opts.layout or "qwerty")
+  labels = opts.labels or {}
   delay = opts.delay or 200
   vim.keymap.set("n", "?", M.open, { desc = "Keyhelp", silent = true })
   local group = api.nvim_create_augroup("Keyhelp", { clear = true })

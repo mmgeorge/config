@@ -7,7 +7,6 @@ vim.keymap.set({ 'n', 'x' }, 'o', '<Nop>', {})
 vim.keymap.set({ 'n', 'x' }, 'q', '<Nop>', {})
 vim.keymap.set({ 'n', 'x' }, 'x', '<Nop>', {})
 vim.keymap.set({ 'n', 'x' }, 'b', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'a%', '<Nop>', {})
 vim.keymap.set({ 'n', 'x' }, 'w', '<Nop>', {})
 vim.keymap.set({ 'n', 'x', 'i' }, '<C-z>', '<Nop>', {})
 
@@ -18,7 +17,6 @@ vim.keymap.del("n", 'grn', {})
 
 vim.api.nvim_command(":unmap w")
 vim.api.nvim_command(":unmap b")
-vim.api.nvim_command(":unmap a%")
 
 local se = "<cmd>lua require('spider').motion('e')<CR>"
 local sb = "<cmd>lua require('spider').motion('b')<CR>"
@@ -40,14 +38,14 @@ vim.keymap.del("v", 'P', {})
 vim.keymap.del("n", "<C-w><C-d>")
 vim.keymap.del("n", "<C-w>d")
 
-vim.keymap.set("v", 'p', function() require("treesitter_smart_select").select_parent() end)
-vim.keymap.set("v", 'P', function() require("treesitter_smart_select").undo_select_parent() end)
+vim.keymap.set("v", 'p', function() require("treesitter_smart_select").select_parent() end, { desc = "Expand Selection" })
+vim.keymap.set("v", 'P', function() require("treesitter_smart_select").undo_select_parent() end, { desc = "Shrink Selection" })
 
 vim.keymap.set({ 'n', 'x' }, '<iw>', '<Nop>', {})
 vim.keymap.set({ 'n', 'x' }, 'S', '<Nop>', {})
 
 -- Semantic keymaps
-vim.keymap.set({ 'n', 'x' }, '<C-a>', 'ggVG', {})
+vim.keymap.set({ 'n', 'x' }, '<C-a>', 'ggVG', { desc = "Select All" })
 
 vim.keymap.set({ 'n', 'x' }, '<Tab>', '==', {})
 vim.keymap.set({ 'i' }, '<Tab>', '<C-f>', {})
@@ -68,14 +66,14 @@ vim.api.nvim_command(":nnoremap " .. ')' .. ' ' .. '%')
 vim.api.nvim_command(":xnoremap " .. ')' .. ' ' .. '%')
 vim.api.nvim_command(":onoremap " .. ')' .. ' ' .. '%')
 
-k.remap('f', se)
-k.remap('a', sb)
+k.remap('f', se, "End of Subword")
+k.remap('a', sb, "Previous Subword")
 k.remap('j', 'h') -- Left
 k.remap(';', 'l') -- Right
 vim.keymap.set('x', k.key(';'), 'l', { nowait = true, silent = false }) -- Avoid waiting on default `in` textobject.
 
 k.keymap({ 'n' }, 'c/', 'cc')
-k.keymap({ 'n' }, 'cc', 'ciw')
+k.keymap({ 'n' }, 'cc', 'ciw', "Change Inner Word")
 k.keymap({ 'n', 'v' }, 'm', 'g^')
 k.keymap({ 'n', 'v' }, '/', 'g$')
 
@@ -90,38 +88,38 @@ k.keymap('n', 'L', 'o') -- Enter insert below
 vim.keymap.set('i', '<C-j>', '<CR>', { desc = 'Insert newline', silent = true })
 k.keymap({ 'n', 'x' }, 'Z', '<C-r>') -- Redo
 
-k.keymap({ 'n' }, 'I', 'O<ESC>') -- Insert blank line below
-k.keymap({ 'n' }, 'O', 'o<ESC>') -- Insert blank line above
+k.keymap({ 'n' }, 'I', 'O<ESC>', "Blank Line Above")
+k.keymap({ 'n' }, 'O', 'o<ESC>', "Blank Line Below")
 
 -- Move text up or down
-k.keymap({ 'x' }, 'L', "<CMD>m '<+1<CR>gv=gv") -- Kill
-k.keymap({ 'x' }, 'K', "<CMD>m '>-2<CR>gv=gv") -- Kill
+k.keymap({ 'x' }, 'L', "<CMD>m '<+1<CR>gv=gv", "Move Selection Down")
+k.keymap({ 'x' }, 'K', "<CMD>m '>-2<CR>gv=gv", "Move Selection Up")
 
 k.keymap({ 'n', 'x' }, 'p', 'P')               -- P will paste before cursor & over in x without yanking
-k.keymap({ 'i' }, '<C-p>', '<C-o>P')           -- P will paste before cursor & over in x without yanking
-k.keymap({ 'x' }, 'u', 'ygv<Esc>')             -- Yank selection and move to the end
+k.keymap({ 'i' }, '<C-p>', '<C-o>P', "Paste Before")
+k.keymap({ 'x' }, 'u', 'ygv<Esc>', "Copy Selection")
 vim.keymap.set({ 'n' }, "G",
-  function() require('treesj').toggle() end, { nowait = true, silent = false }) -- Join lines
+  function() require('treesj').toggle() end, { nowait = true, silent = false, desc = "Toggle Split or Join" })
 vim.keymap.set({ 'x', 'n' }, "C", "J", { nowait = true, silent = false })       -- Join lines
 
 -- Surround
-vim.keymap.set({ 'x' }, "'", "qqc''<Esc>Pq", { nowait = true, silent = false })
-vim.keymap.set({ 'x' }, '"', 'qqc""<Esc>Pq', { nowait = true, silent = false })
-vim.keymap.set({ 'x' }, '(', 'qqc()<Esc>Pq', { nowait = true, silent = false })
-vim.keymap.set({ 'x' }, '<', 'qqc<><Esc>Pq', { nowait = true, silent = false })
-vim.keymap.set({ 'x' }, '[', 'qqc[]<Esc>Pq', { nowait = true, silent = false })
-vim.keymap.set({ 'x' }, '{', 'qqc{}<Esc>Pq', { nowait = true, silent = false })
+vim.keymap.set({ 'x' }, "'", "qqc''<Esc>Pq", { nowait = true, silent = false, desc = "Wrap in ' '" })
+vim.keymap.set({ 'x' }, '"', 'qqc""<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in \" \"" })
+vim.keymap.set({ 'x' }, '(', 'qqc()<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in Parentheses" })
+vim.keymap.set({ 'x' }, '<', 'qqc<><Esc>Pq', { nowait = true, silent = false, desc = "Wrap in < >" })
+vim.keymap.set({ 'x' }, '[', 'qqc[]<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in Brackets" })
+vim.keymap.set({ 'x' }, '{', 'qqc{}<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in Braces" })
 
 vim.keymap.set({ 'n' }, 'zz', 'zf', { nowait = true, silent = false }) -- Add spell check word
 
 -- Commands
-k.keymap_leader({ 'x', 'n' }, 'u', "\"+y") -- Copy to clipboard
-k.keymap_leader({ 'x', 'n' }, 'U', "\"+Y") -- Copy to clipboard
-k.keymap_leader({ 'x', 'n' }, 'p', "\"+P") -- Paste to clipboard
+k.keymap_leader({ 'x', 'n' }, 'u', "\"+y", "Copy to Clipboard")
+k.keymap_leader({ 'x', 'n' }, 'U', "\"+Y", "Copy Lines")
+k.keymap_leader({ 'x', 'n' }, 'p', "\"+P", "Paste from Clipboard")
 
 vim.keymap.set("n", "<leader>f", function()
   return ":IncRename " .. vim.fn.expand("<cword>")
-end, { expr = true })
+end, { expr = true, desc = "Rename Symbol" })
 
 -- Window
 vim.keymap.set('n', '<Left>', '<Cmd>tabprevious<CR>', { desc = 'Previous tab' })
@@ -143,18 +141,18 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
   end,
 })
 
-k.keymap('n', 'wsl', '<CMD>split<CR>')
-k.keymap('n', 'wo', '<C-w>W')
-vim.keymap.set({ 'n' }, 'gko', '<CMD>only<CR>', {})
-vim.keymap.set({ 'n' }, 'gks', '<CMD>close!<CR>', {})
-vim.keymap.set({ 'n' }, 'gkb', '<CMD>bd<CR>', {})
+k.keymap('n', 'wsl', '<CMD>split<CR>', "Split Window")
+k.keymap('n', 'wo', '<C-w>W', "Previous Window")
+vim.keymap.set({ 'n' }, 'gko', '<CMD>only<CR>', { desc = "Close Other Windows" })
+vim.keymap.set({ 'n' }, 'gks', '<CMD>close!<CR>', { desc = "Force Close Window" })
+vim.keymap.set({ 'n' }, 'gkb', '<CMD>bd<CR>', { desc = "Delete Buffer" })
 
-k.keymap('n', 'wq', function() require("trouble").toggle("quickfix") end)
+k.keymap('n', 'wq', function() require("trouble").toggle("quickfix") end, "Toggle Quickfix")
 
 k.keymap('n', '=', 'g;') -- Jump back to last change
 k.keymap('n', '{', 'g,') -- Jump recent change
-k.keymap({ 'n', 'v' }, '<Tab>', '==')
-vim.keymap.set({ 'n' }, '<CR>', 'i<CR><ESC>')
+k.keymap({ 'n', 'v' }, '<Tab>', '==', "Reindent Lines")
+vim.keymap.set({ 'n' }, '<CR>', 'i<CR><ESC>', { desc = "Split Line" })
 
 k.keymap('n', '.', function()
   Snacks.picker.lsp_definitions({
@@ -167,22 +165,22 @@ k.keymap('n', '.', function()
       }
     }
   })
-end)
+end, "Go to Definition")
 
-k.keymap({ 'n', 'x' }, 'ou', function() vim.diagnostic.open_float(nil, { focus = false }) end)
-k.keymap('n', 'ou', vim.lsp.buf.hover)
+k.keymap({ 'n', 'x' }, 'ou', function() vim.diagnostic.open_float(nil, { focus = false }) end, "Show Diagnostics")
+k.keymap('n', 'ou', vim.lsp.buf.hover, "Show Hover")
 k.keymap('n', 'oe', function()
       vim.diagnostic.open_float({ bufnr = 0 })
-end)
+end, "Show Diagnostics")
 
 -- Common
-k.keymap({ 'i', 'v', 'c', 't', 's', 'o', 'x', 't' }, '<C-o>', '<Esc>') -- Cancel
+k.keymap({ 'i', 'v', 'c', 't', 's', 'o', 'x', 't' }, '<C-o>', '<Esc>', "Cancel")
 vim.api.nvim_command(":tnoremap <ESC> <C-\\><C-n>")
 
 -- windows:
-k.keymap('n', '<C-_>', '<Plug>(comment_toggle_linewise_current)j') -- Comment line, maps to C-/
+k.keymap('n', '<C-_>', '<Plug>(comment_toggle_linewise_current)j', "Toggle Line Comment")
 -- macos:
-k.keymap('n', '<C-/>', '<Plug>(comment_toggle_linewise_current)j') -- Comment line, maps to C-/
+k.keymap('n', '<C-/>', '<Plug>(comment_toggle_linewise_current)j', "Toggle Line Comment")
 
 k.keymap('n', '<C-e>',
   function()
@@ -193,78 +191,78 @@ k.keymap('n', '<C-e>',
       },
       wrap = true
     })
-  end)
+  end, "Next Error")
 
-vim.keymap.set({ 'n' }, '<C-w>', '<CMD>qa!<CR>')
-k.keymap('n', '<C-s>', '<CMD>w<CR>')  -- Save file
-k.keymap('i', '<C-s>', '<C-o>:w<CR>') -- Save file
+vim.keymap.set({ 'n' }, '<C-w>', '<CMD>qa!<CR>', { desc = "Quit Without Saving" })
+k.keymap('n', '<C-s>', '<CMD>w<CR>', "Save File")
+k.keymap('i', '<C-s>', '<C-o>:w<CR>', "Save File")
 
 
-vim.keymap.set({ 'n', 'x' }, 'B', function() require "dap".toggle_breakpoint() end, {})
+vim.keymap.set({ 'n', 'x' }, 'B', function() require "dap".toggle_breakpoint() end, { desc = "Toggle Breakpoint" })
 
 -- Custom Motions
 
 -- Select token
-vim.keymap.set({ 'n' }, 'pt', 'viw', {})
-vim.keymap.set({ 'n' }, 'lt', 'yiw', {})
-vim.keymap.set({ 'n' }, 'jt', 'diw', {})
-vim.keymap.set({ 'n' }, 'mt', 'ciw', {})
+vim.keymap.set({ 'n' }, 'pt', 'viw', { desc = "Select Inner Word" })
+vim.keymap.set({ 'n' }, 'lt', 'yiw', { desc = "Copy Inner Word" })
+vim.keymap.set({ 'n' }, 'jt', 'diw', { desc = "Delete Inner Word" })
+vim.keymap.set({ 'n' }, 'mt', 'ciw', { desc = "Change Inner Word" })
 
 -- Select "
-vim.keymap.set({ 'n' }, 'po"', 'va"', {})
-vim.keymap.set({ 'n' }, 'lo"', 'ya"', {})
-vim.keymap.set({ 'n' }, 'jo"', 'da"', {})
-vim.keymap.set({ 'n' }, 'mo"', 'ca"', {})
+vim.keymap.set({ 'n' }, 'po"', 'va"', { desc = "Select Around \"\"" })
+vim.keymap.set({ 'n' }, 'lo"', 'ya"', { desc = "Copy Around \"\"" })
+vim.keymap.set({ 'n' }, 'jo"', 'da"', { desc = "Delete Around \"\"" })
+vim.keymap.set({ 'n' }, 'mo"', 'ca"', { desc = "Change Around \"\"" })
 
 -- Select '
-vim.keymap.set({ 'n' }, 'po\'', 'va\'', {})
-vim.keymap.set({ 'n' }, 'lo\'', 'ya\'', {})
-vim.keymap.set({ 'n' }, 'jo\'', 'da\'', {})
-vim.keymap.set({ 'n' }, 'mo\'', 'ca\'', {})
+vim.keymap.set({ 'n' }, 'po\'', 'va\'', { desc = "Select Around ''" })
+vim.keymap.set({ 'n' }, 'lo\'', 'ya\'', { desc = "Copy Around ''" })
+vim.keymap.set({ 'n' }, 'jo\'', 'da\'', { desc = "Delete Around ''" })
+vim.keymap.set({ 'n' }, 'mo\'', 'ca\'', { desc = "Change Around ''" })
 
 -- Select parens
-vim.keymap.set({ 'n' }, 'pua', 'vi(', {})
-vim.keymap.set({ 'n' }, 'poa', 'va(', {})
-vim.keymap.set({ 'n' }, 'lua', 'yi(', {})
-vim.keymap.set({ 'n' }, 'loa', 'ya(', {})
-vim.keymap.set({ 'n' }, 'jua', 'di(', {})
-vim.keymap.set({ 'n' }, 'joa', 'da(', {})
-vim.keymap.set({ 'n' }, 'mua', 'ci(', {})
-vim.keymap.set({ 'n' }, 'moa', 'ca(', {})
+vim.keymap.set({ 'n' }, 'pua', 'vi(', { desc = "Select Inside ()" })
+vim.keymap.set({ 'n' }, 'poa', 'va(', { desc = "Select Around ()" })
+vim.keymap.set({ 'n' }, 'lua', 'yi(', { desc = "Copy Inside ()" })
+vim.keymap.set({ 'n' }, 'loa', 'ya(', { desc = "Copy Around ()" })
+vim.keymap.set({ 'n' }, 'jua', 'di(', { desc = "Delete Inside ()" })
+vim.keymap.set({ 'n' }, 'joa', 'da(', { desc = "Delete Around ()" })
+vim.keymap.set({ 'n' }, 'mua', 'ci(', { desc = "Change Inside ()" })
+vim.keymap.set({ 'n' }, 'moa', 'ca(', { desc = "Change Around ()" })
 
 -- Select {
-vim.keymap.set({ 'n' }, 'pu.', 'vi{', {})
-vim.keymap.set({ 'n' }, 'po.', 'va{', {})
-vim.keymap.set({ 'n' }, 'lu.', 'yi{', {})
-vim.keymap.set({ 'n' }, 'lo.', 'ya{', {})
-vim.keymap.set({ 'n' }, 'ju.', 'di{', {})
-vim.keymap.set({ 'n' }, 'jo.', 'da{', {})
-vim.keymap.set({ 'n' }, 'mu.', 'ci{', {})
+vim.keymap.set({ 'n' }, 'pu.', 'vi{', { desc = "Select Inside {}" })
+vim.keymap.set({ 'n' }, 'po.', 'va{', { desc = "Select Around {}" })
+vim.keymap.set({ 'n' }, 'lu.', 'yi{', { desc = "Copy Inside {}" })
+vim.keymap.set({ 'n' }, 'lo.', 'ya{', { desc = "Copy Around {}" })
+vim.keymap.set({ 'n' }, 'ju.', 'di{', { desc = "Delete Inside {}" })
+vim.keymap.set({ 'n' }, 'jo.', 'da{', { desc = "Delete Around {}" })
+vim.keymap.set({ 'n' }, 'mu.', 'ci{', { desc = "Change Inside {}" })
 
-vim.keymap.set({ 'n' }, 'pa', 'v%', {})
-vim.keymap.set({ 'n' }, 'la', 'y%', {})
-vim.keymap.set({ 'n' }, 'ja', 'd%', {})
-vim.keymap.set({ 'n' }, 'ma', 'c%', {})
-vim.keymap.set({ 'n' }, 'gca', 'gc%', { remap = true })
+vim.keymap.set({ 'n' }, 'pa', 'v%', { desc = "Select to Match" })
+vim.keymap.set({ 'n' }, 'la', 'y%', { desc = "Copy to Match" })
+vim.keymap.set({ 'n' }, 'ja', 'd%', { desc = "Delete to Match" })
+vim.keymap.set({ 'n' }, 'ma', 'c%', { desc = "Change to Match" })
+vim.keymap.set({ 'n' }, 'gca', 'gc%', { remap = true }, { desc = "Comment to Match" })
 
 -- Select [
-vim.keymap.set({ 'n' }, 'pu/', 'vi[', {})
-vim.keymap.set({ 'n' }, 'po/', 'va[', {})
-vim.keymap.set({ 'n' }, 'lu/', 'yi[', {})
-vim.keymap.set({ 'n' }, 'lo/', 'ya[', {})
-vim.keymap.set({ 'n' }, 'ju/', 'di[', {})
-vim.keymap.set({ 'n' }, 'jo/', 'da[', {})
-vim.keymap.set({ 'n' }, 'mu/', 'ci[', {})
-vim.keymap.set({ 'n' }, 'mo/', 'ca[', {})
+vim.keymap.set({ 'n' }, 'pu/', 'vi[', { desc = "Select Inside []" })
+vim.keymap.set({ 'n' }, 'po/', 'va[', { desc = "Select Around []" })
+vim.keymap.set({ 'n' }, 'lu/', 'yi[', { desc = "Copy Inside []" })
+vim.keymap.set({ 'n' }, 'lo/', 'ya[', { desc = "Copy Around []" })
+vim.keymap.set({ 'n' }, 'ju/', 'di[', { desc = "Delete Inside []" })
+vim.keymap.set({ 'n' }, 'jo/', 'da[', { desc = "Delete Around []" })
+vim.keymap.set({ 'n' }, 'mu/', 'ci[', { desc = "Change Inside []" })
+vim.keymap.set({ 'n' }, 'mo/', 'ca[', { desc = "Change Around []" })
 
 -- Select <
-vim.keymap.set({ 'n' }, 'pu,', 'vi<', {})
-vim.keymap.set({ 'n' }, 'po,', 'va<', {})
-vim.keymap.set({ 'n' }, 'lu,', 'yi<', {})
-vim.keymap.set({ 'n' }, 'lo,', 'ya<', {})
-vim.keymap.set({ 'n' }, 'ju,', 'di<', {})
-vim.keymap.set({ 'n' }, 'jo,', 'da<', {})
-vim.keymap.set({ 'n' }, 'mu,', 'ci<', {})
-vim.keymap.set({ 'n' }, 'mo,', 'ca<', {})
+vim.keymap.set({ 'n' }, 'pu,', 'vi<', { desc = "Select Inside <>" })
+vim.keymap.set({ 'n' }, 'po,', 'va<', { desc = "Select Around <>" })
+vim.keymap.set({ 'n' }, 'lu,', 'yi<', { desc = "Copy Inside <>" })
+vim.keymap.set({ 'n' }, 'lo,', 'ya<', { desc = "Copy Around <>" })
+vim.keymap.set({ 'n' }, 'ju,', 'di<', { desc = "Delete Inside <>" })
+vim.keymap.set({ 'n' }, 'jo,', 'da<', { desc = "Delete Around <>" })
+vim.keymap.set({ 'n' }, 'mu,', 'ci<', { desc = "Change Inside <>" })
+vim.keymap.set({ 'n' }, 'mo,', 'ca<', { desc = "Change Around <>" })
 
-vim.keymap.set({ 'n', 'x' }, '<A-c>', function() require "dap".continue() end, {})
+vim.keymap.set({ 'n', 'x' }, '<A-c>', function() require "dap".continue() end, { desc = "Continue Debugging" })

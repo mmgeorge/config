@@ -6,6 +6,7 @@ vim.deprecate = function() end
 
 vim.g.mapleader=" "
 vim.g.maplocalleader=" "
+vim.g.loaded_matchit = 1
 
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
 if not (vim.uv or vim.loop).fs_stat(lazypath) then

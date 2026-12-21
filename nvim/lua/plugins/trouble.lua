@@ -9,16 +9,19 @@ return {
     keys = {
       {
         "ge",
+        desc = "Toggle Errors",
         '<CMD>Trouble diagnostics toggle filter.severity=vim.diagnostic.severity.ERROR focus=true <CR>',
         mode = { 'n' }
       },
       {
         "gd",
+        desc = "Toggle Diagnostics",
         '<CMD>Trouble diagnostics toggle focus=true<CR>',
         mode = { 'n' }
       },
       {
         "gq",
+        desc = "Toggle Quickfix",
         '<CMD>Trouble quickfix toggle focus=true <CR>',
         mode = { 'n' }
       }

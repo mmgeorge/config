@@ -22,7 +22,7 @@ return {
           require"dap.ui.widgets".hover() 
         end,
         mode = { "n", "x" },
-        desc = "Set breakpoint",
+        desc = "Debug Hover",
       }, 
       {
         "<leader>ds",
@@ -128,7 +128,7 @@ return {
         function ()
           require('dapui').toggle()        end,
         mode = { "n", "x" },
-        desc = "Browse breakpoints",
+        desc = "Debug Panel",
       },
     },
     config = function () 

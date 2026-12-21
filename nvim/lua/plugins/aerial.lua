@@ -41,6 +41,7 @@ return {
     keys = {
       {
         "oo",
+        desc = "Find Symbols",
         function()
           local bufnr = vim.api.nvim_get_current_buf()
           local mode = "minimal"

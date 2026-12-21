@@ -90,21 +90,19 @@ provides.uremap = function(in_key, dest)
   vim.api.nvim_command(":onoremap " .. upper .. ' ' .. dest_upper)
 end
 
-provides.remap = function(in_key, dest)
+provides.remap = function(in_key, dest, desc)
   local key = provides.key(in_key)
-  vim.api.nvim_command(":nnoremap " .. key .. ' ' .. dest)
-  vim.api.nvim_command(":xnoremap " .. key .. ' ' .. dest)
-  vim.api.nvim_command(":onoremap " .. key .. ' ' .. dest)
+  vim.keymap.set({ 'n', 'x', 'o' }, key, dest, { desc = desc })
 end
 
-provides.keymap = function(modes, in_key, dest)
+provides.keymap = function(modes, in_key, dest, desc)
   local key = provides.key(in_key)
-  vim.keymap.set(modes, key, dest, { nowait=true, silent=false })
+  vim.keymap.set(modes, key, dest, { nowait = true, silent = false, desc = desc })
 end
 
-provides.keymap_leader = function(modes, in_key, dest)
+provides.keymap_leader = function(modes, in_key, dest, desc)
   local key = provides.key(in_key)
-  vim.keymap.set(modes, "<leader>" .. key, dest, { nowait=true, silent=false })
+  vim.keymap.set(modes, "<leader>" .. key, dest, { nowait = true, silent = false, desc = desc })
 end
 
 return provides

@@ -11,12 +11,20 @@ chord. Press that key in Keyhelp to see the next keys.
 
 | Key | In Keyhelp |
 | --- | --- |
-| Tab / Shift+Tab | Cycle Base, Leader, Ctrl and Meta |
-| F2 | Toggle shifted keys on the current layer, including Leader |
-| Letter or punctuation | Inspect a binding or follow a prefix |
+| Tab | Browse Normal, Insert, Visual and Operator-pending mappings |
+| Left / Right | Cycle Base, Leader, Ctrl, Meta and Spc |
+| Space | Jump to Leader |
+| F2 | Toggle shifted keys on the keyboard layers |
+| Letter or punctuation | Follow a chord marked with `›` |
 | Backspace | Go back one prefix |
-| Page Down / Page Up | Cycle additional shortcuts in the footer |
+| Page Down / Page Up | Cycle pages in Spc |
 | Escape or `?` | Close |
+
+Spc lists shortcuts that use keys outside the keyboard layout, including
+parentheses, function keys and modified keys such as `C-_`. It shows the full
+sequence for chords. Press Left from Base to go directly to Spc.
+Changing modes in Keyhelp keeps the current layer and leaves the source
+buffer’s editing mode unchanged.
 
 Pause after Leader in Normal or Visual mode, or `o` in Normal mode, to see
 the next keys after 200 ms. The preview leaves focus in the source window.

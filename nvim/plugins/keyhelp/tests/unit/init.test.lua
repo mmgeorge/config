@@ -39,12 +39,33 @@ T["built-in names follow the mode and only describe literal nonrecursive command
   vim.keymap.set("n", "e", "w", { buffer = true, remap = true })
   vim.keymap.set("n", "f", "<C-o>", { buffer = true })
   local normal = mappings.collect(0, "n")
-  eq(normal.a.desc, "Replace Character")
-  eq(mappings.collect(0, "x").a.desc, "Replace Selection")
-  eq(normal.b.desc, "Screen Line Up")
+  eq(normal.a.desc, "Replace Char")
+  eq(mappings.collect(0, "x").a.desc, "Replace")
+  eq(normal.b.desc, "Screen Up")
   eq(normal.d.desc, "gg0")
   eq(normal.e.desc, "w")
   eq(normal.f.desc, "Jump Back")
+end
+
+T["counted commands use the action name and preserve explicit descriptions"] = function()
+  local mappings = require("keyhelp.mappings")
+  vim.cmd.enew()
+  vim.keymap.set({ "n", "x" }, "a", "12<C-e>", { buffer = true })
+  vim.keymap.set({ "n", "x" }, "b", "12<C-U>", { buffer = true })
+  vim.keymap.set("n", "c", "4dd", { buffer = true })
+  vim.keymap.set("n", "d", "25%", { buffer = true })
+  vim.keymap.set("n", "e", "0w", { buffer = true })
+  vim.keymap.set("n", "f", "3j", { buffer = true, desc = "Advance" })
+  for _, mode in ipairs({ "n", "x" }) do
+    local maps = mappings.collect(0, mode)
+    eq(maps.a.desc, "Scroll Down 12")
+    eq(maps.b.desc, "Scroll Up 12")
+  end
+  local normal = mappings.collect(0, "n")
+  eq(normal.c.desc, "Line Delete 4")
+  eq(normal.d.desc, "File Percent 25")
+  eq(normal.e.desc, "0w")
+  eq(normal.f.desc, "Advance")
 end
 
 T["global help shows local overrides, nested Leader and shifted actions"] = function()
@@ -55,37 +76,81 @@ T["global help shows local overrides, nested Leader and shifted actions"] = func
     vim.keymap.set("n", lhs, function() end, { buffer = true, desc = desc })
   end
   bind("w", "Local action")
+  bind("b", "Archive Documents")
   vim.keymap.set("n", "g", "u", { buffer = true })
   vim.keymap.set("n", "d", "u", { buffer = true, desc = "Undo Edit" })
   bind("<leader>gR", "Review changes")
   bind("<C-s>", "Submit draft")
   bind("<M-s>", "Edit queued")
-  help.setup({ layout = "apt3" })
+  help.setup({ layout = "apt3", labels = { ["Local action"] = "Local" } })
   eq(keymap.get("?").buffer, 0)
   keymap.invoke("?")
   eq(vim.bo.filetype, "Keyhelp")
   local config = vim.api.nvim_win_get_config(0)
+  eq(config.width, 40)
   local title = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, config.title))
   eq(vim.fn.strdisplaywidth(title), config.width)
   eq(vim.startswith(title, " Normal "), true)
-  eq(vim.endswith(title, " Base  Leader  Ctrl  Meta "), true)
-  eq(buffer.find_row(0, "w Local action"), 1)
+  eq(vim.endswith(title, " Base  Leader  Ctrl  Meta  Spc "), true)
+  eq(buffer.find_row(0, "w Local "), 1)
+  eq(buffer.find_row(0, "w Local action"), nil)
   local row = vim.api.nvim_buf_get_lines(0, 1, 2, false)[1]
-  eq(vim.fn.strcharpart(row, 0, 24), " g Undo" .. string.rep(" ", 16) .. "›")
-  local footer = config.footer
-  eq(vim.startswith(footer[1][1], "› Chord"), true)
+  eq(vim.fn.strcharpart(row, 0, 20), " g Undo" .. string.rep(" ", 12) .. "›")
+  eq(buffer.find_row(0, "b Archive Documen…"), 5)
+  eq(vim.trim(config.footer[1][1]), "Tab Mode    ← → Layer")
   eq(buffer.find_row(0, "d Undo Edit"), 3)
-  keymap.invoke("<Tab>")
+  keymap.invoke("<Space>")
   keymap.invoke("g")
   keymap.invoke("<F2>")
   assert(buffer.find_row(0, "R Review changes"))
   keymap.invoke("<F2>")
-  keymap.invoke("<Tab>")
+  keymap.invoke("<Right>")
   assert(buffer.find_row(0, "s Submit draft"))
-  keymap.invoke("<Tab>")
+  keymap.invoke("<Right>")
   assert(buffer.find_row(0, "s Edit queued"))
   keymap.invoke("<Esc>")
   eq(vim.api.nvim_get_current_win(), source)
+end
+
+T["Tab cycles source buffer modes on the selected layer"] = function()
+  vim.cmd.enew()
+  local modes = { n = "Normal", i = "Insert", x = "Visual", o = "Op-Pend" }
+  for mode, name in pairs(modes) do
+    vim.keymap.set(mode, "<Leader>w", function() end, { buffer = true, desc = name .. " action" })
+  end
+  require("keyhelp").setup()
+  keymap.invoke("?")
+  keymap.invoke("<Right>")
+  for _, mode in ipairs({ "i", "x", "o", "n" }) do
+    keymap.invoke("<Tab>")
+    eq(vim.trim(vim.api.nvim_win_get_config(0).title[1][1]), modes[mode])
+    assert(buffer.find_row(0, "w " .. modes[mode] .. " action"))
+  end
+  keymap.invoke("<Esc>")
+end
+
+T["Spc gathers off-layout bindings and shows their complete chords"] = function()
+  vim.cmd.enew()
+  local function bind(key, desc)
+    vim.keymap.set("n", key, function() end, { buffer = true, desc = desc })
+  end
+  bind("(", "Start Group")
+  bind(")", "End Group")
+  bind("<C-_>", "Split Group")
+  bind("<Leader>g1", "Group One")
+  bind("<C-g>", "Grid Action")
+  require("keyhelp").setup({ layout = "apt3" })
+  keymap.invoke("?")
+  eq(buffer.find_row(0, "Start Group"), nil)
+  keymap.invoke("<Left>")
+  assert(buffer.find_row(0, "( Start Group"))
+  assert(buffer.find_row(0, ") End Group"))
+  assert(buffer.find_row(0, "C-_ Split Group"))
+  assert(buffer.find_row(0, "Leader g1 Group One"))
+  eq(buffer.find_row(0, "Grid Action"), nil)
+  keymap.invoke("<Right>")
+  eq(buffer.find_row(0, "Start Group"), nil)
+  keymap.invoke("<Esc>")
 end
 
 T["prefix dispatch respects immediate local leaves and cancellation"] = function()
@@ -121,6 +186,7 @@ T["automatic preview retains focus and replays the shifted Leader command once"]
     for _, win in ipairs(vim.api.nvim_list_wins()) do
       local buf = vim.api.nvim_win_get_buf(win)
       if vim.bo[buf].filetype == "Keyhelp" then
+        eq(vim.api.nvim_win_get_config(win).footer, nil)
         eq(vim.api.nvim_get_current_win(), source)
         seen = buffer.find_row(buf, "R Run review")
       end
