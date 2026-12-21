@@ -1,3 +1,4 @@
+local builtins = require("keyhelp.builtins")
 local M = {}
 -- Reserve these roots even if their global descendants load after a local map.
 M.triggers = { n = { "<Leader>", "o" }, x = { "<Leader>" } }
@@ -50,6 +51,18 @@ function M.key(key, layer, shift)
   return key
 end
 
+local function description(map, mode)
+  if (map.rhs and map.rhs:lower() == "<nop>") or triggers[map.callback] then return nil end
+  if map.desc then return map.desc end
+  if not map.rhs then return "Mapped" end
+  if map.noremap == 1 and map.expr == 0 then
+    local command = map.rhs:gsub("<[cC]%-(%l)>", function(key) return "<C-" .. key:upper() .. ">" end)
+    local entry = builtins[mode][command]
+    if entry then return entry.name end
+  end
+  return map.rhs
+end
+
 -- Keep raw termcodes for matching. One key may span several bytes.
 function M.collect(buf, mode)
   local result = {}
@@ -57,8 +70,7 @@ function M.collect(buf, mode)
     for _, map in ipairs(list) do
       local lhs = map.lhsraw or vim.keycode(map.lhs)
       if not map.lhs:lower():match("^<plug>") and not map.lhs:lower():match("^<snr>") then
-        local desc = map.desc or map.rhs or "Mapped"
-        if (map.rhs and map.rhs:lower() == "<nop>") or triggers[map.callback] then desc = nil end
+        local desc = description(map, mode)
         local entry = desc and { desc = desc, label = labels[map.callback], local_map = scope == 2, nowait = map.nowait == 1 }
         result[lhs] = entry
         if map.lhsrawalt then result[map.lhsrawalt] = entry end

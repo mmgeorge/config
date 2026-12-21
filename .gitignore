@@ -25,6 +25,7 @@ GEMINI.md
 /nvim/forge/
 
 *~
+/nvim.log
 /nvim/rust/github-issue-index/target/
 /nvim/lazy-lock.json
 *.spl
