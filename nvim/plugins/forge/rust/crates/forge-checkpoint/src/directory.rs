@@ -85,6 +85,7 @@ pub fn capture_directory(
                 );
             };
             file.push(CheckpointFile {
+                directory_link: super::file_kind::is_directory_link(&metadata),
                 path: relative,
                 object_id,
                 mode,

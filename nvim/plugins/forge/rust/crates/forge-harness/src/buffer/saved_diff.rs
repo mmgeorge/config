@@ -260,6 +260,7 @@ mod tests {
             tree: None,
             retained: None,
             file: vec![CheckpointFile {
+                directory_link: false,
                 path: "source.rs".into(),
                 object_id,
                 mode: 0o100644,

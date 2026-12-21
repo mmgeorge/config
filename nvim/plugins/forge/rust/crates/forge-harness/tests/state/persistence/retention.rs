@@ -34,6 +34,7 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
         tree: None,
         retained: None,
         file: vec![CheckpointFile {
+            directory_link: false,
             path: "source.rs".into(),
             object_id: objects.put(bytes)?,
             mode: 0o100644,
@@ -467,6 +468,7 @@ fn manifest(object_id: &str) -> CheckpointRecord {
         tree: None,
         retained: None,
         file: vec![CheckpointFile {
+            directory_link: false,
             path: "source.rs".into(),
             object_id: object_id.into(),
             mode: 0o100644,

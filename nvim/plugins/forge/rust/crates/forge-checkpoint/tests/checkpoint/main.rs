@@ -595,3 +595,92 @@ async fn directory_replacement_does_not_capture_through_a_link() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn restore_preserves_windows_link_kind_with_identical_dangling_targets() -> Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    let link = root.join("link");
+    symlink_dir("absent", &link)?;
+    let directory = workspace.capture(1).await;
+    fs::remove_dir(&link)?;
+    symlink_file("absent", &link)?;
+    let file = workspace.capture(2).await;
+    assert_ne!(directory.id, file.id);
+    assert!(!directory.equivalent(&file, &workspace.store)?);
+    assert_eq!(directory.captured_changes(&file)?, ["link"]);
+
+    let mut preview = RestorePreview::prepare(&workspace.store, root, &file, &directory)?;
+    for directory_link in [true, false] {
+        assert_eq!(preview.path.len(), 1);
+        preview.save(&workspace.store)?;
+        let saved = RestorePreview::load(&workspace.store, &preview.session_id, &preview.id)?;
+        let journal = GitCheckpoint::new(root)
+            .apply_preview(
+                workspace.repositories.clone(),
+                workspace.store.clone(),
+                saved,
+                false,
+            )
+            .await?;
+        let kind = fs::symlink_metadata(&link)?.file_type();
+        assert_eq!(kind.is_symlink_dir(), directory_link);
+        assert_eq!(kind.is_symlink_file(), !directory_link);
+        assert_eq!(fs::read_link(&link)?, Path::new("absent"));
+        assert!(!root.join("absent").exists());
+        preview = journal.reverse(&workspace.store)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn tracked_link_kind_invalidates_checkpoint_reuse() -> Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    let link = root.join("tracked-link");
+    git(root, &["config", "core.symlinks", "true"]);
+    symlink_dir("absent", &link)?;
+    git(root, &["add", "tracked-link"]);
+    git(root, &["commit", "-qm", "track link"]);
+    let directory = workspace.capture(1).await;
+    assert!(directory.file.iter().any(|file| file.directory_link));
+    fs::remove_dir(&link)?;
+    symlink_file("absent", &link)?;
+    let file = workspace.capture(2).await;
+    assert_eq!(directory.captured_changes(&file)?, ["tracked-link"]);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn folder_checkpoint_stores_only_the_directory_link_and_reads_legacy_records() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let data = Arc::new(tempfile::tempdir()?);
+    let objects = ObjectStore::with_lease(Lease(data.clone()))?;
+    let target = tempfile::tempdir()?;
+    fs::write(target.path().join("outside"), "untouched")?;
+    std::os::windows::fs::symlink_dir(target.path(), workspace.path().join("link"))?;
+    let record = forge_checkpoint::capture_directory(
+        workspace.path(),
+        data.path(),
+        &objects,
+        "folder".into(),
+        1,
+    )?;
+    assert_eq!(record.file.len(), 1);
+    assert!(record.file[0].directory_link);
+    let mut legacy = serde_json::to_value(&record)?;
+    legacy["file"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("directory_link");
+    let loaded: CheckpointRecord = serde_json::from_value(legacy.clone())?;
+    assert!(!loaded.file[0].directory_link);
+    assert_eq!(serde_json::to_value(loaded)?, legacy);
+    Ok(())
+}

@@ -519,6 +519,7 @@ mod tests {
             tree: None,
             retained: None,
             file: vec![CheckpointFile {
+                directory_link: false,
                 path: "a/notes".into(),
                 mode: 0o100644,
                 object_id: objects.put(b"one\r\ntwo\r\nlast")?,
@@ -600,6 +601,7 @@ mod tests {
         after.file[0].object_id = objects.put(b"")?;
         after.file[0].mode = 0o100755;
         after.file.push(CheckpointFile {
+            directory_link: false,
             path: "destination".into(),
             object_id: objects.put(b"one\r\ntwo\r\nend")?,
             mode: 0o100644,

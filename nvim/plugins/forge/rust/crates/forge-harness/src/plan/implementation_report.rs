@@ -120,6 +120,7 @@ mod tests {
             ("removed.rs", "fn removed() {}"),
         ] {
             initial.file.push(CheckpointFile {
+                directory_link: false,
                 path: path.into(),
                 object_id: objects.put(source.as_bytes()).unwrap(),
                 mode: 0o100644,
@@ -128,6 +129,7 @@ mod tests {
         let mut current = initial.clone();
         current.file.retain(|file| file.path != "removed.rs");
         current.file.push(CheckpointFile {
+            directory_link: false,
             path: "added.rs".into(),
             object_id: objects.put(b"fn added() {}").unwrap(),
             mode: 0o100644,

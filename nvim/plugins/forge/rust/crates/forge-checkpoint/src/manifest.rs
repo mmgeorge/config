@@ -18,6 +18,15 @@ pub struct CheckpointFile {
     pub object_id: String,
     /// File kind and executable mode using Git's representation.
     pub mode: u32,
+    /// Windows directory link kind, absent from Git modes and older checkpoints.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory_link: bool,
+}
+
+impl CheckpointFile {
+    pub(super) fn identity(&self) -> (&str, u32, bool) {
+        (&self.object_id, self.mode, self.directory_link)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +75,8 @@ pub(super) enum Content {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct ResolvedFile {
     pub source: Content,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory_link: bool,
     pub mode: u32,
 }
 
@@ -163,6 +174,7 @@ impl CheckpointRecord {
             }
             if let (Some(left), Some(right)) = (left, right)
                 && left.mode == right.mode
+                && left.directory_link == right.directory_link
                 && left.digest(self.git_root())? == right.digest(other.git_root())?
             {
                 continue;
@@ -198,6 +210,7 @@ impl CheckpointRecord {
                     path,
                     ResolvedFile {
                         source: Content::Git(file),
+                        directory_link: false,
                         mode,
                     },
                 )
@@ -211,6 +224,7 @@ impl CheckpointRecord {
                 file.path.clone(),
                 ResolvedFile {
                     source: Content::Stored(file.object_id.clone()),
+                    directory_link: file.directory_link,
                     mode: file.mode,
                 },
             );
@@ -221,6 +235,7 @@ impl CheckpointRecord {
                     path.clone(),
                     ResolvedFile {
                         source: Content::Git(file.clone()),
+                        directory_link: false,
                         mode: file.mode,
                     },
                 );
@@ -238,7 +253,7 @@ impl CheckpointRecord {
         }
         for (path, file) in &left {
             let other_file = &right[path];
-            if file.mode != other_file.mode {
+            if file.mode != other_file.mode || file.directory_link != other_file.directory_link {
                 return Ok(false);
             }
             if file == other_file {

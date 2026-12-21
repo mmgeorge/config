@@ -32,6 +32,8 @@ struct CachedCheckpoint {
     signature: forge_git::checkpoint::CheckpointSignature,
     record: CheckpointRecord,
     source: Vec<(PathBuf, crate::objects::FileStamp)>,
+    #[cfg(windows)]
+    link_kinds: Vec<(PathBuf, bool)>,
     references: BTreeMap<String, VerifiedReference>,
     complete: bool,
 }
@@ -59,6 +61,16 @@ pub fn visit_cached_objects(
 
 impl CachedCheckpoint {
     fn unchanged(&self) -> bool {
+        // Git reports identical link text as clean even when Windows changed the link kind.
+        #[cfg(windows)]
+        if !self.link_kinds.iter().all(|(path, directory)| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| {
+                metadata.is_symlink()
+                    && super::file_kind::is_directory_link(&metadata) == *directory
+            })
+        }) {
+            return false;
+        }
         self.source.iter().all(|(path, stamp)| {
             crate::objects::source_stamp(path).is_ok_and(|current| current == *stamp)
         })
@@ -370,6 +382,8 @@ impl GitCheckpoint {
         let mut file = Vec::new();
         let mut deleted = inventory.missing.into_iter().collect::<Vec<_>>();
         let mut source = Vec::new();
+        #[cfg(windows)]
+        let mut link_kinds = Vec::new();
         let mut reusable = true;
         let mut excluded = inventory.excluded;
         for relative in &inventory.candidate {
@@ -415,10 +429,11 @@ impl GitCheckpoint {
             {
                 mode = 0o100755;
             }
-            let base = inventory
-                .base
-                .get(relative)
-                .filter(|base| base.mode == mode && base.checkout.unsupported.is_none());
+            let directory_link = super::file_kind::is_directory_link(&metadata);
+            // Git cannot supply the directory bit, even when the target text is unchanged.
+            let base = inventory.base.get(relative).filter(|base| {
+                !directory_link && base.mode == mode && base.checkout.unsupported.is_none()
+            });
             if metadata.is_file()
                 && (prior_refs.contains_key(relative) || inventory.staged.contains_key(relative))
                 && let Some(stamp) = crate::objects::source_stamp_from_metadata(&path, &metadata)?
@@ -447,6 +462,7 @@ impl GitCheckpoint {
                                 "cached raw checkpoint object is missing: {id}"
                             );
                             file.push(CheckpointFile {
+                                directory_link,
                                 path: relative.clone(),
                                 object_id: id.clone(),
                                 mode,
@@ -464,6 +480,8 @@ impl GitCheckpoint {
                 }
             }
             let identity = if matches!(kind, super::file_kind::FileKind::Symlink) {
+                #[cfg(windows)]
+                link_kinds.push((path.clone(), directory_link));
                 let target = fs::read_link(&path)?;
                 let content = target.as_os_str().as_encoded_bytes();
                 let digest = crate::digest(content);
@@ -528,6 +546,7 @@ impl GitCheckpoint {
                 continue;
             };
             file.push(CheckpointFile {
+                directory_link,
                 path: relative.clone(),
                 object_id: identity,
                 mode,
@@ -589,6 +608,8 @@ impl GitCheckpoint {
             signature,
             record: record.clone(),
             source,
+            #[cfg(windows)]
+            link_kinds,
             references,
             complete: reusable,
         };

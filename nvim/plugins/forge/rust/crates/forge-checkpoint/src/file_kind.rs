@@ -52,3 +52,14 @@ pub(super) fn classify(path: &Path, metadata: &fs::Metadata) -> std::io::Result<
     let _ = path;
     Ok(FileKind::Regular)
 }
+
+#[cfg(windows)]
+pub(super) fn is_directory_link(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    metadata.file_type().is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_directory_link(_: &std::fs::Metadata) -> bool {
+    false
+}

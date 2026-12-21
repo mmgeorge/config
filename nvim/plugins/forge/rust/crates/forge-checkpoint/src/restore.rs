@@ -136,8 +136,8 @@ impl RestorePreview {
                 continue;
             }
             let actual = read_actual(objects, &root, &relative)?;
-            if actual.as_ref().map(|file| (&file.object_id, file.mode))
-                != old.as_ref().map(|file| (&file.object_id, file.mode))
+            if actual.as_ref().map(CheckpointFile::identity)
+                != old.as_ref().map(CheckpointFile::identity)
             {
                 warning.push(format!("Later changes will be overwritten: {relative}"));
             }
@@ -519,6 +519,7 @@ fn prepare_content(
         path: path.into(),
         object_id,
         mode: file.mode,
+        directory_link: file.directory_link,
     }))
 }
 
@@ -600,6 +601,7 @@ fn read_actual(
             path: relative.into(),
             object_id: String::new(),
             mode: 0o040000,
+            directory_link: false,
         }));
     }
     ensure!(
@@ -628,6 +630,7 @@ fn read_actual(
         path: actual_path,
         object_id,
         mode: file_mode(&metadata),
+        directory_link: super::file_kind::is_directory_link(&metadata),
     }))
 }
 
@@ -670,6 +673,16 @@ fn write_file(
     file: Option<&CheckpointFile>,
 ) -> Result<()> {
     let path = checked_path(root, relative)?;
+    #[cfg(windows)]
+    if fs::symlink_metadata(&path)
+        .is_ok_and(|metadata| super::file_kind::is_directory_link(&metadata))
+    {
+        // Windows must unlink a directory link before replacing it with a file.
+        if let Some(file) = file.filter(|file| file.mode != 0o040000) {
+            objects.verify(&file.object_id)?;
+        }
+        fs::remove_dir(&path)?;
+    }
     if let Some(file) = file {
         if file.mode == 0o040000 {
             if path.is_file() {
@@ -697,7 +710,11 @@ fn write_file(
             #[cfg(unix)]
             std::os::unix::fs::symlink(target, &path)?;
             #[cfg(windows)]
-            std::os::windows::fs::symlink_file(target, &path)?;
+            if file.directory_link {
+                std::os::windows::fs::symlink_dir(target, &path)?;
+            } else {
+                std::os::windows::fs::symlink_file(target, &path)?;
+            }
         } else {
             objects.restore_file(&file.object_id, &path)?;
             #[cfg(unix)]
@@ -721,6 +738,7 @@ fn same_file(left: Option<&CheckpointFile>, right: Option<&CheckpointFile>) -> b
         (Some(left), Some(right)) => {
             left.path == right.path
                 && left.object_id == right.object_id
+                && left.directory_link == right.directory_link
                 && (left.mode == right.mode
                     || cfg!(windows) && left.mode & 0o170000 == right.mode & 0o170000)
         }

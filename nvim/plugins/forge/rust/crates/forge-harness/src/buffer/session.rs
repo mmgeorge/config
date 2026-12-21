@@ -7771,6 +7771,7 @@ mod tests {
                 tree: None,
                 retained: None,
                 file: vec![crate::checkpoint::CheckpointFile {
+                    directory_link: false,
                     path: "source.rs".into(),
                     object_id: store.objects.put(text.as_bytes())?,
                     mode: 0o100644,
