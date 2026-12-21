@@ -268,6 +268,9 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
 end
 
 T["large_inventory_cursor_and_sidebar_updates"] = function()
+  local log = require("forge.startup_log")
+  local path = temp.directory("status-timing") .. "/timing.jsonl"
+  stub(log, "path", function() return path end)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local render = require("forge.status_render")
   local replica = render.open("large-status", {})
@@ -299,7 +302,6 @@ T["large_inventory_cursor_and_sidebar_updates"] = function()
   local refresh_started = vim.uv.hrtime()
   MiniTest.expect.equality(render.present_sidebar(replica).kind, "Applied")
   local sidebar_ms = (vim.uv.hrtime() - refresh_started) / 1e6
-  local log = require("forge.startup_log")
   log.write("status.fixture.large_inventory", { files = #value.file, open_ms = (opened - start) / 1e6,
     lookup_50_ms = lookup_ms, sidebar_ms = sidebar_ms })
   wait_until(function()
@@ -2006,7 +2008,9 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
   MiniTest.finally(function() pcall(release) end)
   local origin = vim.api.nvim_get_current_buf()
   local directory = string.rep("a", vim.api.nvim_win_get_width(0))
-  vim.cmd("syntax enable")
+  vim.api.nvim_create_autocmd("FileType", {
+    pattern = "gitcommit", once = true, command = "runtime syntax/gitcommit.vim",
+  })
   require("forge.views.status.commit_draft").open(vim.api.nvim_get_current_win(), workspace, nil, {
     { section = "staged", path = "tracked.txt", change = "modified", untracked = false,
       header = { { text = "Modified", capture = "ForgeStatusFileModified" } } },

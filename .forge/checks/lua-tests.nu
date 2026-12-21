@@ -1,8 +1,8 @@
 # The single runner for the Neovim Lua tests. Each plugin keeps them in `nvim/plugins/<plugin>/tests/`:
 # unit tests under `tests/unit/` and integration tests under `tests/integration/`, both mirroring the
 # plugin's source tree, and every test file ends in `.test.lua` and returns a `MiniTest.new_set()`.
-# A unit test file runs as one shard, its cases in sequence in one headless Neovim; an integration
-# test file runs each top-level case in its own Neovim. Shards and cases run in parallel with bounded
+# A unit test file runs as one shard. Status shares Neovim across selected host-free cases.
+# Other integration cases run separately. Shards and cases run in parallel with bounded
 # concurrency. A case still running after five seconds fails as a timeout, and the runner kills the
 # whole process tree of a shard that outlives its one-minute limit. Tests that launch the Forge
 # host assume `rust-build` has produced a current executable. `nu .forge/checks/lua-tests.nu --help`
@@ -10,7 +10,7 @@
 const repository_root = path self | path dirname | path dirname | path dirname
 const runner_path = path self
 const per_case_timeout = 5sec
-# The limit for a whole unit test file run as one shard, whatever its case count.
+# The limit for a whole shard, whatever its case count.
 const minitest_shard_timeout = 1min
 const startup_argument_list = [
   "--headless" "-i" "NONE" "-u" "NONE" "--cmd" "set rtp^=./nvim" "--cmd" "lua vim.loader.enable(false)"
@@ -84,9 +84,7 @@ def case_name_list [relative: string] {
   | parse --regex '^T\["(?<name>[^"]+)"\] = ' | get name
 }
 
-# A test file's entries. A unit test file is one shard, its cases sharing a process; an integration
-# test file runs each top-level case in its own process, because its cases drive the Forge host,
-# Git, and windows that hooks cannot reliably reset. A file without top-level cases is an error.
+# Keep integration cases individually selectable before grouping them for execution.
 def expand_cases [relative: string] {
   let names = case_name_list $relative
   if ($names | is-empty) { error make {msg: $"Not a mini.test file, because it declares no top-level T[\"name\"] case: ($relative)"} }
@@ -352,7 +350,7 @@ def terminate_owned_tree [pid: int] {
 #
 # The outer worker watches case-start records independently of Neovim's event loop. Startup,
 # each case (including teardown), and collection all receive the same five-second deadline.
-def run_fixture [test: string, setup_list: list<string>, minitest_directory: string, events_path: string = "", collect_path: string = ""] {
+def run_fixture [test: string, setup_list: list<string>, minitest_directory: string, events_path: string = "", collect_path: string = "", names: list<string> = []] {
   let scratch_directory = mktemp -d
   let spec_path = $scratch_directory | path join "spec.json"
   let result_path = $scratch_directory | path join "result.json"
@@ -361,7 +359,7 @@ def run_fixture [test: string, setup_list: list<string>, minitest_directory: str
   let progress_path = $scratch_directory | path join "progress.json"
   let setup_argument_list = $setup_list | each {|statement| ["--cmd" $"lua ($statement)"] } | flatten
   let fixture = split_fixture_entry $test
-  let case_argument_list = if $fixture.case == null { [] } else { [$fixture.case] }
+  let case_argument_list = if $fixture.case == null { $names } else { [$fixture.case] }
   let script_argument_list = [
     "--cmd" $"set rtp^=($minitest_directory | str replace --all '\' '/')" "-l" $minitest_shard_path $fixture.path
   ]
@@ -432,12 +430,27 @@ def format_outcome [outcome: record] {
   }
 }
 
+def fixture_shards [entries: list<string>] {
+  let file = "nvim/plugins/forge/tests/integration/views/status/status.test.lua"
+  let status = $entries | where {|entry| $entry | str starts-with $"($file)::" }
+  let shared = if ($status | length) > 1 {
+    let host = case_requirements $file | where requires_host | get id
+    $status | where {|entry| $entry not-in $host }
+  } else { [] }
+  let separate = $entries | where {|entry| $entry not-in $shared } | each {|entry|
+    {fixture: $entry, remaining: [$entry], names: []}
+  }
+  if ($shared | is-empty) { return $separate }
+  let names = $shared | each {|id| (split_fixture_entry $id).case }
+  $separate | append {fixture: $file, remaining: $shared, names: $names}
+}
+
 def run_fixture_list [test_list: list<string>, jobs: int, setup_list: list<string> = []] {
   cd $repository_root
   # Fetch mini.test before the shards start, so parallel shards never race to clone it.
   let minitest_directory = minitest_checkout
-  let outcome_list = $test_list | par-each --threads $jobs {|test|
-    let outcome = run_fixture $test $setup_list $minitest_directory
+  let outcome_list = fixture_shards $test_list | par-each --threads $jobs {|test|
+    let outcome = run_fixture $test.fixture $setup_list $minitest_directory "" "" $test.names
     print (format_outcome $outcome)
     $outcome
   }
@@ -697,9 +710,9 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
   let fixtures = $cases | group-by path | transpose file cases | each {|group|
     let whole_file = ($group.cases | length) == ($collected | where path == $group.file | length)
     if (is_unit_test_path $group.file) and $whole_file {
-      [{fixture: $group.file, remaining: ($group.cases | get id)}]
+      [{fixture: $group.file, remaining: ($group.cases | get id), names: []}]
     } else {
-      $group.cases | each {|case| {fixture: $case.id, remaining: [$case.id]} }
+      fixture_shards ($group.cases | get id)
     }
   } | flatten | sort-by fixture
   let widened = $affected | where {|file| (is_test_tree_path $file) and not (is_fixture_path $file) or not ($file =~ '^nvim/plugins/[^/]+/lua/[^/]+/.+\.lua$') }
@@ -725,7 +738,7 @@ def adapter_run [request: record, jobs: int, partition: string = "all"] {
       let result = $scratch | path join $"($ordinal).json"
       $ordinal += 1
       job spawn {
-        let outcome = run_fixture $fixture [] $minitest $events
+        let outcome = run_fixture $fixture [] $minitest $events "" $selected.names
         publish_record $outcome $result
       } | ignore
       $workers = $workers | append {fixture: $fixture, events: $events, result: $result, seen: 0, remaining: $selected.remaining}

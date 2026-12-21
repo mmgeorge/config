@@ -52,7 +52,7 @@ function M.new(cases, path, emit, clock)
           source, line = candidate, position
           break
         end
-        local suffix, suffix_line = trace:match("%.%.%./([^:]+%.lua):(%d+)")
+        local suffix, suffix_line = trace:match("%.%.%.([^:]+%.lua):(%d+)")
         if suffix and path:sub(-#suffix) == suffix then
           source, line = path, suffix_line
           break

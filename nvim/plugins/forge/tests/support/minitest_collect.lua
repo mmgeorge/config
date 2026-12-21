@@ -3,12 +3,12 @@ local M = {}
 ---Collect the same top-level selection for discovery and shard execution.
 ---@param mini_test table
 ---@param path string Repository-relative test file.
----@param name? string Top-level entry, or every entry when absent.
+---@param selected table<string, boolean> Top-level entries, or all entries when empty.
 ---@return table[] cases
-function M.collect(mini_test, path, name)
+function M.collect(mini_test, path, selected)
   return mini_test.collect({
     find_files = function() return { path } end,
-    filter_cases = function(case) return name == nil or case.desc[2] == name end,
+    filter_cases = function(case) return not next(selected) or selected[case.desc[2]] == true end,
   })
 end
 

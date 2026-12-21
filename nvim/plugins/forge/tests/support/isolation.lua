@@ -1,5 +1,5 @@
 -- Per-case isolation for mini.test files whose cases share one Neovim. `.forge/checks/lua-tests.nu`
--- runs each unit test file as one shard, so a stub, option, buffer, or module singleton left behind
+-- groups unit files and host-free Status cases, so a stub, option, buffer, or module singleton left behind
 -- by one case would change every later case in the file. `isolation.hooks()` returns `pre_case` and
 -- `post_case` hooks that capture the editor before each case and return it to that state afterward,
 -- whether or not the case failed:
@@ -30,7 +30,7 @@ local function stubbable_tables()
 end
 
 local restored_options = {
-  "columns", "lines", "virtualedit", "guicursor", "timeout", "timeoutlen", "cmdheight", "backspace",
+  "columns", "lines", "virtualedit", "guicursor", "timeout", "timeoutlen", "cmdheight", "backspace", "laststatus",
 }
 
 -- Options local to the window a case starts in, which outlives the case and so carries settings

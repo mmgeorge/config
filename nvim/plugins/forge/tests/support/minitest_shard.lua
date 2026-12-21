@@ -1,11 +1,13 @@
--- Runs one mini.test file as a shard: every case in the file, or the single case the runner names,
+-- Runs one mini.test file as a shard: every case in the file, or the cases the runner names,
 -- sequentially in this headless Neovim. `.forge/checks/lua-tests.nu` launches it as
--- `nvim ... -l nvim/plugins/forge/tests/support/minitest_shard.lua <test file> [case]`, with the pinned
+-- `nvim ... -l nvim/plugins/forge/tests/support/minitest_shard.lua <test file> [case ...]`, with the pinned
 -- mini.test checkout on 'runtimepath', and runs shards in parallel with one another.
 --
 -- Report case starts to the runner. It owns the deadline and must see the live shard when
 -- it collects the process tree, including the host in provider smoke tests.
-local test_path, case_name = arg[1], arg[2]
+local test_path = arg[1]
+local selected = {}
+for index = 2, #arg do selected[arg[index]] = true end
 for _, plugin in ipairs({ "cursor-picker", "forge", "keyhelp" }) do
   vim.opt.rtp:append(vim.fs.abspath("nvim/plugins/" .. plugin))
 end
@@ -23,7 +25,7 @@ MiniTest.setup({ script_path = "", silent = true })
 local function case_label(case) return table.concat(case.desc, " | ", 2) end
 
 local collector = dofile("nvim/plugins/forge/tests/support/minitest_collect.lua")
-local cases = collector.collect(MiniTest, test_path, case_name)
+local cases = collector.collect(MiniTest, test_path, selected)
 if vim.env.FORGE_TEST_COLLECT then
   local file = assert(io.open(vim.env.FORGE_TEST_COLLECT, "w"))
   assert(file:write(vim.json.encode(collector.items(cases, test_path))))
@@ -31,7 +33,7 @@ if vim.env.FORGE_TEST_COLLECT then
   os.exit(0)
 end
 if #cases == 0 then
-  io.stderr:write(("No mini.test case in %s matches %s\n"):format(test_path, tostring(case_name)))
+  io.stderr:write(("No mini.test case in %s matches the selection\n"):format(test_path))
   os.exit(1)
 end
 

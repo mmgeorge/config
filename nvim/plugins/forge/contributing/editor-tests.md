@@ -1,6 +1,6 @@
 # Editor tests
 
-Forge's Lua tests exercise editor behavior in a fresh headless Neovim. For example, a Stop test can check that the composer preserves newer text. The [host tests](building-and-testing.md#test-design) check which messages survive cancellation.
+Forge's Lua tests exercise editor behavior in headless Neovim. Selected host-free cases in `views/status/status.test.lua` share one process and use `isolation.hooks()` to restore editor state between cases. Other integration cases run in separate processes.
 
 ## Test layout
 

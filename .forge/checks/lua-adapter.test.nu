@@ -47,10 +47,20 @@ def run_adapter_tests [] {
   assert equal $positive.exit_code 0
   let events = open --raw $positive_events | lines | each {|line| $line | from json }
   assert equal ($events | last | get event) "complete"
-  assert equal ($events | where event == "finished" | get id | sort) [
-    $"($positive_fixture)::closing_before_open_releases_the_document_without_stealing_focus"
-    $"($positive_fixture)::moving_the_cursor_cancels_a_pending_notification_open"
-  ]
+  let expected = case_name_list $positive_fixture | each {|name| $"($positive_fixture)::($name)" } | sort
+  assert equal ($events | where event == "finished" | get id | sort) $expected
+
+  let status = "nvim/plugins/forge/tests/integration/views/status/status.test.lua"
+  let selected = [$"($status)::reference_rows_fit_the_window_and_expand_again" $"($status)::manual_commit_draft_survives_a_shared_about_response"]
+  let host = case_requirements $status | where requires_host | first | get id
+  let shards = fixture_shards ($selected | append $host)
+  assert equal ($shards | get remaining) [[$host] $selected]
+  let status_events = $scratch | path join "status.jsonl"
+  let request = $request | update select.ids $selected | update events $status_events
+  let shared = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter | complete
+  assert equal $shared.exit_code 0
+  let events = open --raw $status_events | lines | each {|line| $line | from json }
+  assert equal ($events | where event == "finished" | get id | sort) ($selected | sort)
 
   let failure_events = $scratch | path join "failure.jsonl"
   let request = {version: 1, op: "run", select: {ids: ["nvim/plugins/forge/tests/fixtures/check_adapter_failure.test.lua"], affected: []}, events: $failure_events}
@@ -113,22 +123,22 @@ def run_adapter_tests [] {
   let events = open --raw $selected_events | lines | each {|line| $line | from json }
   assert equal ($events | where event == "finished" | get id) [$"($fixture)::computed_entry"]
 
-  # Only provider smoke tests may launch Forge. Extend this list with the selectable registry.
+  # Only provider smoke tests and the two worktree cases launch Forge.
   let smoke = "nvim/plugins/forge/tests/integration/views/harness/provider_smoke.test.lua"
   let live = fixture_file_list | each {|file| case_requirements $file } | flatten | where requires_host
-  assert equal ($live | get path | uniq) [$smoke]
-  assert equal ($live | get name | sort) ["smoke_antigravity" "smoke_claude" "smoke_codex" "smoke_copilot"]
+  assert equal ($live | get path | uniq | sort) [$smoke $status]
+  assert equal ($live | where path == $status | get name | sort) [
+    "external worktree and index writes reach the focused Status buffer"
+    "worktree commands copy selected paths and preserve the editor without Nushell or setup scripts"
+  ]
+  let providers = $live | where path == $smoke | get name | sort
+  assert equal $providers ["smoke_antigravity" "smoke_claude" "smoke_codex" "smoke_copilot"]
   let client = "nvim/plugins/forge/tests/integration/client/client.test.lua"
   let declared = (adapter_cases $client) | append (adapter_cases $smoke)
   let non_host = partition_cases $declared "non-host"
   let host = partition_cases $declared "host"
-  assert equal ($host | get name | sort) ($live | get name | sort)
-  assert equal ($non_host | get name | sort) [
-    "command_reconciliation"
-    "host_exit_mid_frame_releases_pending_requests_and_allows_restart"
-    "multipart_reply_waits_for_completion_without_blocking_other_requests"
-    "publication_replay"
-  ]
+  assert equal ($host | get name | sort) $providers
+  assert equal ($non_host | get name | sort) (case_name_list $client | sort)
   assert equal (($host | get id) | where {|id| $id in ($non_host | get id) } | length) 0
   assert equal (($host | append $non_host | get id | sort)) ($declared | get id | sort)
   for partition in ["host" "non-host"] {
