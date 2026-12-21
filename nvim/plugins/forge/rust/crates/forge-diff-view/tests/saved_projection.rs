@@ -82,6 +82,22 @@ fn invalid_saved_patch_retains_the_parser_error_variant() {
     ));
 }
 
+#[test]
+fn saved_file_heading_recovers_the_full_path_after_resize() {
+    let mut model =
+        SavedDiffProjection::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    model.collapse_files();
+    let mut width = forge_buffer::width::WidthProfile::default();
+    for (columns, expected) in [
+        (33, "Modified …/walkthrough.json +2 -2"),
+        (80, "Modified docs/walkthrough.json +2 -2"),
+    ] {
+        width.columns = columns;
+        let frame = model.render_fitted("edit", (&width).into()).unwrap();
+        assert_eq!(frame.block[0].text.row(0), Some(expected));
+    }
+}
+
 #[tokio::test]
 async fn patch_only_edit_loads_and_caches_only_demanded_hunks() {
     let source = patch_only_source();

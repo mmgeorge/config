@@ -54,9 +54,10 @@ installations can satisfy this check. A partial installation may be updated to
 add the missing components.
 
 Rust uses `Rustlang.Rustup`. Setup selects stable MSVC on a new installation,
-preserves an existing default toolchain, and checks `rustc` and Cargo. It does
-not run `rustup update` or install Cargo applications. A Rust installation without
-an available rustup is preserved and reported for manual reconciliation.
+preserves an existing default toolchain, and checks `rustc` and Cargo. It then
+runs the shared Nushell command `install-rust` to install missing Cargo tools,
+including `cargo-nextest`. Setup skips `rustup update` and reports an existing
+Rust installation without rustup for manual reconciliation.
 
 Reruns skip available CLI commands and applications registered with WinGet.
 Detection failures stop setup instead of being treated as missing applications.

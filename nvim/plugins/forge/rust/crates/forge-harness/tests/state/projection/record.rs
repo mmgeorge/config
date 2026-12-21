@@ -91,7 +91,23 @@ fn edits_after_steering_keep_their_original_attribution_and_navigation() {
         "attribution depended on presentation segments"
     );
     assert_eq!(exchange.tools_for_turn(exchange.turn[0].id()).count(), 1);
-    assert_edit_navigation(&exchange, &path);
+    let indent = assert_edit_navigation(&exchange, &path);
+    let narrow = super::project(
+        super::ProjectionSource::Exchange(&exchange),
+        &super::WidthProfile {
+            columns: indent + 28,
+            ..Default::default()
+        },
+        12,
+        false,
+        &Default::default(),
+        &Default::default(),
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert!(narrow.entry.block.iter().any(|block| {
+        block.text.row(0) == Some("Modified …/src/edit.rs +1 -1")
+    }));
 }
 
 #[test]
@@ -195,7 +211,7 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
 }
 
 /// Session-relative labels must retain their original jump targets.
-fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) {
+fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) -> usize {
     use super::{TranscriptAction, project_exchange_at};
     let tree = project_exchange_at(exchange, 12).unwrap();
     let file = tree
@@ -205,6 +221,7 @@ fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) {
         .find(|block| block.text.row(0) == Some("Modified <session>/files/src/edit.rs +1 -1"))
         .expect("session edit label");
     assert!(file.metadata.fold[0].expand_children);
+    let indent = file.metadata.layout.as_ref().unwrap().indent;
     let body = tree
         .entry
         .block
@@ -212,6 +229,7 @@ fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) {
         .find(|block| block.text.row(0) == Some("old"))
         .expect("edit hunk");
     assert_eq!(body.text.wire_rows(), ["old", "new", "context"]);
+    assert_eq!(indent, body.metadata.layout.as_ref().unwrap().indent);
     let gutter: String = body.metadata.gutter[1]
         .chunk
         .iter()
@@ -227,4 +245,5 @@ fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) {
             .values()
             .any(|action| matches!(action, TranscriptAction::File { path, .. } if path == "gone"))
     );
+    indent
 }

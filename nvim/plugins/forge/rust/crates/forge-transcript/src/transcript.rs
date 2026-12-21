@@ -250,6 +250,11 @@ impl<'profile> TranscriptRenderer<'profile> {
         })
     }
 
+    /// Get the available width after reserving the transcript marker.
+    pub fn content_width(&self) -> LayoutWidth<'profile> {
+        self.profile.inset(2)
+    }
+
     /// Use formula output already accepted by the document owner.
     pub fn with_math(mut self, math: Option<&'profile HashMap<String, String>>) -> Self {
         self.math = math;

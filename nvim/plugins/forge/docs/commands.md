@@ -1999,6 +1999,9 @@ the original files. Replacing one line twice counts as one replacement.
 If an agent creates a file and moves it twice in the same exchange, **Edits**
 counts the file once at its final path. Expand the Edits group under
 commentary to inspect each operation separately.
+File rows align with their change heading. Forge shortens long paths from the
+left with `…/` to keep the filename and line counts visible. Widen the window
+to see more of the path.
 An **incomplete** label means Forge could verify only part of the reported work.
 
 When an agent edits the plan draft, **Edits · plan files** opens its recorded

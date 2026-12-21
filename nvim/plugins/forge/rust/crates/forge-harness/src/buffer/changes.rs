@@ -235,7 +235,8 @@ impl ChangeTree {
                 }
                 _ => label_path(path),
             };
-            let heading = presenter.file(
+            let heading = presenter.fitted_file(
+                renderer.content_width(),
                 BlockId(file_id.clone()),
                 status,
                 &display_path,
@@ -367,9 +368,6 @@ impl ChangeTree {
         ));
         if start == 0 || expand_children {
             TranscriptRenderer::fold_marker(&mut self.block[start]);
-            if expand_children {
-                self.block[start].metadata.layout.as_mut().unwrap().indent = 4;
-            }
         }
         Ok(())
     }

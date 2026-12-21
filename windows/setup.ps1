@@ -79,6 +79,13 @@ if (-not $DryRun) {
     }
 }
 
+$PowerShellDryRunArgument = @()
+if ($DryRun) { $PowerShellDryRunArgument += '-DryRun' }
+& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'setup-rust.ps1') @PowerShellDryRunArgument
+if ($LASTEXITCODE -ne 0) {
+    throw "Rust setup failed (exit $LASTEXITCODE)."
+}
+
 $DryRunArgument = @()
 if ($DryRun) { $DryRunArgument += '--preview' }
 if (Get-Command nu -ErrorAction SilentlyContinue) {
@@ -128,9 +135,6 @@ if (-not (Test-Path -LiteralPath $DevHome -PathType Container)) {
 }
 if (-not $DryRun) { $env:DEV_HOME = $DevHome }
 
-$PowerShellDryRunArgument = @()
-if ($DryRun) { $PowerShellDryRunArgument += '-DryRun' }
-
 $WezTermConfig = Join-Path $RepositoryPath 'wezterm/wezterm.lua'
 if ([Environment]::GetEnvironmentVariable('WEZTERM_CONFIG_FILE', 'User') -eq $WezTermConfig) {
     Write-Output 'WezTerm config: configured (skip)'
@@ -143,11 +147,6 @@ if ([Environment]::GetEnvironmentVariable('WEZTERM_CONFIG_FILE', 'User') -eq $We
 if (-not $DryRun) { $env:WEZTERM_CONFIG_FILE = $WezTermConfig }
 & pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'setup-fonts.ps1') @PowerShellDryRunArgument
 if ($LASTEXITCODE -ne 0) { throw "Font setup failed (exit $LASTEXITCODE)." }
-
-& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'setup-rust.ps1') @PowerShellDryRunArgument
-if ($LASTEXITCODE -ne 0) {
-    throw "Rust setup failed (exit $LASTEXITCODE)."
-}
 
 $PowerToysArgument = @()
 if ($ApplyPowerToysConfig) { $PowerToysArgument += '-ApplyConfig' }

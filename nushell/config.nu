@@ -43,40 +43,7 @@ alias top = btop
 alias h = yazi
 alias python = python3
 
-def --env install-rust [] {
-  let cargo_bin = ($env.CARGO_HOME? | default ($nu.home-dir | path join '.cargo') | path join 'bin')
-  if ($cargo_bin | path exists) {
-    $env.PATH = ($env.PATH | prepend $cargo_bin | uniq)
-  }
-
-  let rust_dependency = [
-    {name: 'docs-mcp', crate: 'docs-mcp'}
-    {name: 'ast-grep', crate: 'ast-grep'}
-    {name: 'ast-grep-mcp-server', crate: 'ast-grep-mcp'}
-  ]
-  let missing = ($rust_dependency | where {|dependency| (which $dependency.name | is-empty) })
-  if ($missing | is-empty) {
-    print 'All Rust dependencies are installed.'
-    return
-  }
-
-  if ((which cargo | is-empty) or (which rustc | is-empty)) {
-    error make {msg: 'Install Rust and Cargo before running install-rust.'}
-  }
-  let cargo_status = (^cargo --version | complete)
-  let rust_status = (^rustc --version | complete)
-  if ($cargo_status.exit_code != 0 or $rust_status.exit_code != 0) {
-    error make {msg: 'Rust and Cargo must have a working toolchain before running install-rust.'}
-  }
-
-  for dependency in $missing {
-    print $'Installing ($dependency.name)...'
-    ^cargo install $dependency.crate --locked
-    if $env.LAST_EXIT_CODE != 0 {
-      error make {msg: $'Failed to install ($dependency.name).'}
-    }
-  }
-}
+use dependencies.nu install-rust
 
 def wg [
     command?: string  # winget subcommand (install, upgrade, list, search, etc.)

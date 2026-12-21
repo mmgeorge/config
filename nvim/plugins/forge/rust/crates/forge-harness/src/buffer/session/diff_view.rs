@@ -76,6 +76,8 @@ pub(super) struct RetainedDiff {
 
 struct DiffWork {
     id: TargetId,
+    width: WidthProfile,
+    nesting: usize,
     source: Arc<CapturedDiff>,
     model: Option<Arc<SavedDiffProjection>>,
     previous_model: Option<Arc<SavedDiffProjection>>,
@@ -225,18 +227,19 @@ impl TimelineDiffStore {
     }
 
     /// Restore already rendered branches into a newly projected timeline entry.
-    pub(super) fn overlay(
+    pub(super) fn overlay<'target>(
         &self,
-        transcript: &super::super::document::TranscriptDocument,
-        entry: &mut ProjectedEntry,
+        open: &OpenSession,
+        blocks: &mut Vec<BufferBlock>,
+        targets: impl IntoIterator<Item = &'target TargetId>,
     ) -> Result<()> {
-        for id in entry.action.keys() {
+        let transcript = &open.view.transcript;
+        let width = transcript.views.profile().unwrap_or(&open.view.last_width);
+        for id in targets {
             let Some(retained) = self.root.get(id) else {
                 continue;
             };
-            let Some(nesting) = entry
-                .entry
-                .block
+            let Some(nesting) = blocks
                 .iter()
                 .find(|block| {
                     block.id.0 == id.0 && block.metadata.fold.iter().any(|fold| fold.id.0 == id.0)
@@ -245,16 +248,20 @@ impl TimelineDiffStore {
             else {
                 continue;
             };
-            let block = match retained_branch(transcript, id, nesting)? {
-                Some(block) => block,
-                None => {
-                    let frame = retained.model.render(&format!("{}:shared", id.0))?;
-                    let mut block = frame.block;
-                    native_nodes(&mut block, id, &frame.target);
-                    nest_branch(id, block, nesting)?
-                }
+            let block = if width == &open.view.last_width
+                && let Some(block) = retained_branch(transcript, id, nesting)?
+            {
+                block
+            } else {
+                let frame = retained.model.render_fitted(
+                    &format!("{}:shared", id.0),
+                    forge_buffer::width::LayoutWidth::from(width).inset(nesting),
+                )?;
+                let mut block = frame.block;
+                native_nodes(&mut block, id, &frame.target);
+                nest_branch(id, block, nesting)?
             };
-            replace_tree(&mut entry.entry.block, id, block)?;
+            replace_tree(blocks, id, block)?;
         }
         Ok(())
     }
@@ -490,6 +497,9 @@ pub(crate) async fn update(
                         };
                         selected.then(|| DiffWork {
                             id: id.clone(),
+                            width: open.view.transcript.views.profile().unwrap_or(&open.view.last_width).clone(),
+                            nesting: open.view.transcript.document.block(&BlockId(id.0.clone()))
+                                .map_or(2, diff_indent),
                             source: retained.map_or_else(
                                 || {
                                     Arc::new(
@@ -741,6 +751,8 @@ async fn prepare_diff(
 ) -> Result<PreparedDiff> {
     let DiffWork {
         id,
+        width,
+        nesting,
         source,
         model,
         previous_model,
@@ -901,7 +913,10 @@ async fn prepare_diff(
     .await?;
     model.highlight_demanded_hunks(syntax).await;
     worker(syntax.pool(), 0, move || {
-        let frame = model.render(&format!("{}:shared", id.0))?;
+        let frame = model.render_fitted(
+            &format!("{}:shared", id.0),
+            forge_buffer::width::LayoutWidth::from(&width).inset(nesting),
+        )?;
         let mut block = frame.block;
         native_nodes(&mut block, &id, &frame.target);
         Ok(PreparedDiff {

@@ -300,6 +300,21 @@ impl DiffPresenter {
         self.heading(id, change.header(path, summary))
     }
 
+    /// Fit a file heading to the available cells while preserving the path tail and counts.
+    pub fn fitted_file(
+        &self,
+        width: forge_buffer::width::LayoutWidth<'_>,
+        id: BlockId,
+        change: FileChange,
+        path: &str,
+        counts: Option<(u64, u64)>,
+    ) -> Result<BufferBlock, ContractError> {
+        let suffix = counts.map_or_else(Vec::new, |(added, deleted)| {
+            crate::file_header::line_count_suffix(added, deleted).into()
+        });
+        self.heading(id, change.fitted_header(width, path, suffix)?)
+    }
+
     /// Projects a semantic diff row with optional one-based old/new declaration lines.
     pub fn summary(
         &self,

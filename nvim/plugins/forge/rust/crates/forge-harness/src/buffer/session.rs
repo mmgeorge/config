@@ -580,7 +580,7 @@ impl OpenSession {
             projected.syntax.extend(rendered.syntax);
             *block = rendered.block;
         }
-        self.diff.overlay(&self.view.transcript, &mut projected)?;
+        self.diff.overlay(self, &mut projected.entry.block, projected.action.keys())?;
         let mut retained_syntax = HashSet::new();
         for block in &mut projected.entry.block {
             let target = TargetId(format!("{}:markdown-syntax", block.id.0));
@@ -4820,6 +4820,9 @@ fn reflow(
         {
             let source = open.view.transcript.source_entry(id)?;
             let mut block = source.block.into_iter().cloned().collect::<Vec<_>>();
+            if width != open.view.last_width && let Some(entry) = open.view.entry.get(id) {
+                open.diff.overlay(open, &mut block, &entry.target)?;
+            }
             for block in &mut block {
                 super::message::prepare(block, &width)?;
             }
@@ -4856,7 +4859,7 @@ fn reflow(
         if open.view.entry.contains_key(&entry.entry.id) {
             entry.require_workspace_preview()?;
         }
-        open.diff.overlay(&open.view.transcript, &mut entry)?;
+        open.diff.overlay(open, &mut entry.entry.block, entry.action.keys())?;
         if !unsettled.contains(&entry.entry.id) {
             settle_responses(&mut entry);
         }
@@ -5346,7 +5349,7 @@ fn apply_projection<'operation>(
             if open.view.entry.contains_key(&entry.entry.id) {
                 entry.require_workspace_preview()?;
             }
-            open.diff.overlay(&open.view.transcript, &mut entry)?;
+            open.diff.overlay(open, &mut entry.entry.block, entry.action.keys())?;
             if !open.unsettled_exchange.contains(&entry.entry.id) {
                 settle_responses(&mut entry);
             }

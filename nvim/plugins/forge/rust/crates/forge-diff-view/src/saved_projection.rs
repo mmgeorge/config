@@ -17,6 +17,7 @@ use forge_buffer::{
     },
     identity::{BlockId, FoldId, TargetId},
     text::BufferText,
+    width::LayoutWidth,
 };
 use forge_diff::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
 use forge_diff::engine::{DiffEngine, EngineError};
@@ -833,7 +834,16 @@ impl SavedDiffProjection {
     /// Render shared headings and folds, retaining targets for native on-demand expansion.
     /// Closed files emit their heading and boundary without formatting cached source bodies.
     pub fn render(&self, prefix: &str) -> Result<SavedDiffFrame, ContractError> {
-        self.render_files(prefix, &self.file)
+        self.render_files(prefix, &self.file, None)
+    }
+
+    /// Fit file headings to the current view without changing captured paths or targets.
+    pub fn render_fitted(
+        &self,
+        prefix: &str,
+        width: LayoutWidth<'_>,
+    ) -> Result<SavedDiffFrame, ContractError> {
+        self.render_files(prefix, &self.file, Some(width))
     }
 
     /// Project the region between a single saved file heading and its exclusive end.
@@ -843,13 +853,14 @@ impl SavedDiffProjection {
             .iter()
             .find(|file| file.key == key)
             .ok_or(ContractError("saved source file disappeared"))?;
-        self.render_files(prefix, std::slice::from_ref(file))
+        self.render_files(prefix, std::slice::from_ref(file), None)
     }
 
     fn render_files(
         &self,
         prefix: &str,
         files: &[Arc<SavedFileProjection>],
+        width: Option<LayoutWidth<'_>>,
     ) -> Result<SavedDiffFrame, ContractError> {
         let presenter = DiffPresenter::new(PresentationOptions::default());
         let mut frame = SavedDiffFrame {
@@ -860,12 +871,12 @@ impl SavedDiffProjection {
             let prefix = format!("{prefix}:file:{}", file.key);
             let identity = FoldId(prefix.clone());
             let start = frame.block.len();
-            let mut header = presenter.file(
-                BlockId(prefix.clone()),
-                file.change,
-                &file.display_path.replace(['\n', '\r'], " "),
-                file.counts,
-            )?;
+            let id = BlockId(prefix.clone());
+            let path = file.display_path.replace(['\n', '\r'], " ");
+            let mut header = match width {
+                Some(width) => presenter.fitted_file(width, id, file.change, &path, file.counts)?,
+                None => presenter.file(id, file.change, &path, file.counts)?,
+            };
             header.metadata.content_node = Some(identity.clone());
             header.metadata.section.push(DeferredSection {
                 id: identity.clone(),
