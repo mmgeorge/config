@@ -6,7 +6,8 @@ mark. Keyhelp reads the active buffer's mappings and shows local actions in
 preference to global ones. Other plugins can bind their own buffer-local `?`.
 
 Each group of five keys corresponds to one hand on one keyboard row. Dim keys
-have no mapping on this layer. A plus sign marks a prefix.
+have no mapping on this layer. A `›` at the right edge marks the start of a
+chord. Press that key in Keyhelp to see the next keys.
 
 | Key | In Keyhelp |
 | --- | --- |

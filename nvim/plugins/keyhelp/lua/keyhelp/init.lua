@@ -9,7 +9,7 @@ local active
 local function context(mode)
   local buf = api.nvim_get_current_buf()
   return { rows = rows, source = api.nvim_get_current_win(), maps = mappings.collect(buf, mode),
-    title = (vim.bo[buf].filetype ~= "" and vim.bo[buf].filetype or "Keyhelp") .. (mode == "x" and " · Visual" or " · Normal") }
+    mode = mode == "x" and "Visual" or "Normal" }
 end
 
 function M.open()
