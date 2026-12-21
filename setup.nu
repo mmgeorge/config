@@ -1,4 +1,7 @@
-use nushell/dependencies.nu [install-required install-winget]
+use setup/dependencies.nu install-required
+use setup/windows/mod.nu setup-windows
+use setup/windows/github.nu setup-github
+use setup/kanata/mod.nu setup-kanata
 
 const root = path self | path dirname
 
@@ -17,71 +20,27 @@ def main [
     error make {msg: '--desktop and --apply-powertoys-config require Windows.'}
   }
   if $preview { print 'Preview (no changes)' }
-  let dry_run = if $preview { ['-DryRun'] } else { [] }
   if $windows {
-    install-windows-apps --preview=$preview
-    windows-step 'setup-rust.ps1' ...$dry_run
+    setup-windows --preview=$preview --desktop=$desktop --apply-powertoys-config=$apply_powertoys_config
+    return
   }
-
   install-required --preview=$preview
-
-  if $windows {
-    let flags = if $preview { ['--preview'] } else { [] }
-    ^$nu.current-exe --no-config-file nushell/setup-github.nu --token-writer os/windows/set-github-token.ps1 ...$flags
-    if $env.LAST_EXIT_CODE != 0 { error make {msg: 'GitHub setup failed.'} }
-    windows-step 'setup-environment.ps1' ...$dry_run
-    windows-step 'setup-fonts.ps1' ...$dry_run
-    let restore = if $apply_powertoys_config { ['-ApplyConfig'] } else { [] }
-    windows-step 'setup-powertoys.ps1' ...$dry_run ...$restore
-    if $desktop {
-      print 'Kanata: skipped (desktop mode)'
-    } else {
-      ^$nu.current-exe --no-config-file kanata/setup-kanata.nu ...$flags
-      if $env.LAST_EXIT_CODE != 0 { error make {msg: 'Kanata setup failed.'} }
-    }
-  }
   if not $preview { print 'Setup completed.' }
 }
 
-def --env install-windows-apps [--preview] {
-  if (which pwsh | is-empty) or (which winget.exe | is-empty) {
-    error make {msg: 'Install PowerShell 7 and WinGet before running Windows setup.'}
-  }
-  let packages = open os/windows/packages.json
-  let missing = $packages | each {|package|
-    let command = $package.Command?
-    if $command != null and (which $command | is-not-empty) {
-      print $'($package.Name): installed (skip)'
-      return null
-    }
-    if $package.Id == 'OpenJS.NodeJS.LTS' and (which node.exe | is-not-empty) {
-      let release = (^node.exe -p 'Boolean(process.release.lts)' | complete)
-      if $release.exit_code != 0 or ($release.stdout | str trim) != 'true' {
-        error make {msg: 'Existing Node.js is not a working LTS release. Resolve it before rerunning setup.'}
-      }
-      print 'Node.js LTS: installed (skip)'
-      return null
-    }
-    {name: $package.Name, winget: $package.Id}
-  }
-  install-winget $missing --preview=$preview
-  if not $preview { refresh-windows-path }
+# Sign in to GitHub interactively and configure Windows credentials.
+def 'main github' [] {
+  if $nu.os-info.name != 'windows' { error make {msg: 'GitHub setup requires Windows.'} }
+  setup-github --interactive
 }
 
-# WinGet updates the registered paths without changing the running shell.
-def --env refresh-windows-path [] {
-  let paths = (^pwsh -NoProfile -NonInteractive -Command '[Environment]::GetEnvironmentVariable("Path","Machine"); [Environment]::GetEnvironmentVariable("Path","User")' | complete)
-  if $paths.exit_code != 0 { error make {msg: $paths.stderr} }
-  $env.PATH = ($paths.stdout | lines | each {|line| $line | split row ';' } | flatten | append $env.PATH | uniq)
-  for command in [nu pwsh node] {
-    if (which $command | is-empty) {
-      error make {msg: $"($command) is unavailable after installation. Open a new terminal and rerun setup."}
-    }
-  }
-}
-
-def windows-step [script: string, ...arguments: string] {
-  let path = $root | path join os windows $script
-  ^pwsh -NoProfile -NonInteractive -File $path ...$arguments
-  if $env.LAST_EXIT_CODE != 0 { error make {msg: $"($script) failed with exit code ($env.LAST_EXIT_CODE)."} }
+# Install Kanata independently or validate a keyboard profile without changing startup.
+def 'main kanata' [
+  --executable: path  # Use an existing Kanata executable.
+  --config: path      # Override the default kanata/layer.kbd layout.
+  --check             # Validate without installing or registering startup.
+  --preview           # Preview Windows installation and shortcuts.
+  --desktop           # Also create a Windows desktop shortcut.
+] {
+  setup-kanata --paths {executable: $executable, config: $config} --check=$check --preview=$preview --desktop=$desktop
 }

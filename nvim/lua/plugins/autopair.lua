@@ -21,7 +21,7 @@ return {
       extensions = {
         filetype = {
           p = 120,
-          nft = { 'TelescopePrompt', 'ForgeHarnessInput' },
+          nft = { 'ForgeHarnessInput' },
           tree = parser_available,
           ---@param context table
           ---@return string[]?
@@ -38,10 +38,8 @@ return {
         {
           '`',
           '`',
-          nft = { 'tex' },
           multiline = false
         },
-        { '``',   "''",  ft = { 'tex' } },
         { '```',  '```', newline = true,              ft = { 'markdown' } },
         { '<!--', '-->', ft = { 'markdown', 'html' }, space = true },
         { '"""',  '"""', newline = true,              ft = { 'python' } },

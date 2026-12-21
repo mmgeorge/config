@@ -9,7 +9,7 @@ because Nushell and the Kanata shortcut reference it.
 From Nushell or PowerShell in `D:/config` (the repository root), check installed applications and current
 configuration without installing applications or writing configuration:
 
-```powershell
+```nu
 nu --no-config-file setup.nu --preview
 ```
 
@@ -21,7 +21,7 @@ Detection errors stop preview instead of being reported as missing packages.
 
 Install and configure what is missing after reviewing the preview:
 
-```powershell
+```nu
 nu --no-config-file setup.nu
 ```
 
@@ -29,24 +29,37 @@ Use `--desktop` to skip Kanata installation,
 profile validation, and startup configuration. Existing Kanata installations
 and startup shortcuts are left as they are. These commands preview and apply desktop setup.
 
-```powershell
+```nu
 nu --no-config-file setup.nu --desktop --preview
 nu --no-config-file setup.nu --desktop
 ```
 
-Setup collects missing main applications and installs them in one WinGet call.
-Shared CLI dependencies use a separate batch. Setup installs `tui-test` with
-the upstream PowerShell installer when the command is missing. Rust, PowerToys, and Kanata retain
-their own setup steps. Installers run silently and accept package agreements. Windows can still request
-administrator approval for packages that require it. Setup does not request an
+Setup shows three phases and elapsed time.
+
+1. Check package registrations in parallel, install machine prerequisites, then install user packages.
+2. Prepare the current user's Rust toolchain before building Cargo tools.
+3. Run Cargo tools, fonts, user paths, `tui-test`, GitHub and Windows utilities in parallel.
+   PowerToys and Kanata run in sequence to avoid overlapping WinGet installs.
+
+Each parallel step reports when it starts and finishes. If a step fails, the
+others finish before setup lists the failures and exits with an error.
+Setup installs missing `tui-test` with the upstream PowerShell installer.
+Start setup in a regular terminal. Setup lists missing machine packages and
+requests administrator approval once for those packages, MSVC and the Windows SDK.
+The elevated process reports elapsed time every 15 seconds. Cancelling the prompt
+stops setup before installation. Preview, runs with no missing machine prerequisites
+and already elevated terminals skip the prompt. Setup runs the remaining steps
+in the original terminal so they use the original account.
+
+WinGet requests silent installation and accepts package agreements. Setup does not request an
 automatic reboot. Unless `--desktop` is specified, Kanata setup runs on every setup invocation and preserves an
 already matching startup shortcut.
 
-Application IDs live in `os/windows/packages.json`. Shared CLI dependencies live in
-`nushell/dependencies.nu`, which both `env.nu` and setup use. Setup checks for
+Application IDs live in `setup/windows/packages.json`. Shared CLI dependencies live in
+`setup/dependencies.nu`, which both `env.nu` and setup use. Setup checks for
 `pwsh` before installing any packages and does not install PowerShell itself.
 Node.js uses the `OpenJS.NodeJS.LTS` package. Setup does not install fnm.
-The main setup also calls `setup-rust.ps1` to ensure MSVC C++ tools and a Windows
+The main setup also calls `setup/windows/rust.nu` to ensure MSVC C++ tools and a Windows
 SDK exist, installing missing prerequisites through WinGet's
 `Microsoft.VisualStudio.2022.BuildTools` package. Existing Visual Studio C++
 installations can satisfy this check. A partial installation may be updated to
@@ -81,7 +94,7 @@ Setup saves the repository's `wezterm/wezterm.lua` path in the current user's
 Sign out and back in so newly launched applications inherit it.
 It also installs Cascadia Code NF regular and italic for the current user,
 using Microsoft's pinned Cascadia Code 2407.24 release and verifying the ZIP's
-SHA256 checksum. WinGet does not currently list this font, so `setup-fonts.ps1`
+SHA256 checksum. WinGet does not currently list this font, so `setup/windows/fonts.nu`
 downloads it directly from GitHub. Existing registered font files are skipped;
 `--preview` previews both steps without downloading or changing anything.
 Restart WezTerm after font installation.
@@ -90,15 +103,20 @@ Setup leaves Git's SSH client selection and global configuration unchanged.
 Including the repository's shared `git/config` is optional and is not required
 for setup.
 
-An existing authenticated `gh` login for `github.com` is reused without login,
-hostname, or optional enterprise prompts. Setup still saves
-`GITHUB_PERSONAL_ACCESS_TOKEN` if missing, using the existing login.
+Setup reuses an authenticated `gh` login for `github.com` and saves
+`GITHUB_PERSONAL_ACCESS_TOKEN` if missing. Without an active login, setup
+reports sign-in as pending and finishes without prompting. Run this command
+separately for interactive sign-in and optional enterprise configuration.
+
+```nu
+nu --no-config-file setup.nu github
+```
 
 Kanata setup preserves an already matching login shortcut and verifies
 the selected keyboard profile. Validate Kanata separately without changing startup:
 
-```powershell
-nu --no-config-file kanata/setup-kanata.nu --check
+```nu
+nu --no-config-file setup.nu kanata --check
 ```
 
 If an installation fails, resolve the reported package error and rerun setup.
@@ -107,27 +125,31 @@ available after PATH refresh, open a new terminal and rerun setup.
 
 ## PowerToys
 
-The main setup script calls `setup-powertoys.ps1`, which installs PowerToys only
+The main setup script calls `setup/windows/powertoys.nu`, which installs PowerToys only
 when missing. Its default snapshot is `powertoys/backup`.
 It validates the snapshot's JSON and checksums before installing or restoring.
 Matching settings are skipped. Existing differing settings are preserved by
 default, while an unconfigured installation receives the saved settings.
 
-Preview PowerToys installation and the saved files without changing anything:
+From the repository root, preview a standalone restore without changing settings.
 
-```powershell
-pwsh -NoProfile -File .\os\windows\setup-powertoys.ps1 -DryRun
+```nu
+use setup/windows/powertoys.nu *
+powertoys restore --preview
 ```
 
-To replace existing settings, run (this stops PowerToys and Command Palette):
+To replace existing settings during machine setup, run the following command. It stops PowerToys and Command Palette.
 
-```powershell
+```nu
 nu --no-config-file setup.nu --apply-powertoys-config
 ```
 
-The standalone equivalent is `pwsh -NoProfile -File
-.\os\windows\setup-powertoys.ps1 -ApplyConfig`. Changed destination files are backed
-up beneath the current user's LocalAppData `Microsoft\PowerToys-SetupBackups`
+In a configured Nushell session, `powertoys restore` applies just the PowerToys
+snapshot. Setup backs up changed files beneath the current user’s LocalAppData
+`Microsoft\PowerToys-SetupBackups`
 directory before replacement. If an installer starts PowerToys automatically,
 setup stops it before restoring an unconfigured installation. Start PowerToys
-after restoration to load the settings. The script requires PowerShell 7.
+after restoration to load the settings. To capture a new snapshot, run
+`powertoys backup --destination <new-directory>`. Restore a different snapshot
+with `powertoys restore --backup <directory>`. The backup command refuses to
+overwrite an existing destination.

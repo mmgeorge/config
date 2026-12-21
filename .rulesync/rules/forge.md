@@ -7,7 +7,6 @@ globs:
   - 'nvim/plugins/forge/rust/**/*'
   - 'nvim/plugins/forge/contributing/**/*'
   - 'nvim/plugins/forge/docs/**/*'
-  - 'nvim/tools/check_forge_assets.nu'
 ---
 # Forge
 

@@ -1,5 +1,5 @@
 use std/assert
-use ../../scripts/worktree-process.nu resolve-worktree-start-point
+use ../../nushell/modules/worktree/worktree-process.nu resolve-worktree-start-point
 
 def commit [worktree: string, name: string] {
   $name | save ($worktree | path join $name)

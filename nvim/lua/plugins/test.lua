@@ -1,3 +1,5 @@
+local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
+
 local function result_suffix(id)
   return id:match("^[^:]+::(.+)$") or id
 end
@@ -148,6 +150,10 @@ return {
   {
     "nvim-neotest/neotest",
     dependencies = {
+      {
+        "screenshot-review-local",
+        dir = vim.fs.joinpath(config_root, "plugins", "screenshot-review"),
+      },
       "nvim-neotest/nvim-nio",
       "nvim-lua/plenary.nvim",
       "antoinemadec/FixCursorHold.nvim",

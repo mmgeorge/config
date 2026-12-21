@@ -962,7 +962,7 @@ local function session_send_initialize(callback, initialize_options, startup)
     data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
     config_dir = harness_config.config_dir or vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(
       vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2)) or debug.getinfo(1, "S").source:sub(2))))),
-    permission_file = vim.fs.joinpath(vim.fn.stdpath("config"), "forge", "permissions.json"),
+    permission_file = require("forge.infra.user_config").permission_file(),
     workspace = vim.fn.getcwd(),
     client_id = initialize_options and initialize_options.attachment and initialize_options.attachment.editor_instance_id
       or ("nvim-%s-%s"):format(vim.fn.getpid(), vim.uv.hrtime()),

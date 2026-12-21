@@ -2,23 +2,10 @@ return {
   {
     'MeanderingProgrammer/render-markdown.nvim',
     commit = 'a67f826164c38c836fc6060f32b275c4c43317a7',
-    build = function()
-      local dependency = require('markdown_math.dependency')
-      local result = vim.system(dependency.install_command(), { text = true, stdout = true, stderr = true }):wait()
-      if result.code ~= 0 then
-        error('install libtexprintf: ' .. vim.trim(result.stderr or result.stdout or 'unknown npm error'))
-      end
-    end,
     dependencies = {
       'nvim-treesitter/nvim-treesitter',
       'nvim-tree/nvim-web-devicons',
     },
-    init = function()
-      if vim.fn.has('win32') == 1 then
-        -- Normalize Python child output because latex2text otherwise inherits Windows CP-1252.
-        vim.env.PYTHONIOENCODING = 'utf-8'
-      end
-    end,
     opts = function()
       return {
         ignore = function(buffer)
@@ -36,10 +23,6 @@ return {
             return (' '):rep(math.max(#marker - #number, 0)) .. number
           end,
         },
-        custom_handlers = {
-          markdown = require('markdown_math.display_handler'),
-          latex = require('markdown_math.display_handler').latex,
-        },
         heading = {
           icons = { ' ', ' ', ' ', ' ', ' ', ' ' },
           position = 'inline',
@@ -48,11 +31,7 @@ return {
           left_pad = 0,
           right_pad = 1,
         },
-        latex = {
-          converter = {
-            require('markdown_math.dependency').executable_path(),
-          },
-        },
+        latex = { enabled = false },
       }
     end,
   },

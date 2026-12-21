@@ -6,7 +6,6 @@ globs:
   - 'nvim/plugins/forge/rust/vendor/grammar-manifest.json'
   - 'nvim/plugins/forge/rust/Cargo.toml'
   - 'nvim/queries/**/*'
-  - 'nvim/tools/check_forge_assets.nu'
 ---
 # Forge language support
 
@@ -16,7 +15,7 @@ Read `nvim/plugins/forge/contributing/architecture/languages.md`. Identify the r
 
 1. Pin the upstream grammar in the workspace manifest, inherit it in the crate and refresh the lockfile. Keep local sources only for required patches or incompatible bindings. Preserve upstream provenance and license. Refresh only affected entries in `grammar/manifest.json`. Check parser and scanner compilation in `build.rs`. Never edit generated parser tables. For Algorithm use its grammar README and pinned CLI and ABI. For PowerShell follow the vendor patch notes and update `vendor/grammar-manifest.json` in the Rust workspace.
 2. Add a single registry entry in `src/syntax/assets.rs` for the parser, names, path-only extensions, optional language spec and query packs. Check runtime compatibility across all grammars after runtime changes. Neovim's parser installation is independent.
-3. Compare the grammar's node types, fields and predicates with each native query, inherited query and Neovim override in `nvim/queries/`. Check capture order, highlights and injections. Record provenance and changed SHA-256 hashes in `query/manifest.json`. Keep versions in manifests and lockfiles. Outside Harness the asset verifier is `nu nvim/tools/check_forge_assets.nu` from the repository root.
+3. Compare the grammar's node types, fields and predicates with each native query, inherited query and Neovim override in `nvim/queries/`. Check capture order, highlights and injections. Record provenance and changed SHA-256 hashes in `query/manifest.json`. Keep versions in manifests and lockfiles.
 4. Check registry reachability and compilation separately. `capabilities()` lists registered assets and `supports()` checks the compiled query. Run affected syntax and consumer checks. For Bash, Zsh, Nushell or PowerShell also verify `permissions::` rejection of unresolved commands.
 
 ## Implement only the requested capabilities

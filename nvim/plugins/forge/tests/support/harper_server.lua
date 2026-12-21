@@ -48,7 +48,7 @@ function M.install()
       request_id = request_id + 1
       local result
       if method == "initialize" then
-        result = { capabilities = { textDocumentSync = 1, codeActionProvider = true } }
+        result = { capabilities = { positionEncoding = "utf-8", textDocumentSync = 1, codeActionProvider = true } }
       elseif method == "textDocument/codeAction" then
         local document = connection.documents[params.textDocument.uri]
         local line = document and vim.split(document.text, "\n", { plain = true })[params.range.start.line + 1] or ""

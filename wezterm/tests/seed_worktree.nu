@@ -1,5 +1,5 @@
 use std/assert
-use ../../scripts/worktree-process.nu [seed-staging-path seed-worktree]
+use ../../nushell/modules/worktree/worktree-process.nu [seed-staging-path seed-worktree]
 
 def main [] {
   let root = mktemp --directory

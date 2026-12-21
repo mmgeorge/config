@@ -259,18 +259,4 @@ return {
       }
     }
   },
-  {
-    "lewis6991/gitsigns.nvim",
-    lazy = false,
-    config = function()
-      require('gitsigns').setup({
-        signcolumn = false, -- let mini.diff handle gutter signs
-        numhl = false,
-        linehl = false,
-        word_diff = false,
-        -- gitsigns has NO default keymaps; available purely for API:
-        -- get_hunks(), stage_hunk(), preview_hunk_inline(), nav_hunk()
-      })
-    end
-  }
 }

@@ -115,8 +115,8 @@ end
 ---@return string
 local function server_script_path()
   local source = debug.getinfo(1, "S").source:gsub("^@", "")
-  local nvim_dir = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(source)))
-  return vim.fs.joinpath(nvim_dir, "tools", "screenshot-review-server.mjs")
+  local plugin_root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(source)))
+  return vim.fs.joinpath(plugin_root, "screenshot-review-server.mjs")
 end
 
 ---@param ok boolean

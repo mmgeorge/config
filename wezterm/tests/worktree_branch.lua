@@ -159,7 +159,7 @@ package.preload.wezterm = function()
 end
 
 local worktree = require 'worktree'
-assert_equal(worktree.settings.creation_runner_path, wezterm_dir .. '/../scripts/create-worktree.nu',
+assert_equal(worktree.settings.creation_runner_path, wezterm_dir .. '/../nushell/modules/worktree/create-worktree.nu',
   'creation runner must resolve relative to the worktree module instead of the top-level config loader')
 worktree.settings.debug = false
 assert_equal(type(worktree.menu), 'function', 'worktree module must load with the branch-source model')

@@ -90,10 +90,6 @@ return {
       vim.api.nvim_set_hl(0, "StatusLineError", { fg = colors.error })
 
       -- Git
-      vim.api.nvim_set_hl(0, "GitSignsAdd", { fg = colors.green })
-      vim.api.nvim_set_hl(0, "GitSignsDelete", { fg = colors.red })
-      vim.api.nvim_set_hl(0, "GitSignsChange", { fg = colors.yellow })
-      vim.api.nvim_set_hl(0, "GitSignsChangedelete", { fg = colors.yellow })
       vim.api.nvim_set_hl(0, "MiniDiffSignAdd", { fg = colors.green })
       vim.api.nvim_set_hl(0, "MiniDiffSignDelete", { fg = colors.red })
       vim.api.nvim_set_hl(0, "MiniDiffSignChange", { fg = colors.yellow })

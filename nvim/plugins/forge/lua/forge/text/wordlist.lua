@@ -1,4 +1,5 @@
 local M = {}
+local user_config = require("forge.infra.user_config")
 -- Resolve against the load-time working directory: a relative runtimepath entry yields a relative
 -- source path, and a later working-directory change would otherwise redirect every wordlist.
 local directory=vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1,"S").source:sub(2),":p"))
@@ -8,12 +9,14 @@ local publishing={}
 local publication_sequence=0
 local merged={}
 
-M.default_path=vim.fs.joinpath(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(directory))),"spell","forge.en-US.txt")
-M.programming_path=vim.fs.joinpath(vim.fs.dirname(M.default_path),"programming.en-US.txt")
+M.default_path=vim.fs.joinpath(user_config.spell,"en-US.txt")
+M.programming_path=vim.fs.joinpath(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(directory))),"spell","programming.en-US.txt")
 
 local function path_key(path)
   return vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(path,":p")))
 end
+
+local default_key=path_key(M.default_path)
 
 --- Write all bytes asynchronously and report write and close failures.
 ---@param path string
@@ -100,7 +103,11 @@ function M.load(path,callback)
     advance()
   end
   vim.uv.fs_open(path,"r",438,function(open_error,descriptor)
-    if open_error then finish(nil,"Cannot read text wordlist "..path..": "..open_error) return end
+    if open_error then
+      if path==default_key and open_error:find("ENOENT",1,true) then finish({}) return end
+      finish(nil,"Cannot read text wordlist "..path..": "..open_error)
+      return
+    end
     vim.uv.fs_fstat(descriptor,function(stat_error,stat)
       if stat_error or not stat or stat.type~="file" then
         vim.uv.fs_close(descriptor)
@@ -153,6 +160,8 @@ function M.add(path,word,callback)
   if type(word)~="string" or word=="" or word:find("%s") or word:sub(1,1)=="#" then
     callback("Global dictionary entries must contain one word") return
   end
+  local failure=user_config.prepare_spell_file(path,M.default_path)
+  if failure then callback(failure) return end
   path=path_key(path)
   local queue=pending_add[path]
   if queue then queue[#queue+1]={word=word,callback=callback} return end

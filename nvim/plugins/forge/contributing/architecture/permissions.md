@@ -1,5 +1,7 @@
 # Harness permissions
 
+The Neovim client selects the permission document through `forge.infra.user_config` during initialization. The shared Forge config takes precedence. Only a missing document triggers a lookup under Neovim's config directory, so the host can report access errors on the selected policy.
+
 The provider reports an operation, Harness evaluates it against the invoking session's authority, and Neovim presents any unresolved decision. The host owns the decision even when several editors share the same permission document.
 
 ## Access and approval

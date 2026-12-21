@@ -24,7 +24,6 @@ return {
           "html",
           "tailwindcss",
           "harper_ls",
-          "texlab",
           "tsgo",
           "pyright",
           "ruff"
@@ -72,8 +71,6 @@ return {
     end,
     dependencies = {
       'saghen/blink.cmp',
-      'yioneko/nvim-vtsls',
-      'barreiroleo/ltex_extra.nvim'
     },
     config = function()
       vim.lsp.log.set_level(vim.lsp.log.levels.OFF)
@@ -93,65 +90,6 @@ return {
       require('forge.text').setup()
 
       vim.lsp.enable('nushell')
-
-      vim.lsp.enable('texlab')
-      vim.lsp.config("ltex_plus", {
-        capabilities = capabilities,
-        on_attach = function(client, bufnr)
-          -- rest of your on_attach process.
-          require("ltex_extra").setup {
-            path = vim.fn.stdpath("config") .. "/ltex"
-          }
-        end,
-        filetypes = {
-          "bib",
-          "context",
-          "gitcommit",
-          "html",
-          "markdown",
-          "org",
-          "pandoc",
-          "plaintex",
-          "quarto",
-          "mail",
-          "mdx",
-          "rmd",
-          "rnoweb",
-          "rst",
-          "tex",
-          "text",
-          "typst",
-          "xhtml",
-          "typescript",
-          "typescriptreact"
-        },
-        settings = {
-          ltex = {
-            enabled = {
-              "bibtex",
-              "context",
-              "context.tex",
-              "html",
-              "latex",
-              "markdown",
-              "mdx",
-              "typst",
-              "asciidoc",
-              "neorg",
-              "org",
-              "quarto",
-              "restructuredtext",
-              "rsweave",
-              "typescript",
-              "typescriptreact"
-            },
-            diagnosticSeverity = "hint",
-            completionEnabled = true,
-          }
-        }
-      })
-
-      vim.lsp.enable("ltex_plus", false)
 
       local action_key = "<Leader>" .. require("keyboard_layout").key("a")
       vim.api.nvim_create_autocmd('LspAttach', {
@@ -253,51 +191,6 @@ return {
       })
 
       vim.lsp.enable("rust_analyzer", true)
-
-      vim.lsp.config('vtsls', {
-        capabilities = capabilities,
-        root_markers = { 'tsconfig.json' },
-        settings = {
-          vtsls = {
-          },
-          typescript = {
-            suggest = {
-              objectLiteralMethodSnippets = {
-                enabled = false
-              },
-              -- This can slow things down
-              autoImports = true
-            },
-            tsserver = {
-              maxTsServerMemory = 3072,
-              experimental = {
-                enableProjectDiagnostics = false
-              }
-            },
-            preferences = {
-              includeCompletionsForModuleExports = true,
-              autoImportSpecifierExcludeRegexes = {
-                -- JSSDK
-                "@webgis",
-                "@amcharts",
-                "dist",
-                "3d",
-                "node_modules",
-                "mocha:",
-                "mocha",
-                "@testing-library",
-                "node_modules/lucide-solid",
-                "lucide-solid$",
-                "lucide-solid/icons/index",
-                "solid-js/types",
-                "solid-js/web/types",
-                "solid-js/store/types/server",
-              }
-            }
-          }
-        }
-      })
-      vim.lsp.enable("vtsls", false)
 
       vim.lsp.config('tsgo', {
         settings = {

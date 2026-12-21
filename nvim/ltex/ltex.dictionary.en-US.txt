@@ -1,3 +1,0 @@
-tastful
-esri
-geometryType

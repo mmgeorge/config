@@ -1,26 +1,26 @@
-use kanata-macos.nu [macos-executable macos-startup]
+use macos.nu [macos-executable macos-startup]
 
-def main [
-    --executable: path
-    --config: path
+export def setup-kanata [
+    --paths: record = {}
     --check
     --preview
     --desktop
 ] {
-    const adapter = path self kanata-startup.ps1
-    const default_config_path = path self layer.kbd
-    let config_path = ($config | default $default_config_path | path expand)
-    let platform = (sys host | get name)
-    if $preview and $platform != 'Windows' {
+    let executable = $paths.executable?
+    const adapter = path self ../windows/native/shortcuts.ps1
+    const default_config_path = path self ../../kanata/layer.kbd
+    let config_path = ($paths.config? | default $default_config_path | path expand)
+    let platform = $nu.os-info.name
+    if $preview and $platform != 'windows' {
         error make {msg: '--preview is Windows-only. Use --check on macOS.'}
     }
-    if $platform not-in ['Windows' 'Darwin'] {
+    if $platform not-in ['windows' 'macos'] {
         error make {msg: $'Unsupported operating system: ($platform)'}
     }
-    if $platform == 'Darwin' and $desktop {
+    if $platform == 'macos' and $desktop {
         error make {msg: '--desktop is Windows-only. On macOS, omit it to configure launchd startup.'}
     }
-    let location = if $platform == 'Windows' {
+    let location = if $platform == 'windows' {
         let location_result = (^pwsh -NoProfile -NonInteractive -File $adapter locations | complete)
         if $location_result.exit_code != 0 {
             error make {msg: $'Cannot resolve Windows folders: ($location_result.stderr)($location_result.stdout)'}
@@ -29,7 +29,7 @@ def main [
     } else { {} }
     let executable_path = if $executable != null {
         $executable | path expand
-    } else if $platform == 'Darwin' {
+    } else if $platform == 'macos' {
         macos-executable $check
     } else {
         let package_pattern = ($location.local_app_data | path join 'Microsoft' 'WinGet' 'Packages' 'jtroo.kanata_gui_*' 'kanata_windows_gui_winIOv2_x64.exe')
@@ -65,10 +65,10 @@ def main [
     if not ($executable_path | path exists) {
         error make {msg: $'Kanata executable does not exist: ($executable_path)'}
     }
-    let validator_path = if $platform == 'Windows' {
+    let validator_path = if $platform == 'windows' {
         $executable_path | str replace 'kanata_windows_gui_' 'kanata_windows_tty_'
     } else { $executable_path }
-    if $platform == 'Windows' and (($validator_path == $executable_path) or not ($validator_path | path exists)) {
+    if $platform == 'windows' and (($validator_path == $executable_path) or not ($validator_path | path exists)) {
         error make {msg: 'Select a kanata_windows_gui_* executable with its matching kanata_windows_tty_* validator installed beside it.'}
     }
     let config_path_list = [$config_path]
@@ -81,7 +81,7 @@ def main [
             error make {msg: $'Kanata rejected ($profile_path): ($validation.stdout)($validation.stderr)'}
         }
     }
-    if $platform == 'Darwin' {
+    if $platform == 'macos' {
         macos-startup $executable_path $config_path_list $check
         return
     }
@@ -100,5 +100,5 @@ def main [
         }
         print ($creation.stdout | str trim)
     }
-    if not $preview { print 'Kanata will launch at your next Windows sign-in. Disable AHK separately before then.' }
+    if not $preview { print 'Kanata will launch at your next Windows sign-in.' }
 }

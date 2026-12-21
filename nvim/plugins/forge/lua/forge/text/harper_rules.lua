@@ -1,6 +1,5 @@
 local M = {}
--- Resolve against the load-time working directory so a later directory change keeps this path.
-local directory = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p"))
+local user_config = require("forge.infra.user_config")
 ---@class ForgeHarperRuleRequest
 ---@field rule string
 ---@field callback fun(failure?: string)
@@ -8,8 +7,8 @@ local directory = vim.fs.dirname(vim.fn.fnamemodify(debug.getinfo(1, "S").source
 local pending = {}
 local sequence = 0
 
---- Repository-owned rule overrides shared by every project.
-M.default_path = vim.fs.joinpath(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(directory))), "spell", "harper-rules.json")
+--- User rule overrides shared by every project.
+M.default_path = vim.fs.joinpath(user_config.spell, "harper-rules.json")
 
 --- Identify a rule name supplied by Harper, never by diagnostic message text.
 ---@param rule any
@@ -155,6 +154,8 @@ end
 function M.disable(path, rule, callback)
   if path == false then callback("Configure harper.disabled_rules to persist disabled rules") return end
   if not M.valid_rule(rule) then callback("Harper diagnostic has no valid rule identifier") return end
+  local failure = user_config.prepare_spell_file(path, M.default_path)
+  if failure then callback(failure) return end
   path = vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(path, ":p")))
   if pending[path] then
     pending[path][#pending[path] + 1] = { rule = rule, callback = callback }

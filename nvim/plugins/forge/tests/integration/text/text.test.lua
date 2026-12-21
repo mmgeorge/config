@@ -19,6 +19,51 @@ end
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["personal spelling files share the user directory and start empty"] = function()
+  local home = temp.directory("vocabulary")
+  stub(vim.env, "XDG_CONFIG_HOME", home)
+  local words = require("forge.text.wordlist")
+  local rules = require("forge.text.harper_rules")
+  local spell = vim.fs.joinpath(home, "forge", "spell")
+  eq(words.default_path, vim.fs.joinpath(spell, "en-US.txt"))
+  eq(rules.default_path, vim.fs.joinpath(spell, "harper-rules.json"))
+  eq(vim.fn.filereadable(words.programming_path), 1)
+  local done, failure
+  words.load(words.default_path, function(terms, err) done, failure = terms, err end)
+  wait_until(function() return done or failure end, "dictionary load stalled")
+  eq(failure, nil)
+  eq(done, {})
+  eq(vim.fn.isdirectory(spell), 0)
+  done = false
+  words.add(words.default_path, "seagrass", function(err) done, failure = true, err end)
+  wait_until(function() return done end, "dictionary write stalled")
+  eq(failure, nil)
+  eq(vim.trim(table.concat(vim.fn.readfile(words.default_path), "\n")), "seagrass")
+  done = false
+  rules.disable(rules.default_path, "GardenRule", function(err) done, failure = true, err end)
+  wait_until(function() return done end, "rule write stalled")
+  eq(failure, nil)
+  eq(vim.json.decode(table.concat(vim.fn.readfile(rules.default_path))), { GardenRule = false })
+end
+
+T["shared permissions take precedence without losing an existing profile"] = function()
+  local home = temp.directory("policy")
+  local editor = vim.fs.joinpath(home, "editor")
+  stub(vim.env, "XDG_CONFIG_HOME", home)
+  local stdpath = vim.fn.stdpath
+  stub(vim.fn, "stdpath", function(kind) return kind == "config" and editor or stdpath(kind) end)
+  local config = require("forge.infra.user_config")
+  local current = vim.fs.joinpath(home, "forge", "permissions.json")
+  local previous = vim.fs.joinpath(editor, "forge", "permissions.json")
+  eq(config.permission_file(), current)
+  vim.fn.mkdir(vim.fs.dirname(previous), "p")
+  vim.fn.writefile({ "{}" }, previous)
+  eq(config.permission_file(), previous)
+  vim.fn.mkdir(vim.fs.dirname(current), "p")
+  vim.fn.writefile({ "{}" }, current)
+  eq(config.permission_file(), current)
+end
+
 T["harper_rules"] = function()
   local root = temp.directory("harper-rules")
   vim.fn.mkdir(root .. "/first", "p")
@@ -134,6 +179,7 @@ end
 
 T["harper_scopes"] = function()
   MiniTest.finally(stop_harper)
+  vim.opt.runtimepath:append(vim.fs.joinpath(vim.fn.stdpath("data"), "site"))
   local function prepare(lines,filetype,native)
     local buffer=vim.api.nvim_create_buf(true,false)
     vim.api.nvim_set_current_buf(buffer)
@@ -143,7 +189,10 @@ T["harper_scopes"] = function()
     if filetype=='ForgeHarnessInput' then vim.bo.buftype='nofile' end
     vim.bo.filetype=filetype
     if filetype=='ForgeHarnessInput' then vim.api.nvim_buf_set_name(buffer,'HarnessInput://renamed-'..buffer) end
-    if filetype=='lua' or filetype=='unknown-code' then vim.treesitter.start(buffer,'lua') end
+    if filetype=='lua' or filetype=='unknown-code' then
+      vim.treesitter.start(buffer,'lua')
+      vim.treesitter.get_parser(buffer,'lua'):parse()
+    end
     if native then
       local draft=require('forge.editable').new('harper-draft')
       require('forge.editable').register(draft,'body',0)

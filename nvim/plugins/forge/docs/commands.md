@@ -1399,6 +1399,8 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
+Forge defaults to `$XDG_CONFIG_HOME/forge/permissions.json`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside Neovim's config directory. If the new file is absent, Forge continues using an existing `forge/permissions.json` inside Neovim's config directory. To switch locations, close all Forge sessions before moving the existing file.
+
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
 Harness applies the final selection after 400 ms without another step, so stepping
 through an intermediate level does not restart a running turn twice.

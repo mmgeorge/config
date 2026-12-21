@@ -33,7 +33,6 @@ return {
         "nu",
         "markdown",
         "markdown_inline",
-        "latex",
         "cue",
         "bash",
         "c",
@@ -69,6 +68,8 @@ return {
       })
     end
   },
+  -- Keep JSX and TSX indentation from vim-jsx-pretty.
+  { "MaxMEllon/vim-jsx-pretty" },
   {
     "windwp/nvim-ts-autotag",
     opts = {}

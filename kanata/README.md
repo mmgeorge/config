@@ -1,6 +1,6 @@
 # Set up Kanata
 
-`setup-kanata.nu` installs Kanata when missing, validates the selected configuration,
+`setup.nu kanata` installs Kanata when missing, validates the selected configuration,
 and registers automatic startup. The default `layer.kbd` starts in APTv3.
 Press backslash to toggle between APTv3 and QWERTY without reloading.
 Windows error and reload notifications are disabled. The optional standalone
@@ -15,11 +15,10 @@ normal user, without putting `sudo` before `nu`.
 Create or update both startup and desktop shortcuts:
 
 ```nu
-nu kanata/setup-kanata.nu --desktop
+nu --no-config-file setup.nu kanata --desktop
 ```
 
-Omit `--desktop` to update only startup. Disable AHK separately before running
-Kanata. Existing Kanata processes must be exited and relaunched to receive
+Omit `--desktop` to update only startup. Existing Kanata processes must be exited and relaunched to receive
 changes to the shortcut's profile list.
 
 ## macOS
@@ -27,7 +26,7 @@ changes to the shortcut's profile list.
 Install Kanata and configure its system services:
 
 ```nu
-nu kanata/setup-kanata.nu
+nu --no-config-file setup.nu kanata
 ```
 
 The script uses Homebrew for Kanata and installs the standalone
@@ -66,7 +65,7 @@ The Mac setup does not install a menu bar application. To make the vanilla
 profile active at startup, select it during setup:
 
 ```nu
-nu kanata/setup-kanata.nu --config kanata/default.kbd
+nu --no-config-file setup.nu kanata --config kanata/default.kbd
 ```
 
 Run setup without `--config` to restore the custom layout. The Windows-only
@@ -77,7 +76,7 @@ Run setup without `--config` to restore the custom layout. The Windows-only
 Validate discovery and profiles without installing software or changing startup:
 
 ```nu
-nu kanata/setup-kanata.nu --check
+nu --no-config-file setup.nu kanata --check
 ```
 
 On macOS, this check also requires the driver manager and daemon to exist. It

@@ -1,5 +1,5 @@
 use std/assert
-use ../../scripts/worktree-process.nu worktree-add-arguments
+use ../../nushell/modules/worktree/worktree-process.nu worktree-add-arguments
 
 def main [] {
   let null_device = if $nu.os-info.name == 'windows' { 'NUL' } else { '/dev/null' }

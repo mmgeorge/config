@@ -1,5 +1,5 @@
 use std/assert
-use ../../scripts/worktree-process.nu run-git-command
+use ../../nushell/modules/worktree/worktree-process.nu run-git-command
 
 def main [] {
   let result = run-git-command ['--definitely-invalid-worktree-test-option']

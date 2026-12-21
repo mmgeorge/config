@@ -1,6 +1,6 @@
 def prompt-host [message: string, fallback: string] {
   loop {
-    let answer = (input $"($message) [($fallback)]: " | str trim | str downcase)
+    let answer = (input $"($message) [($fallback)]: " | str trim | str lowercase)
     let hostname = if ($answer | is-empty) { $fallback } else { $answer }
     if $hostname =~ '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' {
       return $hostname
@@ -11,7 +11,7 @@ def prompt-host [message: string, fallback: string] {
 
 def confirm [message: string] {
   loop {
-    let answer = (input $"($message) [y/N]: " | str trim | str downcase)
+    let answer = (input $"($message) [y/N]: " | str trim | str lowercase)
     if $answer in ['y' 'yes'] { return true }
     if $answer in ['' 'n' 'no'] { return false }
     print 'Enter yes or no.'
@@ -56,24 +56,22 @@ def persist-token [hostname: string, name: string, writer: path] {
   print $"Saved ($name) from ($hostname)."
 }
 
-def main [--token-writer: path, --preview] {
-  if $preview {
-    let github_available = not (which gh | is-empty)
-    if $github_available {
-      let status = (^gh auth status --active --hostname github.com | complete)
-      if $status.exit_code == 0 {
-        print 'GitHub login: authenticated (skip)'
-      } else {
-        print 'GitHub login: authentication required (prompt)'
-      }
-    } else {
-      print 'GitHub login: gh missing (install)'
+export def setup-github [--preview, --interactive] {
+  const token_writer = path self native/set-github-token.ps1
+  hide-env --ignore-errors GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  if not $interactive { $env.GH_PROMPT_DISABLED = '1' }
+  let available = (which gh | is-not-empty)
+  let authenticated = $available and ((^gh auth status --active --hostname github.com | complete).exit_code == 0)
+  if not $authenticated and not $interactive {
+    if not $available and not $preview {
+      error make {msg: 'GitHub CLI is unavailable after installation. Reopen the terminal and rerun setup.'}
     }
-    let writer = if $token_writer == null {
-      $env.FILE_PWD | path join '..' 'os' 'windows' 'set-github-token.ps1'
-    } else { $token_writer }
+    return {pending: 'GitHub sign-in pending. Run nu --no-config-file setup.nu github'}
+  }
+  if $preview {
+    print 'GitHub login: authenticated (skip)'
     for name in ['GITHUB_PERSONAL_ACCESS_TOKEN' 'GH_ENTERPRISE_AGENT_TOKEN'] {
-      let status = (^pwsh -NoProfile -NonInteractive -File $writer -Name $name -Check | complete)
+      let status = (^pwsh -NoProfile -NonInteractive -File $token_writer -Name $name -Check | complete)
       if $status.exit_code != 0 {
         error make {msg: $"Could not check whether ($name) is set."}
       }
@@ -85,31 +83,17 @@ def main [--token-writer: path, --preview] {
         print ($name + ': missing (configure)')
       }
     }
-    if (which ssh | is-empty) or (which ssh-keygen | is-empty) {
-      print 'SSH: tools missing (install)'
-    } else if $github_available {
-      let protocol = (^gh config get git_protocol --host github.com | complete)
-      if $protocol.exit_code == 0 and ($protocol.stdout | str trim) == 'ssh' {
-        print 'SSH: protocol configured (skip)'
-      } else {
-        print 'SSH: protocol not configured (configure)'
-      }
-    } else {
-      print 'SSH: gh missing (install)'
-    }
     return
   }
-  if $token_writer == null or not ($token_writer | path exists) {
-    error make {msg: 'Provide --token-writer pointing to the Windows token persistence adapter.'}
+  if not ($token_writer | path exists) {
+    error make {msg: $"Missing Windows token adapter: ($token_writer)"}
   }
   for command in ['gh' 'pwsh'] {
     if (which $command | is-empty) {
       error make {msg: $"Required command ($command) is missing. Install Git, GitHub CLI, and PowerShell, then reopen the terminal."}
     }
   }
-  hide-env --ignore-errors GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-  let existing = (^gh auth status --active --hostname github.com | complete)
-  if $existing.exit_code == 0 {
+  if $authenticated {
     print 'GitHub login: authenticated (skip)'
     persist-token 'github.com' 'GITHUB_PERSONAL_ACCESS_TOKEN' $token_writer
     return

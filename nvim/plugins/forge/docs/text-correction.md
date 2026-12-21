@@ -19,11 +19,11 @@ Set `text_correction.enabled = false` to disable automatic correction. Disabling
 
 ## Allowed words
 
-Harper and automatic correction share [`nvim/plugins/forge/spell/forge.en-US.txt`](../spell/forge.en-US.txt), a global vocabulary file stored in this configuration repository. Use the **Add "word" to the global dictionary** code action or edit the file directly. Additions apply across projects and become ordinary version-controlled changes, not automatic Git commits. Put one word on each line. Blank lines and lines beginning with `#` are ignored. Saving the file in Neovim refreshes both services without a rebuild or restart.
+Harper and automatic correction share `$XDG_CONFIG_HOME/forge/spell/en-US.txt`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside the Neovim config directory. A missing default dictionary starts empty. Forge creates the directory and file on the first addition. Use the **Add "word" to the global dictionary** code action or edit the file directly. Additions apply across projects and become ordinary version-controlled changes, not automatic Git commits. Put one word on each line. Blank lines and lines beginning with `#` are ignored. Saving the file in Neovim refreshes both services without a rebuild or restart.
 
 The separate [`nvim/plugins/forge/spell/programming.en-US.txt`](../spell/programming.en-US.txt) supplies 3,250 programming words from CSpell's coding, software-concept, and computing-acronym lists. Both services merge it with the personal file at load time. [Import details and licensing](../spell/programming-terms.md) record the pinned source revision and vocabulary exclusions. The global add-word action writes only to the personal file.
 
-The files combine with `terminology` and `project_terms` for both services. Allowed words are protected from automatic spelling replacements, case-insensitively, while the standalone `i` and sentence-start capitalization rules still apply. Set `text_correction.wordlist` to another personal file path, or to `false` to omit personal vocabulary and hide dictionary-add actions. Programming vocabulary remains enabled. A missing or invalid configured file reports an error and preserves the text being typed. Save unsaved dictionary edits before using the add-word action.
+The files combine with `terminology` and `project_terms` for both services. Allowed words are protected from automatic spelling replacements, case-insensitively, while the standalone `i` and sentence-start capitalization rules still apply. Set `text_correction.wordlist` to another personal file path, or to `false` to omit personal vocabulary and hide dictionary-add actions. Programming vocabulary remains enabled. A missing custom file or an invalid dictionary reports an error and preserves the text being typed. Save unsaved dictionary edits before using the add-word action.
 
 Automatic spelling correction preserves words recognized by the bundled SymSpell frequency dictionary, the expanded Harper 3.2.0 dictionary, or configured vocabulary, regardless of neighboring word frequencies. Words such as `oh`, `two`, `too`, `off`, `form`, `then`, and `loose` keep their spelling, even where another valid word would fit the sentence better. The explicit capitalization and contraction rules below still apply.
 
@@ -100,7 +100,7 @@ disable that rule across projects and editor restarts. Forge uses Harper's diagn
 `code`, not its message text, and omits the action when the rule cannot be identified.
 The existing **Ignore Harper error** action remains separate and ignores an occurrence.
 
-Disabled rules live in [`nvim/plugins/forge/spell/harper-rules.json`](../spell/harper-rules.json), a
+Disabled rules live in `$XDG_CONFIG_HOME/forge/spell/harper-rules.json`, a
 version-controlled JSON object mapping rule names to `false`. For example, disabling
 repeated-word warnings saves this setting:
 
@@ -116,7 +116,7 @@ Harper client receives the new settings and rechecks unsaved text. A newly start
 client loads the same file. Other rules and automatic spelling correction remain unchanged.
 
 Set `harper.disabled_rules` to another file path, or `false` to disable persistence
-and hide the global rule action. The containing directory must exist. A missing file
+and hide the global rule action. Forge creates the default directory on first write. For a custom path, create the parent directory first. A missing file
 means no overrides. Invalid JSON, unsupported values, unsaved edits to the settings
 buffer, and write failures are reported without applying a new live configuration.
 Rule writes are serialized and use a temporary file plus an exclusive `.lock` file.

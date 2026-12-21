@@ -30,7 +30,7 @@ local function webgis_branch_prefix()
 end
 
 M.settings = {
-  creation_runner_path = module_dir .. '/../scripts/create-worktree.nu',
+  creation_runner_path = module_dir .. '/../nushell/modules/worktree/create-worktree.nu',
   debug = false,
   debug_log_path = wezterm.home_dir .. '/wezterm-worktree-debug.log',
   roots = {

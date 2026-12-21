@@ -1,4 +1,4 @@
 * text=auto eol=lf
 
 # PowerToys snapshots have byte-for-byte SHA256 checksums in their manifest.
-os/windows/powertoys/backup/** -text
+powertoys/backup/** -text

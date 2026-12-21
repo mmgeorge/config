@@ -65,15 +65,12 @@ export def --env install-rust [--preview] {
 }
 
 def install-package-dependencies [--preview] {
-  let missing = ($required | where {|dependency| (which $dependency.name | is-empty) })
-  for dependency in ($required | where {|dependency| (which $dependency.name | is-not-empty) }) {
-    print ($dependency.name + ': installed (skip)')
-  }
+  let missing = missing-cli-tools
   if ($missing | is-empty) {
     return
   }
   if $nu.os-info.name == 'windows' {
-    install-winget $missing --preview=$preview
+    install-winget $missing --preview=$preview | ignore
     return
   }
   for dependency in $missing { print ($dependency.name + ': missing (install)') }
@@ -84,32 +81,53 @@ def install-package-dependencies [--preview] {
   }
 }
 
-# Check WinGet registrations for applications that have no command on PATH.
-export def install-winget [missing: list<record>, --preview] {
-  mut package = []
-  for dependency in $missing {
+export def missing-cli-tools [] {
+  let missing = $required | where {|dependency| (which $dependency.name | is-empty) }
+  print $"CLI tools: (($required | length) - ($missing | length)) of ($required | length) on PATH"
+  $missing
+}
+
+export def install-winget [missing: list<record>, --preview, --scope: string = ''] {
+  let package = missing-winget $missing
+  if $preview { return [] }
+  install-batch $package --scope $scope
+  $package
+}
+
+# Check registrations concurrently and finish detection before installing anything.
+export def missing-winget [missing: list<record>] {
+  if ($missing | is-empty) { return [] }
+  print $"Checking ($missing | length) WinGet registrations…"
+  let results = $missing | par-each --keep-order {|dependency|
     let installed = (^winget list --id $dependency.winget --exact --source winget --accept-source-agreements --disable-interactivity | complete)
-    if $installed.exit_code == 0 {
-      print ($dependency.name + ': installed (skip)')
-      continue
-    }
+    if $installed.exit_code == 0 { print ($dependency.name + ': installed (skip)') }
+    {dependency: $dependency, result: $installed}
+  }
+  mut package = []
+  for item in $results {
+    let dependency = $item.dependency
+    let installed = $item.result
+    if $installed.exit_code == 0 { continue }
     if $installed.exit_code not-in [-1978335212 2316632084] {
       error make {msg: $'Cannot check ($dependency.name): ($installed.stdout)($installed.stderr)'}
     }
     $package = ($package | append $dependency.winget)
     print ($dependency.name + ': missing (install)')
   }
-  if ($package | is-empty) {
-    return
-  }
-  if $preview { return }
-  ^winget install ...$package --exact --source winget --silent --no-upgrade --accept-source-agreements --accept-package-agreements --disable-interactivity
+  $package
+}
+
+export def install-batch [package: list<string>, --scope: string = ''] {
+  if ($package | is-empty) { return }
+  let options = if $scope == '' { [] } else { ['--scope' $scope] }
+  print $"Installing ($package | length) packages with WinGet…"
+  ^winget install ...$package ...$options --exact --source winget --silent --no-upgrade --accept-source-agreements --accept-package-agreements --disable-interactivity | print
   if $env.LAST_EXIT_CODE != 0 {
     error make {msg: 'WinGet installation failed. Check the output and rerun setup.'}
   }
 }
 
-def install-tui-test [--preview] {
+export def install-tui-test [--preview] {
   if (which tui-test | is-not-empty) {
     print 'tui-test: installed (skip)'
     return

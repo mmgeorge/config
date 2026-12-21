@@ -14,7 +14,6 @@ local type_to_severity = {
 local ts_lsp_names = {
   tsgo = true,
   tsserver = true,
-  vtsls = true,
   ["typescript-tools"] = true,
 }
 
