@@ -1,5 +1,3 @@
-local key = require("keyboard_layout").key
-
 return {
  "folke/flash.nvim",
   event = "VeryLazy",
@@ -7,7 +5,7 @@ return {
   keys = {
     { "F", mode = { "n", "x", "o" }, function() require("flash").treesitter_search() end, desc = "Flash Treesitter" },
 
-    { "" .. "f", 
+    { "f",
       mode = { "n" }, 
       function() 
       local gi = vim.go.ignorecase

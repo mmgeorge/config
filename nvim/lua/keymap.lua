@@ -1,42 +1,48 @@
-local k = require("keyboard_layout")
-local utils = require("utils")
-
--- Unmaps -
-vim.keymap.set({ 'n', 'x' }, 'B', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'o', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'q', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'x', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'b', '<Nop>', {})
-vim.keymap.set({ 'n', 'x' }, 'w', '<Nop>', {})
-vim.keymap.set({ 'n', 'x', 'i' }, '<C-z>', '<Nop>', {})
-
-vim.keymap.del("n", 'gri', {})
-vim.keymap.del("n", 'grr', {})
-vim.keymap.del({ "n", "x" }, 'gra', {})
-vim.keymap.del("n", 'grn', {})
-
-vim.api.nvim_command(":unmap w")
-vim.api.nvim_command(":unmap b")
-
-local se = "<cmd>lua require('spider').motion('e')<CR>"
-local sb = "<cmd>lua require('spider').motion('b')<CR>"
-local up = '10<C-U>'
-local down = '10<C-e>'
-local forward = '<C-i>'
-local back = '<C-o>'
-
-for i, v in ipairs(k.keys) do
-  if v ~= '' then
-    k.uremap(k.qwerty[i], v)
-  end
-end
-
-vim.keymap.del("v", 'T', {}) -- IMPORTANT! Was accidently triggering a full copy of everything?
-vim.keymap.del("n", 'T', {}) -- Bound to GJ?
-vim.keymap.del("v", 'p', {})
-vim.keymap.del("v", 'P', {})
+-- Prefixes and disabled defaults
+vim.keymap.set({ 'n', 'x' }, 'o', '<Nop>')
+vim.keymap.set({ 'n', 'x', 'i' }, '<C-z>', '<Nop>')
+vim.keymap.del("n", 'gri')
+vim.keymap.del("n", 'grr')
+vim.keymap.del({ "n", "x" }, 'gra')
+vim.keymap.del("n", 'grn')
 vim.keymap.del("n", "<C-w><C-d>")
 vim.keymap.del("n", "<C-w>d")
+
+-- Literal keys in Normal, Visual and Operator-pending modes
+local modes = { 'n', 'x', 'o' }
+vim.keymap.set({ 'x', 'o' }, 'g', 'w')
+vim.keymap.set({ 'x', 'o' }, 'G', 'W')
+vim.keymap.set(modes, 'd', 'a')
+vim.keymap.set(modes, 'D', 'A')
+vim.keymap.set(modes, 's', 'gk')
+vim.keymap.set('o', 'S', 'GK')
+vim.keymap.set(modes, 't', 'gj')
+vim.keymap.set('o', 'T', 'GJ')
+vim.keymap.set(modes, 'k', 'g')
+vim.keymap.set('o', 'K', 'G')
+vim.keymap.set(modes, 'x', 'u')
+vim.keymap.set('o', 'X', 'U')
+vim.keymap.set(modes, 'c', 'r')
+vim.keymap.set('o', 'C', 'R')
+vim.keymap.set(modes, 'm', 'c')
+vim.keymap.set(modes, 'M', 'C')
+vim.keymap.set({ 'n', 'o' }, 'p', 'v')
+vim.keymap.set({ 'n', 'o' }, 'P', 'V')
+vim.keymap.set(modes, 'v', 'b')
+vim.keymap.set(modes, 'V', 'B')
+vim.keymap.set(modes, 'q', 'x')
+vim.keymap.set(modes, 'Q', 'X')
+vim.keymap.set({ 'n', 'o' }, 'l', 'y')
+vim.keymap.set(modes, 'L', 'Y')
+vim.keymap.set(modes, 'u', 'i')
+vim.keymap.set({ 'x', 'o' }, 'U', 'I')
+vim.keymap.set('o', 'y', 'p')
+vim.keymap.set(modes, 'Y', 'P')
+vim.keymap.set(modes, 'j', 'd')
+vim.keymap.set(modes, 'J', 'D')
+vim.keymap.set('o', ';', '^')
+vim.keymap.set({ 'x', 'o' }, '.', ';')
+vim.keymap.set('o', '/', '$')
 
 vim.keymap.set("v", 'p', function() require("treesitter_smart_select").select_parent() end, { desc = "Expand Selection" })
 vim.keymap.set("v", 'P', function() require("treesitter_smart_select").undo_select_parent() end, { desc = "Shrink Selection" })
@@ -47,57 +53,47 @@ vim.keymap.set({ 'n', 'x' }, 'S', '<Nop>', {})
 -- Semantic keymaps
 vim.keymap.set({ 'n', 'x' }, '<C-a>', 'ggVG', { desc = "Select All" })
 
-vim.keymap.set({ 'n', 'x' }, '<Tab>', '==', {})
 vim.keymap.set({ 'i' }, '<Tab>', '<C-f>', {})
 
 vim.keymap.set({ 'n', 'x' }, '<C-p>', '<C-v>')
 
-k.keymap('n', ',', back)
-k.keymap('n', '<', forward)
-k.keymap({ 'n', 'x' }, 'k', up)
-k.keymap({ 'n', 'x' }, 'l', down)
+vim.keymap.set('n', ',', '<C-o>', { nowait = true })
+vim.keymap.set('n', '<', '<C-i>', { nowait = true })
+vim.keymap.set({ 'n', 'x' }, 'e', '10<C-U>', { nowait = true })
+vim.keymap.set({ 'n', 'x' }, 'a', '10<C-e>', { nowait = true })
+vim.keymap.set({ 'n', 'o' }, '(', '%')
+vim.keymap.set(modes, ')', '%')
+vim.keymap.set(modes, 'h', "<cmd>lua require('spider').motion('e')<CR>", { desc = "End of Subword" })
+vim.keymap.set(modes, 'r', "<cmd>lua require('spider').motion('b')<CR>", { desc = "Previous Subword" })
+vim.keymap.set(modes, 'n', 'h')
+vim.keymap.set({ 'n', 'o' }, 'i', 'l')
+vim.keymap.set('x', 'i', 'l', { nowait = true })
 
-vim.api.nvim_command(":nnoremap " .. '(' .. ' ' .. '%')
-vim.api.nvim_command(":xnoremap " .. '(' .. ' ' .. '%')
-vim.api.nvim_command(":onoremap " .. '(' .. ' ' .. '%')
-vim.keymap.set({ 'n', 'x' }, '(', '%')
+vim.keymap.set('n', 'm/', 'cc', { nowait = true })
+vim.keymap.set('n', 'mm', 'ciw', { nowait = true, desc = "Change Inner Word" })
+vim.keymap.set({ 'n', 'v' }, ';', 'g^', { nowait = true })
+vim.keymap.set({ 'n', 'v' }, '/', 'g$', { nowait = true })
 
-vim.api.nvim_command(":nnoremap " .. ')' .. ' ' .. '%')
-vim.api.nvim_command(":xnoremap " .. ')' .. ' ' .. '%')
-vim.api.nvim_command(":onoremap " .. ')' .. ' ' .. '%')
+vim.keymap.set({ 'n', 'x' }, 'kk', 'gg', { nowait = true })
+vim.keymap.set({ 'n', 'x' }, 'K', 'G', { nowait = true })
 
-k.remap('f', se, "End of Subword")
-k.remap('a', sb, "Previous Subword")
-k.remap('j', 'h') -- Left
-k.remap(';', 'l') -- Right
-vim.keymap.set('x', k.key(';'), 'l', { nowait = true, silent = false }) -- Avoid waiting on default `in` textobject.
-
-k.keymap({ 'n' }, 'c/', 'cc')
-k.keymap({ 'n' }, 'cc', 'ciw', "Change Inner Word")
-k.keymap({ 'n', 'v' }, 'm', 'g^')
-k.keymap({ 'n', 'v' }, '/', 'g$')
-
-
-k.keymap({ 'n', 'x' }, 'gg', 'gg')
-k.keymap({ 'n', 'x' }, 'G', 'G')
-
-----Enter Modes
-k.keymap('n', 'K', 'O') -- Enter insert above
-k.keymap('n', 'L', 'o') -- Enter insert below
+-- Enter modes
+vim.keymap.set('n', 'E', 'O', { nowait = true }) -- Enter insert above
+vim.keymap.set('n', 'A', 'o', { nowait = true }) -- Enter insert below
 
 vim.keymap.set('i', '<C-j>', '<CR>', { desc = 'Insert newline', silent = true })
-k.keymap({ 'n', 'x' }, 'Z', '<C-r>') -- Redo
+vim.keymap.set({ 'n', 'x' }, 'X', '<C-r>', { nowait = true }) -- Redo
 
-k.keymap({ 'n' }, 'I', 'O<ESC>', "Blank Line Above")
-k.keymap({ 'n' }, 'O', 'o<ESC>', "Blank Line Below")
+vim.keymap.set('n', 'U', 'O<ESC>', { nowait = true, desc = "Blank Line Above" })
+vim.keymap.set('n', 'O', 'o<ESC>', { nowait = true, desc = "Blank Line Below" })
 
 -- Move text up or down
-k.keymap({ 'x' }, 'L', "<CMD>m '<+1<CR>gv=gv", "Move Selection Down")
-k.keymap({ 'x' }, 'K', "<CMD>m '>-2<CR>gv=gv", "Move Selection Up")
+vim.keymap.set('x', 'A', "<CMD>m '<+1<CR>gv=gv", { nowait = true, desc = "Move Selection Down" })
+vim.keymap.set('x', 'E', "<CMD>m '>-2<CR>gv=gv", { nowait = true, desc = "Move Selection Up" })
 
-k.keymap({ 'n', 'x' }, 'p', 'P')               -- P will paste before cursor & over in x without yanking
-k.keymap({ 'i' }, '<C-p>', '<C-o>P', "Paste Before")
-k.keymap({ 'x' }, 'u', 'ygv<Esc>', "Copy Selection")
+vim.keymap.set({ 'n', 'x' }, 'y', 'P', { nowait = true })               -- P will paste before cursor & over in x without yanking
+vim.keymap.set('i', '<C-y>', '<C-o>P', { nowait = true, desc = "Paste Before" })
+vim.keymap.set('x', 'l', 'ygv<Esc>', { nowait = true, desc = "Copy Selection" })
 vim.keymap.set({ 'n' }, "G",
   function() require('treesj').toggle() end, { nowait = true, silent = false, desc = "Toggle Split or Join" })
 vim.keymap.set({ 'x', 'n' }, "C", "J", { nowait = true, silent = false })       -- Join lines
@@ -110,12 +106,12 @@ vim.keymap.set({ 'x' }, '<', 'qqc<><Esc>Pq', { nowait = true, silent = false, de
 vim.keymap.set({ 'x' }, '[', 'qqc[]<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in Brackets" })
 vim.keymap.set({ 'x' }, '{', 'qqc{}<Esc>Pq', { nowait = true, silent = false, desc = "Wrap in Braces" })
 
-vim.keymap.set({ 'n' }, 'zz', 'zf', { nowait = true, silent = false }) -- Add spell check word
+vim.keymap.set({ 'n' }, 'zz', 'zf', { nowait = true, silent = false })
 
 -- Commands
-k.keymap_leader({ 'x', 'n' }, 'u', "\"+y", "Copy to Clipboard")
-k.keymap_leader({ 'x', 'n' }, 'U', "\"+Y", "Copy Lines")
-k.keymap_leader({ 'x', 'n' }, 'p', "\"+P", "Paste from Clipboard")
+vim.keymap.set({ 'x', 'n' }, '<leader>l', "\"+y", { nowait = true, desc = "Copy to Clipboard" })
+vim.keymap.set({ 'x', 'n' }, '<leader>L', "\"+Y", { nowait = true, desc = "Copy Lines" })
+vim.keymap.set({ 'x', 'n' }, '<leader>y', "\"+P", { nowait = true, desc = "Paste from Clipboard" })
 
 vim.keymap.set("n", "<leader>f", function()
   return ":IncRename " .. vim.fn.expand("<cword>")
@@ -141,20 +137,20 @@ vim.api.nvim_create_autocmd('CmdlineLeave', {
   end,
 })
 
-k.keymap('n', 'wsl', '<CMD>split<CR>', "Split Window")
-k.keymap('n', 'wo', '<C-w>W', "Previous Window")
+vim.keymap.set('n', 'gsa', '<CMD>split<CR>', { nowait = true, desc = "Split Window" })
+vim.keymap.set('n', 'go', '<C-w>W', { nowait = true, desc = "Previous Window" })
 vim.keymap.set({ 'n' }, 'gko', '<CMD>only<CR>', { desc = "Close Other Windows" })
 vim.keymap.set({ 'n' }, 'gks', '<CMD>close!<CR>', { desc = "Force Close Window" })
 vim.keymap.set({ 'n' }, 'gkb', '<CMD>bd<CR>', { desc = "Delete Buffer" })
 
-k.keymap('n', 'wq', function() require("trouble").toggle("quickfix") end, "Toggle Quickfix")
+vim.keymap.set('n', 'gw', function() require("trouble").toggle("quickfix") end, { nowait = true, desc = "Toggle Quickfix" })
 
-k.keymap('n', '=', 'g;') -- Jump back to last change
-k.keymap('n', '{', 'g,') -- Jump recent change
-k.keymap({ 'n', 'v' }, '<Tab>', '==', "Reindent Lines")
+vim.keymap.set('n', '=', 'g;', { nowait = true }) -- Jump back to last change
+vim.keymap.set('n', '{', 'g,', { nowait = true }) -- Jump recent change
+vim.keymap.set({ 'n', 'v' }, '<Tab>', '==', { nowait = true, desc = "Reindent Lines" })
 vim.keymap.set({ 'n' }, '<CR>', 'i<CR><ESC>', { desc = "Split Line" })
 
-k.keymap('n', '.', function()
+vim.keymap.set('n', '.', function()
   Snacks.picker.lsp_definitions({
     on_show = function()
       vim.api.nvim_command('stopinsert')
@@ -165,24 +161,24 @@ k.keymap('n', '.', function()
       }
     }
   })
-end, "Go to Definition")
+end, { nowait = true, desc = "Go to Definition" })
 
-k.keymap({ 'n', 'x' }, 'ou', function() vim.diagnostic.open_float(nil, { focus = false }) end, "Show Diagnostics")
-k.keymap('n', 'ou', vim.lsp.buf.hover, "Show Hover")
-k.keymap('n', 'oe', function()
-      vim.diagnostic.open_float({ bufnr = 0 })
-end, "Show Diagnostics")
+vim.keymap.set('x', 'ol', function() vim.diagnostic.open_float(nil, { focus = false }) end, { nowait = true, desc = "Show Diagnostics" })
+vim.keymap.set('n', 'ol', vim.lsp.buf.hover, { nowait = true, desc = "Show Hover" })
+vim.keymap.set('n', 'od', function()
+  vim.diagnostic.open_float({ bufnr = 0 })
+end, { nowait = true, desc = "Show Diagnostics" })
 
 -- Common
-k.keymap({ 'i', 'v', 'c', 't', 's', 'o', 'x', 't' }, '<C-o>', '<Esc>', "Cancel")
+vim.keymap.set({ 'i', 'v', 'c', 't', 'o' }, '<C-o>', '<Esc>', { nowait = true, desc = "Cancel" })
 vim.api.nvim_command(":tnoremap <ESC> <C-\\><C-n>")
 
 -- windows:
-k.keymap('n', '<C-_>', '<Plug>(comment_toggle_linewise_current)j', "Toggle Line Comment")
+vim.keymap.set('n', '<C-_>', '<Plug>(comment_toggle_linewise_current)j', { nowait = true, desc = "Toggle Line Comment" })
 -- macos:
-k.keymap('n', '<C-/>', '<Plug>(comment_toggle_linewise_current)j', "Toggle Line Comment")
+vim.keymap.set('n', '<C-/>', '<Plug>(comment_toggle_linewise_current)j', { nowait = true, desc = "Toggle Line Comment" })
 
-k.keymap('n', '<C-e>',
+vim.keymap.set('n', '<C-d>',
   function()
     vim.diagnostic.jump({
       count = 1,
@@ -191,12 +187,11 @@ k.keymap('n', '<C-e>',
       },
       wrap = true
     })
-  end, "Next Error")
+  end, { nowait = true, desc = "Next Error" })
 
 vim.keymap.set({ 'n' }, '<C-w>', '<CMD>qa!<CR>', { desc = "Quit Without Saving" })
-k.keymap('n', '<C-s>', '<CMD>w<CR>', "Save File")
-k.keymap('i', '<C-s>', '<C-o>:w<CR>', "Save File")
-
+vim.keymap.set('n', '<C-s>', '<CMD>w<CR>', { nowait = true, desc = "Save File" })
+vim.keymap.set('i', '<C-s>', '<C-o>:w<CR>', { nowait = true, desc = "Save File" })
 
 vim.keymap.set({ 'n', 'x' }, 'B', function() require "dap".toggle_breakpoint() end, { desc = "Toggle Breakpoint" })
 

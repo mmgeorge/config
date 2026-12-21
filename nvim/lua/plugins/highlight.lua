@@ -1,5 +1,3 @@
-local key = require("keyboard_layout").key
-
 local colors = {
   red = "#ef3573",
   off_white = "#ccdbed",
@@ -23,8 +21,8 @@ return {
         scroll_center = true,
         search_key = "<leader>XX",
         cancel_search_key = "<leader>XX",
-        color_key = "<leader>" .. key("h"),
-        cancel_color_key = "<leader>" .. key("H"),
+        color_key = "<leader>j",
+        cancel_color_key = "<leader>J",
       }
     end
   },

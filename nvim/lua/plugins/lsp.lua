@@ -91,7 +91,6 @@ return {
 
       vim.lsp.enable('nushell')
 
-      local action_key = "<Leader>" .. require("keyboard_layout").key("a")
       vim.api.nvim_create_autocmd('LspAttach', {
         group = vim.api.nvim_create_augroup('UserLspConfig', {}),
         callback = function(ev)
@@ -99,7 +98,7 @@ return {
           if not client then return end
           client.server_capabilities.semanticTokensProvider = nil
           if client:supports_method("textDocument/codeAction", ev.buf) then
-            require("cursor_picker").bind_code_actions(ev.buf, action_key)
+            require("cursor_picker").bind_code_actions(ev.buf, "<Leader>r")
           end
         end,
       })

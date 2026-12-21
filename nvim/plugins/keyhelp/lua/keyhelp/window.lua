@@ -2,7 +2,6 @@ local api = vim.api
 local mappings = require("keyhelp.mappings")
 local M = {}
 local ns = api.nvim_create_namespace("keyhelp")
-local layers = { "Base", "Leader", "Ctrl", "Meta", "Spc" }
 local modes = { n = "Normal", i = "Insert", x = "Visual", o = "Op-Pend" }
 local next_mode = { n = "i", i = "x", x = "o", o = "n" }
 local bottom_border = { "─", "─", "─", " ", " ", " ", " ", " " }
@@ -17,13 +16,31 @@ local function fit(text, width)
 end
 
 local function layer_prefix(view)
-  return view.layer == 2 and (vim.g.mapleader or "\\") or ""
+  if view.layer == "Leader" then return vim.keycode("<Leader>") end
+  if view.layer == "Local" then return vim.keycode("<LocalLeader>") end
+  return ""
+end
+
+local function layer_maps(view)
+  if view.layer == "Local" then return view.local_maps end
+  return view.maps
+end
+
+local function load_layers(view, bindings)
+  view.maps, view.special, view.local_maps = mappings.split_layout(bindings, view.rows)
+  local layers = { "Base", "Leader" }
+  if next(view.local_maps) or view.special.local_leader then layers[#layers+1] = "Local" end
+  layers[#layers+1] = "Ctrl"
+  layers[#layers+1] = "Meta"
+  if #view.special > 0 then layers[#layers+1] = "Spc" end
+  view.layers = layers
+  if not vim.tbl_contains(layers, view.layer) then view.layer = "Base" end
 end
 
 local function append_chord(title, view, available)
   local path = view.path
-  local shift = view.shift and layers[view.layer] ~= "Spc" and "⇧ " or ""
-  local remaining = available - #layers[view.layer] - vim.fn.strdisplaywidth(shift)
+  local shift = view.shift and view.layer ~= "Spc" and "⇧ " or ""
+  local remaining = available - #view.layer - vim.fn.strdisplaywidth(shift)
   while path ~= "" do
     local key = mappings.first_key(path)
     local name = vim.fn.keytrans(key) .. " "
@@ -37,7 +54,9 @@ local function append_chord(title, view, available)
     remaining = remaining - size
     path = path:sub(#key + 1)
   end
-  if shift ~= "" then title[#title+1] = { shift, "KeyhelpKey" } end
+  if shift ~= "" and available >= #view.layer + vim.fn.strdisplaywidth(shift) then
+    title[#title+1] = { shift, "KeyhelpKey" }
+  end
 end
 
 local function header(view, width)
@@ -46,21 +65,29 @@ local function header(view, width)
   local selected = bottom and "KeyhelpSelected" or "Visual"
   local hint = bottom and "KeyhelpHint" or "Comment"
   local available = width - #mode
-  local tabs = " " .. table.concat(layers, "  ") .. " "
+  local spaced_width = #table.concat(view.layers, "  ") + 2
+  local spacing = spaced_width <= available and "  " or " "
+  local padding = spacing == "  " and " " or ""
+  local tabs = table.concat(view.layers, spacing)
+  local tab_width = #tabs + 2 * #padding
   local title = { { mode, bottom and "KeyhelpSection" or "FloatTitle" } }
   if bottom then
     append_chord(title, view, available)
     for i = 2, #title do available = available - vim.fn.strdisplaywidth(title[i][1]) end
   end
-  if #tabs > available then
-    local active = vim.trim(fit(layers[view.layer], available))
+  if tab_width > available then
+    local active = vim.trim(fit(view.layer, available))
     title[#title+1] = { string.rep("─", available - vim.fn.strdisplaywidth(active)), "FloatBorder" }
     title[#title+1] = { active, selected }
     return title
   end
-  title[#title+1] = { string.rep("─", available - #tabs), "FloatBorder" }
-  for i, name in ipairs(layers) do
-    title[#title+1] = { " " .. name .. " ", view.layer == i and selected or hint }
+  if available > tab_width then
+    title[#title+1] = { string.rep("─", available - tab_width), "FloatBorder" }
+  end
+  for i, name in ipairs(view.layers) do
+    local leading = i == 1 and padding or spacing
+    local trailing = i == #view.layers and padding or ""
+    title[#title+1] = { leading .. name .. trailing, view.layer == name and selected or hint }
   end
   return title
 end
@@ -79,10 +106,10 @@ local function keyboard(view, widths)
   local bottom = view.dock == "bottom"
   local hint = bottom and "KeyhelpHint" or "Comment"
   local key_group = bottom and "KeyhelpKey" or "Special"
-  local layer = layers[view.layer]
+  local layer = view.layer
   local prefix = layer_prefix(view) .. view.path
   local modifier = view.path == "" and layer or "Base"
-  local choices = mappings.children(view.maps, prefix)
+  local choices = mappings.children(layer_maps(view), prefix)
   local lines, marks = {}, {}
   local function append(value, group)
     local col = #lines[#lines]
@@ -134,17 +161,18 @@ local function keyboard(view, widths)
   return lines, marks
 end
 
-local function special_keys(view, widths, height)
+local function special_keys(view, widths, height, entries)
   local lines, marks = {}, {}
   local bottom = view.dock == "bottom"
   local per_page = #widths * math.min(height, view.dock == "bottom" and 11 or 17)
-  local pages = math.max(1, math.ceil(#view.special / per_page))
-  view.page = (view.page - 1) % pages + 1
-  local first = (view.page - 1) * per_page + 1
-  for i = first, math.min(first + per_page - 1, #view.special), #widths do
+  local pages = math.max(1, math.ceil(#entries / per_page))
+  local page = (view.page - 1) % pages + 1
+  if not view.auto then view.page = page end
+  local first = (page - 1) * per_page + 1
+  for i = first, math.min(first + per_page - 1, #entries), #widths do
     local line = ""
     for column, width in ipairs(widths) do
-      local item = view.special[i+column-1]
+      local item = entries[i+column-1]
       if bottom and item then
         local size = math.min(width - 2, vim.fn.strdisplaywidth(item.key))
         local key = fit(item.key, size)
@@ -166,14 +194,36 @@ local function special_keys(view, widths, height)
   return lines, marks
 end
 
+local function render_body(view, widths, height)
+  if view.layer == "Spc" then return special_keys(view, widths, height, view.special) end
+  if not view.auto then return keyboard(view, widths) end
+  local prefix = layer_prefix(view) .. view.path
+  local extra = {}
+  for _, item in ipairs(view.special) do
+    if #item.sequence > #prefix and vim.startswith(item.sequence, prefix) then extra[#extra+1] = item end
+  end
+  if #extra > 0 and not next(mappings.children(layer_maps(view), prefix)) then
+    return special_keys(view, widths, height, extra)
+  end
+  local lines, marks = keyboard(view, widths)
+  if #extra > 0 and height > #lines then
+    local more_lines, more_marks = special_keys(view, widths, height - #lines, extra)
+    for _, mark in ipairs(more_marks) do
+      mark[1] = mark[1] + #lines
+      marks[#marks+1] = mark
+    end
+    vim.list_extend(lines, more_lines)
+  end
+  return lines, marks
+end
+
 local function draw(view)
   local width = vim.o.columns - 2
   if view.dock == "bottom-right" then width = math.min(40, width) end
   local height = vim.o.lines - vim.o.cmdheight - 2
   if width < (view.dock == "bottom" and 17 or 12) or height < 1 then return end
-  local render = layers[view.layer] == "Spc" and special_keys or keyboard
   local bottom = view.dock == "bottom"
-  local lines, marks = render(view, column_widths(view.dock, width), bottom and math.max(1, height - 2) or height)
+  local lines, marks = render_body(view, column_widths(view.dock, width), bottom and math.max(1, height - 2) or height)
   if bottom and height >= #lines + 2 then
     table.insert(lines, 1, "")
     lines[#lines+1] = ""
@@ -209,9 +259,10 @@ function M.close(view)
 end
 
 function M.open(opts)
-  local maps, special = mappings.split_layout(opts.maps, opts.rows)
-  local view = { buf = api.nvim_create_buf(false, true), rows = opts.rows, maps = maps, special = special, dock = opts.dock,
-    auto = opts.auto, shift = opts.shift, layer = opts.layer or 1, path = opts.path or "", page = 1, mode = opts.mode, history = {} }
+  local view = { buf = api.nvim_create_buf(false, true), rows = opts.rows, dock = opts.dock,
+    auto = opts.auto, shift = opts.shift, layer = opts.layer or "Base", path = opts.path or "", page = 1,
+    mode = opts.mode, history = {} }
+  load_layers(view, opts.maps)
   vim.bo[view.buf].bufhidden = "wipe"
   vim.bo[view.buf].filetype = "Keyhelp"
   draw(view)
@@ -230,15 +281,19 @@ function M.open(opts)
     view.layer = layer
     view.path, view.history, view.page = "", {}, 1
   end
+  local function cycle_layer(step)
+    local index = vim.fn.index(view.layers, view.layer)
+    select_layer(view.layers[(index + step) % #view.layers + 1])
+  end
   for base in pairs(view.keys) do
     local function follow_prefix(shifted)
-      if layers[view.layer] == "Spc" then return end
+      if view.layer == "Spc" then return end
       local key = view.keys[base]
       if shifted and not view.shift then
-        key = mappings.key(base, view.path == "" and layers[view.layer] or "Base", true)
+        key = mappings.key(base, view.path == "" and view.layer or "Base", true)
       end
       local prefix = layer_prefix(view) .. view.path
-      local item = mappings.children(view.maps, prefix)[key]
+      local item = mappings.children(layer_maps(view), prefix)[key]
       if item and item.more then
         table.insert(view.history, view.path)
         view.path, view.page = view.path .. key, 1
@@ -251,19 +306,26 @@ function M.open(opts)
   map("<Tab>", function()
     view.mode = next_mode[view.mode]
     local bindings = mappings.collect(opts.source_buf, view.mode, opts.labels)
-    view.maps, view.special = mappings.split_layout(bindings, view.rows)
+    load_layers(view, bindings)
     select_layer(view.layer)
   end)
-  map("<Left>", function() select_layer((view.layer - 2) % #layers + 1) end)
-  map("<Right>", function() select_layer(view.layer % #layers + 1) end)
-  map("<Space>", function() select_layer(2) end)
+  map("<Left>", function() cycle_layer(-1) end)
+  map("<Right>", function() cycle_layer(1) end)
+  map("<Space>", function() select_layer("Leader") end)
   map("<F2>", function()
-    if layers[view.layer] ~= "Spc" then view.shift = not view.shift end
+    if view.layer ~= "Spc" then view.shift = not view.shift end
   end)
-  map("<BS>", function() view.path = table.remove(view.history) or "" end)
+  local function go_back()
+    view.path = table.remove(view.history) or ""
+  end
+  map("<BS>", go_back)
+  map("<Esc>", function()
+    if #view.history == 0 then return M.close(view) end
+    go_back()
+  end)
   map("<PageDown>", function() view.page = view.page + 1 end)
   map("<PageUp>", function() view.page = view.page - 1 end)
-  for _, key in ipairs({ "?", "<Esc>" }) do map(key, function() M.close(view) end) end
+  map("?", function() M.close(view) end)
   local cleanup = api.nvim_create_autocmd("WinClosed", { pattern = tostring(opts.source), once = true,
     callback = function() M.close(view) end })
   api.nvim_create_autocmd("BufWipeout", { buffer = view.buf, once = true,

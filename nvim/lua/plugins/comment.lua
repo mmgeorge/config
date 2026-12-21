@@ -1,5 +1,3 @@
-local key = require("keyboard_layout").key
-
 return {
   {
     'numToStr/Comment.nvim',
@@ -9,12 +7,12 @@ return {
       sticky = true,
       ignore = nil,
       toggler = {
-        line = key('gcc'),
-        block = key('gbc'),
+        line = 'kmm',
+        block = 'kvm',
       },
       opleader = {
-        line = key('gc'),
-        block = key('gb'),
+        line = 'km',
+        block = 'kv',
       },
       extra = {
         above = 'gcO',

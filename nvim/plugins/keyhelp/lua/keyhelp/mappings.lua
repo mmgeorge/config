@@ -1,16 +1,18 @@
 local plugin_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
 local builtins = dofile(vim.fs.joinpath(plugin_root, "codegen", "builtins.lua"))
 local M = {}
--- Reserve these roots even if their global descendants load after a local map.
-M.triggers = { n = { "<Leader>", "o" }, x = { "<Leader>" } }
 
 -- The mapping callback owns its short label. Replacing or removing the
 -- mapping cannot leave stale metadata on the same key in a reused buffer.
 local labels = setmetatable({}, { __mode = "k" })
 local triggers = setmetatable({}, { __mode = "k" })
-function M.trigger(callback)
-  triggers[callback] = true
+function M.trigger(callback, key)
+  triggers[callback] = key
   return callback
+end
+
+function M.trigger_key(callback)
+  return triggers[callback]
 end
 
 function M.label(callback, label)
@@ -71,7 +73,7 @@ local function builtin_name(mode, rhs)
 end
 
 local function description(map, mode)
-  if (map.rhs and map.rhs:lower() == "<nop>") or triggers[map.callback] then return nil end
+  if map.rhs == "" or (map.rhs and map.rhs:lower() == "<nop>") then return nil end
   if map.desc then return map.desc end
   if not map.rhs then return "Mapped" end
   if map.noremap == 1 and map.expr == 0 then
@@ -86,13 +88,14 @@ function M.collect(buf, mode, action_labels)
   for scope, list in ipairs({ vim.api.nvim_get_keymap(mode), vim.api.nvim_buf_get_keymap(buf, mode) }) do
     for _, map in ipairs(list) do
       local lhs = map.lhsraw or vim.keycode(map.lhs)
-      if not map.lhs:lower():match("^<plug>") and not map.lhs:lower():match("^<snr>") then
+      if not triggers[map.callback] and not map.lhs:lower():match("^<plug>") and not map.lhs:lower():match("^<snr>") then
         local desc = description(map, mode)
         local entry = desc and {
           desc = desc,
           label = labels[map.callback] or (action_labels and action_labels[map.desc]),
           local_map = scope == 2,
           nowait = map.nowait == 1,
+          lhs = vim.keycode(map.lhs),
         }
         result[lhs] = entry
         if map.lhsrawalt then result[map.lhsrawalt] = entry end
@@ -128,7 +131,7 @@ end
 -- Only the first key can use a modifier layer. Chords continue on the base grid.
 local function on_grid(sequence, base, roots, leader)
   local rest = sequence
-  if vim.startswith(rest, leader) and #rest > #leader then
+  if leader then
     rest = rest:sub(#leader + 1)
   else
     local key = M.first_key(rest)
@@ -142,14 +145,23 @@ local function on_grid(sequence, base, roots, leader)
   return true
 end
 
+local function leader_prefix(sequence, leader, local_leader)
+  if leader ~= local_leader and #sequence > #local_leader and vim.startswith(sequence, local_leader) then
+    return "Local", local_leader
+  end
+  if #sequence > #leader and vim.startswith(sequence, leader) then return "Leader", leader end
+end
+
 function M.split_layout(maps, rows)
   local base, roots = layout_keys(rows)
-  local leader = vim.g.mapleader or "\\"
-  local grid, remaining = {}, {}
+  local global_prefix, local_prefix = vim.keycode("<Leader>"), vim.keycode("<LocalLeader>")
+  local grid, local_grid, remaining = {}, {}, {}
   for sequence, entry in pairs(maps) do
+    local layer, leader = leader_prefix(sequence, global_prefix, local_prefix)
     -- Both raw encodings of a mapping share an entry. Prefer the grid for either.
     if on_grid(sequence, base, roots, leader) then
-      grid[sequence] = entry
+      local target = layer == "Local" and local_grid or grid
+      target[sequence] = entry
       remaining[entry] = false
     elseif remaining[entry] == nil then
       remaining[entry] = sequence
@@ -158,15 +170,14 @@ function M.split_layout(maps, rows)
   local special = {}
   for entry, sequence in pairs(remaining) do
     if sequence then
-      local name = vim.fn.keytrans(sequence)
-      if vim.startswith(sequence, leader) and #sequence > #leader then
-        name = "Leader " .. vim.fn.keytrans(sequence:sub(#leader + 1))
-      end
-      special[#special+1] = { key = name:gsub("^<([^>]+)>$", "%1"), label = entry.label or entry.desc }
+      local layer, leader = leader_prefix(sequence, global_prefix, local_prefix)
+      local name = leader and layer .. " " .. vim.fn.keytrans(sequence:sub(#leader + 1)) or vim.fn.keytrans(sequence)
+      if layer == "Local" then special.local_leader = true end
+      special[#special+1] = { key = name:gsub("^<([^>]+)>$", "%1"), label = entry.label or entry.desc, sequence = sequence }
     end
   end
   table.sort(special, function(a, b) return a.key < b.key end)
-  return grid, special
+  return grid, special, local_grid
 end
 
 function M.children(maps, prefix)

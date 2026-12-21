@@ -16,24 +16,37 @@ chord. Press that key in Keyhelp to see the next keys.
 | Key | In Keyhelp |
 | --- | --- |
 | Tab | Browse Normal, Insert, Visual and Operator-pending mappings |
-| Left / Right | Cycle Base, Leader, Ctrl, Meta and Spc |
+| Left / Right | Cycle Base, Leader, Local, Ctrl, Meta and Spc |
 | Space | Jump to Leader |
 | F2 | Toggle shifted keys on the keyboard layers |
 | Letter or punctuation | Follow a chord marked with `›` |
 | Backspace | Go back one prefix |
 | Page Down / Page Up | Cycle pages in Spc |
-| Escape or `?` | Close |
+| Escape | Go back one prefix or close at the top level |
+| `?` | Close from any level |
 
-Spc lists shortcuts that use keys outside the keyboard layout, including
+Local appears only when LocalLeader differs from Leader and the current
+mode has LocalLeader shortcuts. When both leaders use the same key,
+Leader shows both sets of shortcuts. A buffer-local shortcut hides the
+global shortcut with the same sequence in both the browser and preview.
+
+Spc appears only for shortcuts that use keys outside the keyboard layout, including
 parentheses, function keys and modified keys such as `C-_`. It shows the full
 sequence for chords. Press Left from Base to go directly to Spc.
 Changing modes in Keyhelp keeps the current layer and leaves the source
 buffer’s editing mode unchanged.
 
-Pause after Leader in Normal or Visual mode, or `o` in Normal mode, to see
-the next keys after 200 ms. The preview leaves focus in the source window.
-Continue typing to run the command or press Escape to cancel. An existing
-buffer-local mapping on the trigger itself takes priority.
+Pause partway through a mapped chord in Normal or Visual mode for 500 ms
+to see the next keys. Each key restarts the delay until the preview opens.
+The preview then updates immediately and leaves focus in the source window.
+Continue typing to run the command, press Backspace to go up one level,
+or press Escape to cancel.
+
+Keyhelp discovers prefixes from multi-key mappings at setup, on buffer
+entry, when the filetype changes and when an LSP client attaches. It leaves
+existing buffer-local actions on the first key untouched. Set
+`auto.enabled = false` to keep only the manual browser, or list first keys
+in `auto.exclude` to skip specific prefixes.
 
 The [local lazy.nvim spec](../../lua/plugins/keyhelp.lua) selects `apt3` with the Angle modification.
 Other built-ins are `qwerty`, `colemak`, and `dvorak`. For a custom layout,
@@ -44,6 +57,6 @@ This changes the display order only.
 opts = {
   dock = "bottom",
   layout = { "wgdfbqluoy", "rsthkjneai", "cmpvxz;,./" },
-  delay = 200,
+  auto = { enabled = true, delay = 500, modes = { "n", "x" }, exclude = {} },
 },
 ```

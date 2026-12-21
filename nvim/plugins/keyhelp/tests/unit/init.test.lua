@@ -15,6 +15,22 @@ T["local plugin configures the global mapping on startup"] = function()
   eq(keymap.get("?").desc, "Keyhelp")
 end
 
+T["editor mappings keep chord prefixes separate from standalone actions"] = function()
+  require("keymap")
+  local mappings = require("keyhelp.mappings")
+  local normal = mappings.collect(0, "n")
+  for _, prefix in ipairs({ "g", "o", "z" }) do
+    eq(normal[prefix], nil)
+    assert(next(mappings.children(normal, prefix)))
+  end
+  eq(normal.gsa.desc, "Split Window")
+  eq(normal.ol.desc, "Show Hover")
+  eq(keymap.get("g", { mode = "x" }).rhs, "w")
+  eq(keymap.get("g", { mode = "o" }).rhs, "w")
+  eq(keymap.get("<C-d>").desc, "Next Error")
+  eq(keymap.get("<Leader>l").desc, "Copy to Clipboard")
+end
+
 T["layout validates positions and shifted punctuation"] = function()
   local mappings = require("keyhelp.mappings")
   for _, layout in ipairs({ "qwerty", "apt3", "colemak", "dvorak" }) do
@@ -111,7 +127,13 @@ T["bottom title follows chord and shift changes without moving the keyboard"] = 
   check_title("<BS>", "› f ⇧ ")
   check_title("<F2>", "› f ")
   check_title("<BS>", "")
+  check_title("f", "› f ")
+  check_title("g", "› f › g ")
+  check_title("<Esc>", "› f ")
+  check_title("<Esc>", "")
+  local picker = vim.api.nvim_get_current_win()
   keymap.invoke("<Esc>")
+  eq(vim.api.nvim_win_is_valid(picker), false)
 end
 
 T["bottom-right dock shows local overrides, nested Leader and shifted actions"] = function()
@@ -125,10 +147,13 @@ T["bottom-right dock shows local overrides, nested Leader and shifted actions"] 
   bind("b", "Archive Documents")
   vim.keymap.set("n", "g", "u", { buffer = true })
   vim.keymap.set("n", "d", "u", { buffer = true, desc = "Undo Edit" })
-  bind("<leader>gR", "Review changes")
+  vim.keymap.set("n", "<Leader>gR", function() end, { desc = "Review changes" })
+  bind("(", "Start Group")
   bind("<C-s>", "Submit draft")
   bind("<M-s>", "Edit queued")
-  help.setup({ layout = "apt3", dock = "bottom-right", labels = { ["Local action"] = "Local" } })
+  help.setup({
+    layout = "apt3", dock = "bottom-right", auto = { enabled = false }, labels = { ["Local action"] = "Local" },
+  })
   eq(keymap.get("?").buffer, 0)
   keymap.invoke("?")
   eq(vim.bo.filetype, "Keyhelp")
@@ -160,11 +185,12 @@ end
 
 T["Tab cycles source buffer modes on the selected layer"] = function()
   vim.cmd.enew()
+  vim.g.mapleader, vim.g.maplocalleader = " ", ","
   local modes = { n = "Normal", i = "Insert", x = "Visual", o = "Op-Pend" }
   for mode, name in pairs(modes) do
     vim.keymap.set(mode, "<Leader>w", function() end, { buffer = true, desc = name .. " action" })
   end
-  require("keyhelp").setup()
+  require("keyhelp").setup({ auto = { enabled = false } })
   keymap.invoke("?")
   keymap.invoke("<Right>")
   for _, mode in ipairs({ "i", "x", "o", "n" }) do
@@ -175,8 +201,51 @@ T["Tab cycles source buffer modes on the selected layer"] = function()
   keymap.invoke("<Esc>")
 end
 
+T["shared leaders combine bindings on Leader with local precedence"] = function()
+  vim.cmd.enew()
+  vim.g.mapleader, vim.g.maplocalleader = " ", " "
+  vim.keymap.set("n", "<Leader>w", function() end, { desc = "Track bird" })
+  vim.keymap.set("n", "<Leader>r", function() end, { desc = "Ring bird" })
+  vim.keymap.set("n", "<LocalLeader>r", function() end, { buffer = true, desc = "Log sighting" })
+  require("keyhelp").setup({ auto = { enabled = false } })
+  keymap.invoke("?")
+  keymap.invoke("<Space>")
+  assert(buffer.find_row(0, "w  Track bird"))
+  eq(buffer.find_row(0, "Ring bird"), nil)
+  assert(buffer.find_row(0, "r  Log sighting"))
+  local title = vim.api.nvim_win_get_config(0).title
+  local tabs = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, title))
+  eq(tabs:find("Local", 1, true), nil)
+  keymap.invoke("<Esc>")
+end
+
+T["mode changes skip unavailable Local and Spc tabs"] = function()
+  vim.cmd.enew()
+  vim.g.mapleader, vim.g.maplocalleader = " ", ","
+  vim.cmd.imapclear()
+  vim.keymap.set("n", "<LocalLeader>w", function() end, { buffer = true, desc = "Water rose" })
+  vim.keymap.set("n", "(", function() end, { buffer = true, desc = "Open journal" })
+  vim.keymap.set("i", "w", function() end, { buffer = true, desc = "Write note" })
+  vim.keymap.set("i", "<C-r>", function() end, { buffer = true, desc = "Record note" })
+  require("keyhelp").setup({ auto = { enabled = false } })
+  keymap.invoke("?")
+  keymap.invoke("<Space>")
+  keymap.invoke("<Right>")
+  assert(buffer.find_row(0, "w  Water rose"))
+  keymap.invoke("<Tab>")
+  local title = vim.api.nvim_win_get_config(0).title
+  local tabs = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, title))
+  eq(vim.endswith(tabs, " Base  Leader  Ctrl  Meta "), true)
+  assert(buffer.find_row(0, "w  Write note"))
+  keymap.invoke("<Space>")
+  keymap.invoke("<Right>")
+  assert(buffer.find_row(0, "r  Record note"))
+  keymap.invoke("<Esc>")
+end
+
 T["Spc gathers off-layout bindings and shows their complete chords"] = function()
   vim.cmd.enew()
+  vim.g.mapleader, vim.g.maplocalleader = " ", ","
   local function bind(key, desc)
     vim.keymap.set("n", key, function() end, { buffer = true, desc = desc })
   end
@@ -185,7 +254,7 @@ T["Spc gathers off-layout bindings and shows their complete chords"] = function(
   bind("<C-_>", "Split Group")
   bind("<Leader>g1", "Group One")
   bind("<C-g>", "Grid Action")
-  require("keyhelp").setup({ layout = "apt3" })
+  require("keyhelp").setup({ layout = "apt3", auto = { enabled = false } })
   keymap.invoke("?")
   eq(buffer.find_row(0, "Start Group"), nil)
   keymap.invoke("<Left>")
@@ -206,8 +275,10 @@ T["prefix dispatch respects immediate local leaves and cancellation"] = function
   end
   bind("<Leader>t")
   bind("<Leader>gr")
+  vim.keymap.set("n", "o", "<Nop>")
   bind("ok")
-  require("keyhelp").setup({ delay = 5 })
+  require("keyhelp").setup({ auto = { delay = 5 } })
+  eq(require("keyhelp.mappings").collect(0, "n").o, nil)
   keymap.feed("<Leader>t")
   isolation.drain_scheduled_work()
   keymap.feed("<Leader>gr")
