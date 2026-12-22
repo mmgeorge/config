@@ -1356,20 +1356,13 @@ const STOP_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// Wait this long for the interrupt before warning the user that it is still outstanding.
 const STOP_INTERRUPT_WARNING: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Bound provider termination after an unsuccessful interrupt.
-///
-/// Termination ends processes through the operating system and normally finishes in well under
-/// a second. A termination that outlives this deadline is reported as a failed stop cleanup, so
-/// the restart behind it and every prompt behind that restart get an answer.
-const STOP_TERMINATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Record how an explicit Stop ended the provider work it stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopCollection {
     /// Collection completed without forcibly terminating the binding.
     Collected,
-    /// The provider processes were terminated, so the provider restarts before the next turn.
-    Terminated,
+    /// Recovery retires the failed binding before the next turn.
+    Retiring,
 }
 
 /// Select native work to perform while retiring a foreground runtime.
@@ -1440,7 +1433,7 @@ impl StopTarget {
             .map(drop)
     }
 
-    fn can_terminate(
+    fn can_retire(
         &self,
         scope: &crate::provider::InvocationScope,
     ) -> Result<bool, crate::provider::ProviderError> {
@@ -1552,7 +1545,7 @@ async fn collect_failed_foreground(
                     recovery = Recovery::Replace(failure.cause);
                     stop_failure = Some((failure.cause, failure.message));
                     if failure.cause == RestartCause::BindingInvalidated
-                        || !target.can_terminate(&failure.scope)?
+                        || !target.can_retire(&failure.scope)?
                     {
                         return Ok(());
                     }
@@ -1562,8 +1555,8 @@ async fn collect_failed_foreground(
                     if !Arc::ptr_eq(&services.provider.read().unwrap_or_else(std::sync::PoisonError::into_inner), &provider) {
                         return Ok(());
                     }
-                    stop = Some(StopCollection::Terminated);
-                    return terminate_stopped_binding(&provider, &target).await;
+                    stop = Some(StopCollection::Retiring);
+                    return provider.retire_interrupted_owner(&target.scope.owner(), &target.engine).await;
                 }
                 let result = match collected {
                     Some(result) => result,
@@ -1738,27 +1731,7 @@ fn report_interrupt_failure(
     StopInterruptFailure { scope, cause, message }
 }
 
-async fn terminate_stopped_binding(
-    provider: &crate::provider::Provider,
-    target: &StopTarget,
-) -> Result<(), crate::provider::ProviderError> {
-    tokio::time::timeout(
-        STOP_TERMINATION_DEADLINE,
-        OwnerServices::terminate_binding(
-            provider,
-            &target.scope.owner(),
-            Some(&target.engine),
-            "stop_interrupt_unconfirmed",
-        ),
-    )
-    .await
-    .map_err(|_| crate::provider::ProviderError::failure(
-        forge_provider_api::ProviderOperation::ThreadClose,
-        forge_provider_api::ProviderFailureKind::Timeout,
-    ))?
-}
-
-/// Retain an interrupt diagnostic before issuing any binding termination.
+/// Publish the interrupt failure before starting binding recovery.
 pub(super) fn publish_stop_interrupt(
     services: &OwnerServices,
     code: &'static str,

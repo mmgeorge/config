@@ -4969,7 +4969,7 @@ local function session_tabs(transcript_blocks)
   local deleted_by_id = {}
   local document_request_by_session = {}
   local open_document_by_session = {}
-  local termination = { requests = {}, fail_next = false }
+  local stop = { requests = {}, fail_next = false }
   local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
 
   ---@param session_id string
@@ -5037,11 +5037,11 @@ local function session_tabs(transcript_blocks)
   host:handle(rpc.active.state_get, function(request)
     reply(request, session_snapshot(request.spec.session_id))
   end)
-  host:handle(rpc.active.terminate, function(request)
-    termination.requests[#termination.requests + 1] = request.spec
-    if termination.fail_next then
-      termination.fail_next = false
-      request:fail("mock termination failure", { code = "shutdown_failed" })
+  host:handle(rpc.active.stop, function(request)
+    stop.requests[#stop.requests + 1] = request.spec
+    if stop.fail_next then
+      stop.fail_next = false
+      request:fail("mock stop failure", { code = "shutdown_failed" })
     else
       local session_id = request.spec.session_id
       open_document_by_session[session_id] = nil
@@ -5119,7 +5119,7 @@ local function session_tabs(transcript_blocks)
   return {
     create = create_session, action = picker_action, registry = navigation._registry_for_test(),
     deleted = deleted_by_id, requests = document_request_by_session, failures = failures,
-    termination = termination, snapshot = session_snapshot, attached = attached,
+    stop = stop, snapshot = session_snapshot, attached = attached,
     controller = controller, session = session, picker = picker, host = host,
   }
 end
@@ -5293,7 +5293,7 @@ T["worktree submits the original session through current branch setup without a 
   tabs.controller.submit()
   wait_until(function() return handed ~= nil end, "Missing handoff: " .. vim.inspect(tabs.failures))
   eq({ handed.session_id, handed.workspace, handed.prompt.text }, { "orchard", checkout.path, "Count pears\nby season" })
-  eq(#tabs.termination.requests, 1)
+  eq(#tabs.stop.requests, 1)
   eq(state.timeline_tab, nil)
 end
 
@@ -5594,37 +5594,37 @@ T["session_picker_tabs"] = function()
   tabs.failures:assert_none()
 end
 
-T["session_picker_termination_failure_can_be_retried"] = function()
+T["session_picker_stop_failure_can_be_retried"] = function()
   local tabs = session_tabs()
   local alpha = tabs.create("alpha")
   local bravo = tabs.create("bravo")
   local bravo_tab = bravo.timeline_tab
-  tabs.termination.fail_next = true
+  tabs.stop.fail_next = true
 
   tabs.action(alpha, "bravo", "S", "n")
-  wait_until(function() return #tabs.termination.requests == 1 and #tabs.failures > 0 end,
-    "session termination failure was not reported")
-  eq(tabs.termination.requests[1].method, "session.active.terminate")
-  eq(tabs.termination.requests[1].session_id, "bravo")
-  assert(vim.api.nvim_tabpage_is_valid(bravo_tab), "failed termination closed the session tab")
-  assert(tabs.registry.bravo == bravo, "failed termination discarded the session view")
-  assert(tabs.picker.is_open("sessions"), "failed termination closed the picker")
-  eq(tabs.failures:messages(), { "mock termination failure" })
+  wait_until(function() return #tabs.stop.requests == 1 and #tabs.failures > 0 end,
+    "session stop failure was not reported")
+  eq(tabs.stop.requests[1].method, "session.active.stop")
+  eq(tabs.stop.requests[1].session_id, "bravo")
+  assert(vim.api.nvim_tabpage_is_valid(bravo_tab), "failed stop closed the session tab")
+  assert(tabs.registry.bravo == bravo, "failed stop discarded the session view")
+  assert(tabs.picker.is_open("sessions"), "failed stop closed the picker")
+  eq(tabs.failures:messages(), { "mock stop failure" })
 
   tabs.picker.close(true)
   tabs.action(alpha, "bravo", "S", "n")
-  wait_until(function() return #tabs.termination.requests == 2
+  wait_until(function() return #tabs.stop.requests == 2
       and not vim.api.nvim_tabpage_is_valid(bravo_tab) end,
-    "a second termination did not close the selected session")
-  eq(tabs.termination.requests[2].method, "session.active.terminate")
-  eq(tabs.termination.requests[2].session_id, "bravo")
+    "a second stop did not close the selected session")
+  eq(tabs.stop.requests[2].method, "session.active.stop")
+  eq(tabs.stop.requests[2].session_id, "bravo")
   eq(bravo.timeline_tab, nil)
   eq(bravo.transcript_win, nil)
   eq(bravo.composer_win, nil)
   eq(bravo.host_error, "Session stopped")
-  assert(tabs.registry.bravo == bravo, "termination discarded the composer needed for resume")
-  assert(vim.api.nvim_buf_is_valid(bravo.composer_buf), "termination deleted the composer buffer")
-  eq(tabs.failures:messages(), { "mock termination failure" })
+  assert(tabs.registry.bravo == bravo, "stop discarded the composer needed for resume")
+  assert(vim.api.nvim_buf_is_valid(bravo.composer_buf), "stop deleted the composer buffer")
+  eq(tabs.failures:messages(), { "mock stop failure" })
 end
 
 T["retained_session_replaces_current_tab_with_draft_intact"] = function()

@@ -4191,7 +4191,7 @@ impl HarnessBroker {
                 self.session.name.clone_from(&renamed.name);
                 encode_reply(id, (renamed, Vec::new()))
             }
-            RuntimeMethod::SessionStop | RuntimeMethod::SessionTerminate => crate::error::bail!(
+            RuntimeMethod::SessionStop => crate::error::bail!(
                 "session retirement must route through the process-wide session coordinator"
             ),
             RuntimeMethod::SessionFork => crate::error::bail!(

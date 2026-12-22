@@ -130,9 +130,12 @@ impl SessionController {
     ) -> Result<Baseline> {
         let mut prepared = None;
         // Ordinary streaming is merged at installation. Only saved-history changes require
-        // another read, and termination cancels the attachment between reads.
+        // another read. Check owner admission before each attempt.
         loop {
-            ensure!(!self.termination.is_cancelled(), "session owner is closing");
+            ensure!(
+                !self.input_stopping.load(Ordering::Acquire),
+                "session owner is closing"
+            );
             let started = std::time::Instant::now();
             let mut presentation = self
                 .presentation

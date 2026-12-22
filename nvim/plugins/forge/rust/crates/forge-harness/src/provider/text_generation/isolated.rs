@@ -421,9 +421,13 @@ async fn generate(
             let context = open_operation.context();
             if context.cancellation().is_cancelled() {
                 let cleanup = OperationControl::fresh(ProviderOperation::ThreadClose)?;
-                if let Err(secondary) = provider
-                    .thread_terminate_opening(cleanup.context(), &owner.thread_id(), context.id())
-                    .await
+                if let Err(secondary) = crate::provider::bridge::recovery::recover_opening(
+                    provider.as_ref(),
+                    cleanup.context(),
+                    &owner,
+                    context.id(),
+                )
+                .await
                 {
                     return Err(ProviderError::Combined {
                         primary: Box::new(primary),

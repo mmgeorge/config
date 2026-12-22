@@ -13,15 +13,6 @@ impl RpcRequest for StopSession {
     type Response = StoppedSession;
 }
 
-/// Force collection of only the addressed session.
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct TerminateSession {}
-
-impl RpcRequest for TerminateSession {
-    const METHOD: &'static str = "session.active.terminate";
-    type Response = StoppedSession;
-}
-
 /// Identifies the retired owner, including when a stop is retried.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StoppedSession {

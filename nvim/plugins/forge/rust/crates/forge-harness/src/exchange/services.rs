@@ -7,8 +7,6 @@ use std::{path::PathBuf, sync::Arc};
 /// Retain services for owner-issued preparation, local policy commits, and resource collection.
 #[derive(Clone)]
 pub(crate) struct OwnerServices {
-    /// Request binding termination for this controller's shutdown only.
-    pub(crate) termination: tokio_util::sync::CancellationToken,
     /// Publish a shutdown failure that requires an explicit retry.
     pub(crate) shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
     /// Reattach and initialize replacements through a weak service callback.
@@ -56,31 +54,6 @@ pub(crate) struct OwnerServices {
 }
 
 impl OwnerServices {
-    /// Terminate the captured binding after fencing its execution relay.
-    pub(crate) async fn terminate_binding(
-        provider: &crate::provider::Provider,
-        owner: &crate::provider::ThreadOwner,
-        engine: Option<&crate::provider::session_execution::SessionExecution>,
-        reason: &'static str,
-    ) -> Result<(), crate::provider::ProviderError> {
-        let session_id = owner.session_id();
-        tracing::warn!(
-            target: "forge::record", event_name = "provider.termination.requested",
-            %session_id, cause = reason,
-        );
-        if let Some(engine) = engine {
-            engine.begin_forced_stop();
-        }
-        let result = provider.session_terminate_native(owner).await;
-        tracing::info!(
-            target: "forge::record", event_name = "provider.termination.finished",
-            %session_id,
-            cause = reason,
-            succeeded = result.is_ok(),
-        );
-        result.map(|_| ())
-    }
-
     /// Publish changed settled task notices independently of the command's durable result.
     pub(super) fn publish_settled_task_notices(&self, mut exchange_ids: Vec<String>) {
         if exchange_ids.is_empty() {

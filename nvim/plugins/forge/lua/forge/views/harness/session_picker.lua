@@ -169,7 +169,7 @@ local function resume_session(workspace, entry, open_mode, close)
   local current_session = session.harness.session or {}
   local already_open = session_navigation.is_open(entry.id)
   if entry.active and not session_navigation.same_workspace(entry.workspace, workspace) then
-    notifications.warn("Terminate the session in its current workspace before resuming it here.", "ForgeSessions")
+    notifications.warn("Stop the session in its current workspace before resuming it here.", "ForgeSessions")
     return
   end
   if not already_open and entry.provider ~= current_session.provider then
@@ -259,12 +259,12 @@ end
 
 ---@param instance table
 ---@param entry? table
-local function terminate_session(instance, entry)
+local function stop_session(instance, entry)
   if active ~= instance or not entry or entry.active ~= true or stopping[entry.id] then return end
   local session_id = entry.id
   local host_generation = client.host_get_generation()
   stopping[session_id] = true
-  rpc.active.terminate(session_id, {}, function(result, failure)
+  rpc.active.stop(session_id, {}, function(result, failure)
     stopping[session_id] = nil
     if host_generation ~= client.host_get_generation() then return end
     if failure or not result or result.stopped ~= session_id then
@@ -423,9 +423,9 @@ build_spec = function(instance)
   }
   if instance.manage_sessions then
     row_action_list[#row_action_list + 1] = {
-      id = "terminate", key = control_keys.terminate, label = "terminate", show_hint = "after_search",
-      desc = "Terminate selected active session",
-      callback = function(context) terminate_session(instance, context.option and context.option.value) end,
+      id = "stop", key = control_keys.stop, label = "stop", show_hint = "after_search",
+      desc = "Stop selected active session",
+      callback = function(context) stop_session(instance, context.option and context.option.value) end,
     }
   end
   for _, scope in ipairs(instance.scope_list) do

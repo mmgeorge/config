@@ -1401,6 +1401,48 @@ async fn close_watermark_ends_when_the_owner_refuses_or_drops_a_published_event(
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Result<()> {
+    for (close_fails, termination_fails) in [(false, false), (true, false), (true, true)] {
+        let root = tempfile::tempdir()?;
+        let native = BridgeFixtureProvider::new(close_fails);
+        native
+            .terminate_fails
+            .store(termination_fails, Ordering::Release);
+        let provider = Arc::new(bridge(root.path(), native.clone()).await?);
+        let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
+            provider.clone(),
+            Arc::new(crate::trace::open(root.path())?),
+        );
+        let request = provider_request(root.path());
+        let owner = request.owner()?;
+        let engine = registry.owner(owner.clone()).await?;
+        provider.thread_open(request).await?;
+        let outcome = provider.retire_interrupted_owner(&owner, &engine).await;
+        if termination_fails {
+            let Err(ProviderError::Combined { primary, secondary }) = outcome else {
+                panic!("expected both close and termination failures, got {outcome:?}");
+            };
+            assert_eq!(primary.to_string(), "provider ThreadClose failed: Runtime");
+            assert_eq!(secondary.len(), 1);
+            assert_eq!(
+                secondary[0].to_string(),
+                "provider ThreadClose failed: Transport"
+            );
+        } else {
+            outcome?;
+        }
+        assert_eq!(native.retire_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            native.terminate_calls.load(Ordering::Acquire),
+            usize::from(close_fails)
+        );
+        registry.close().await?;
+        provider.shutdown().await?;
+    }
+    Ok(())
+}
+
 /// Run a hard stop whose provider streams one event between the stop's two halves, then restart.
 ///
 /// The exchange owner revokes its execution actor at once, and a spawned collection terminates
@@ -1448,7 +1490,10 @@ async fn restart_after_forced_stop_with_a_streamed_event(
     })
     .await?;
 
-    let terminated = provider.session_terminate_native(&owner).await.map(|_| ());
+    let terminated = provider
+        .recover_failed_retirement(&owner, Some(&engine), &ProviderError::MutationUnconfirmed)
+        .await
+        .map(drop);
     // The owner consumes its last observations before it replaces the generation.
     let inbox = registry.observer(owner.clone())?;
     inbox.close();

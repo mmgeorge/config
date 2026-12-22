@@ -58,10 +58,10 @@ function M.start(state, prompt, take)
       return
     end
     local restore = take(state)
-    rpc.active.terminate(session.id, {}, function(result, failure)
+    rpc.active.stop(session.id, {}, function(result, failure)
       if failure or not result or result.stopped ~= session.id or client.host_get_generation() ~= generation then
         restore()
-        notifications.error(failure or "Could not confirm session termination", "ForgeHarness")
+        notifications.error(failure or "Could not confirm session stop", "ForgeHarness")
         return
       end
       navigation.session_stopped(session.id, result.runtime_epoch, function() end)

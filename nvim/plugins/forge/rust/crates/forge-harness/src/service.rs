@@ -676,12 +676,7 @@ impl SessionRuntime {
         let _activity = self.admit().await?;
         let policy = forge_protocol::contract::method_policy(&request.method)
             .context("unknown Forge method")?;
-        if policy.ownership != Ownership::Required
-            || matches!(
-                request.method.as_str(),
-                "session.active.stop" | "session.active.terminate"
-            )
-        {
+        if policy.ownership != Ownership::Required || request.method == "session.active.stop" {
             return Ok(None);
         }
         let session_id = session_id.context("an explicit session_id is required")?;
@@ -1367,8 +1362,6 @@ struct SessionController {
     input_stopping: AtomicBool,
     /// Serialize shutdown of this controller with deletion and other stop requests.
     stop_request: Mutex<()>,
-    /// Escalate shutdown of this controller without touching another runtime epoch.
-    termination: tokio_util::sync::CancellationToken,
     /// Notify the caller when collection stops making progress and needs an explicit retry.
     shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
@@ -1543,7 +1536,6 @@ impl SessionController {
             input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
             stop_request: Mutex::new(()),
-            termination: tokio_util::sync::CancellationToken::new(),
             shutdown_failure: tokio::sync::watch::Sender::new(None),
             data_root: broker.data_root.clone(),
             observer,
@@ -1567,7 +1559,6 @@ impl SessionController {
             controller.broker.clone(),
             controller.observer.session_id().to_owned(),
             crate::exchange::OwnerServices {
-                termination: controller.termination.clone(),
                 shutdown_failure: controller.shutdown_failure.clone(),
                 provider_lifecycle: controller.provider_lifecycle(),
                 publications: controller.publications.clone(),
@@ -1712,13 +1703,14 @@ impl SessionController {
                 ),
             }
         }
-        if !retired {
-            match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, registry.terminate(&owner)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => retain_shutdown_failure(
+        if !retired && let Some(primary) = &retirement_failure {
+            let recovery = registry.recover_failed_retirement(&owner, primary);
+            match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, recovery).await {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(error)) | Err(error)) => retain_shutdown_failure(
                     &mut failure,
                     crate::error::HarnessError::from(error)
-                        .context("terminate the failed provider binding"),
+                        .context("recover the failed provider binding"),
                 ),
                 Err(error) => retain_shutdown_failure(
                     &mut failure,
@@ -2481,13 +2473,9 @@ async fn dispatch_session(
             .await
             .map(|_| None);
     }
-    if matches!(
-        method,
-        RuntimeMethod::SessionStop | RuntimeMethod::SessionTerminate
-    ) {
+    if method == RuntimeMethod::SessionStop {
         return Box::pin(stop_session::respond(
             &registry,
-            method == RuntimeMethod::SessionTerminate,
             &session_id,
             request.id,
             message_sink,

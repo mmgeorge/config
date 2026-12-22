@@ -24,6 +24,7 @@ use super::{
 
 mod fork_open;
 mod history_operation;
+pub(super) mod recovery;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -3126,172 +3127,6 @@ impl ProviderBridge {
         self.retire_owner(owner).await
     }
 
-    /// Collect the exact opening of a fenced owner whose orderly retirement failed.
-    pub(crate) async fn collect_retired_opening(
-        &self,
-        owner: &ThreadOwner,
-    ) -> Result<bool, ProviderError> {
-        let _admission = self.provider_shared().await;
-        let _owner = self
-            .owner_exclusive(ProviderOperation::ThreadClose, owner, None)
-            .await?;
-        let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
-            return Ok(false);
-        };
-        if !host.closing.load(std::sync::atomic::Ordering::Acquire)
-            || host.initialized.get().is_some()
-            || host.open_operation.pending_id().is_none()
-        {
-            return Ok(false);
-        }
-        self.terminate_opening(owner, &host).await
-    }
-
-    async fn terminate_opening(
-        &self,
-        owner: &ThreadOwner,
-        host: &HostSession,
-    ) -> Result<bool, ProviderError> {
-        let processes = host.process_scope.as_ref().map(|scope| scope.stop());
-        let native = async {
-            let Some(opening) = host.open_operation.pending_id() else {
-                return Ok(false);
-            };
-            let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-            let span = self.operation_span(Some(&context), Some(owner), None, "terminate_opening");
-            let thread = owner.thread_id();
-            let terminate = self
-                .binding_collection
-                .adapter()
-                .thread_terminate_opening(context, &thread, &opening);
-            if trace(ProviderOperation::ThreadClose, terminate).instrument(span).await?
-            {
-                host.open_operation.release_stopped(&opening);
-                return Ok(true);
-            }
-            Ok::<_, ProviderError>(false)
-        }
-        .await;
-        let (collected, failure) = match native {
-            Ok(collected) => (collected, None),
-            Err(error) => (false, Some(error)),
-        };
-        combined(
-            failure
-                .into_iter()
-                .chain(processes.and_then(Result::err).map(process_scope_failure))
-                .collect(),
-        )?;
-        Ok(collected)
-    }
-
-    /// End the owner's native process or connection while keeping its host session routable.
-    ///
-    /// A stop whose native collection never returned calls this, and the provider restart that
-    /// follows retires the host session as usual: the binding is marked retired, so that close
-    /// skips the native close that could not finish. This takes no admission, retirement, or
-    /// invocation lock, because the stuck operation may hold any of them.
-    pub async fn session_terminate_native(
-        &self,
-        owner: &ThreadOwner,
-    ) -> Result<Option<BindingId>, ProviderError> {
-        let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
-            return Ok(None);
-        };
-        host.forced_termination
-            .get_or_try_init(|| self.terminate_native(owner, &host))
-            .await
-            .cloned()
-    }
-
-    async fn terminate_native(
-        &self,
-        owner: &ThreadOwner,
-        host: &HostSession,
-    ) -> Result<Option<BindingId>, ProviderError> {
-        host.closing
-            .store(true, std::sync::atomic::Ordering::Release);
-        host.open_operation.cancel();
-        let Some(bound) = host.initialized.get() else {
-            host.changed.notify_waiters();
-            self.terminate_opening(owner, host).await?;
-            return Ok(None);
-        };
-        bound
-            .retiring
-            .store(true, std::sync::atomic::Ordering::Release);
-        // The owner has committed Stop. Keep events already forwarded for ordered settlement.
-        let forwarded = host
-            .observation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .forwarded();
-        bound.relay_stop.send_replace(Some(forwarded));
-        // Revoke in-flight dispatch before waiting on adapter teardown. A request still
-        // preparing its send must be cancelled even if the adapter cannot terminate.
-        if let Ok(invocations) = host.invocations.try_lock() {
-            for invocation in invocations.values() {
-                invocation.cancel();
-            }
-        }
-        host.changed.notify_waiters();
-        let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-        if let Some(scope) = &host.process_scope {
-            scope.close_admission();
-        }
-        let span = self.operation_span(Some(&context), Some(owner), Some(&bound.binding.id), "terminate");
-        let terminate = self.binding_collection.adapter().thread_terminate(context, &bound.binding.id);
-        let (native, processes) = tokio::join!(
-            biased;
-            trace(ProviderOperation::ThreadClose, terminate).instrument(span),
-            async { host.process_scope.as_ref().map(|scope| scope.stop()) },
-        );
-        combined(
-            native
-                .err()
-                .into_iter()
-                .chain(processes.and_then(Result::err).map(process_scope_failure))
-                .collect(),
-        )?;
-        if let Ok(mut retired) = bound.retired.try_lock() {
-            *retired = true;
-        }
-        Ok(Some(bound.binding.id.clone()))
-    }
-
-    /// Force-end the owner's native binding after its bounded close attempts failed.
-    ///
-    /// Terminates the native side as `session_terminate_native` does, then stops the relay and
-    /// forgets the owner without the collection a normal close awaits. The caller must hold the
-    /// owner's session exclusively, so no replacement binding exists yet.
-    pub async fn session_terminate_owner(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
-        let retired_binding = self.session_terminate_native(owner).await?;
-        let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
-            return Ok(());
-        };
-        if host.initialized.get().is_none() {
-            self.session_close_owner(owner).await?;
-            return Ok(());
-        }
-        if let Some(scope) = &host.process_scope {
-            scope.finish().map_err(process_scope_failure)?;
-        }
-        self.sessions.lock().await.remove(owner);
-        if let Some(bound) = host.initialized.get() {
-            bound
-                .relay_stop
-                .send_replace(Some(bound.registrations.watermark()));
-            if let Ok(mut relay) = bound.relay.try_lock()
-                && let Some(task) = relay.take()
-            {
-                task.abort();
-            }
-        }
-        self.binding_collection
-            .record_retired(owner, retired_binding);
-        Ok(())
-    }
-
     /// Collect all bindings and preserve every distinct cleanup failure.
     pub async fn shutdown(&self) -> Result<(), ProviderError> {
         self.closed
@@ -3341,55 +3176,26 @@ impl ProviderBridge {
         // to retire after native shutdown, or native shutdown itself fails. After native
         // shutdown, an open that stays uncertain settles too: no native process remains that
         // could hold what it may have created.
+        let shared = self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.shared());
         let mut provisional = Vec::new();
         for owner in owners {
-            let ambiguous = self
-                .sessions
-                .lock()
-                .await
-                .get(&owner)
-                .and_then(|host| host.initialized.get())
-                .is_some_and(|bound| self.binding_collection.ambiguous(&bound.binding.id));
-            if ambiguous {
-                continue;
-            }
             if let Err(error) = self.retire_owner(&owner).await {
-                let ambiguous = self
-                    .sessions
-                    .lock()
-                    .await
-                    .get(&owner)
-                    .and_then(|host| host.initialized.get())
-                    .is_some_and(|bound| self.binding_collection.ambiguous(&bound.binding.id));
-                if !ambiguous {
-                    provisional.push((owner, error));
-                }
+                provisional.push((owner, error));
             }
         }
         if let Err(error) = self.utility.shutdown().await {
             errors.push(error);
         }
-        if self
-            .instance
-            .as_ref()
-            .is_some_and(|instance| instance.shared())
-        {
-            // A shared adapter remains available after collecting this bridge's bindings.
-            let remaining = self
-                .sessions
-                .lock()
-                .await
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            for owner in remaining {
-                match self.session_terminate_native(&owner).await {
-                    Ok(_) => {
-                        if let Err(error) = self.retire_owner(&owner).await {
-                            errors.push(error);
-                        }
-                    }
-                    Err(error) => errors.push(error),
+        if shared {
+            // A shared adapter stays live. Only escalate owners whose close failed.
+            for (owner, primary) in provisional {
+                if let Err(error) = self.recover_failed_retirement(&owner, None, &primary).await {
+                    errors.extend([primary, error]);
+                } else if let Err(error) = self.retire_owner(&owner).await {
+                    errors.extend([primary, error]);
                 }
             }
             return combined(errors);

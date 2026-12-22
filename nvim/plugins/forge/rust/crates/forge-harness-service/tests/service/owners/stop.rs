@@ -389,80 +389,6 @@ async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() ->
     test.shutdown().await
 }
 
-#[tokio::test(start_paused = true)]
-async fn termination_bypasses_a_held_interrupt_and_preserves_the_sibling() -> Result<()> {
-    use forge_harness::protocol::session::{ResumeSession, TerminateSession};
-
-    let mut test = forge_test::Test::new().await?;
-    let session = &test.session;
-    let client = &mut test.client;
-    let sibling = client
-        .rpc(Some(session), NewSessionRequest::default())
-        .await?;
-    let second = sibling.session.id.as_str();
-    let hold = client.hold_turn(second).await?;
-    client.provider(session).hold_interrupt().await?;
-    client.hold_turn(session).await?;
-
-    let stopped = client.rpc(Some(session), TerminateSession {}).await?;
-    assert_eq!(stopped.stopped, *session);
-    assert_eq!(
-        client.rpc(Some(session), TerminateSession {}).await?,
-        stopped
-    );
-    assert_eq!(
-        test.store.list_exchange(session)?[0].state(),
-        ExchangeState::Cancelled
-    );
-    assert!(!test.store.list_exchange(second)?[0].is_finished());
-    client.release(second, &hold).await?;
-    assert_eq!(
-        settled(&test.store, second, 1).await?[0].state(),
-        ExchangeState::Complete
-    );
-    let resumed = client
-        .rpc(
-            Some(session),
-            ResumeSession {
-                session_id: session.clone(),
-            },
-        )
-        .await?;
-    assert_ne!(resumed.runtime_epoch, stopped.runtime_epoch);
-    test.chat("Continue after termination").await?;
-    test.shutdown().await
-}
-
-#[tokio::test(start_paused = true)]
-async fn termination_can_escalate_an_inflight_graceful_stop() -> Result<()> {
-    use forge_harness::protocol::session::{StopSession, TerminateSession};
-
-    let mut test = forge_test::Test::new().await?;
-    let session = &test.session;
-    test.client.provider(session).hold_interrupt().await?;
-    test.client.hold_turn(session).await?;
-    let mut observer = test.client.observer();
-    {
-        let graceful = observer.rpc(Some(session), StopSession {});
-        tokio::pin!(graceful);
-        tokio::select! {
-            result = &mut graceful => forge_harness::bail!("held interrupt settled early: {result:?}"),
-            pending = super::pending_cancellation(&test) => { pending?; }
-        }
-        let (previous, terminated) = tokio::join!(
-            graceful,
-            test.client.rpc(Some(session), TerminateSession {})
-        );
-        assert!(previous.is_err());
-        assert_eq!(terminated?.stopped, *session);
-    }
-    assert_eq!(
-        test.store.list_exchange(session)?[0].state(),
-        ExchangeState::Cancelled
-    );
-    test.shutdown().await
-}
-
 #[tokio::test]
 async fn closing_one_session_keeps_the_sibling_turn_alive() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
@@ -490,6 +416,32 @@ async fn closing_one_session_keeps_the_sibling_turn_alive() -> Result<()> {
         settled(&test.store, second, 1).await?[0].state(),
         ExchangeState::Complete
     );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn closing_a_session_can_be_retried_before_resuming() -> Result<()> {
+    use forge_harness::protocol::session::{ResumeSession, StopSession};
+
+    let mut test = forge_test::Test::new().await?;
+    let session = &test.session;
+    let stopped = test.client.rpc(Some(session), StopSession {}).await?;
+    assert_eq!(
+        test.client.rpc(Some(session), StopSession {}).await?,
+        stopped
+    );
+
+    let resumed = test
+        .client
+        .rpc(
+            Some(session),
+            ResumeSession {
+                session_id: session.clone(),
+            },
+        )
+        .await?;
+    assert_ne!(resumed.runtime_epoch, stopped.runtime_epoch);
+    test.chat("Sort the seed packets").await?;
     test.shutdown().await
 }
 

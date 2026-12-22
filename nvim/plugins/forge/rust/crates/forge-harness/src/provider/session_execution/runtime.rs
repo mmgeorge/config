@@ -294,27 +294,15 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
-    /// Force-end one owner's binding after bounded retirement failed, then forget its slot.
-    ///
-    /// Takes no registry gate, because a stuck retirement may still hold it. The provider
-    /// terminates the binding first, and the slot is removed only once that succeeds, so a failed
-    /// termination keeps the slot for a later close. The caller must hold the owner's session
-    /// exclusively, so no replacement generation can be installed while this runs.
-    pub(crate) async fn terminate(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
-        if let Some(diagnostic) = self.terminate_confirmed(owner).await? {
-            return Err(diagnostic);
-        }
-        Ok(())
-    }
-
     /// Terminate one native owner and distinguish retirement from stale observation diagnostics.
     ///
     /// A joined execution can retain an observation error after native resources are gone. The
     /// owner slot may be released when termination succeeds, while the diagnostic remains
     /// available to the caller.
-    pub(crate) async fn terminate_confirmed(
+    pub(crate) async fn recover_failed_retirement(
         &self,
         owner: &ThreadOwner,
+        primary: &(dyn std::fmt::Display + Sync),
     ) -> Result<Option<ProviderError>, ProviderError> {
         let slot = self
             .owners
@@ -322,10 +310,13 @@ impl SessionExecutionRegistry {
             .map_err(|_| protocol("execution registry poisoned"))?
             .get(owner)
             .cloned();
-        if let Some(engine) = slot.as_ref().and_then(|slot| slot.engine.get()) {
-            engine.begin_forced_stop();
-        }
-        self.provider.session_terminate_owner(owner).await?;
+        let engine = slot
+            .as_ref()
+            .and_then(|slot| slot.engine.get())
+            .map(Arc::as_ref);
+        self.provider
+            .recover_uncollected_owner(owner, engine, primary)
+            .await?;
         let mut diagnostic = None;
         if let Some(slot) = slot {
             if let Some(engine) = slot.engine.get()

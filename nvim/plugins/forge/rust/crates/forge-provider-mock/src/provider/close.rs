@@ -114,10 +114,7 @@ impl MockProvider {
             .await
             .insert(binding.clone(), result.clone());
         self.bindings.lock().await.remove(binding);
-        let mut owners = self.owners.lock().await;
-        if owners.get(&session.owner) == Some(binding) {
-            owners.remove(&session.owner);
-        }
+        self.release_owner(binding, &session.owner).await;
         result
     }
 
@@ -147,23 +144,22 @@ impl MockProvider {
             .failing_close
             .lock_unpoisoned()
             .remove(&session.owner);
-        self.control
-            .held_interrupt
-            .lock_unpoisoned()
-            .remove(&session.owner);
-        self.control
-            .held_steer
-            .lock_unpoisoned()
-            .remove(&session.owner);
         self.closed_bindings
             .lock()
             .await
             .insert(binding.clone(), Ok(()));
+        self.release_owner(binding, &session.owner).await;
+        Ok(())
+    }
+
+    /// Wake held calls whenever their binding disappears, including after orderly close.
+    async fn release_owner(&self, binding: &BindingId, owner: &forge_provider_api::ThreadId) {
         let mut owners = self.owners.lock().await;
-        if owners.get(&session.owner) == Some(binding) {
-            owners.remove(&session.owner);
+        if owners.get(owner) == Some(binding) {
+            owners.remove(owner);
+            self.control.held_interrupt.lock_unpoisoned().remove(owner);
+            self.control.held_steer.lock_unpoisoned().remove(owner);
         }
         self.control.terminated.notify_waiters();
-        Ok(())
     }
 }

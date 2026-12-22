@@ -218,7 +218,7 @@ impl ObservationRecovery {
                         tracing::warn!(session_id = %owner.session_id(), %failure, "provider observation ended");
                     }
                     Err(error @ ProviderError::Cleanup(_)) => {
-                        terminate_uncollected(&registry, &owner, error).await?;
+                        recover_uncollected(&registry, &owner, error).await?;
                     }
                     Err(error) => return Err(ProviderLifecycleFailure::Provider(error)),
                 }
@@ -291,7 +291,7 @@ impl ObservationRecovery {
                     let inbox = match lease.registry.replace(lease.owner.clone()).await {
                         Ok(inbox) => inbox,
                         Err(RegistryError::Retirement(error)) => {
-                            terminate_uncollected(&lease.registry, &lease.owner, error).await?;
+                            recover_uncollected(&lease.registry, &lease.owner, error).await?;
                             lease.registry.observer(lease.owner.clone())
                                 .map_err(|error| classify(error.into()))?
                         }
@@ -490,14 +490,13 @@ impl ObservationRecovery {
 }
 
 /// Escalate only a failed retirement of this owner. A joined observer can retain a diagnostic.
-async fn terminate_uncollected(
+async fn recover_uncollected(
     registry: &SessionExecutionRegistry,
     owner: &ThreadOwner,
     primary: ProviderError,
 ) -> Result<(), ProviderLifecycleFailure> {
     let session_id = owner.session_id();
-    tracing::warn!(%session_id, error = %primary, "terminating uncollected provider binding");
-    match registry.terminate_confirmed(owner).await {
+    match registry.recover_failed_retirement(owner, &primary).await {
         Ok(diagnostic) => {
             tracing::info!(
                 %session_id, error = diagnostic.as_ref().map(tracing::field::display),

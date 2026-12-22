@@ -5,12 +5,11 @@ use super::*;
 /// Stop the current owner without resolving an inactive session from disk.
 pub(super) async fn respond(
     registry: &SessionControllerRegistry,
-    terminate: bool,
     session_id: &str,
     request_id: u64,
     sink: &MessageSender,
 ) -> Result<()> {
-    let runtime_epoch = stop(registry, session_id, terminate).await?;
+    let runtime_epoch = stop(registry, session_id).await?;
     sink.send_control_response(Response::success(
         request_id,
         crate::protocol::session::StoppedSession {
@@ -23,11 +22,7 @@ pub(super) async fn respond(
 }
 
 /// Fence new work, retain the controller through collection, then release its lease and slot.
-async fn stop(
-    registry: &SessionControllerRegistry,
-    session_id: &str,
-    terminate: bool,
-) -> Result<String> {
+async fn stop(registry: &SessionControllerRegistry, session_id: &str) -> Result<String> {
     // Coordinate with explicit resume only while claiming the owner. Other sessions can
     // continue to open while this one collects its native work.
     let reopen = registry.reopen.lock().await;
@@ -37,14 +32,9 @@ async fn stop(
             .stopped_epoch(session_id)?
             .context("Harness session is not active");
     };
-    let closing = controller.input_stopping.load(Ordering::Acquire);
-    let claim = controller.stop_request.try_lock();
-    if !terminate && claim.is_err() {
+    let Ok(_stop) = controller.stop_request.try_lock() else {
         crate::error::bail!("Harness session is already closing");
-    }
-    if terminate {
-        controller.termination.cancel();
-    }
+    };
     let runtime_epoch = controller.observer.runtime_epoch().to_owned();
     registry
         .stopped_epoch_by_id
@@ -56,58 +46,10 @@ async fn stop(
     drop(controllers);
     drop(reopen);
 
-    // A force request can supersede a graceful wait. Never keep the shared registry
-    // locked while joining another request, or retarget a replacement controller.
-    let _stop = match claim {
-        Ok(claim) => claim,
-        Err(_) => {
-            let claim = controller.stop_request.lock().await;
-            if !registry
-                .controller_by_id
-                .read()
-                .await
-                .get(session_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &controller))
-            {
-                return Ok(runtime_epoch);
-            }
-            claim
-        }
-    };
     // A timeout drops the waiter. The registry retains the same controller and its joins for a retry.
-    tokio::time::timeout(Duration::from_secs(60), async {
-        if terminate {
-            if closing {
-                // The first close can be stuck in native collection. Its owner
-                // may already have closed the command inbox.
-                let owner = crate::provider::ThreadOwner::root(session_id);
-                let (provider, engine) = {
-                    let mut broker = controller.broker.lock().await;
-                    (
-                        broker.provider_handle(),
-                        broker.execution_registry().existing_owner(&owner)?,
-                    )
-                };
-                crate::exchange::OwnerServices::terminate_binding(
-                    &provider,
-                    &owner,
-                    engine.as_deref(),
-                    "session_force_close",
-                )
-                .await?;
-            }
-            collect(&controller, session_id).await
-        } else {
-            tokio::select! {
-                result = collect(&controller, session_id) => result,
-                _ = controller.termination.cancelled() => Err(crate::HarnessError::Rejected(
-                    "Session stop superseded by termination".into()
-                )),
-            }
-        }
-    })
-    .await
-    .context("Harness session stop did not settle before its deadline")??;
+    tokio::time::timeout(Duration::from_secs(60), collect(&controller, session_id))
+        .await
+        .context("Harness session stop did not settle before its deadline")??;
 
     controller.broker.lock().await.release_lease()?;
     controller.coordinator.execution.close();
@@ -148,7 +90,13 @@ async fn collect(controller: &SessionController, session_id: &str) -> Result<()>
             if let Err(error) = outcome {
                 retain_failure(&mut failure, crate::error::HarnessError::from(error));
             }
-            if let Some(error) = startup_failure {
+            // Stop can close the controller before startup commits its provider identity.
+            if let Some(error) = startup_failure
+                && !matches!(
+                    error,
+                    crate::exchange::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed
+                )
+            {
                 retain_failure(
                     &mut failure,
                     crate::error::HarnessError::from(error)

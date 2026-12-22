@@ -1486,13 +1486,6 @@
       "admission": "control",
       "recovery": "none"
     },
-    "session.active.terminate": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "control",
-      "recovery": "none"
-    },
     "session.active.task.get": {
       "session_context": "required",
       "ownership": "required",

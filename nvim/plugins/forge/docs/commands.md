@@ -403,8 +403,9 @@ Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchang
 
 In the Harness composer, `/worktree <prompt>` continues the same conversation
 in a new checkout based on the current local branch. After checking Git and
-WezTerm, Forge stops the source session and closes its tab without quitting
-Neovim. The Utility model names the branch with two words. Forge adds the
+WezTerm, Forge waits for the source session to stop before closing its tab and
+creating the checkout. If the stop fails, Forge restores the draft and reports
+the error. The Utility model names the branch with two words. Forge adds the
 same configured prefix as `wn` and runs the same copy, link and setup steps.
 Uncommitted edits stay in the original checkout unless a setup step copies them.
 
@@ -2260,15 +2261,16 @@ transcript without starting the provider. Forge closes
 unfinished exchanges, pauses active tasks, and keeps unconfirmed deliveries as context for
 the next new exchange. It does not resend the original prompt or rerun checks. Selecting a
 live session leaves its work running.
-In `/sessions`, press uppercase `S` in Normal mode to terminate the highlighted
-active session. Forge terminates its provider connection, stops its child agents
-and checks, and closes its tab. Other sessions on the same host keep running.
-Termination does not undo file changes. If cleanup fails, the picker reports the
-failure and you can press `S` again. Select the inactive session to resume
-the saved conversation. Queued prompts stay paused until you resume the queue.
+In `/sessions`, press uppercase `S` in Normal mode to stop the highlighted
+active session. Forge waits for the session's provider work, child agents, and
+checks to settle before closing its tab. Other sessions on the same host keep
+running, and file changes stay in the checkout. If cleanup fails, the picker
+reports the failure and you can press `S` again. Select the inactive session
+to resume the saved conversation. Queued prompts stay paused until you resume
+the queue.
 The tabs only filter the list. Selecting an inactive session from any tab resumes
 it in the current workspace, including when its last workspace was in a different
-repository. Terminate an active session in its original workspace before resuming
+repository. Stop an active session in its original workspace before resuming
 it elsewhere. `J` in Normal mode deletes the selected saved session and closes
 every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
@@ -2691,9 +2693,9 @@ The session reads as stopped as soon as you press Ctrl-C, and a prompt, `/goal r
 may still be handling the interrupt in the background, and the new work starts when it
 has. Forge warns after 5 seconds without an answer to the interrupt. After 20 seconds,
 or when the provider fails the interrupt, Forge reports an interrupt timeout or failure
-that names the step it waited on, then restarts the provider, since its state is
-unknown. A prompt still queued behind the interrupt runs on the restarted provider, and
-a turn the host had already admitted fails with the same error.
+that names the step it waited on. Forge tries to close the affected provider binding
+and can force it closed if cleanup fails. A prompt still in the queue can run after
+recovery. A turn the host had already admitted fails with the same error.
 
 Antigravity confirms a prompt only when its turn ends. Forge therefore treats a prompt as
 accepted once Antigravity shows activity for it, such as reasoning, answer text, or a tool

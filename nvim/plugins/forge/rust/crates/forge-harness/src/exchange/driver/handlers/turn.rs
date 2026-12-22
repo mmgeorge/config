@@ -339,7 +339,7 @@ impl ExchangeDriver {
                 if let Some(catalog) = catalog {
                     *services.catalog.write().await = *catalog;
                 }
-                if stop == Some(StopCollection::Terminated) {
+                if stop == Some(StopCollection::Retiring) {
                     let event = match &cleanup {
                         Ok(()) => forge_protocol::message::SessionEvent::new(
                             session_id.clone(),

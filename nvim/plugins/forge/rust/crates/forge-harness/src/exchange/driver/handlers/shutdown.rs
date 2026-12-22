@@ -65,7 +65,7 @@ impl ExchangeDriver {
             let cause = shutdown.as_mut().and_then(|owner| owner.last_failure.take())
                 .unwrap_or_else(|| "Shutdown could not commit.".into());
             services.shutdown_failure.send_replace(Some(format!(
-                "{cause} Session work was collected. Retry session termination."
+                "{cause} Session work was collected. Retry closing the session."
             )));
         }
         WakeEnd::Finished

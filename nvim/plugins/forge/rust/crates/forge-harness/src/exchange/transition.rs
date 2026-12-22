@@ -468,9 +468,7 @@ impl ExchangeStop {
                         })
                     })
                     .transpose()?;
-                let has_collection_work = (matches!(self.id, TransitionIdentity::Shutdown(_))
-                    && services.termination.is_cancelled())
-                    || matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
+                let has_collection_work = matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
                     || self.invocation.is_some()
                     || !checks.is_empty();
                 if has_collection_work {
@@ -488,14 +486,12 @@ impl ExchangeStop {
                     );
                     services.cancellation.block_submissions();
                     let services = services.clone();
-                    let shutdown = matches!(self.id, TransitionIdentity::Shutdown(_));
                     let cancel_approvals = !matches!(self.intent, StopIntent::WriteScope);
                     let generation = self.generation.clone();
                     let invocation = self.invocation.clone();
                     let task = tokio::spawn(async move {
                         collect_resources(
                             &services,
-                            shutdown,
                             checks,
                             cancel_approvals,
                             generation,
@@ -793,7 +789,6 @@ impl ExchangeStop {
             intent: self.intent,
             collect_checks: !matches!(self.id, TransitionIdentity::Input(_))
                 && self.intent.collects_checks(),
-            shutdown: matches!(self.id, TransitionIdentity::Shutdown(_)),
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
             compactions: Vec::new(),
@@ -829,7 +824,6 @@ pub(super) struct RetainedTransition {
     stage: TransitionStage,
     intent: StopIntent,
     collect_checks: bool,
-    shutdown: bool,
     jobs: Vec<tokio::task::JoinHandle<Result<(), ProviderError>>>,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
@@ -856,7 +850,6 @@ impl RetainedTransition {
                 checks: CheckCollectionPolicy::Preserve,
             },
             collect_checks: true,
-            shutdown: false,
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
             compactions: Vec::new(),
@@ -920,7 +913,7 @@ impl RetainedTransition {
         self.generation = generation;
     }
 
-    /// Collect an overdue stop and terminate only a binding with an unconfirmed native interrupt.
+    /// Retire an overdue binding only while its native interrupt remains unconfirmed.
     pub(super) async fn collect(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
         let invocation = self.invocation.clone();
         let collected = {
@@ -941,7 +934,7 @@ impl RetainedTransition {
         }
         self.collection_backstop_expired = true;
         let mut secondary = Vec::new();
-        let disposition = match self.terminate_overdue_interrupt(services).await {
+        let disposition = match self.retire_overdue_interrupt(services).await {
             Ok(false) => return Err(ProviderError::MutationUnconfirmed),
             Ok(true) => forge_provider_api::FailureDisposition::Invalidated,
             Err(error) => {
@@ -973,7 +966,7 @@ impl RetainedTransition {
         }
     }
 
-    async fn terminate_overdue_interrupt(
+    async fn retire_overdue_interrupt(
         &self,
         services: &OwnerServices,
     ) -> Result<bool, ProviderError> {
@@ -1034,22 +1027,10 @@ impl RetainedTransition {
         {
             return Ok(false);
         }
-        tokio::time::timeout(
-            STOP_COLLECTION_BACKSTOP,
-            OwnerServices::terminate_binding(
-                &attempt.provider,
-                &invocation.scope.owner(),
-                Some(&invocation.engine),
-                "stop_collection_timeout",
-            ),
-        )
-        .await
-        .map_err(|_| {
-            ProviderError::failure(
-                forge_provider_api::ProviderOperation::ThreadClose,
-                forge_provider_api::ProviderFailureKind::Timeout,
-            )
-        })??;
+        attempt
+            .provider
+            .retire_interrupted_owner(&invocation.scope.owner(), &invocation.engine)
+            .await?;
         Ok(true)
     }
 
@@ -1173,7 +1154,6 @@ impl RetainedTransition {
                     Ok(checks) => {
                         collect_resources(
                             services,
-                            self.shutdown,
                             checks,
                             !matches!(self.intent, StopIntent::WriteScope),
                             self.generation.clone(),
@@ -1532,7 +1512,6 @@ fn publish_retained_interrupt_failure(services: &OwnerServices, error: &Provider
 /// Collect native callbacks and the selected check without mutable broker access.
 async fn collect_resources(
     services: &OwnerServices,
-    shutdown: bool,
     check_ids: Vec<String>,
     cancel_approvals: bool,
     generation: Option<ProviderGenerationPermit>,
@@ -1556,18 +1535,7 @@ async fn collect_resources(
         }
     };
     let native = async {
-        // Closing a controller permanently retires its binding. An ordinary turn Stop
-        // still needs the provider's interrupt receipt so it can reuse that binding.
-        let terminate = OwnerServices::terminate_binding(
-            generation.provider(),
-            &owner,
-            invocation.as_ref().map(|invocation| invocation.engine.as_ref()),
-            "session_shutdown",
-        );
         let Some(invocation) = &invocation else {
-            if shutdown && services.termination.is_cancelled() {
-                return terminate.await;
-            }
             return Ok(());
         };
         invocation.interrupt_attempt.get_or_init(|| InterruptAttempt {
@@ -1575,16 +1543,14 @@ async fn collect_resources(
             progress: tokio::sync::watch::Sender::new(crate::provider::NativeInterrupt::default()),
         });
         let attempt = invocation.interrupt_attempt.get().expect("native progress installed");
-        let collected = invocation.engine.collect_exchange(
-            invocation.scope.clone(),
-            invocation.input,
-            Some(attempt.progress.clone()),
-        );
-        let collected = tokio::select! {
-            biased;
-            _ = services.termination.cancelled(), if shutdown => return terminate.await,
-            result = collected => result,
-        };
+        let collected = invocation
+            .engine
+            .collect_exchange(
+                invocation.scope.clone(),
+                invocation.input,
+                Some(attempt.progress.clone()),
+            )
+            .await;
         if collected.is_err()
             && let crate::provider::NativeInterrupt::Answered { result: Err(error), .. } = &*attempt.progress.borrow()
         {
