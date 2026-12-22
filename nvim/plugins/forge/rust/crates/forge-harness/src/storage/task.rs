@@ -667,13 +667,26 @@ impl SqliteStore {
                 }
                 _ => None,
             };
-            let task_payload = Self::event_task_commit(
+            let task_payload = match Self::event_task_commit(
                 &transaction,
                 session_id,
                 runtime.task_payload.as_deref(),
                 active.as_ref(),
                 now_ms,
-            )?;
+            ) {
+                Ok(payload) => payload,
+                Err(error) if !effects.checkpoint.is_empty() && !transaction.is_autocommit() => {
+                    if let Err(rollback) = transaction.rollback() {
+                        return Err(forge_harness_storage::StorageError::RollbackFailure {
+                            rollback,
+                            source: Box::new(error.into()),
+                        }
+                        .into());
+                    }
+                    return Err(crate::HarnessError::TaskProgressRolledBack(Box::new(error)));
+                }
+                Err(error) => return Err(error),
+            };
             let terminal = if let Some(mut receipt) = effects.terminal_commit.take() {
                 if receipt.id.starts_with("plan_acceptance:")
                     && let Some(task) = &active

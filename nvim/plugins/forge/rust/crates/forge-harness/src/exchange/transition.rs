@@ -4,7 +4,7 @@ use crate::provider::ScopeOwner;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::command::{CancelledInputPolicy, CommandFailure, CommandId, InputRevision};
-use super::services::{OwnerServices, ProviderGenerationPermit};
+use super::services::{ExecutionServices, GenerationGuard};
 use crate::broker::{HarnessBroker, PriorFinalization, PriorFinalizationAction};
 use crate::provider::{ExchangeId, ProviderError};
 
@@ -99,7 +99,7 @@ pub(super) enum TransitionOutcome {
 /// Retain the exact invocation owner selected before asynchronous cancellation.
 #[derive(Clone)]
 struct InvocationCollection {
-    engine: std::sync::Arc<crate::provider::session_execution::SessionExecution>,
+    engine: std::sync::Arc<crate::provider::session_execution::ThreadExecution>,
     scope: crate::provider::InvocationScope,
     input: forge_provider_api::operations::InterruptInput,
     collection: std::sync::Arc<
@@ -124,7 +124,7 @@ pub(super) struct ExchangeStop {
     id: TransitionIdentity,
     intent: StopIntent,
     stage: TransitionStage,
-    generation: Option<ProviderGenerationPermit>,
+    generation: Option<GenerationGuard>,
     invocation: Option<InvocationCollection>,
     uncommitted: Option<TransitionEvent>,
     foreground_signals: std::collections::VecDeque<crate::broker::ForegroundSignal>,
@@ -209,8 +209,8 @@ impl ExchangeStop {
     pub(super) fn start(
         id: CommandId,
         intent: StopIntent,
-        services: &OwnerServices,
-        generation: Option<ProviderGenerationPermit>,
+        services: &ExecutionServices,
+        generation: Option<GenerationGuard>,
         admitted_control: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self::start_at(
@@ -227,8 +227,8 @@ impl ExchangeStop {
     pub(super) fn start_at(
         id: CommandId,
         intent: StopIntent,
-        services: &OwnerServices,
-        generation: Option<ProviderGenerationPermit>,
+        services: &ExecutionServices,
+        generation: Option<GenerationGuard>,
         admitted_control: Option<OwnedSemaphorePermit>,
         admitted_at: tokio::time::Instant,
     ) -> Self {
@@ -243,7 +243,7 @@ impl ExchangeStop {
     }
 
     /// Collect session work during owner shutdown without admitting a synthetic public command.
-    pub(super) fn for_shutdown(services: &OwnerServices) -> Self {
+    pub(super) fn for_shutdown(services: &ExecutionServices) -> Self {
         Self::begin(
             TransitionIdentity::Shutdown(uuid::Uuid::new_v4()),
             StopIntent::Cancel(CancelledInputPolicy::Retain),
@@ -257,7 +257,7 @@ impl ExchangeStop {
     /// Prompt preparation collects the previous provider invocation. Commands and shutdown
     /// also collect the session's independently owned check processes.
     fn collect_checks(
-        services: &OwnerServices,
+        services: &ExecutionServices,
         collect: bool,
     ) -> crate::error::Result<Vec<String>> {
         if !collect {
@@ -270,8 +270,8 @@ impl ExchangeStop {
     pub(super) fn for_input(
         input: InputRevision,
         checks: CheckCollectionPolicy,
-        services: &OwnerServices,
-        generation: Option<ProviderGenerationPermit>,
+        services: &ExecutionServices,
+        generation: Option<GenerationGuard>,
         admitted_control: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self::begin(
@@ -288,8 +288,8 @@ impl ExchangeStop {
     fn begin(
         id: TransitionIdentity,
         intent: StopIntent,
-        services: &OwnerServices,
-        generation: Option<ProviderGenerationPermit>,
+        services: &ExecutionServices,
+        generation: Option<GenerationGuard>,
         admitted_control: Option<OwnedSemaphorePermit>,
         admitted_at: tokio::time::Instant,
     ) -> Self {
@@ -378,7 +378,7 @@ impl ExchangeStop {
         event: TransitionEvent,
         foreground: TurnStatus,
         broker: &mut HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<TransitionProgress, TransitionFailure> {
         match event {
             TransitionEvent::Acquired(Acquisition::Unavailable) => {
@@ -825,7 +825,7 @@ pub(super) struct RetainedTransition {
     intent: StopIntent,
     collect_checks: bool,
     jobs: Vec<tokio::task::JoinHandle<Result<(), ProviderError>>>,
-    generation: Option<ProviderGenerationPermit>,
+    generation: Option<GenerationGuard>,
     invocation: Option<InvocationCollection>,
     compaction_jobs: Vec<(
         super::command::ContextCompactionId,
@@ -909,12 +909,12 @@ impl RetainedTransition {
     }
 
     /// Exclude provider replacement until retained configuration work and cleanup settle.
-    pub(super) fn retain_generation(&mut self, generation: Option<ProviderGenerationPermit>) {
+    pub(super) fn retain_generation(&mut self, generation: Option<GenerationGuard>) {
         self.generation = generation;
     }
 
     /// Retire an overdue binding only while its native interrupt remains unconfirmed.
-    pub(super) async fn collect(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
+    pub(super) async fn collect(&mut self, services: &ExecutionServices) -> Result<(), ProviderError> {
         let invocation = self.invocation.clone();
         let collected = {
             let collect = self.collect_native(services);
@@ -968,7 +968,7 @@ impl RetainedTransition {
 
     async fn retire_overdue_interrupt(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<bool, ProviderError> {
         let Some(invocation) = &self.invocation else {
             return Ok(false);
@@ -1005,16 +1005,13 @@ impl RetainedTransition {
         // A shutdown transition might not hold the command's generation permit.
         let _generation = if self.generation.is_some() {
             None
-        } else if let Ok(lease) = services.provider_lane.try_read() {
+        } else if let Ok(lease) = services.provider.lane.try_read() {
             Some(lease)
         } else {
             return Ok(false);
         };
         let same_provider = {
-            let current = services
-                .provider
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = services.provider.snapshot();
             std::sync::Arc::ptr_eq(&attempt.provider, &current)
         };
         if !same_provider
@@ -1035,7 +1032,7 @@ impl RetainedTransition {
     }
 
     /// Collect an overdue native job while leaving lifecycle decisions with the driver.
-    async fn collect_native(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
+    async fn collect_native(&mut self, services: &ExecutionServices) -> Result<(), ProviderError> {
         let mut retained_errors = Vec::new();
         // A yielded join result has already consumed its handle; retain its evidence without awaiting it again.
         if let Some(event) = self.uncommitted.take() {
@@ -1495,7 +1492,7 @@ fn native_interrupt_progress(
     Some(attempt.progress.borrow().clone())
 }
 
-fn publish_retained_interrupt_failure(services: &OwnerServices, error: &ProviderError) {
+fn publish_retained_interrupt_failure(services: &ExecutionServices, error: &ProviderError) {
     let (code, message) = if crate::provider::interrupt_ownership_failure(error) {
         ("stop_scope_unavailable", format!("Forge could not verify the native interrupt's invocation. {error:#}"))
     } else {
@@ -1511,10 +1508,10 @@ fn publish_retained_interrupt_failure(services: &OwnerServices, error: &Provider
 
 /// Collect native callbacks and the selected check without mutable broker access.
 async fn collect_resources(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     check_ids: Vec<String>,
     cancel_approvals: bool,
-    generation: Option<ProviderGenerationPermit>,
+    generation: Option<GenerationGuard>,
     invocation: Option<InvocationCollection>,
 ) -> Result<(), ProviderError> {
     let generation = match generation {

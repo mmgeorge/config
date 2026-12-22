@@ -3,7 +3,7 @@ use tokio::task::JoinSet;
 
 use crate::input::{InputDelivery, InputRoute, InputUpdate};
 
-impl SessionController {
+impl Session {
     /// Release admitted drafts only after the complete native session row commits.
     pub(super) fn commit_provisional_input(
         &self,
@@ -12,8 +12,7 @@ impl SessionController {
         let started = Instant::now();
         let owner = crate::provider::ThreadOwner::root(self.observer.session_id());
         let result = self
-            .coordinator
-            .submissions
+            .input
             .commit_provisional(|| provider.check_startup_resources(&owner));
         tracing::info!(
             event_name = "startup.input",
@@ -51,7 +50,7 @@ impl SessionController {
     /// Keep automatic work behind both the required gate and committed answers awaiting delivery.
     pub(super) fn questions_block_work(&self) -> Result<bool> {
         crate::input::questions_block_task_work(
-            &self.coordinator.submissions.snapshot()?,
+            &self.input.snapshot()?,
             &self.questions,
         )
         .map_err(Into::into)
@@ -98,7 +97,7 @@ impl SessionController {
                 };
                 let submitting =
                     matches!(&command.command, Command::Input(InputCommand::Submit(_)));
-                let queue = &self.coordinator.submissions;
+                let queue = &self.input;
                 if queue.is_provisional() {
                     ensure!(
                         !matches!(&command.command, Command::Input(InputCommand::Submit(input))
@@ -151,8 +150,7 @@ impl SessionController {
                     Err(crate::exchange::command::ExecuteCommandError::Failed(
                         crate::exchange::command::CommandFailure::Input(_),
                     )) if self
-                        .coordinator
-                        .submissions
+                        .input
                         .operation(id.as_str())?
                         .is_some() => {}
                     Err(error) => {
@@ -191,7 +189,7 @@ impl SessionController {
                 Response::success(request.id, self.input_operation_receipt(query.id)?)?
             }
             RuntimeMethod::SessionInputGet => {
-                Response::success(request.id, self.coordinator.submissions.snapshot()?)?
+                Response::success(request.id, self.input.snapshot()?)?
             }
             _ => unreachable!("input routing accepts only input commands and queries"),
         };
@@ -200,7 +198,7 @@ impl SessionController {
     }
 
     fn input_operation_receipt(&self, id: &str) -> Result<Option<InputUpdate>> {
-        let queue = &self.coordinator.submissions;
+        let queue = &self.input;
         if let Some(update) = queue.operation(id)? {
             return Ok(Some(update));
         }
@@ -219,7 +217,7 @@ impl SessionController {
             return Ok(());
         }
         let owner = Arc::downgrade(self);
-        let input = self.coordinator.submissions.clone();
+        let input = self.input.clone();
         let admission_changed = self.observer.admission.changed.clone();
         let sink = sink.clone();
         *task = Some(tokio::spawn(async move {
@@ -231,7 +229,7 @@ impl SessionController {
                     break;
                 };
                 if controller.input_stopping.load(Ordering::Acquire)
-                    || controller.coordinator.execution.is_closed()
+                    || controller.execution.is_closed()
                 {
                     while jobs.join_next().await.is_some() {}
                     break;
@@ -247,7 +245,7 @@ impl SessionController {
                     // shutdown began, so that failure ends the loop without an error.
                     Err(_)
                         if controller.input_stopping.load(Ordering::Acquire)
-                            || controller.coordinator.execution.is_closed() =>
+                            || controller.execution.is_closed() =>
                     {
                         while jobs.join_next().await.is_some() {}
                         break;
@@ -265,7 +263,7 @@ impl SessionController {
                                 )
                                 .event(
                                     controller
-                                        .catalog_request
+                                        .provider.catalog
                                         .read()
                                         .await
                                         .harness_session_id
@@ -276,7 +274,7 @@ impl SessionController {
                         false
                     }
                 };
-                let admission = controller.coordinator.execution.clone();
+                let admission = controller.execution.clone();
                 drop(controller);
                 tokio::select! {
                     _ = notified => {},
@@ -286,7 +284,7 @@ impl SessionController {
                             Some(Ok(_)) => {}
                             Some(Err(_)) => {
                                 let Some(controller) = owner.upgrade() else { break };
-                                let _ = sink.send_event(ProviderNotice::error("Queued local work ended before its outcome could be observed".into(),Some("local_work_observation_lost")).event(controller.catalog_request.read().await.harness_session_id.clone())).await;
+                                let _ = sink.send_event(ProviderNotice::error("Queued local work ended before its outcome could be observed".into(),Some("local_work_observation_lost")).event(controller.provider.catalog.read().await.harness_session_id.clone())).await;
                             }
                             None => {}
                         }
@@ -295,7 +293,7 @@ impl SessionController {
                 }
             }
         }));
-        self.coordinator.submissions.changed.notify_one();
+        self.input.changed.notify_one();
         Ok(())
     }
 
@@ -304,12 +302,12 @@ impl SessionController {
         sink: &MessageSender,
         jobs: &mut JoinSet<()>,
     ) -> Result<InputProgress> {
-        if self.coordinator.submissions.is_provisional() {
+        if self.input.is_provisional() {
             return Ok(InputProgress::Waiting);
         }
         if !self.observer.pending.is_empty() {
             // Supply the current transport to the owner of already committed input.
-            self.exchange_owner.input_ready(sink.clone()).await?;
+            self.executor.input_ready(sink.clone()).await?;
         }
         if matches!(
             self.recover_recorded_plan_acceptance(sink).await?,
@@ -317,7 +315,7 @@ impl SessionController {
         ) {
             return Ok(InputProgress::Started);
         }
-        let Ok(control) = self.coordinator.control.clone().try_acquire_owned() else {
+        let Ok(control) = self.control.clone().try_acquire_owned() else {
             return Ok(InputProgress::Waiting);
         };
         let snapshot = self.observer.input_readiness()?;
@@ -332,7 +330,7 @@ impl SessionController {
             .transpose()?
             .flatten()
             .is_some();
-        let steering_available = self.coordinator.execution.available_permits() == 0
+        let steering_available = self.execution.available_permits() == 0
             && (self.parent_input.is_active() || snapshot.native_steer && native_active);
         let policy = if steering_available || snapshot.checks_running {
             crate::input::InputQueuePolicy::AllowSteering
@@ -341,7 +339,7 @@ impl SessionController {
         };
         if matches!(
             crate::input::select_pending_input(
-                self.coordinator.submissions.snapshot()?,
+                self.input.snapshot()?,
                 &self.questions,
                 policy,
             )?,
@@ -349,7 +347,7 @@ impl SessionController {
         ) {
             drop(control);
             if matches!(
-                self.exchange_owner.input_ready(sink.clone()).await?,
+                self.executor.input_ready(sink.clone()).await?,
                 crate::input::InputReadiness::Started
             ) {
                 return Ok(InputProgress::Started);
@@ -357,7 +355,7 @@ impl SessionController {
             return self.complete_input_checks(sink, jobs).await;
         }
         drop(control);
-        let readiness = self.exchange_owner.input_ready(sink.clone()).await?;
+        let readiness = self.executor.input_ready(sink.clone()).await?;
         Ok(match readiness {
             crate::input::InputReadiness::Started => InputProgress::Started,
             crate::input::InputReadiness::WaitExecution => InputProgress::WaitExecution,
@@ -382,7 +380,7 @@ impl SessionController {
         ) {
             return Ok(AutomaticAcceptanceRecovery::Unchanged);
         }
-        let snapshot = self.coordinator.submissions.snapshot()?;
+        let snapshot = self.input.snapshot()?;
         // Recover complete submissions without replaying provider work.
         if !snapshot.messages.iter().any(|message| {
             !snapshot.suspended
@@ -407,7 +405,7 @@ impl SessionController {
             // progress. A finished one is reported once and left for the user; an unfinished
             // one already belongs to the exchange owner.
             let id = crate::exchange::command::CommandId::new(command.operation_id.clone())?;
-            if let Some(record) = self.exchange_owner.command_status(id).await? {
+            if let Some(record) = self.executor.command_status(id).await? {
                 if record.completion().is_some()
                     && let Some(current) = self.task_controller.current()?
                     && crate::task::command::SessionCommand::recorded_acceptance_command(&current)
@@ -488,7 +486,7 @@ impl SessionController {
                         .await;
                 }
             }
-            controller.coordinator.submissions.changed.notify_one();
+            controller.input.changed.notify_one();
         });
         Ok(InputProgress::Started)
     }

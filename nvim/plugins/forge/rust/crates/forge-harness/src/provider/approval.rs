@@ -1223,10 +1223,30 @@ impl PermissionCoordinator {
         }
     }
 
+    /// Resolve only requests issued by this session or one of its agents.
+    pub(crate) async fn resolve_for_session(
+        &self,
+        session: &str,
+        approval_id: &str,
+        answers: &[ApprovalAnswer],
+    ) -> Result<ApprovalRequestView> {
+        self.resolve_pending(Some(session), approval_id, answers, None).await
+    }
+
     /// Resolve a pending request and publish its terminal event on the requesting execution's stream.
     /// Use `event_sink` only when the request was registered without a stream.
     pub async fn resolve(
         &self,
+        approval_id: &str,
+        answer_list: &[ApprovalAnswer],
+        event_sink: Option<&HarnessEventSink>,
+    ) -> Result<ApprovalRequestView> {
+        self.resolve_pending(None, approval_id, answer_list, event_sink).await
+    }
+
+    async fn resolve_pending(
+        &self,
+        session: Option<&str>,
         approval_id: &str,
         answer_list: &[ApprovalAnswer],
         event_sink: Option<&HarnessEventSink>,
@@ -1241,6 +1261,10 @@ impl PermissionCoordinator {
                     )
                 })?
                 .get(approval_id)
+                .filter(|pending| session.is_none_or(|id| {
+                    pending.view.execution_owner.as_ref()
+                        .is_some_and(|owner| owner.session_id().as_str() == id)
+                }))
                 .map(|pending| (pending.token, pending.authority.clone()))
                 .with_context(|| format!("approval request is no longer pending: {approval_id}"))?;
             let generation = authority
@@ -2334,7 +2358,7 @@ fn now_ms() -> Result<i64> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::provider::session_execution::OwnerObservation;
+    use crate::provider::session_execution::QueueItem;
     use crate::provider::{HarnessEvent, InvocationScope, ThreadOwner, TurnAddress};
     use forge_provider_api::permissions::{PermissionRequest, PermissionTarget};
 
@@ -2479,8 +2503,8 @@ mod test {
         }
     }
 
-    fn approval(event: OwnerObservation) -> PermissionApprovalRequest {
-        let OwnerObservation::Event(HarnessEvent::Host {
+    fn approval(event: QueueItem) -> PermissionApprovalRequest {
+        let QueueItem::Event(HarnessEvent::Host {
             event:
                 HostEvent::PermissionApproval {
                     event: PermissionApprovalEvent::Requested(request),
@@ -2659,7 +2683,7 @@ mod test {
         for _ in 0..2 {
             assert!(matches!(
                 stream.recv().await.unwrap().unwrap(),
-                OwnerObservation::Event(HarnessEvent::Host {
+                QueueItem::Event(HarnessEvent::Host {
                     event: HostEvent::DirectoryAccessGranted(_),
                     ..
                 })
@@ -2667,7 +2691,7 @@ mod test {
         }
         assert!(matches!(
             stream.recv().await.unwrap().unwrap(),
-            OwnerObservation::Event(HarnessEvent::Host {
+            QueueItem::Event(HarnessEvent::Host {
                 event: HostEvent::PermissionApproval {
                     execution_kind: _,
                     event: PermissionApprovalEvent::Resolved(_)

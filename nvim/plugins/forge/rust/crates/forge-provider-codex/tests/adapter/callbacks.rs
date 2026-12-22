@@ -145,6 +145,7 @@ impl ProviderPermissions for DelegationAuthority {
 
 #[derive(serde::Deserialize)]
 struct ChildReply {
+    id: u64,
     result: ToolResult,
 }
 
@@ -229,6 +230,16 @@ async fn native_child_unlinked_activity_warns_and_rejects_only_its_callback() {
     input.permissions = Arc::new(DelegationAuthority);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
     start(&provider, &session, &mut socket, input, "dock").await;
+    send(&mut socket, peer::Notification {
+        method: "thread/started",
+        params: peer::Thread {
+            thread: RoleThread {
+                id: "beacon",
+                agent_role: "port-surveyor",
+                parent_thread_id: peer::THREAD,
+            },
+        },
+    }).await;
     let mut stray = completed("signal", "inProgress");
     stray.method = "turn/started";
     stray.params.thread_id = "beacon";
@@ -270,6 +281,163 @@ async fn native_child_unlinked_activity_warns_and_rejects_only_its_callback() {
     assert!(warnings.iter().any(|reason| reason.contains("target is Main")));
     assert!(warnings.iter().any(|reason| reason.contains("no matching launch")));
     provider.shutdown(context()).await.unwrap();
+}
+
+/// A shared app-server can broadcast a callback before or after its owner sees it.
+#[tokio::test]
+async fn shared_server_routes_child_callbacks_once() {
+    let (provider, owner, mut events, mut socket) = open_v2().await;
+    let (sibling, mut sibling_events, mut sibling_socket) =
+        open_callback_sibling(&provider, &owner).await;
+    let mut input = request(&owner);
+    input.permissions = Arc::new(DelegationAuthority);
+    input.provider_tools = Arc::new(UnreachableChildCallbacks);
+    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+        name: "survey",
+        description: "Measure depth",
+        input_schema: Default::default(),
+    });
+    start(&provider, &owner, &mut socket, input, "harbor").await;
+    let mut sibling_input = request(&sibling);
+    let scope = sibling_input.scope.clone();
+    sibling_input.permissions = Arc::new(CancelledApproval);
+
+    send(&mut sibling_socket, tool_call(101, "unknown-raft", "drift", "unknown", "survey")).await;
+    send(&mut socket, tool_call(101, "unknown-raft", "drift", "unknown", "survey")).await;
+    let announce = || peer::Notification {
+        method: "thread/started",
+        params: peer::Thread {
+            thread: RoleThread {
+                id: "sounder",
+                agent_role: "port-surveyor",
+                parent_thread_id: peer::THREAD,
+            },
+        },
+    };
+    send(&mut sibling_socket, announce()).await;
+    send(&mut socket, announce()).await;
+    let launch = || peer::Notification {
+        method: "item/completed",
+        params: Delegation {
+            thread_id: peer::THREAD,
+            turn_id: "harbor",
+            item: Child {
+                id: "dispatch",
+                kind: "started",
+                agent_thread_id: "sounder",
+                model: None,
+                reasoning_effort: None,
+            },
+        },
+    };
+    send(&mut sibling_socket, launch()).await;
+    send(&mut socket, launch()).await;
+    no_background_terminals(&mut socket).await;
+    let mut child_started = completed("soundings", "inProgress");
+    child_started.method = "turn/started";
+    child_started.params.thread_id = "sounder";
+    send(&mut sibling_socket, &child_started).await;
+    send(&mut socket, child_started).await;
+
+    send(&mut sibling_socket, tool_call(103, "sounder", "soundings", "first", "survey")).await;
+    send(&mut socket, tool_call(103, "sounder", "soundings", "first", "survey")).await;
+    assert!(tool_succeeded(&mut socket, 103).await);
+    start(&provider, &sibling, &mut sibling_socket, sibling_input, "harbor").await;
+
+    send(&mut socket, tool_call(104, "sounder", "soundings", "second", "survey")).await;
+    send(&mut sibling_socket, tool_call(104, "sounder", "soundings", "second", "survey")).await;
+    assert!(tool_succeeded(&mut socket, 104).await);
+    send(&mut sibling_socket, tool_call(105, "sibling-dock", "harbor", "own", "unknown")).await;
+    assert!(!tool_succeeded(&mut sibling_socket, 105).await);
+
+    let stopping = provider.turn_interrupt(context(), &sibling.binding.id, forge_provider_api::CancelRequest {
+        scope,
+        input: forge_provider_api::operations::InterruptInput::Retain,
+    });
+    let peer = async {
+        answer_native_request(&mut sibling_socket, "turn/interrupt", ACK).await;
+        send(&mut sibling_socket, tool_call(106, "sounder", "soundings", "third", "survey")).await;
+        send(&mut socket, tool_call(106, "sounder", "soundings", "third", "survey")).await;
+        assert!(tool_succeeded(&mut socket, 106).await);
+        send(&mut sibling_socket, tool_call(109, "sibling-dock", "harbor", "cancelled", "unknown")).await;
+        let rejected = receive(&mut sibling_socket).await;
+        assert_eq!(rejected.id, Some(109));
+        assert!(rejected.error.is_some());
+        let mut stopped = completed("harbor", "interrupted");
+        stopped.params.thread_id = "sibling-dock";
+        send(&mut sibling_socket, stopped).await;
+    };
+    let (stopped, ()) = tokio::join!(stopping, peer);
+    stopped.unwrap();
+    assert!(matches!(completion(&mut sibling_events).await.outcome(), TurnOutcome::Interrupted));
+    provider.thread_close(context(), &sibling.binding.id).await.unwrap();
+
+    send(&mut socket, tool_call(107, "sounder", "soundings", "fourth", "survey")).await;
+    assert!(tool_succeeded(&mut socket, 107).await);
+    let mut child_terminal = completed("soundings", "completed");
+    child_terminal.params.thread_id = "sounder";
+    send(&mut socket, completed("harbor", "completed")).await;
+    send(&mut socket, child_terminal).await;
+    loop {
+        if let ProviderEvent::Turn { thread_id, event: forge_provider_api::TurnEvent::Completed(done), .. } =
+            events.recv().await.unwrap().unwrap().event
+            && thread_id == owner.binding.thread_id
+        {
+            assert!(matches!(done.result().outcome(), TurnOutcome::Completed { .. }));
+            break;
+        }
+    }
+}
+
+async fn tool_succeeded(socket: &mut Socket, id: u64) -> bool {
+    let message = socket.next().await.unwrap().unwrap();
+    let response = message.to_text().unwrap();
+    let child: ChildReply = serde_json::from_str(response).unwrap();
+    assert_eq!(child.id, id);
+    child.result.success
+}
+
+async fn open_callback_sibling(
+    provider: &impl Provider,
+    owner: &Session,
+) -> (Session, ProviderEventStream, Socket) {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = owner.workspace.clone();
+    let configuration = owner.configuration.clone();
+    let request = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("sibling-dock"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: workspace.clone(),
+        history: forge_provider_api::SessionHistory::Durable { resume: None },
+        configuration: configuration.clone(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+    };
+    let peer = async {
+        let (stream, _) = owner.listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        answer_native_request(&mut socket, "initialize", Reply::Result(peer::Initialize {
+            user_agent: Some("codex/0.177.3"),
+        })).await;
+        assert_eq!(receive(&mut socket).await.method, "initialized");
+        answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
+        answer_native_request(&mut socket, "thread/start", opened("sibling-dock")).await;
+        no_background_terminals(&mut socket).await;
+        socket
+    };
+    let (opened, socket) = tokio::join!(provider.thread_open(context(), request), peer);
+    let opened = opened.unwrap();
+    let session = Session {
+        binding: opened.binding,
+        workspace,
+        configuration,
+        _directory: directory,
+        listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    };
+    (session, opened.events, socket)
 }
 
 async fn observe_role_settings(evidence: RoleEvidence) {

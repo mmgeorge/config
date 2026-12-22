@@ -45,8 +45,9 @@ local report_review = require("forge.views.harness.report_review")
 ---@field transcript_win integer
 ---@field window_list? integer[]
 ---@field control_win? integer
+---@field current fun(): boolean
 ---@field interrupt fun()
----@field closed fun()
+---@field closed fun(reason?: "user"|"programmatic")
 ---@field resolve fun(id: string, answer_list: ForgeApprovalAnswer[], callback: fun(resolved: boolean))
 
 ---@class ForgeApprovalSession
@@ -55,6 +56,8 @@ local report_review = require("forge.views.harness.report_review")
 ---@field selection table<string, ForgeApprovalChoice>
 ---@field page_index integer
 ---@field submitting boolean
+---@field report? boolean
+---@field tab integer
 ---@field review table<string, ForgeCheckReview> Parsed check sections owned by this popup.
 
 ---@class ForgeApprovalPickerOption
@@ -102,7 +105,7 @@ end
 ---@param instance ForgeApprovalSession
 ---@param cancel boolean
 local function submit(instance, cancel)
-  if instance.submitting then return end
+  if active ~= instance or not instance.host.current() or instance.submitting then return end
   local answer_list = {}
   for _, item in ipairs(instance.request.targets) do
     answer_list[#answer_list + 1] = {
@@ -113,9 +116,8 @@ local function submit(instance, cancel)
   instance.submitting = true
   instance.host.resolve(instance.request.request_id, answer_list, function(resolved)
     instance.submitting = false
-    if active == instance and resolved then
-      active = nil
-      picker.close(false, "user")
+    if active == instance and instance.host.current() and resolved and picker.is_open("approval") then
+      picker.close(true, "user")
     end
   end)
 end
@@ -136,6 +138,7 @@ local function build_spec(instance)
     actions[#actions + 1] = {
       key = key, modes = { "n", "i" }, interrupt = true, desc = request.execution_kind == "native_observed" and "Cancel permission request" or "Interrupt Harness task",
       callback = function()
+        if active ~= instance or not host.current() then return end
         if request.execution_kind == "native_observed" then submit(instance, true)
         else picker.close(true, "user") host.interrupt() end
       end,
@@ -170,10 +173,11 @@ local function build_spec(instance)
           }
         end
       end
-      if host.owner_label then table.insert(content_list, 1, { text = host.owner_label, group = "ForgePickerText" }) end
       if request.reason then content_list[#content_list + 1] = { text = "Reason: " .. request.reason, group = "ForgePickerText" } end
       page_list[#page_list + 1] = {
-        id = item.target_id, title = "Review Permission", subtitle = item.title ~= "Run command" and item.title or nil,
+        id = item.target_id,
+        title = host.owner_label and ("Review Permission · " .. host.owner_label) or "Review Permission",
+        subtitle = item.title ~= "Run command" and item.title or nil,
         content_list = content_list,
         scroll_content = review == nil,
         column_headers = { "Decision" }, option_list = option_list, selected_index = selected_index,
@@ -188,7 +192,7 @@ local function build_spec(instance)
     },
     page_list = page_list, initial_page = instance.page_index,
     on_confirm = function(result)
-      if active ~= instance or instance.submitting then return false end
+      if active ~= instance or not host.current() or instance.submitting then return false end
       if result.option.review_section then
         result.option.review_section.expanded = not result.option.review_section.expanded
         picker.update(build_spec(instance))
@@ -225,17 +229,36 @@ end
 
 ---@param request ForgeApprovalRequest
 ---@param host ForgeApprovalHost
-function Approval.open(request, host)
-  picker.close(true)
+---@param previous? ForgeApprovalSession
+---@return ForgeApprovalSession?
+function Approval.open(request, host, previous)
+  if picker.is_open() or report_review.is_open() or not host.current() then return end
   local target = request.targets[1]
   local report_path = #request.targets == 1 and target.title:match("^Submit Forge report · (reports/.+)$")
-  if report_path then
-    report_review.open(request, host, report_path)
-    return
-  end
   local instance = {
     request = request, host = host, selection = {}, page_index = 1, submitting = false, review = {},
+    tab = vim.api.nvim_get_current_tabpage(),
   }
+  if previous and previous.request.request_id == request.request_id then
+    instance.page_index = math.min(previous.page_index, #request.targets)
+    for _, item in ipairs(request.targets) do
+      local staged = previous.selection[item.target_id]
+      for _, choice in ipairs(item.choices) do
+        if staged and choice.choice_id == staged.choice_id then instance.selection[item.target_id] = choice end
+      end
+    end
+  end
+  if report_path then
+    instance.report = true
+    local closed = host.closed
+    host.closed = function(reason)
+      if active == instance then active = nil end
+      closed(reason)
+    end
+    active = instance
+    report_review.open(request, host, report_path)
+    return instance
+  end
   for _, item in ipairs(request.targets) do
     if item.title == "Update project checks" then instance.review[item.target_id] = check_review.parse(item.detail) end
   end
@@ -243,6 +266,7 @@ function Approval.open(request, host)
   perf.trace("harness", "ui.approval.open", { request_id = request.request_id, count = #request.targets }, function()
     picker.open(build_spec(instance))
   end)
+  return instance
 end
 
 ---@return boolean
@@ -250,9 +274,17 @@ function Approval.is_open()
   return report_review.is_open() or picker.is_open("approval")
 end
 
-function Approval.close()
-  if report_review.is_open() then report_review.close()
-  else picker.close() end
+---Close only the approval represented by this popup instance.
+---@param instance? ForgeApprovalSession
+function Approval.close(instance)
+  if instance ~= active or not instance then return end
+  if instance.report then report_review.close()
+  elseif picker.is_open("approval") then picker.close() end
+end
+
+---Release an approval picker left in another tab so the new tab can present its own.
+function Approval.leave_tab()
+  if active and active.tab ~= vim.api.nvim_get_current_tabpage() then Approval.close(active) end
 end
 
 return Approval

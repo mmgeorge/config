@@ -122,6 +122,7 @@ T["a cold host can open a pull request as its first document"] = function()
     [rpc.method_name(github.review_document_close)] = {},
     [rpc.method_name(github.actor_get)] = { login = "viewer" },
     [rpc.method_name(rpc.review_thread_list)] = {},
+    [rpc.method_name(rpc.harper_settings)] = {},
   }
   local host
   host = mock_host(function(request)
@@ -239,14 +240,23 @@ T["publication_replay"] = function()
   assert(#received == 1, "later initial page replayed history or hid a new live event")
   local completion = event(7, "command_completed", { id = "missed-command", revision = 1 })
   local consumed
+  local session = require("forge.session")
+  local initiating = session.new_harness_state()
+  initiating.session = state.session
+  session.register_harness(state.session.id, initiating)
+  session.select_harness(initiating)
   require("forge.rpc").active.state_get(state.session.id, {}, function(result, failure)
     -- A consumer can discard a stale snapshot. The receipt must reach its subscribers either way.
-    consumed = { sequence = received[2] and received[2].sequence, has_result = result ~= nil, failure = failure }
+    consumed = { sequence = received[2] and received[2].sequence, has_result = result ~= nil, failure = failure,
+      selected = session.harness }
   end)
   wait_until(function() return snapshot_request or consumed end, "mock host did not receive the snapshot request")
   assert(snapshot_request, consumed and consumed.failure)
+  local selected = session.new_harness_state()
+  session.select_harness(selected)
   host.emit({ id = snapshot_request.id, result = page(state, 3, 7, { event(6), completion }) })
   wait_until(function() return consumed end, "snapshot callback did not run")
+  eq(consumed.selected == selected, true)
   eq(consumed.failure, nil)
   eq(consumed.has_result, true)
   eq(consumed.sequence, 7)
@@ -305,14 +315,11 @@ T["publication_replay"] = function()
   live(1, "owner-b", 17)
   assert(#received == 10 and received[10].sequence == 17, "superseded owner changed the view")
 
-  local session = require("forge.session")
   local current_tab = vim.api.nvim_get_current_tabpage()
   state.timeline_tab = current_tab
   session.select_harness(state)
   emit(event(4, "background_error", { error = "other session failure" }, "other"))
-  session.activate_harness(other)
   emit(event(18, "background_error", { error = "viewed session failure" }))
-  session.activate_harness(state)
   state.timeline_tab = nil
   emit(event(19, "background_error", { error = "hidden session failure" }))
   state.timeline_tab = current_tab

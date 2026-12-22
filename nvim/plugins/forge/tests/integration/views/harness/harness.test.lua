@@ -3708,7 +3708,8 @@ T["input_timeout"] = function()
   local deadline = seconds * 1000 + microseconds / 1000 + 62000
   approval.open({ request_id = "timeout-request", execution_kind = "managed", deadline = { expires_at_ms = deadline }, targets = {
     { target_id = "item", title = "Read", detail = "Inspect source", commands = {}, choices = { { choice_id = "deny_once", label = "Deny once" } } },
-  } },vim.tbl_extend("force", host, { resolve = function() error("UI must not resolve the deadline") end }))
+  } },vim.tbl_extend("force", host, { current = function() return true end,
+    resolve = function() error("UI must not resolve the deadline") end }))
   vim.uv.new_timer = original_new_timer
   local instance = picker._state_for_test()
   local before = vim.api.nvim_buf_get_changedtick(instance.buf)

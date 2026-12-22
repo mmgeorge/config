@@ -1,5 +1,6 @@
 //! Run the driver's per-step phases between intake and wake selection.
 
+use super::admission::CommandStart;
 use super::*;
 use crate::exchange::queue::QueuedCommand;
 
@@ -13,7 +14,7 @@ pub(super) enum StepGate {
     Exit,
 }
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Run collection effects, exit once shutdown is complete, or restart an idle step early.
     pub(super) fn step_finish_check(
         &mut self,
@@ -54,7 +55,7 @@ impl ExchangeDriver {
             && effect_phase_ran
             && foreground.is_none()
             && steering_ready.is_none()
-            && admission.start_command
+            && admission.command.is_some()
         {
             return StepGate::Restart;
         }
@@ -347,13 +348,18 @@ impl ExchangeDriver {
             ..
         } = state;
         // Start only one command per update step, including immediate rejection.
-        if (!command_at_entry
-            || admission.bypass_stop.is_some()
-                && command.as_ref().is_some_and(ActiveCommand::can_stop))
-            && admission.start_command
-            && let Some(queued) =
-                self.commands
-                    .start(admission.bypass_stop.as_ref(), session_id, step)
+        if let Some(selected) = admission.command
+            && (!command_at_entry
+                || matches!(&selected, CommandStart::Stop(_))
+                    && command.as_ref().is_some_and(ActiveCommand::can_stop))
+            && let Some(queued) = self.commands.start(
+                match &selected {
+                    CommandStart::Head => None,
+                    CommandStart::Stop(id) => Some(id),
+                },
+                session_id,
+                step,
+            )
         {
             // A fatal owner never reopens execution, so every command fails at once with the
             // owner's failure instead of waiting for a recovery that will not come.
@@ -473,8 +479,8 @@ impl ExchangeDriver {
         let owner = crate::provider::ThreadOwner::root(session_id);
         let opening = provider.opening_pending(&owner).await;
         let mut provider_work = state.foreground.is_some()
-            || self.input_delivery.is_some()
-            || !self.steering.is_empty()
+            || self.inputs.prompt.is_some()
+            || !self.inputs.steering.is_empty()
             || opening;
         let active = provider_work
             || !state.pending.is_empty()
@@ -585,10 +591,9 @@ impl ExchangeDriver {
                         input.push(retracted);
                     }
                 } else if state.foreground.is_none()
-                    && let Some(preparing) = self
-                        .input_delivery
+                    && let Some(preparing) = self.inputs.prompt
                         .as_ref()
-                        .and_then(InputDeliveryRun::preparing_user_prompt)
+                        .and_then(InputSend::preparing_user_prompt)
                 {
                     if let Some(retracted) = services.input.retract_for_stop(
                         preparing.id.as_str(),
@@ -598,7 +603,7 @@ impl ExchangeDriver {
                         input.push(retracted);
                     }
                 } else if state.foreground.is_none()
-                    && self.input_delivery.is_none()
+                    && self.inputs.prompt.is_none()
                     && let Some(retracted) =
                         services.input.retract_unclaimed_submission(id.as_str())?
                 {
@@ -851,15 +856,15 @@ impl ExchangeDriver {
                 );
             }
         }
-        if self.observation_recovery.active() {
+        if self.restart.active() {
             let progress = if self.commands.storage_unavailable() {
-                self.observation_recovery
+                self.restart
                     .block(crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable);
                 self.execution_fail(services);
                 Ok(false)
-            } else if admission.restart_idle || self.observation_recovery.started() {
+            } else if admission.restart_idle || self.restart.started() {
                 let mut state = broker.lock().await;
-                self.observation_recovery
+                self.restart
                     .advance(admission.restart_idle, &mut state, services)
             } else {
                 Ok(false)
@@ -877,7 +882,7 @@ impl ExchangeDriver {
                 }
                 Ok(true) => {}
                 Ok(false)
-                    if self.observation_recovery.started()
+                    if self.restart.started()
                         && !self.commands.storage_unavailable() =>
                 {
                     self.execution_restart_begin(services)
@@ -967,13 +972,13 @@ impl ExchangeDriver {
                 ))
             )
         {
-            *steering_ready = next_steering(&mut self.steering, steering_status).now_or_never();
+            *steering_ready = next_steering(&mut self.inputs.steering, steering_status).now_or_never();
         }
         // A restart that shutdown cancels never reopens execution, so the owner leaves
         // `Restarting` for `Failed`; otherwise its turn status stays blocked and shutdown never
         // sees it idle.
         if closed
-            && self.observation_recovery.close_pending()
+            && self.restart.close_pending()
             && matches!(
                 self.execution_state,
                 ExecutionState::Restarting | ExecutionState::Retiring
@@ -1085,8 +1090,8 @@ impl ExchangeDriver {
             // lost only while delivery work that may own native execution is still retained;
             // an idle owner stays collectable so shutdown can confirm quiescence.
             if matches!(self.execution_state, ExecutionState::Ready)
-                && (self.input_delivery.is_some()
-                    || !self.steering.is_empty()
+                && (self.inputs.prompt.is_some()
+                    || !self.inputs.steering.is_empty()
                     || !input_cleanup.is_empty())
             {
                 self.execution_fail(services);
@@ -1277,8 +1282,8 @@ impl ExchangeDriver {
                     || command.is_some()
                     || !pending.is_empty()
                     || self.commands.has_pending()
-                    || self.input_delivery.is_some()
-                    || !self.steering.is_empty()
+                    || self.inputs.prompt.is_some()
+                    || !self.inputs.steering.is_empty()
                     || !input_cleanup.is_empty()
                     || !failed_foregrounds.is_empty()
                     || !running_stops.is_empty()
@@ -1297,7 +1302,7 @@ impl ExchangeDriver {
             self.failure_reason.clone(),
             env.context(step),
         );
-        if closed && command.is_none() && shutdown.is_none() && !self.observation_recovery.active()
+        if closed && command.is_none() && shutdown.is_none() && !self.restart.active()
         {
             *shutdown = Some(crate::exchange::shutdown::OwnerShutdown::start(services));
         }

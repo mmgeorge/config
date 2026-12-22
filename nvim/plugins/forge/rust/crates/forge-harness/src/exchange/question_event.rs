@@ -364,7 +364,7 @@ impl QuestionCreation {
     pub(super) fn publish(
         mut self,
         controller: &QuestionController,
-        services: &super::services::OwnerServices,
+        services: &super::services::ExecutionServices,
     ) -> Result<Vec<QuestionId>, QuestionEventError> {
         self.prepare_source(services)?;
         self.authority
@@ -393,7 +393,7 @@ impl QuestionCreation {
     pub(super) fn prepare_wait(
         mut self,
         controller: &Arc<QuestionController>,
-        services: &super::services::OwnerServices,
+        services: &super::services::ExecutionServices,
     ) -> Result<LocalQuestionWait, QuestionEventError> {
         for draft in &mut self.drafts {
             draft.requirement = crate::question::QuestionRequirement::Required;
@@ -430,7 +430,7 @@ impl QuestionCreation {
     /// Reject foreign or completed source exchanges before any waiting destination or question is created.
     fn prepare_source(
         &mut self,
-        services: &super::services::OwnerServices,
+        services: &super::services::ExecutionServices,
     ) -> Result<(), QuestionEventError> {
         if !self.authority.belongs_to(&services.tasks) {
             return Err(QuestionEventError::ForeignScope);

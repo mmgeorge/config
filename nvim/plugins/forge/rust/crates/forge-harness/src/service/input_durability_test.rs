@@ -66,8 +66,8 @@ fn completed_check_fixture(session: &str, id: &str) -> crate::checks::CheckRun {
 async fn receipt_test_controller_with_session(
     root: &std::path::Path,
     session: &str,
-) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(
+) -> Result<Arc<Session>> {
+    Session::new(HarnessBroker::initialize(
         forge_test::provider::catalog(),
         InitializeRequest {
             session_id: Some(session.into()),
@@ -90,19 +90,18 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         let controller = receipt_test_controller(root.path()).await?;
         let input_id = "owned-steering";
         let input = queued_offer_input(&controller, input_id, "Keep the captured target")?;
-        let execution = controller.coordinator.execution.acquire().await?;
+        let execution = controller.execution.acquire().await?;
         let mut steering = SteeringReceiptFixture::start(&controller).await?;
         let ordering = Arc::new(tokio::sync::Semaphore::new(1));
         let control = controller
-            .coordinator
             .control
             .clone()
             .acquire_owned()
             .await?;
         let order = ordering.clone().acquire_owned().await?;
         let (sink, mut output) = forge_protocol::outbound::channel();
-        let mut offered = Box::pin(controller.exchange_owner.offer_steering(
-            crate::exchange::SteeringDeliveryOffer {
+        let mut offered = Box::pin(controller.executor.offer_steering(
+            crate::exchange::SteeringOffer {
                 direct: None,
                 input,
                 control,
@@ -134,10 +133,9 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         steering.accept(&controller, &receipt).await?;
         async {
             loop {
-                let changed = controller.coordinator.submissions.changed.notified();
+                let changed = controller.input.changed.notified();
                 if controller
-                    .coordinator
-                    .submissions
+                    .input
                     .snapshot()?
                     .messages
                     .iter()
@@ -160,8 +158,8 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         steering.complete(&controller, command).await?;
         async {
             loop {
-                let changed = controller.coordinator.submissions.changed.notified();
-                let snapshot = controller.coordinator.submissions.snapshot()?;
+                let changed = controller.input.changed.notified();
+                let snapshot = controller.input.snapshot()?;
                 assert!(
                     snapshot
                         .messages
@@ -182,13 +180,12 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         let input = queued_offer_input(&controller, "reused-steering", "Use the same owner again")?;
         assert!(
             controller
-                .exchange_owner
+                .executor
                 .offer_steering(
-                    crate::exchange::SteeringDeliveryOffer {
+                    crate::exchange::SteeringOffer {
                         direct: None,
                         input,
                         control: controller
-                            .coordinator
                             .control
                             .clone()
                             .acquire_owned()
@@ -209,20 +206,21 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
             .submission()
             .context("reused steering has no receipt")?;
         steering.accept(&controller, &reused_receipt).await?;
-        controller
-            .exchange_owner
-            .observe_input_receipt(
-                crate::exchange::InputReceiptFact::Acceptance {
-                    submission: reused_receipt.receipt_id().clone(),
-                },
-                None,
-            )
-            .await?;
+        loop {
+            let changed = controller.input.changed.notified();
+            if controller.input.snapshot()?.messages.iter().any(|message| {
+                message.id == "reused-steering"
+                    && message.delivery() == crate::input::InputDelivery::Accepted
+            }) {
+                break;
+            }
+            changed.await;
+        }
         steering.complete(&controller, reused).await?;
         async {
             loop {
-                let changed = controller.coordinator.submissions.changed.notified();
-                let snapshot = controller.coordinator.submissions.snapshot()?;
+                let changed = controller.input.changed.notified();
+                let snapshot = controller.input.snapshot()?;
                 assert!(
                     snapshot
                         .messages
@@ -237,7 +235,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         }
         .await?;
         controller
-            .exchange_owner
+            .executor
             .command_status(crate::exchange::command::CommandId::new(
                 "settled-receipt-barrier",
             )?)
@@ -284,7 +282,7 @@ struct SteeringReceiptFixture {
 }
 
 impl SteeringReceiptFixture {
-    async fn start(controller: &SessionController) -> Result<Self> {
+    async fn start(controller: &Session) -> Result<Self> {
         let mut store = SqliteStore::open(&controller.data_root)?;
         let (sender, observation) = {
             let session = controller.observer.session_id();
@@ -320,7 +318,7 @@ impl SteeringReceiptFixture {
 
     async fn accept(
         &self,
-        controller: &SessionController,
+        controller: &Session,
         receipt: &Arc<crate::provider::submission::Submission>,
     ) -> Result<()> {
         if let Some((scope, _)) = &self.observation {
@@ -341,7 +339,7 @@ impl SteeringReceiptFixture {
 
     async fn complete(
         &mut self,
-        controller: &SessionController,
+        controller: &Session,
         command: crate::provider::SteerCommand,
     ) -> Result<()> {
         command.complete(Ok(())).await;
@@ -351,7 +349,7 @@ impl SteeringReceiptFixture {
                 .session_events()
                 .push_observation(stream.try_recv()?)?;
             controller
-                .exchange_owner
+                .executor
                 .observe_provider_retained(None)
                 .await?;
         }
@@ -359,7 +357,7 @@ impl SteeringReceiptFixture {
     }
 
     /// Give the synthetic native turn its terminal before owner shutdown begins.
-    fn finish_turn(&self, controller: &SessionController) -> Result<()> {
+    fn finish_turn(&self, controller: &Session) -> Result<()> {
         let Some((scope, _)) = &self.observation else {
             return Ok(());
         };
@@ -506,7 +504,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
         SendAttemptState::Accepted { .. }
     ));
     controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.changed.notify_one();
+    controller.input.changed.notify_one();
     let owner = controller
         .exchange_task
         .lock()
@@ -528,8 +526,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
     let reopened = receipt_test_controller_with_session(root.path(), &session).await?;
     assert!(
         reopened
-            .coordinator
-            .submissions
+            .input
             .snapshot()?
             .messages
             .is_empty()
@@ -571,7 +568,7 @@ async fn owner_loss_drops_a_steer_whose_acceptance_did_not_commit() -> Result<()
     {
         // Lose the old owner before it can observe the receipt or collect the seeded turn.
         controller.input_stopping.store(true, Ordering::Release);
-        controller.coordinator.submissions.changed.notify_one();
+        controller.input.changed.notify_one();
         let owner = controller
             .exchange_task
             .lock()
@@ -611,8 +608,7 @@ async fn owner_loss_drops_a_steer_whose_acceptance_did_not_commit() -> Result<()
         assert!(reopened.observer.pending.get(input.as_str()).is_none());
         assert!(
             reopened
-                .coordinator
-                .submissions
+                .input
                 .snapshot()?
                 .messages
                 .is_empty()
@@ -624,7 +620,7 @@ async fn owner_loss_drops_a_steer_whose_acceptance_did_not_commit() -> Result<()
 
 /// Bind a claimed prompt to the original native turn without registering an acceptance observer.
 async fn prepare_indexed_accepted_steer(
-    controller: &SessionController,
+    controller: &Session,
     store: &mut SqliteStore,
     exchange: &mut crate::exchange::Exchange,
 ) -> Result<(
@@ -636,7 +632,7 @@ async fn prepare_indexed_accepted_steer(
     use crate::provider::submission::SubmissionPolicy;
     let scope = seed_indexed_steering_turn(controller, store, exchange).await?;
     let input = queued_offer_input(controller, "accepted-steer", "Owned receipt")?;
-    let queue = &controller.coordinator.submissions;
+    let queue = &controller.input;
     let message = queue
         .claim(input.id.as_str(), input.revision, InputRoute::Steering)?
         .context("claimed steering input")?
@@ -669,7 +665,7 @@ async fn prepare_indexed_accepted_steer(
 }
 
 async fn seed_indexed_steering_turn(
-    controller: &SessionController,
+    controller: &Session,
     store: &mut SqliteStore,
     exchange: &mut crate::exchange::Exchange,
 ) -> Result<crate::provider::InvocationScope> {
@@ -729,7 +725,7 @@ fn retain_admitted_fixture_native_turn_start(
 
 /// Accept a draft into the actual queue without starting its legacy readiness listener.
 fn queued_offer_input(
-    controller: &SessionController,
+    controller: &Session,
     id: &str,
     text: &str,
 ) -> Result<crate::exchange::command::InputRevision> {
@@ -737,10 +733,9 @@ fn queued_offer_input(
         crate::protocol::input::ApplyInput::submit(id, text, crate::input::InputIntent::Auto)
             .operation;
     operation.id = format!("submit-{id}");
-    controller.coordinator.submissions.apply(operation)?;
+    controller.input.apply(operation)?;
     let message = controller
-        .coordinator
-        .submissions
+        .input
         .snapshot()?
         .messages
         .into_iter()
@@ -753,8 +748,8 @@ fn queued_offer_input(
 }
 
 /// Create the real session owner without starting input dispatch or a live native process.
-async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(
+async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<Session>> {
+    Session::new(HarnessBroker::initialize(
         forge_test::provider::catalog(),
         mock_session(root, "owner-receipts"),
     )?)
@@ -763,7 +758,7 @@ async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionCo
 
 /// Keep one mock session open for queued input, task and check delivery.
 struct InputSession {
-    controller: Arc<SessionController>,
+    controller: Arc<Session>,
     session: String,
     sink: MessageSender,
     reader: tokio::task::JoinHandle<Result<()>>,
@@ -775,7 +770,7 @@ impl InputSession {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        let controller = SessionController::new(HarnessBroker::initialize(
+        let controller = Session::new(HarnessBroker::initialize(
             forge_test::provider::catalog(),
             mock_session(root.path(), client_id),
         )?)
@@ -879,7 +874,6 @@ impl InputSession {
         self.release(id).await?;
         Ok(self
             .controller
-            .coordinator
             .execution
             .clone()
             .acquire_owned()
@@ -889,8 +883,7 @@ impl InputSession {
     /// Queue one user prompt, as the editor's composer does.
     fn submit(&self, id: &str, text: &str) -> Result<()> {
         self.controller
-            .coordinator
-            .submissions
+            .input
             .apply(Self::submission(id, text, crate::input::InputIntent::Auto))?;
         Ok(())
     }
@@ -922,11 +915,10 @@ impl InputSession {
     /// all of them settled.
     async fn settled_exchanges(&self, count: usize) -> Result<Vec<crate::exchange::Exchange>> {
         loop {
-            if self.controller.coordinator.execution.available_permits() == 1
+            if self.controller.execution.available_permits() == 1
                 && self
                     .controller
-                    .coordinator
-                    .submissions
+                    .input
                     .snapshot()?
                     .messages
                     .is_empty()
@@ -952,7 +944,7 @@ impl InputSession {
 }
 
 /// Commit a completed run at the same inbox boundary used by check collection.
-fn submit_check_result(controller: &SessionController, owner: &str, run: &str) -> Result<()> {
+fn submit_check_result(controller: &Session, owner: &str, run: &str) -> Result<()> {
     let result = forge_provider_api::forge::CheckResult {
         run_id: run.into(),
         exchange_id: owner.into(),
@@ -964,7 +956,7 @@ fn submit_check_result(controller: &SessionController, owner: &str, run: &str) -
 }
 
 fn enqueue_check_result(
-    controller: &SessionController,
+    controller: &Session,
     result: forge_provider_api::forge::CheckResult,
 ) -> Result<()> {
     use crate::storage::pending_messages;
@@ -1044,7 +1036,7 @@ async fn failed_stop_keeps_the_parked_exchange_check_delivery() -> Result<()> {
 
     let (sink, _output) = forge_protocol::outbound::channel();
     let stopped = controller
-        .exchange_owner
+        .executor
         .execute_identified(
             CommandRequest {
                 id: CommandId::new("stop-with-uncommitted-close")?,
@@ -1131,7 +1123,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     finish_check()?;
     drop(execution);
     controller
-        .exchange_owner
+        .executor
         .input_ready(fixture.sink.clone())
         .await?;
     fixture.wait(&answer).await?;
@@ -1259,7 +1251,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     );
 
     // The native turn released execution. Wait for its input receipt to retire too.
-    let submissions = &controller.coordinator.submissions;
+    let submissions = &controller.input;
     loop {
         let changed = submissions.changed.notified();
         if submissions
@@ -1286,7 +1278,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .await?;
     drop(execution);
     controller
-        .exchange_owner
+        .executor
         .input_ready(fixture.sink.clone())
         .await?;
     // Readiness only wakes the owner. The provider's barrier establishes that dispatch ran.
@@ -1355,7 +1347,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     // Deliver the final result to the same exchange before allowing the queued exchange.
     finish_check()?;
     controller
-        .exchange_owner
+        .executor
         .input_ready(fixture.sink.clone())
         .await?;
     drop(execution);
@@ -1379,7 +1371,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         "the result did not continue its check owner"
     );
     assert_eq!(live_exchange.state(), ExchangeState::Running);
-    let queued = controller.coordinator.submissions.snapshot()?;
+    let queued = controller.input.snapshot()?;
     let next = queued
         .messages
         .iter()
@@ -1483,7 +1475,6 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
     fixture.wait(&barrier).await?;
     let controller = &fixture.controller;
     let control = controller
-        .coordinator
         .control
         .clone()
         .acquire_owned()

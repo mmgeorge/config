@@ -5,7 +5,7 @@ use super::input_command::{InputCommandRun, PreparedInput};
 use super::native_command::{NativeCommandEvent, NativeCommandRun};
 use super::queue::QueuedCommand;
 use super::rollback_run::{RollbackEvent, RollbackRun};
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 use super::task_command::{TaskCommandEvent, TaskCommandRun};
 use super::transition::TurnStatus;
 
@@ -75,7 +75,7 @@ impl ActiveCommand {
     /// Install the domain stage after the command's active revision commits.
     pub(super) fn start(
         command: QueuedCommand,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         has_foreground: bool,
     ) -> Self {
         match &command.record.request.command {

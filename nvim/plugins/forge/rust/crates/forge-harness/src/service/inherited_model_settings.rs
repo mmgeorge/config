@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl SessionController {
+impl Session {
     /// Check the session's inherited model, thinking, context, and speed against the provider's
     /// catalog in the background, once per controller, and publish any correction.
     ///

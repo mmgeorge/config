@@ -4,7 +4,7 @@ use super::*;
 
 /// Stop the current owner without resolving an inactive session from disk.
 pub(super) async fn respond(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     session_id: &str,
     request_id: u64,
     sink: &MessageSender,
@@ -22,7 +22,7 @@ pub(super) async fn respond(
 }
 
 /// Fence new work, retain the controller through collection, then release its lease and slot.
-async fn stop(registry: &SessionControllerRegistry, session_id: &str) -> Result<String> {
+async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     // Coordinate with explicit resume only while claiming the owner. Other sessions can
     // continue to open while this one collects its native work.
     let reopen = registry.reopen.lock().await;
@@ -42,7 +42,7 @@ async fn stop(registry: &SessionControllerRegistry, session_id: &str) -> Result<
         .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?
         .insert(session_id.to_owned(), runtime_epoch.clone());
     controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.close_admission();
+    controller.input.close_admission();
     drop(controllers);
     drop(reopen);
 
@@ -52,14 +52,14 @@ async fn stop(registry: &SessionControllerRegistry, session_id: &str) -> Result<
         .context("Harness session stop did not settle before its deadline")??;
 
     controller.broker.lock().await.release_lease()?;
-    controller.coordinator.execution.close();
-    controller.coordinator.control.close();
+    controller.execution.close();
+    controller.control.close();
     registry.controller_by_id.write().await.remove(session_id);
     Ok(runtime_epoch)
 }
 
 /// Settle all controller work and retire the provider and document state.
-async fn collect(controller: &SessionController, session_id: &str) -> Result<()> {
+async fn collect(controller: &Session, session_id: &str) -> Result<()> {
     let mut failure = None;
     controller.stop_inherited_model_resolution();
     if let Err(error) = controller.plan_review.close_all() {
@@ -118,6 +118,9 @@ async fn collect(controller: &SessionController, session_id: &str) -> Result<()>
         .await
         .context("forget the stopped provider session")
     {
+        retain_failure(&mut failure, error);
+    }
+    if let Err(error) = controller.drain_provider().await {
         retain_failure(&mut failure, error);
     }
     match controller.presentation.lock() {

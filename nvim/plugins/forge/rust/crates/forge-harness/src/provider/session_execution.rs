@@ -7,12 +7,12 @@ pub(crate) use cleanup::{
     CleanupError, CleanupJoinFailure, CleanupWorkFailure, CleanupWorkKind, RetainedCleanupFailure,
 };
 pub(crate) use inbox::{
-    NativeAvailabilityReceipt, ObservationEnd, SessionInboxClaim, SessionObservationInbox,
+    NativeAvailabilityReceipt, ObservationEnd, ForegroundClaim, EventQueue,
 };
 pub(crate) use runtime::{
     ContinuationAttempt, ExchangeCollection, HostEffectAdmission, HostEffectGuard, HostEffectId,
     HostEffectKind, HostEffectOutput, NativeReady, OwnerCloseReason, RegistryError,
-    ResultEffectAdmission, SessionExecution, SessionExecutionRegistry, SettlementCell,
+    ResultEffectAdmission, ThreadExecution, ThreadRegistry, SettlementCell,
     SettlementCheckout, SettlementError, SettlementTicket,
 };
 
@@ -28,7 +28,7 @@ pub(crate) struct HostEffectsUnconfirmed;
 
 /// Deliver original-owner activity or an actually committed input receipt to the session owner.
 #[derive(Clone, Debug)]
-pub enum OwnerObservation {
+pub enum QueueItem {
     /// Apply native or host activity through its canonical reducer.
     Event(super::HarnessEvent),
     /// Persist a committed physical child effect independently of native or foreground lifetimes.
@@ -44,13 +44,13 @@ pub enum OwnerObservation {
         presentation: InputPresentation,
     },
 }
-impl OwnerObservation {
+impl QueueItem {
     /// Append `following` to this observation when both are adjacent output for one native item.
     ///
     /// Output deltas queue faster than the owner publishes them while a publication is in
     /// flight. Merging neighbours there keeps the owner's work proportional to the publication
     /// rate. The merged observation takes the later publication position.
-    pub fn coalesce_output(&mut self, following: &OwnerObservation) -> bool {
+    pub fn coalesce_output(&mut self, following: &QueueItem) -> bool {
         let (
             Self::Event(super::HarnessEvent::Native {
                 source,

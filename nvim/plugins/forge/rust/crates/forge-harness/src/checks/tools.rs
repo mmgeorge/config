@@ -518,7 +518,7 @@ impl CheckToolScope {
                     .runner
                     .configure_with_authority(
                         self.runner
-                            .exchange_owner(self.scope.exchange_id.as_str())?,
+                            .executor(self.scope.exchange_id.as_str())?,
                         request,
                         directory,
                         delivery.lifecycle.as_ref(),
@@ -584,7 +584,7 @@ impl CheckToolScope {
                 let retained_request = request.clone();
                 let run = self.runner.prepare_request_at(
                     self.runner
-                        .exchange_owner(self.scope.exchange_id.as_str())?,
+                        .executor(self.scope.exchange_id.as_str())?,
                     request,
                     self.task_id.clone(),
                     self.shell,

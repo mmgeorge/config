@@ -1,6 +1,6 @@
 //! Bind user clarification input to its explicitly selected question source.
 
-use super::{command::InputSubmissionTarget, services::OwnerServices};
+use super::{command::InputSubmissionTarget, services::ExecutionServices};
 use crate::input::{InputAction, InputOperation, InputPurpose};
 
 /// Validate a persisted clarification source without selecting another current question.
@@ -104,7 +104,7 @@ pub(crate) fn is_current(
 
 /// Bind a clarification to its source. Return whether the question outbox owns the submission.
 pub(super) fn prepare(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     operation: &mut InputOperation,
     target: &InputSubmissionTarget,
 ) -> Result<bool, super::input_command::InputCommandFailure> {

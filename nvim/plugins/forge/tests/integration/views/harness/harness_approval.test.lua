@@ -70,6 +70,7 @@ T["harness_approval"] = function()
     local accepted = false
     ---@type ForgeApprovalHost
     local host = {
+      current = function() return true end,
       transcript_win = vim.api.nvim_get_current_win(),
       interrupt = function() interrupted = interrupted + 1 end,
       closed = function() closed = closed + 1 end,
@@ -171,6 +172,7 @@ T["harness_approval"] = function()
     local native_cancelled = false
     ---@type ForgeApprovalHost
     local native_host = {
+      current = host.current,
       transcript_win = host.transcript_win, closed = host.closed, interrupt = host.interrupt,
       resolve = function(id, answers, callback)
         assert(id == native_request.request_id)
@@ -228,7 +230,7 @@ T["harness_approval"] = function()
     local detail_request = vim.deepcopy(request)
     detail_request.targets[1].detail = long_command
     detail_request.targets[1].commands = { context(long_command, "ForEach-Object") }
-    approval.open(detail_request, host)
+    local shown = approval.open(detail_request, host)
     instance = picker._state_for_test()
     assert(#instance.frame.lines <= vim.api.nvim_win_get_height(instance.win), "details must fit the popup")
     assert(instance.frame.content_offset == 0)
@@ -241,7 +243,7 @@ T["harness_approval"] = function()
     assert(instance.state.selected_index_by_page["1"] == first_selection, "scrolling details must not select a decision")
     keymap.invoke("<Right>")
     assert(picker._state_for_test().frame.content_offset == 0, "each command page starts at its first line")
-    approval.close()
+    approval.close(shown)
 
     local contextual_source = [[Write-Output 'Get-ChildItem λ'; ForEach-Object { Get-ChildItem λ -Directory -Filter 'bevy*0.19.1'; Write-Output 'done' }]]
     local active_fragment = [[Get-ChildItem λ -Directory -Filter 'bevy*0.19.1']]
@@ -270,7 +272,7 @@ T["harness_approval"] = function()
     assert(marked_text(instance, "ForgePermissionTarget") == "", "off-screen approval markers must not move to unrelated rows")
     keymap.invoke("<PageDown>")
     assert(marked_text(picker._state_for_test(), "ForgePermissionTarget") == "Write-Output 'line 40'")
-    approval.close()
+    approval.close(shown)
 
     for _, width in ipairs({ 30, 60, 128 }) do
       local frame = layout.build({
@@ -295,12 +297,13 @@ T["check_review_sections_expand_without_approving"] = function()
   local recording = vim.json.decode(table.concat(vim.fn.readfile(
     "nvim/plugins/forge/tests/fixtures/protocol/check-approval-review.json"), "\n"))
   local submitted = 0
-  approval.open({ request_id = "checks", execution_kind = "managed", targets = {
+  local shown = approval.open({ request_id = "checks", execution_kind = "managed", targets = {
     { target_id = "proposal", title = "Update project checks", detail = recording.detail, commands = {}, choices = {
       { choice_id = "allow_once", label = "Approve update" },
       { choice_id = "deny_once", label = "Reject update" },
     } },
   } }, {
+    current = function() return true end,
     transcript_win = vim.api.nvim_get_current_win(), interrupt = function() end, closed = function() end,
     resolve = function(_, answers, callback)
       submitted = submitted + 1
@@ -308,7 +311,7 @@ T["check_review_sections_expand_without_approving"] = function()
       callback(true)
     end,
   })
-  MiniTest.finally(function() pcall(approval.close) end)
+  MiniTest.finally(function() pcall(approval.close, shown) end)
   local instance = picker._state_for_test()
   local page = instance.spec.page_list[1]
   MiniTest.expect.equality(instance.state.selected_index_by_page.proposal, 0)
@@ -345,6 +348,64 @@ T["check_review_sections_expand_without_approving"] = function()
   MiniTest.expect.equality(submitted, 0)
   expand(1)
   MiniTest.expect.equality(submitted, 1)
+end
+
+T["background_approvals_follow_their_session"] = function()
+  local session = require("forge.session")
+  local controller = require("forge.views.harness.controller")
+  local picker = require("forge.views.picker")
+  local approval = require("forge.views.harness.approval")
+  local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  host:defer(rpc.active.approval_resolve)
+  local eq = MiniTest.expect.equality
+  local function view(id)
+    local state = session.new_harness_state()
+    state.session = { id = id, name = id, provider = "mock" }
+    state.transcript_win = vim.api.nvim_get_current_win()
+    state.transcript_buf = vim.api.nvim_get_current_buf()
+    state.timeline_tab = vim.api.nvim_get_current_tabpage()
+    state.approval = { { request_id = id .. "-permission", execution_kind = "managed", targets = {
+      { target_id = "color", title = "Color", detail = "Read the selected color", commands = {},
+        choices = { { choice_id = "allow_once", label = "Allow once" } } },
+      { target_id = "size", title = "Size", detail = "Read the selected size", commands = {},
+        choices = { { choice_id = "allow_once", label = "Allow once" } } },
+    } } }
+    return state
+  end
+  local first = view("orchard")
+  vim.cmd.tabnew()
+  local second = view("garden")
+  session.select_harness(second)
+  controller.present_approval(false, first)
+  eq(picker.is_open(), false)
+  eq(controller.holds_question(first), true)
+  controller.present_approval(false, second)
+  local previous = picker._state_for_test()
+  local shown = second.approval_instance
+  MiniTest.finally(function()
+    pcall(approval.close, first.approval_instance)
+    pcall(approval.close, second.approval_instance)
+  end)
+  eq(shown.host.owner_label, "Session garden")
+  previous.spec.on_confirm({ page = previous.spec.page_list[1], option = { value = "allow_once" } })
+  eq(picker._state_for_test().state.page_index, 2)
+
+  vim.api.nvim_set_current_win(first.transcript_win)
+  session.select_harness(first)
+  assert(vim.wait(500, function() return first.approval_open end), "first approval did not appear on focus")
+  eq(vim.api.nvim_get_current_tabpage(), first.timeline_tab)
+  eq(first.approval_instance.host.owner_label, "Session orchard")
+  approval.close(shown)
+  eq(picker.is_open("approval"), true)
+  previous.spec.on_confirm({ page = previous.spec.page_list[2], option = { value = "allow_once" } })
+  host:expect_no_request(rpc.active.approval_resolve)
+
+  vim.api.nvim_set_current_win(second.transcript_win)
+  session.select_harness(second)
+  assert(vim.wait(500, function() return second.approval_open end), "second approval did not return on focus")
+  eq(picker._state_for_test().state.page_index, 2)
+  eq(second.approval_instance.selection.color.choice_id, "allow_once")
 end
 
 return T

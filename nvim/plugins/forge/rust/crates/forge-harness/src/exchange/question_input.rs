@@ -3,7 +3,7 @@
 use forge_protocol::{message::SessionEvent, outbound::MessageSender};
 use tokio::time::Instant;
 
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 use crate::{
     input::{InputIntent, InputMessage, InputPurpose},
     storage::pending_messages::{PendingSource, QuestionSource},
@@ -42,7 +42,7 @@ impl QuestionInputs {
     /// Reconcile durable receipts and keep the retry deadline off the native delivery path.
     pub(super) fn update(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         messages: Option<&MessageSender>,
     ) -> Result<Option<QuestionInputProgress>, QuestionInputError> {
         if !self.requested
@@ -87,7 +87,7 @@ impl QuestionInputs {
     /// Reconcile the outbox with the provider receipts and publish the current question revision.
     fn reconcile(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         messages: Option<&MessageSender>,
     ) -> Result<QuestionInputProgress, QuestionInputError> {
         if let Some(input) = services
@@ -132,7 +132,7 @@ impl QuestionInputs {
     }
 }
 
-fn directed_delivery_settled(services: &OwnerServices, id: &str) -> crate::error::Result<bool> {
+fn directed_delivery_settled(services: &ExecutionServices, id: &str) -> crate::error::Result<bool> {
     use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
@@ -146,7 +146,7 @@ fn directed_delivery_settled(services: &OwnerServices, id: &str) -> crate::error
 
 /// Select a committed reply under its original operation identity.
 pub(super) fn pending_reply(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     active: Option<&crate::provider::InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
 ) -> crate::error::Result<Option<InputMessage>> {
@@ -218,7 +218,7 @@ pub(super) fn pending_reply(
 
 /// Recheck ownership at dispatch, including replies retained across an exchange interrupt.
 pub(super) fn delivery_is_current(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     message: &InputMessage,
     direct: bool,
 ) -> crate::error::Result<bool> {
@@ -273,7 +273,7 @@ pub(super) fn delivery_is_current(
 
 /// A plan or exchange clarification uses its existing discussion model and exact target.
 pub(super) fn pending_clarification(
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> crate::error::Result<Option<InputMessage>> {
     for pending in services.pending.snapshot() {
         let payload = pending.decode()?;
@@ -301,7 +301,7 @@ pub(super) fn pending_clarification(
 
 /// Check whether a committed pending row can be offered through this live invocation.
 pub(super) fn pending_delivery_ready(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     id: &str,
     active: Option<&crate::provider::InvocationScope>,
 ) -> crate::error::Result<bool> {
@@ -312,7 +312,7 @@ pub(super) fn pending_delivery_ready(
 
 /// Build the reserved question continuation only while its original source still owns it.
 pub(super) fn pending_explicit_continuation(
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> crate::error::Result<Option<InputMessage>> {
     let Some(input) = services.questions.explicit_continuation()? else {
         return Ok(None);
@@ -339,7 +339,7 @@ pub(super) fn pending_explicit_continuation(
     ))
 }
 
-fn directed_delivery_ready(services: &OwnerServices, id: &str) -> crate::error::Result<bool> {
+fn directed_delivery_ready(services: &ExecutionServices, id: &str) -> crate::error::Result<bool> {
     use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
@@ -352,7 +352,7 @@ fn directed_delivery_ready(services: &OwnerServices, id: &str) -> crate::error::
 
 /// Select the next one-off chat continuation after its replies have reached the delivery path.
 pub(super) fn pending_continuation(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     input: &crate::input::InputSnapshot,
 ) -> crate::error::Result<Option<InputMessage>> {
     if services.tasks.current()?.is_some()
@@ -418,7 +418,7 @@ pub(super) fn pending_continuation(
 /// that would redraw the exchange, so the owner redraws it after each committed question change
 /// and before acknowledging the change. The redraw keeps the retained session status and takes
 /// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
-pub(super) fn present_question_change(services: &OwnerServices) -> crate::error::Result<()> {
+pub(super) fn present_question_change(services: &ExecutionServices) -> crate::error::Result<()> {
     let exchange_id = {
         let presentation = services.presentation.lock().map_err(|_| {
             crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())

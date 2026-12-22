@@ -53,7 +53,7 @@ end
 ---@param state ForgeHarnessPresentationState
 local function restore_focus(window, state)
   if vim.api.nvim_win_is_valid(window) then vim.api.nvim_set_current_win(window) end
-  session.select_harness(state)
+  if session.selected_harness() ~= state then session.select_harness(state) end
 end
 
 ---@param state ForgeHarnessPresentationState
@@ -111,15 +111,16 @@ end
 
 ---@param timeline_key string
 ---@param open_mode? "current"|"tab"
+---@param focus? boolean
 ---@return ForgeHarnessPresentationState
-local function create_view(timeline_key, open_mode)
+local function create_view(timeline_key, open_mode, focus)
   local state = session.new_harness_state()
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
     layout.open(timeline_key, open_mode)
   layout.attach_auto_height(state.composer_buf, state.composer_win)
   layout.attach_scroll_boundary(state.transcript_buf, state.transcript_win)
   attach_activation(state)
-  activate_state(state)
+  if focus ~= false then activate_state(state) end
   return state
 end
 
@@ -344,15 +345,11 @@ local function complete_switch(switch)
   -- that draws its prompt marker does not know it yet; the buffer swap released the source's.
   require("forge.shared.input_gutter").apply(composer_win)
   if target.presentation then target.presentation.bind_composer(composer_win) end
-  local active = session.harness
-  session.activate_harness(target)
   workspace.attach(target)
-  controller().refresh_winbar()
+  controller().refresh_winbar(target)
   if selected then
     focus_state(target, switch.insert)
-    controller().present_held_prompts()
-  else
-    session.activate_harness(active)
+    controller().present_held_prompts(target)
   end
   if switch.previous_tab and switch.previous_tab ~= tab and vim.api.nvim_tabpage_is_valid(switch.previous_tab) then
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(switch.previous_tab))
@@ -401,15 +398,10 @@ local function switch_in_place(result, source, existing, options)
   attach_activation(target)
   register(target, session_id)
   target.ready = source.ready
-  -- The controller acts on the active view; the source stays selected while the target prepares.
-  local selected = session.harness
-  session.activate_harness(target)
   if options.startup then target.startup_trace = options.startup end
-  controller().activate_snapshot(result, { present_questions = false, on_execution_settled = options.on_execution_settled })
-  controller().attach()
-  controller().attach_transcript(target.transcript_buf)
-  controller().refresh_winbar()
-  session.activate_harness(selected)
+  controller().activate_snapshot(result, { present_questions = false, on_execution_settled = options.on_execution_settled }, target)
+  controller().attach(target)
+  controller().refresh_winbar(target)
   if not target.presentation then complete_switch(switch) return end
   -- A target whose transcript fails to open is still shown, with the failure its presentation
   -- reports, because the user chose it; a superseded or deleted target is abandoned instead.
@@ -520,7 +512,7 @@ local function complete_rebuild(state, rebuild)
   if vim.api.nvim_buf_is_valid(rebuild.transcript_buf) then vim.api.nvim_buf_delete(rebuild.transcript_buf, { force = true }) end
   if state.presentation then state.presentation.bind_composer(composer_win) end
   workspace.attach(state)
-  controller().with_state(state, controller().refresh_winbar)
+  controller().refresh_winbar(state)
   require("forge.views.harness.tabline").refresh()
 end
 
@@ -654,7 +646,7 @@ function M.activate(result, options)
     state = existing
   end
   if not state then
-    state = options.open_mode == "current" and source_state or create_view(next_session.id)
+    state = options.open_mode == "current" and source_state or create_view(next_session.id, nil, options.focus)
   end
   -- A view returning to its own session on a new host, or under the owner that replaced a failed
   -- one, renders the new owner's presentation behind the one it still shows.
@@ -665,18 +657,15 @@ function M.activate(result, options)
   attach_activation(state)
   register(state, next_session.id)
   state.ready = source_state.ready
-  if options.focus == false then session.activate_harness(state) else activate_state(state) end
+  if options.focus ~= false then activate_state(state) end
   if options.startup then state.startup_trace = options.startup end
   controller().activate_snapshot(result, { present_questions = options.focus ~= false,
-    on_execution_settled = options.on_execution_settled })
-  controller().attach()
-  controller().attach_transcript(state.transcript_buf)
-  controller().refresh_winbar()
+    on_execution_settled = options.on_execution_settled }, state)
+  controller().attach(state)
+  controller().refresh_winbar(state)
   if background_window and background_selection and vim.api.nvim_get_current_win() ~= background_window then
     restore_focus(background_window, background_selection)
-  elseif options.focus == false then
-    session.activate_harness(selected_state)
-  else
+  elseif options.focus ~= false then
     focus_state(state, options.insert)
   end
   if options.on_open then options.on_open(state) end
@@ -819,7 +808,7 @@ function M.fail_pending(pending, message, title)
     local draft = require("forge.views.harness.attachment").capture(state.composer_buf)
     if vim.trim(draft.text) ~= "" or #draft.attachments > 0 then
       state.start_failure = message
-      controller().with_state(state, controller().render)
+      controller().render(state)
       notifications.error(message, title)
       return
     end

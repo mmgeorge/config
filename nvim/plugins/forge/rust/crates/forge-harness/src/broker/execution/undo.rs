@@ -19,7 +19,7 @@ pub(crate) struct ConversationRewind {
     exchanges: Vec<String>,
     expected_task: Option<crate::task::Task>,
     provider: Arc<Provider>,
-    inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    inbox: Arc<crate::provider::session_execution::EventQueue>,
     goal_controller: Arc<crate::task::SessionTaskController>,
     native: Option<NativeRewind>,
 }

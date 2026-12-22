@@ -1,7 +1,7 @@
 //! Host publications retain their resolved owner independently of native transport.
 use crate::provider::ScopeOwner;
 
-use super::session_execution::{InputPresentation, OwnerObservation};
+use super::session_execution::{InputPresentation, QueueItem};
 use super::{EventScope, InvocationScope, ProviderEvent};
 pub use forge_provider_api::events::EventDeliveryError;
 
@@ -64,14 +64,14 @@ impl HarnessEvent {
 pub struct HarnessEventSink {
     scope: EventScope,
     delegation: Option<InvocationScope>,
-    sender: tokio::sync::mpsc::UnboundedSender<Result<OwnerObservation, EventDeliveryError>>,
+    sender: tokio::sync::mpsc::UnboundedSender<Result<QueueItem, EventDeliveryError>>,
     observers: Vec<std::sync::Arc<dyn EventObserver>>,
     failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
 }
 /// Keep an observation available for idle delivery when its foreground delivery closes.
 pub(super) enum ObservationDeliveryError {
     /// Original observation that never entered the foreground channel.
-    Closed(Box<OwnerObservation>),
+    Closed(Box<QueueItem>),
     /// Failure that disallows routing the observation to another sink.
     Rejected(EventDeliveryError),
 }
@@ -116,7 +116,7 @@ impl HarnessEventSink {
         binding_id: forge_provider_api::BindingId,
         change: crate::tools::lsp::HostFileChange,
     ) -> Result<(), super::ProviderError> {
-        self.try_send_observation(OwnerObservation::HostFileChange {
+        self.try_send_observation(QueueItem::HostFileChange {
             binding_id,
             scope: change.scope.clone(),
             change,
@@ -189,14 +189,14 @@ impl HarnessEventSink {
     }
     /// Publish only after validating the already resolved original owner.
     pub fn send(&self, event: HarnessEvent) -> Result<(), EventDeliveryError> {
-        self.try_send_observation(OwnerObservation::Event(event))
+        self.try_send_observation(QueueItem::Event(event))
             .map_err(EventDeliveryError::from)
     }
 
     /// Publish a validated observation and preserve it if the sink closes before admission.
     pub(super) fn try_send_observation(
         &self,
-        observation: OwnerObservation,
+        observation: QueueItem,
     ) -> Result<(), ObservationDeliveryError> {
         match self.validate_observation(&observation) {
             Ok(()) => self
@@ -215,12 +215,12 @@ impl HarnessEventSink {
 
     fn validate_observation(
         &self,
-        observation: &OwnerObservation,
+        observation: &QueueItem,
     ) -> Result<(), EventDeliveryError> {
         let same_scope = match observation {
-            OwnerObservation::Event(event) => event.scope() == &self.scope,
-            OwnerObservation::HostFileChange { scope, .. }
-            | OwnerObservation::InputAcceptance { scope, .. } => {
+            QueueItem::Event(event) => event.scope() == &self.scope,
+            QueueItem::HostFileChange { scope, .. }
+            | QueueItem::InputAcceptance { scope, .. } => {
                 self.scope.invocation() == Some(scope)
             }
         };
@@ -228,7 +228,7 @@ impl HarnessEventSink {
             return Err(self.mismatch(observation.scope()));
         }
         // Committed file effects still reach their binding after an earlier stream failure.
-        if matches!(observation, OwnerObservation::HostFileChange { .. }) {
+        if matches!(observation, QueueItem::HostFileChange { .. }) {
             return Ok(());
         }
         if let Some(error) = self
@@ -239,7 +239,7 @@ impl HarnessEventSink {
         {
             return Err(error);
         }
-        if let OwnerObservation::Event(event) = observation {
+        if let QueueItem::Event(event) = observation {
             for observer in &self.observers {
                 observer.before_delivery(event)?;
             }
@@ -253,7 +253,7 @@ impl HarnessEventSink {
     /// Preserve direct acceptance receipts while forwarding owner publications.
     pub async fn send_observation(
         &self,
-        observation: OwnerObservation,
+        observation: QueueItem,
     ) -> Result<(), EventDeliveryError> {
         self.try_send_observation(observation)
             .map_err(EventDeliveryError::from)
@@ -265,7 +265,7 @@ impl HarnessEventSink {
         receipt: std::sync::Arc<super::submission::Submission>,
         presentation: InputPresentation,
     ) -> Result<(), EventDeliveryError> {
-        self.send_observation(OwnerObservation::InputAcceptance {
+        self.send_observation(QueueItem::InputAcceptance {
             scope,
             receipt,
             presentation,
@@ -290,22 +290,22 @@ impl HarnessEventSink {
 
 /// Receive host publications without fabricating native stream positions.
 pub struct HarnessEventStream {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<OwnerObservation, EventDeliveryError>>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<QueueItem, EventDeliveryError>>,
 }
 impl HarnessEventStream {
     /// Receive the next original-owner publication.
-    pub async fn recv(&mut self) -> Result<Option<OwnerObservation>, EventDeliveryError> {
+    pub async fn recv(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
         self.receiver.recv().await.transpose()
     }
     /// Drain one available publication.
-    pub fn try_recv(&mut self) -> Result<OwnerObservation, EventDeliveryError> {
+    pub fn try_recv(&mut self) -> Result<QueueItem, EventDeliveryError> {
         self.receiver.try_recv().map_err(|error| match error {
             tokio::sync::mpsc::error::TryRecvError::Empty => EventDeliveryError::Empty,
             tokio::sync::mpsc::error::TryRecvError::Disconnected => EventDeliveryError::Closed,
         })?
     }
     /// Distinguish no available publication from a delivery failure.
-    pub fn try_next(&mut self) -> Result<Option<OwnerObservation>, EventDeliveryError> {
+    pub fn try_next(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
         match self.try_recv() {
             Ok(event) => Ok(Some(event)),
             Err(EventDeliveryError::Empty | EventDeliveryError::Closed) => Ok(None),

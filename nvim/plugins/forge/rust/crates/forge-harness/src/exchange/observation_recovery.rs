@@ -2,13 +2,13 @@
 
 use super::{
     provider_lifecycle::{ProviderInitialization, ProviderLifecycleFailure},
-    services::OwnerServices,
+    services::ExecutionServices,
 };
 use crate::{
     broker::HarnessBroker,
     provider::{
         Provider, ProviderError, ThreadOwner,
-        session_execution::{RegistryError, SessionExecutionRegistry, SessionObservationInbox},
+        session_execution::{RegistryError, ThreadRegistry, EventQueue},
     },
 };
 use std::sync::Arc;
@@ -29,25 +29,16 @@ const RESTART_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60)
 
 /// Keep the selected inbox, recovery work, and all observers until committed handoff.
 #[derive(Default)]
-pub(super) struct ObservationRecovery {
-    target: Option<Arc<SessionObservationInbox>>,
+pub(super) struct Restart {
+    target: Option<Arc<EventQueue>>,
     replies: Vec<Reply>,
     stage: Stage,
     deadline: Option<tokio::time::Instant>,
     blocked: bool,
     closing: bool,
     uncommitted: Option<RecoveryEvidence>,
-    demand: RestartDemand,
-}
-
-/// Select whether a requested restart replaces a provider whose observation stream is healthy.
-#[derive(Default, Clone, Copy)]
-enum RestartDemand {
-    /// Restart only when the observation stream closed or configuration is uncertain.
-    #[default]
-    WhenUnhealthy,
-    /// Restart unconditionally, because a turn failed and its provider state is unknown.
-    Required { step: u64 },
+    /// First failed step that requires a replacement.
+    failed_step: Option<u64>,
 }
 
 #[derive(Default)]
@@ -64,8 +55,8 @@ enum Stage {
 
 pub(super) struct Lease {
     provider: Arc<Provider>,
-    registry: Arc<SessionExecutionRegistry>,
-    inbox: Arc<SessionObservationInbox>,
+    registry: Arc<ThreadRegistry>,
+    inbox: Arc<EventQueue>,
     owner: ThreadOwner,
     _control: OwnedSemaphorePermit,
     retirement: OwnedRwLockWriteGuard<()>,
@@ -74,18 +65,14 @@ pub(super) struct Lease {
 
 pub(super) struct Replacement {
     lease: Lease,
-    inbox: Arc<SessionObservationInbox>,
+    inbox: Arc<EventQueue>,
 }
 
 /// Keep collected native evidence without publishing an uncommitted replacement.
 enum RecoveryEvidence {
-    Fenced {
+    Binding {
         _provider: Arc<Provider>,
-        _inbox: Arc<SessionObservationInbox>,
-    },
-    Replaced {
-        _provider: Arc<Provider>,
-        _inbox: Arc<SessionObservationInbox>,
+        _inbox: Arc<EventQueue>,
     },
     Initialized {
         _initialized: ProviderInitialization,
@@ -101,12 +88,12 @@ pub(super) enum RecoveryEvent {
     Initialized(Result<ProviderInitialization, ProviderLifecycleFailure>),
 }
 
-impl ObservationRecovery {
+impl Restart {
     /// Attach recovery observers to the exact inbox selected by the service listener.
     pub(super) fn request(
         &mut self,
-        target: Arc<SessionObservationInbox>,
-        current: &Arc<SessionObservationInbox>,
+        target: Arc<EventQueue>,
+        current: &Arc<EventQueue>,
         reply: Reply,
     ) {
         if self.closing {
@@ -136,23 +123,20 @@ impl ObservationRecovery {
 
     /// Preserve the first mandatory request when a failed Stop and its turn report separately.
     pub(super) fn failure_step(&self) -> Option<u64> {
-        match self.demand {
-            RestartDemand::WhenUnhealthy => None,
-            RestartDemand::Required { step } => Some(step),
-        }
+        self.failed_step
     }
 
     /// Upgrade listener demand without resetting an existing collection deadline.
     pub(super) fn request_after_failure(
         &mut self,
-        current: Arc<SessionObservationInbox>,
+        current: Arc<EventQueue>,
         step: u64,
     ) -> Option<u64> {
         if let Some(first) = self.failure_step() {
             return Some(first);
         }
         self.target.get_or_insert(current);
-        self.demand = RestartDemand::Required { step };
+        self.failed_step = Some(step);
         self.queue();
         None
     }
@@ -179,7 +163,7 @@ impl ObservationRecovery {
         &mut self,
         quiescent: bool,
         broker: &mut HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
         if self.blocked {
             return Ok(false);
@@ -194,7 +178,7 @@ impl ObservationRecovery {
                 self.finish(Err(ProviderLifecycleFailure::GenerationChanged));
                 return Ok(true);
             }
-            if matches!(self.demand, RestartDemand::WhenUnhealthy)
+            if self.failed_step.is_none()
                 && !target.is_closed()
                 && !services.tasks.configuration_is_uncertain()
             {
@@ -211,7 +195,7 @@ impl ObservationRecovery {
             let inbox = target.clone();
             let owner = ThreadOwner::root(services.observer.session_id());
             let control = services.control.clone();
-            let lane = services.provider_lane.clone();
+            let lane = services.provider.lane.clone();
             let configuration = services.tasks.configuration_lane();
             self.deadline = Some(tokio::time::Instant::now() + RESTART_DEADLINE);
             self.stage = Stage::Collecting(tokio::spawn(async move {
@@ -352,7 +336,7 @@ impl ObservationRecovery {
 
     /// Retain collected evidence while releasing only guards whose native work has actually settled.
     fn retain_fenced(&mut self, lease: Lease) {
-        self.uncommitted = Some(RecoveryEvidence::Fenced {
+        self.uncommitted = Some(RecoveryEvidence::Binding {
             _provider: lease.provider.clone(),
             _inbox: lease.inbox.clone(),
         });
@@ -405,7 +389,7 @@ impl ObservationRecovery {
         &mut self,
         event: RecoveryEvent,
         broker: &mut HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
         if matches!(event, RecoveryEvent::Deadline) {
             // Every stage has this timed exit, so a restart that cannot finish ends as an
@@ -430,7 +414,7 @@ impl ObservationRecovery {
             match event {
                 RecoveryEvent::Collected(Ok(lease)) => self.retain_fenced(lease),
                 RecoveryEvent::Replaced(Ok(replacement)) => {
-                    self.uncommitted = Some(RecoveryEvidence::Replaced {
+                    self.uncommitted = Some(RecoveryEvidence::Binding {
                         _provider: replacement.lease.provider.clone(),
                         _inbox: replacement.inbox,
                     });
@@ -476,8 +460,7 @@ impl ObservationRecovery {
                     let inbox = broker.replace_invalidated_instance().map_err(|error| {
                         ProviderLifecycleFailure::SessionUnavailable(error.to_string())
                     })?;
-                    *services.provider.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        broker.provider_handle();
+                    services.provider.replace(broker.provider_handle());
                     inbox
                 } else {
                     inbox
@@ -515,7 +498,7 @@ impl ObservationRecovery {
         }
         self.target = None;
         self.deadline = None;
-        self.demand = RestartDemand::WhenUnhealthy;
+        self.failed_step = None;
         self.stage = if result.is_ok() {
             Stage::Idle
         } else {
@@ -526,7 +509,7 @@ impl ObservationRecovery {
 
 /// Escalate only a failed retirement of this owner. A joined observer can retain a diagnostic.
 async fn recover_uncollected(
-    registry: &SessionExecutionRegistry,
+    registry: &ThreadRegistry,
     owner: &ThreadOwner,
     primary: ProviderError,
 ) -> Result<(), ProviderLifecycleFailure> {

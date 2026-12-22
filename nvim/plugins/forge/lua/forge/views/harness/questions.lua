@@ -4,6 +4,7 @@ local M = {}
 
 local picker = require("forge.views.picker")
 local config = require("forge.infra.config")
+local client = require("forge.client")
 
 ---@class ForgeQuestionView
 ---@field revision integer
@@ -11,6 +12,7 @@ local config = require("forge.infra.config")
 
 local active_state
 local active_host
+local active_tab
 local build_spec
 
 ---@param state ForgeHarnessPresentationState
@@ -63,6 +65,7 @@ local function submit(state, question, action, attachments)
   state.question_saving = state.question_saving or {}
   if state.question_saving[question.id] then return end
   local session_id = state.session.id
+  local epoch, generation = state.runtime_epoch, client.host_get_generation()
   local operation = require("forge.command").identity()
   state.question_saving[question.id] = operation
   state.question_failure = nil
@@ -70,6 +73,7 @@ local function submit(state, question, action, attachments)
     if not state.session or state.session.id ~= session_id then return end
     if state.question_saving[question.id] ~= operation then return end
     state.question_saving[question.id] = nil
+    if state.runtime_epoch ~= epoch or client.host_get_generation() ~= generation then return end
     if failure then
       state.question_failure = failure
       require("forge.infra.notifications").error(failure, "Harness question")
@@ -164,6 +168,7 @@ local function stage_answer(state, question, action, attachments)
   drafts.request = drafts.request or { operation_id = require("forge.command").identity(), answers = answers }
   local request = drafts.request
   local session_id = state.session.id
+  local epoch, generation = state.runtime_epoch, client.host_get_generation()
   drafts.saving = true
   -- The last answer is the user's decision, so the picker closes with it and takes no further
   -- keys: those typed right after the submit key reach the window and mode it returns to. A
@@ -172,7 +177,8 @@ local function stage_answer(state, question, action, attachments)
   rpc.active.question_answer_batch(session_id, request, function(result, failure)
     drafts.saving = false
     if failure then drafts.failure = failure end
-    if not state.session or state.session.id ~= session_id or state.question_answer_state ~= drafts then return end
+    if not state.session or state.session.id ~= session_id or state.question_answer_state ~= drafts
+      or state.runtime_epoch ~= epoch or client.host_get_generation() ~= generation then return end
     if failure then
       local reopen_key = require("forge.shared.keymap_setup").view_keys_for("harness", "reopen_question")[1]
       require("forge.infra.notifications").error(failure .. (reopen_key and (" · " .. reopen_key .. " reopen") or ""),
@@ -312,6 +318,7 @@ end
 function M.open(state, host, question_id)
   if M.count(state) == 0 and not state.question_show_history then return end
   active_state, active_host = state, host
+  active_tab = vim.api.nvim_get_current_tabpage()
   local spec = build_spec(state, host)
   if question_id then
     for index, entry in ipairs(spec.page_list) do
@@ -319,6 +326,13 @@ function M.open(state, host, question_id)
     end
   end
   picker.open(spec)
+end
+
+---Release a question picker left in another tab, retaining its draft and selection.
+function M.leave_tab()
+  if not picker.is_open("questions") or active_tab == vim.api.nvim_get_current_tabpage() then return end
+  active_state.questions_auto_pending = M.count(active_state) > 0
+  picker.close()
 end
 
 ---@class ForgeHistoricalQuestion

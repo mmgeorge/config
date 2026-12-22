@@ -82,9 +82,7 @@ local function activate(current, action)
   vim.list_extend(question, source or {})
   vim.list_extend(question, document.quote_lines(lines))
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
-  controller.with_state(state, function()
-    controller.fork_session(nil, { aside_prompt = { text = table.concat(question, "\n"), attachments = {} } })
-  end)
+  controller.fork_session(nil, { aside_prompt = { text = table.concat(question, "\n"), attachments = {} } }, state)
 end
 
 local function show()

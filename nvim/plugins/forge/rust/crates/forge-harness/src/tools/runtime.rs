@@ -30,6 +30,8 @@ pub struct ControlTurnContext {
     pub(crate) permission_policy:
         Option<Arc<crate::permissions::matcher::CompiledPermissionDocument>>,
     pub(crate) permission_required: bool,
+    /// Approval authority captured from the invoking session.
+    pub(crate) session_permissions: Option<Arc<crate::provider::approval::PermissionCoordinator>>,
     /// Observe root permission calls until the native item settles.
     pub(crate) tool_admission: Option<Arc<crate::provider::tool_admission::ToolAdmission>>,
     /// Authorize capture's source read and proposal write through the original invocation.
@@ -256,6 +258,7 @@ impl ControlTurnContext {
             task_generation: None,
             permission_policy: None,
             permission_required: false,
+            session_permissions: None,
             tool_admission: None,
             file_permissions: None,
             task_start: None,

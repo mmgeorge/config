@@ -6,6 +6,7 @@ local picker = require("forge.views.picker")
 
 local active_elicitation = nil
 local active_host = nil
+local active_tab = nil
 ---@class ForgePlanQuestionSubmission
 ---@field replica ForgeStateReplica
 ---@field revision integer
@@ -134,7 +135,7 @@ local function build_spec(elicitation, host)
   local question = model.current_question(elicitation)
   local show_questions = question or host.continue_on_last_answer
   local function decide(choice)
-    if not active_elicitation or active_submission ~= submission then return end
+    if not active_elicitation or active_submission ~= submission or host.current and not host.current() then return end
     if choice == "submit" and not next(submission.failed) then
       request_continuation(submission, host)
     else
@@ -167,7 +168,7 @@ local function build_spec(elicitation, host)
     initial_page = initial_page,
     initial_input_kind = host.clarification_draft and "ask" or nil,
     on_confirm = function(result)
-      if not active_elicitation then return false end
+      if not active_elicitation or active_submission ~= submission or host.current and not host.current() then return false end
       if result.page.id == "review" then
         decide(result.option.value)
         return false
@@ -215,7 +216,7 @@ local function build_spec(elicitation, host)
           if submission.continue_requested then
             submission.continue_requested = false
             active_elicitation.current_index = 0
-            if not host.continue_on_last_answer or not picker.is_open() then
+            if not picker.is_open() and (not host.focused or host.focused()) then
               picker.open(build_spec(active_elicitation, host))
             end
           elseif picker.is_open("plan_question") then
@@ -249,6 +250,7 @@ end
 function PlanQuestion.open(elicitation, host)
   active_elicitation = vim.deepcopy(elicitation)
   active_host = host
+  active_tab = vim.api.nvim_get_current_tabpage()
   active_submission = { replica = require("forge.replica").new(elicitation, elicitation.answer_revision or 0, project_answer),
     revision = elicitation.answer_revision or 0, by_question = {}, failed = {} }
   picker.open(build_spec(active_elicitation, active_host))
@@ -258,8 +260,16 @@ function PlanQuestion.is_open()
   return picker.is_open("plan_question")
 end
 
-function PlanQuestion.close()
+function PlanQuestion.close(state)
+  if not picker.is_open("plan_question") or not active_host or (state and active_host.state ~= state) then return end
   picker.close()
+end
+
+---Release a question picker left in another tab.
+function PlanQuestion.leave_tab()
+  if active_tab == vim.api.nvim_get_current_tabpage() or not PlanQuestion.is_open() then return end
+  if active_host and active_host.state then active_host.state.presented_question_key = nil end
+  PlanQuestion.close()
 end
 
 function PlanQuestion._state_for_test()

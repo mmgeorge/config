@@ -1403,7 +1403,7 @@ async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Resul
             .shutdown_failed
             .store(shutdown_fails, Ordering::Release);
         let provider = Arc::new(bridge(root.path(), native.clone()).await?);
-        let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
+        let registry = crate::provider::session_execution::ThreadRegistry::new(
             provider.clone(),
             Arc::new(crate::trace::open(root.path())?),
         );
@@ -1440,7 +1440,7 @@ async fn restart_after_forced_stop_with_a_streamed_event(
 ) -> crate::error::Result<(Result<(), ProviderError>, Option<String>, usize)> {
     let bound = std::time::Duration::from_secs(600);
     let provider = Arc::new(bridge(root, native.clone()).await?);
-    let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
+    let registry = crate::provider::session_execution::ThreadRegistry::new(
         provider.clone(),
         Arc::new(crate::trace::open(root)?),
     );

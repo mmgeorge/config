@@ -197,7 +197,7 @@ impl QuestionWaits {
     pub(super) fn begin(
         &mut self,
         creation: super::QuestionCreation,
-        services: &super::OwnerServices,
+        services: &super::ExecutionServices,
         session: &str,
         step: u64,
     ) -> Result<OwnedQuestionWait, super::QuestionEventError> {
@@ -215,7 +215,7 @@ impl QuestionWaits {
     /// Apply ready retirement facts before another event can interpret answer-destination ownership.
     pub(super) fn update(
         &mut self,
-        services: &super::OwnerServices,
+        services: &super::ExecutionServices,
         session: &str,
         step: u64,
     ) -> Result<(), QuestionWaitFailure> {
@@ -236,7 +236,7 @@ impl QuestionWaits {
     /// Commit a bounded ready prefix without discarding a fact whose retirement fails.
     fn advance(
         &mut self,
-        services: &super::OwnerServices,
+        services: &super::ExecutionServices,
         _session: &str,
         _step: u64,
     ) -> Result<(), QuestionWaitFailure> {

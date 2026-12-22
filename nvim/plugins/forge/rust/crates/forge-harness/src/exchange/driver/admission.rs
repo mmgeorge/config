@@ -1,8 +1,4 @@
-//! Decide what the exchange driver may start, from one snapshot of owner facts.
-//!
-//! Every admission rule lives in `Admission::evaluate`, a pure function of `AdmissionFacts`, so
-//! two call sites can no longer apply drifted copies of the same rule. A copy that drifted let a
-//! model change start while a turn's send was in flight, which wedged a session.
+//! Decide which work may start during the current session step.
 
 use super::*;
 use crate::broker::DispatchStage;
@@ -50,81 +46,20 @@ impl NextCommand {
     }
 }
 
-/// Record the active turn's facts that admission rules read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TurnFacts {
-    /// How far the turn's provider send has progressed.
-    pub(super) dispatch: DispatchStage,
-    /// Whether the driver already observed the send as lost.
-    pub(super) dispatch_lost: bool,
-    /// Whether the active command closes tool admission without authorizing this turn.
-    pub(super) effects_closed_by_command: bool,
+/// Select a queued command without holding a borrow across dequeue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CommandStart {
+    /// Start the first queued command.
+    Head,
+    /// Interrupt with this exact queued Stop.
+    Stop(CommandId),
 }
 
-/// Snapshot the owner state that every admission rule reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AdmissionFacts {
-    /// The owner's execution state.
-    pub(super) execution: ExecutionState,
-    /// The session owner closed and is shutting down.
-    pub(super) owner_closed: bool,
-    /// The owner event inbox has closed.
-    pub(super) inbox_closed: bool,
-    /// Owner storage failed.
-    pub(super) storage_failed: bool,
-    /// A provider restart is requested or running.
-    pub(super) restart_active: bool,
-    /// The provider's observation stream has closed.
-    pub(super) observation_closed: bool,
-    pub(super) binding_lost: bool,
-    /// A command is active.
-    pub(super) command_active: bool,
-    /// The active command closes tool admission.
-    pub(super) command_closes_tools: bool,
-    /// The active transition preserves checks already running.
-    pub(super) command_preserves_checks: bool,
-    /// The next queued command, if any.
-    pub(super) next_command: Option<NextCommand>,
-    /// An input delivery is preparing its turn.
-    pub(super) delivery_preparing: bool,
-    /// An input delivery is active.
-    pub(super) input_delivery_active: bool,
-    /// A steering delivery is active.
-    pub(super) steering_active: bool,
-    /// The active turn, if any.
-    pub(super) turn: Option<TurnFacts>,
-    /// An admitted turn is queued.
-    pub(super) turn_queued: bool,
-    /// A failed turn is still being collected.
-    pub(super) failed_turn_collecting: bool,
-    /// A command's stop is still collecting the provider work it retired.
-    pub(super) stop_collecting: bool,
-    /// An automatic check run is active.
-    pub(super) automatic_checks_active: bool,
-    /// A tool check run is active.
-    pub(super) check_runs_active: bool,
-    /// A background job in `RunningTasks` has not been collected yet.
-    pub(super) tasks_running: bool,
-    /// An automatic check's repair turn has not answered yet.
-    pub(super) automatic_repair_active: bool,
-    /// An automatic check run's publication stream is still open.
-    pub(super) automatic_publication_active: bool,
-    /// Tool check requests wait for admission.
-    pub(super) check_tools_queued: bool,
-    /// Shutdown collection reported completion.
-    pub(super) shutdown_complete: bool,
-    /// Work that only shutdown waits for remains: task check output, retained rollbacks,
-    /// question waits, or queued question tools.
-    pub(super) shutdown_blocked: bool,
-}
-
-/// Record what the driver may start under one snapshot of owner facts.
+/// Keep the decisions for one phase of the execution loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Admission {
-    /// The exact stop selected past a blocked queue head.
-    pub(super) bypass_stop: Option<CommandId>,
-    /// The next queued command may start.
-    pub(super) start_command: bool,
+    /// Exact command selected for this step.
+    pub(super) command: Option<CommandStart>,
     /// The next queued turn may start.
     pub(super) start_turn: bool,
     /// The active turn may run its ordinary effects, not only collection.
@@ -151,239 +86,185 @@ pub(super) struct Admission {
     pub(super) finish_shutdown: bool,
 }
 
-impl Admission {
-    /// Evaluate every admission rule from one snapshot.
-    pub(super) fn evaluate(facts: &AdmissionFacts) -> Self {
-        let ready = facts.execution == ExecutionState::Ready;
-        let commands_waiting = facts.next_command.is_some();
-        // A failed observation stream reports its failure to every later reader until a restart
-        // replaces it, and a stop collects the provider, so commands wait for both. Commands
-        // other than cancel also wait while a send is unsettled: stopping a send in flight leaves
-        // its delivery unknown, and stopping an unsent turn makes the exchange restart and the
-        // input queue both send the prompt again. Cancel prevents an unsent prompt and waits
-        // inside the provider runtime for a send in flight, so it is exempt from that wait.
-        // A queue-only command commits only to the input queue, which neither stops nor replaces
-        // the send, so it is exempt too: holding a submission left the editor's request unanswered
-        // until the provider accepted the turn, and a prompt sent then to steer that turn was
-        // drawn as an unconfirmed submission for as long as the provider took to start it.
-        // A failed owner never reopens execution, and `command_start` rejects every command it
-        // starts, so its commands start at once rather than waiting for a restart or a stream
-        // that will never recover.
-        let failed_rejection = facts.execution == ExecutionState::Failed
-            && !facts.command_active
-            && facts.next_command.is_some();
-        // A queue-only command needs no provider, so it also runs while a stopped or failed
-        // provider is collected and replaced. The user sends the next prompt during that time,
-        // and the editor removes the unsent copy of a prompt that Stop returned before it restores
-        // the composer: held until the replacement provider started, that removal left the prompt
-        // nowhere on screen for the length of the restart.
-        let queue_during_cleanup = !facts.command_active
-            && !facts.storage_failed
-            && (facts.binding_lost
+impl ExecutionLoop {
+    /// Evaluate admission from the session's current state.
+    pub(super) fn admission(
+        &self,
+        services: &ExecutionServices,
+        state: &DriverState,
+        closed: bool,
+    ) -> Admission {
+        let command = state.command.as_ref();
+        let turn = state.foreground.as_ref();
+        let binding_lost = services.binding_lost();
+        let storage_failed = self.commands.storage_unavailable();
+        let restart_active = self.restart.active();
+        let observation_closed = services.observer.session_events().is_closed();
+        let head = self.commands.next_command().map(NextCommand::classify);
+        let ready = self.execution_state == ExecutionState::Ready;
+        let stop_active_command = !closed && ready && command.is_some_and(ActiveCommand::can_stop);
+        let stop = if stop_active_command {
+            self.commands.pending_stop()
+        } else if head == Some(NextCommand::Other) && self.execution_state != ExecutionState::Failed
+        {
+            turn.filter(|turn| {
+                matches!(
+                    turn.transaction.dispatch_stage(),
+                    DispatchStage::Unsent | DispatchStage::InFlight
+                ) && !matches!(turn.handoff, TurnDispatch::Lost)
+            })
+            .and_then(|turn| self.commands.stop_for(turn.id))
+        } else {
+            None
+        };
+        let next = stop.map(|_| NextCommand::Cancel).or(head);
+        let commands_waiting = next.is_some();
+        let queue_only = matches!(next, Some(NextCommand::QueueOnly | NextCommand::Cancel));
+        let failed_rejection =
+            self.execution_state == ExecutionState::Failed && command.is_none() && commands_waiting;
+        let queue_during_cleanup = command.is_none()
+            && !storage_failed
+            && queue_only
+            && (binding_lost
                 || matches!(
-                    facts.execution,
+                    self.execution_state,
                     ExecutionState::Stopping | ExecutionState::Retiring | ExecutionState::Restarting
-                ))
-            && matches!(
-                facts.next_command,
-                Some(NextCommand::QueueOnly | NextCommand::Cancel)
-            );
-        let start_command = failed_rejection
+                ));
+        let ordinary_start = command.is_none()
+            && !restart_active
+            && !observation_closed
+            && !binding_lost
+            && !matches!(self.execution_state, ExecutionState::Stopping | ExecutionState::Retiring)
+            && (!self.inputs.prompt.as_ref().is_some_and(InputSend::preparing)
+                || next == Some(NextCommand::Cancel))
+            && next.is_some()
+            && turn.is_none_or(|turn| dispatch_allows_command(turn, queue_only));
+        let selected = if failed_rejection
             || queue_during_cleanup
-            || (!facts.command_active
-                && !facts.restart_active
-                && !facts.observation_closed
-                && !facts.binding_lost
-                && !matches!(
-                    facts.execution,
-                    ExecutionState::Stopping | ExecutionState::Retiring
-                )
-                && (!facts.delivery_preparing || facts.next_command == Some(NextCommand::Cancel))
-                && match (facts.next_command, facts.turn) {
-                    (None, _) => false,
-                    (Some(_), None) => true,
-                    (Some(_), Some(turn)) if turn.dispatch_lost => false,
-                    (Some(next), Some(turn)) => match turn.dispatch {
-                        DispatchStage::Settled => true,
-                        DispatchStage::Lost => false,
-                        DispatchStage::Unsent | DispatchStage::InFlight => {
-                            matches!(next, NextCommand::Cancel | NextCommand::QueueOnly)
-                        }
-                    },
-                });
+            || ordinary_start
+            || (stop_active_command && stop.is_some() && !storage_failed)
+        {
+            Some(stop.cloned().map_or(CommandStart::Head, CommandStart::Stop))
+        } else {
+            None
+        };
+
+        let turn_queued = !state.pending.is_empty();
+        let input_active = self.inputs.prompt.is_some();
+        let steering_active = !self.inputs.steering.is_empty();
+        let command_closes_tools = command.is_some_and(ActiveCommand::closes_tool_admission);
+        let command_preserves_checks =
+            matches!(command, Some(ActiveCommand::NativeCommand(run)) if run.preserves_checks());
+        let effects_closed_by_command = turn.is_some_and(|turn| {
+            command.is_some_and(|command| {
+                command.closes_tool_admission() && !command.authorizes_foreground(turn.id)
+            })
+        });
+        let automatic_publication_active = state.automatic_publication.is_some();
+        let check_tools_queued =
+            !state.pending_check_tools.is_empty() || state.check_runs.queued_count() > 0;
+        let shutdown_complete = state
+            .shutdown
+            .as_ref()
+            .is_some_and(crate::exchange::shutdown::OwnerShutdown::complete);
+        let shutdown_blocked = !state.retained_rollbacks.is_empty()
+            || !self.question_waits.is_idle()
+            || !self.question_tools.is_empty();
         // Every rule that waits for background work reads this one definition, so a new kind of
         // job cannot be forgotten by one of them.
-        let background_idle = !facts.tasks_running
-            && !facts.check_runs_active
-            && !facts.automatic_checks_active
-            && !facts.automatic_repair_active;
-        let restart_idle = !facts.command_active
-            && facts.turn.is_none()
-            && (!facts.turn_queued || facts.binding_lost)
-            && !facts.input_delivery_active
-            && !facts.steering_active
+        let background_idle = state.tasks.is_idle()
+            && state.check_runs.is_empty()
+            && state.automatic_checks.is_none()
+            && state.automatic_repair.is_none();
+        let restart_idle = command.is_none()
+            && turn.is_none()
+            && (!turn_queued || binding_lost)
+            && !input_active
+            && !steering_active
             && background_idle;
-        let foreground_free = facts.turn.is_none()
-            && !facts.failed_turn_collecting
-            && !facts.storage_failed
-            && !facts.binding_lost
+        let foreground_free = turn.is_none()
+            && state.tasks.failed_turns.is_empty()
+            && !storage_failed
+            && !binding_lost
             && ready;
         // A task's input waits while a stop still settles the work it replaces: admitted then, it
         // found the old exchange still owing collected results and failed at once. A queued
         // prompt does not wait, because a prompt sent after Stop starts while the interrupt may
         // still be outstanding.
-        let task_foreground_free = foreground_free && !facts.stop_collecting;
-        let automatic_idle = !facts.owner_closed
-            && !facts.command_active
+        let task_foreground_free = foreground_free && state.tasks.stops.is_empty();
+        let automatic_idle = !closed
+            && command.is_none()
             && !commands_waiting
-            && facts.turn.is_none()
-            && !facts.turn_queued
-            && !facts.input_delivery_active
-            && !facts.steering_active
-            && !facts.storage_failed
-            && !facts.binding_lost
+            && turn.is_none()
+            && !turn_queued
+            && !input_active
+            && !steering_active
+            && !storage_failed
+            && !binding_lost
             && ready;
-        Self {
-            bypass_stop: None,
-            start_command,
-            start_turn: foreground_free && facts.turn_queued,
-            run_turn_effects: !facts.owner_closed
-                && !facts.storage_failed
+        Admission {
+            command: selected,
+            start_turn: foreground_free && turn_queued,
+            run_turn_effects: !closed && !storage_failed && ready && !effects_closed_by_command,
+            open_question_tools: !closed
+                && !self.receiver.is_closed()
+                && !storage_failed
+                && !restart_active
+                && !binding_lost
                 && ready
-                && !facts
-                    .turn
-                    .is_some_and(|turn| turn.effects_closed_by_command),
-            open_question_tools: !facts.owner_closed
-                && !facts.inbox_closed
-                && !facts.storage_failed
-                && !facts.restart_active
-                && !facts.binding_lost
-                && ready
-                && !facts.command_closes_tools,
+                && !command_closes_tools,
             cancel_automatic_checks: !ready
-                || (facts.command_closes_tools && !facts.command_preserves_checks),
+                || (command_closes_tools && !command_preserves_checks),
             run_automatic_checks: automatic_idle,
             start_approval_timeout: automatic_idle
                 && background_idle
-                && !facts.automatic_publication_active
-                && !facts.check_tools_queued,
-            open_check_tools: !facts.owner_closed
-                && !facts.storage_failed
-                && !facts.binding_lost
+                && !automatic_publication_active
+                && !check_tools_queued,
+            open_check_tools: !closed
+                && !storage_failed
+                && !binding_lost
                 && ready
-                && !facts.command_closes_tools,
-            retry_deferred_configuration: !facts.owner_closed
-                && !facts.command_active
-                && !facts.binding_lost
+                && !command_closes_tools,
+            retry_deferred_configuration: !closed
+                && command.is_none()
+                && !binding_lost
                 && !commands_waiting,
-            task_delivery: if facts.execution == ExecutionState::Failed {
+            task_delivery: if self.execution_state == ExecutionState::Failed {
                 TaskDeliveryGate::Unavailable
             } else if task_foreground_free
-                && !facts.input_delivery_active
-                && !facts.steering_active
-                && !facts.turn_queued
+                && !input_active
+                && !steering_active
+                && !turn_queued
             {
                 TaskDeliveryGate::Open
             } else {
                 TaskDeliveryGate::Waiting
             },
-            request_restart: !facts.owner_closed
-                && !facts.restart_active
-                && !facts.storage_failed
-                && facts.execution != ExecutionState::Failed
-                && facts.observation_closed,
+            request_restart: !closed
+                && !restart_active
+                && !storage_failed
+                && self.execution_state != ExecutionState::Failed
+                && observation_closed,
             restart_idle,
-            finish_shutdown: facts.owner_closed
-                && facts.shutdown_complete
-                && !facts.restart_active
+            finish_shutdown: closed
+                && shutdown_complete
+                && !restart_active
                 && restart_idle
-                && !facts.automatic_publication_active
-                && !facts.check_tools_queued
-                && !facts.shutdown_blocked,
+                && !automatic_publication_active
+                && !check_tools_queued
+                && !shutdown_blocked,
         }
     }
 }
 
-impl ExchangeDriver {
-    /// Evaluate admission from the owner's current state.
-    pub(super) fn admission(
-        &self,
-        services: &OwnerServices,
-        state: &DriverState,
-        closed: bool,
-    ) -> Admission {
-        let command = state.command.as_ref();
-        let turn = state.foreground.as_ref().map(|turn| TurnFacts {
-            dispatch: turn.transaction.dispatch_stage(),
-            dispatch_lost: matches!(turn.handoff, TurnDispatch::Lost),
-            effects_closed_by_command: command.is_some_and(|command| {
-                command.closes_tool_admission() && !command.authorizes_foreground(turn.id)
-            }),
-        });
-        let head = self.commands.next_command().map(NextCommand::classify);
-        let stop_active_command = !closed
-            && self.execution_state == ExecutionState::Ready
-            && command.is_some_and(ActiveCommand::can_stop);
-        let bypass_stop = if stop_active_command {
-            self.commands.pending_stop().cloned()
-        } else if head == Some(NextCommand::Other)
-            && self.execution_state != ExecutionState::Failed
-            && turn.is_some_and(|facts| {
-                matches!(
-                    facts.dispatch,
-                    DispatchStage::Unsent | DispatchStage::InFlight
-                ) && !facts.dispatch_lost
-            })
-        {
-            state
-                .foreground
-                .as_ref()
-                .and_then(|turn| self.commands.stop_for(turn.id))
-                .cloned()
-        } else {
-            None
-        };
-        let facts = AdmissionFacts {
-            execution: self.execution_state,
-            owner_closed: closed,
-            inbox_closed: self.receiver.is_closed(),
-            storage_failed: self.commands.storage_unavailable(),
-            restart_active: self.observation_recovery.active(),
-            observation_closed: services.observer.session_events().is_closed(),
-            binding_lost: services.binding_lost(),
-            command_active: command.is_some(),
-            command_closes_tools: command.is_some_and(ActiveCommand::closes_tool_admission),
-            command_preserves_checks: matches!(command, Some(ActiveCommand::NativeCommand(run)) if run.preserves_checks()),
-            next_command: bypass_stop.as_ref().map(|_| NextCommand::Cancel).or(head),
-            delivery_preparing: self
-                .input_delivery
-                .as_ref()
-                .is_some_and(InputDeliveryRun::preparing),
-            input_delivery_active: self.input_delivery.is_some(),
-            steering_active: !self.steering.is_empty(),
-            turn,
-            turn_queued: !state.pending.is_empty(),
-            failed_turn_collecting: !state.tasks.failed_turns.is_empty(),
-            stop_collecting: !state.tasks.stops.is_empty(),
-            automatic_checks_active: state.automatic_checks.is_some(),
-            check_runs_active: !state.check_runs.is_empty(),
-            tasks_running: !state.tasks.is_idle(),
-            automatic_repair_active: state.automatic_repair.is_some(),
-            automatic_publication_active: state.automatic_publication.is_some(),
-            check_tools_queued: !state.pending_check_tools.is_empty()
-                || state.check_runs.queued_count() > 0,
-            shutdown_complete: state
-                .shutdown
-                .as_ref()
-                .is_some_and(crate::exchange::shutdown::OwnerShutdown::complete),
-            shutdown_blocked: !state.retained_rollbacks.is_empty()
-                || !self.question_waits.is_idle()
-                || !self.question_tools.is_empty(),
-        };
-        let mut admission = Admission::evaluate(&facts);
-        admission.start_command |=
-            stop_active_command && bypass_stop.is_some() && !facts.storage_failed;
-        admission.bypass_stop = bypass_stop;
-        admission
+fn dispatch_allows_command(turn: &ActiveTurn, queue_only: bool) -> bool {
+    // Both the handoff and the native transaction can independently report a lost send.
+    if matches!(turn.handoff, TurnDispatch::Lost) {
+        return false;
+    }
+    match turn.transaction.dispatch_stage() {
+        DispatchStage::Settled => true,
+        DispatchStage::Lost => false,
+        DispatchStage::Unsent | DispatchStage::InFlight => queue_only,
     }
 }

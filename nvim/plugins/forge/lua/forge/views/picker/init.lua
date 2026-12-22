@@ -1414,7 +1414,9 @@ function Picker.close(notify, reason, origin_mode)
   close_field_editor(instance)
   close_input(instance)
   close_search(instance)
-  popup_window.close(instance.win, not (instance.parent and not instance.replaced))
+  local origin_here = valid_window(instance.origin.win)
+    and vim.api.nvim_win_get_tabpage(instance.origin.win) == vim.api.nvim_get_current_tabpage()
+  popup_window.close(instance.win, origin_here and not (instance.parent and not instance.replaced))
   if instance.spec.on_dispose then instance.spec.on_dispose() end
   if notify ~= false and instance.spec.on_close then instance.spec.on_close(resume, reason or "programmatic") end
   local parent = instance.parent

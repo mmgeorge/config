@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::super::command::{CommandId, InputId};
-use super::super::input_delivery::{InputDeliveryEvent, RetainedInput};
+use super::super::input_delivery::{InputDeliveryEvent, InputCleanup};
 use super::super::publication::{PublicationDelivery, PublicationError};
 use super::super::rollback_run::RollbackRecovery;
 use super::super::shutdown::OwnerShutdown;
@@ -39,7 +39,7 @@ pub(super) struct DriverState {
     /// Background jobs that must finish before a restart or shutdown.
     pub(super) tasks: RunningTasks,
     /// Drained input work kept alive until the driver exits.
-    pub(super) retained_inputs: Vec<RetainedInput>,
+    pub(super) retained_inputs: Vec<InputCleanup>,
     /// The last drained or failed command stop.
     pub(super) retained_cancellation: Option<RetainedTransition>,
     /// Rollback recoveries that failed and keep their resources.
@@ -149,7 +149,7 @@ impl DriverState {
 
     /// Create empty loop state bound to the session's question and check owners.
     pub(super) fn new(
-        services: &super::super::services::OwnerServices,
+        services: &super::super::services::ExecutionServices,
         check_events: tokio::sync::mpsc::Receiver<crate::checks::owner::CheckOwnerEvent>,
         check_runs: crate::checks::owner::CheckOwnerRuns,
     ) -> Self {
@@ -194,7 +194,7 @@ pub(super) struct DriverEnv {
     /// The session this driver owns.
     pub(super) session_id: String,
     /// The shared services the driver coordinates.
-    pub(super) services: super::super::services::OwnerServices,
+    pub(super) services: super::super::services::ExecutionServices,
 }
 
 impl DriverEnv {

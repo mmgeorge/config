@@ -66,7 +66,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 
 /// Resolve after confirmed compaction and required replacement dispatch, independently of the answer.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {

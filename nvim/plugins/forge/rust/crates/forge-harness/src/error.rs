@@ -45,6 +45,8 @@ pub enum HarnessError {
     SyntaxError(#[from] forge_syntax::syntax::SyntaxError),
     CheckpointFailure(#[from] forge_checkpoint::CheckpointFailure),
     Settlement(#[source] Box<crate::provider::session_execution::SettlementError>),
+    /// SQLite confirmed rollback of a failed task progress update.
+    TaskProgressRolledBack(#[source] Box<Self>),
     ExecutionRegistry(#[source] Box<crate::provider::session_execution::RegistryError>),
     /// The operation failed with a more specific cause.
     Classified {
@@ -156,6 +158,7 @@ impl std::fmt::Display for HarnessError {
             Self::SyntaxError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CheckpointFailure(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Settlement(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TaskProgressRolledBack(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ExecutionRegistry(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
             Self::Context { message, .. } => formatter.write_str(message),

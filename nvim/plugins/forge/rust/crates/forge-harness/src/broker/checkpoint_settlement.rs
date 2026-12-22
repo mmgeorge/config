@@ -587,8 +587,8 @@ impl HarnessBroker {
             transaction.inbox_claim = None;
             if let Some(exchange) = self.stopped_exchange.as_deref_mut() {
                 let mut absorb =
-                    |observation: crate::provider::session_execution::OwnerObservation| {
-                        let crate::provider::session_execution::OwnerObservation::Event(
+                    |observation: crate::provider::session_execution::QueueItem| {
+                        let crate::provider::session_execution::QueueItem::Event(
                             ref event @ crate::provider::HarnessEvent::Native {
                                 event: ref native, ..
                             },
@@ -633,8 +633,8 @@ impl HarnessBroker {
         let exchange_id = transaction.state.scope.exchange_id.as_str().to_owned();
         let mut boundary = None;
         let mut inspect =
-            |observation: crate::provider::session_execution::OwnerObservation| {
-                let crate::provider::session_execution::OwnerObservation::Event(
+            |observation: crate::provider::session_execution::QueueItem| {
+                let crate::provider::session_execution::QueueItem::Event(
                     ref event @ crate::provider::HarnessEvent::Native {
                         event: ref native, ..
                     },

@@ -1,4 +1,4 @@
-use super::SessionController;
+use super::Session;
 use crate::broker::{Clock, SystemClock};
 use crate::error::{Context, Result, ensure};
 use crate::provider::{Provider, ProviderCatalogRequest, mcp};
@@ -110,7 +110,7 @@ pub(super) struct ContextMcpServer {
 
 /// Dispatch the read and send its typed response outside prompt admission.
 pub(super) async fn respond(
-    controller: &SessionController,
+    controller: &Session,
     request: Request,
     message_sink: &MessageSender,
 ) -> crate::error::Result<()> {
@@ -127,10 +127,10 @@ pub(super) async fn respond(
 
 /// Read the current binding's accounting and retained transcript evidence.
 pub(super) async fn inspect(
-    controller: &SessionController,
+    controller: &Session,
 ) -> crate::error::Result<ContextSnapshot> {
     let provider = controller.provider_handle();
-    let request = controller.catalog_request.read().await.clone();
+    let request = controller.provider.catalog.read().await.clone();
     let last_usage = controller.observer.context_usage()?;
     let session_id = request.harness_session_id.clone();
     let root = controller.data_root.clone();
@@ -152,7 +152,7 @@ pub(super) async fn inspect(
     };
 
     // Sample the applied selection before issuing any native reads.
-    let revision = controller.mcp_revision.load(Ordering::Acquire);
+    let revision = controller.provider.revision.load(Ordering::Acquire);
     let binding = match provider.context_target(&request).await {
         Ok(Some(target)) => target,
         Ok(None) => {
@@ -201,12 +201,12 @@ pub(super) async fn inspect(
 
 /// Inspect one server's catalog against the binding that supplied the panel.
 pub(super) async fn inspect_mcp_server(
-    controller: &SessionController,
+    controller: &Session,
     catalog: ContextCatalogTarget,
     name: String,
 ) -> crate::error::Result<ContextMcpServer> {
     let provider = controller.provider_handle();
-    let request = controller.catalog_request.read().await.clone();
+    let request = controller.provider.catalog.read().await.clone();
     verify_current_target(controller, &provider, &request, &catalog).await?;
     let binding = provider
         .context_target(&request)
@@ -241,7 +241,7 @@ pub(super) async fn inspect_mcp_server(
 }
 
 async fn verify_current_target(
-    controller: &SessionController,
+    controller: &Session,
     provider: &Arc<Provider>,
     request: &ProviderCatalogRequest,
     catalog: &ContextCatalogTarget,
@@ -249,7 +249,7 @@ async fn verify_current_target(
     ensure!(
         provider.query_context(request).await? == QueryContext::Binding(catalog.binding.clone())
             && Arc::ptr_eq(provider, &controller.provider_handle())
-            && catalog.resource_revision == controller.mcp_revision.load(Ordering::Acquire),
+            && catalog.resource_revision == controller.provider.revision.load(Ordering::Acquire),
         "Provider or MCP selection changed while inspecting context"
     );
     Ok(())

@@ -4,7 +4,7 @@ use super::*;
 use crate::exchange::command::{CommandRequest, CommandResult, ExecuteCommandError};
 use crate::protocol::CommandCompletionState;
 
-impl SessionController {
+impl Session {
     /// Admit one immutable intent and await its finite committed outcome.
     /// Stop admission when session shutdown begins; dropping the waiter never cancels owned work.
     pub(super) async fn execute_command(
@@ -15,7 +15,7 @@ impl SessionController {
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ExecuteCommandError::OwnerClosed);
         }
-        self.exchange_owner
+        self.executor
             .execute_identified(request, sink.clone())
             .await
     }
@@ -126,7 +126,7 @@ struct CommandReceipt<'a> {
     ask_model: Option<&'a Option<crate::settings::AskModel>>,
 }
 
-impl SessionController {
+impl Session {
     /// Project immutable completion evidence using only retained outcomes and immutable input receipts.
     pub(super) fn command_response<'a>(
         &self,
@@ -234,7 +234,7 @@ impl SessionController {
             }
             CommandOutcome::Input { .. } => match command {
                 Command::Input(_) => {
-                    match self.coordinator.submissions.operation(result.id.as_str())? {
+                    match self.input.operation(result.id.as_str())? {
                         Some(receipt) => CommandReplyBody::Input(Box::new(receipt)),
                         None => CommandReplyBody::Result(result),
                     }
@@ -314,7 +314,7 @@ struct StatusError<'a> {
 
 /// Prefer durable owner history; only unknown identities consult the old transport receipt cache.
 pub(super) async fn respond_status(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -327,9 +327,9 @@ pub(super) async fn respond_status(
     let query =
         StatusQuery::deserialize(&request.params).context("command identity is required")?;
     let id = CommandId::new(query.id)?;
-    let response = match controller.exchange_owner.command_status(id.clone()).await? {
+    let response = match controller.executor.command_status(id.clone()).await? {
         None => controller
-            .coordinator
+            .receipts
             .status_response(id.as_str(), request.id)?,
         Some(record) => {
             let message;
@@ -395,7 +395,7 @@ pub(super) async fn respond_status(
 
 /// Recognize all caller command aliases before the transport coordinator can create a second owner.
 pub(super) fn handles_owner_command(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
 ) -> Result<bool> {
     if cancellation::handles(request)

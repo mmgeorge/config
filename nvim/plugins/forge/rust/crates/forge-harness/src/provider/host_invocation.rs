@@ -167,7 +167,7 @@ impl HostEventRelay {
     ) -> Self {
         let (stop, mut stopping) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            let forward = |event: super::session_execution::OwnerObservation| {
+            let forward = |event: super::session_execution::QueueItem| {
                 sender
                     .send(Ok(super::bridge::ProviderObservation {
                         event,
@@ -289,6 +289,7 @@ impl HostInvocation {
             checkpoint: checkpoint.clone(),
             permission_policy: context.permission_policy.clone(),
             permission_required: context.permission_required,
+            session_permissions: context.session_permissions.clone(),
             task_controller: context.task_controller.clone(),
             task_generation: context.task_generation,
             task_authority_progress: context.task_authority_progress.clone(),

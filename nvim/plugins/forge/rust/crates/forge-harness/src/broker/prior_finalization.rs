@@ -15,7 +15,7 @@ pub(crate) enum PriorFinalizationAction {
 }
 
 pub(crate) struct PriorObservationJob {
-    inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    inbox: Arc<crate::provider::session_execution::EventQueue>,
     cancellation: Arc<TurnCancellationSignal>,
     settlement: Arc<tokio::sync::Notify>,
 }

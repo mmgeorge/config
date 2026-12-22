@@ -4,7 +4,7 @@ use crate::provider::ScopeOwner;
 use super::{
     question_event::{QuestionChange, QuestionCreation, QuestionEventError, QuestionToolCall},
     question_wait::QuestionWaits,
-    services::OwnerServices,
+    services::ExecutionServices,
 };
 use tokio::sync::oneshot;
 
@@ -64,7 +64,7 @@ impl QuestionTool {
     pub(super) fn apply(
         self,
         admission: QuestionToolAdmission<'_>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         waits: &mut QuestionWaits,
         session: &str,
         step: u64,
@@ -105,7 +105,7 @@ impl QuestionTool {
 fn validate_new_effect(
     call: Option<&QuestionToolCall>,
     admission: QuestionToolAdmission<'_>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<(), QuestionEventError> {
     let QuestionToolAdmission::Open { scope: live_scope } = admission else {
         return Err(QuestionEventError::AdmissionClosed);

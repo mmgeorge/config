@@ -483,7 +483,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         let native = crate::provider::test_support::native_event(address.scope.clone(), event);
         assert!(
             broker
-                .observe_session_event(OwnerObservation::Event(native))?
+                .observe_session_event(QueueItem::Event(native))?
                 .is_empty()
         );
     }

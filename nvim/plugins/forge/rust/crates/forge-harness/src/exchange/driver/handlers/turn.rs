@@ -2,7 +2,7 @@
 
 use super::super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply the outcome of the active turn's dispatch observation.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn dispatched_wake(
@@ -32,7 +32,7 @@ impl ExchangeDriver {
         {
             runtime.observe_handoff(outcome, session_id, step);
             if matches!(runtime.handoff, TurnDispatch::Dispatched(_))
-                && let Some(input) = self.input_delivery.as_mut()
+                && let Some(input) = self.inputs.prompt.as_mut()
             {
                 input.observe_dispatch(runtime.id);
             }
@@ -107,7 +107,7 @@ impl ExchangeDriver {
                 };
                 runtime.read_handoff(session_id, step);
                 if matches!(runtime.handoff, TurnDispatch::Dispatched(_))
-                    && let Some(input) = self.input_delivery.as_mut()
+                    && let Some(input) = self.inputs.prompt.as_mut()
                 {
                     input.observe_dispatch(runtime.id);
                 }
@@ -116,7 +116,7 @@ impl ExchangeDriver {
                 {
                     command.observe_dispatch(runtime.id, confirmation);
                 }
-                let progress = match self.input_receipts.observe_acceptance(services) {
+                let progress = match self.inputs.pending.observe_acceptance(services) {
                     Ok(()) => {
                         runtime
                             .update(
@@ -183,7 +183,7 @@ impl ExchangeDriver {
                         };
                         let outcome = match catalog {
                             Ok(catalog) => {
-                                *services.catalog.write().await = catalog;
+                                services.provider.publish(catalog).await;
                                 outcome
                             }
                             Err(error) => {
@@ -337,7 +337,7 @@ impl ExchangeDriver {
                 )
                 .await;
                 if let Some(catalog) = catalog {
-                    *services.catalog.write().await = *catalog;
+                    services.provider.publish(*catalog).await;
                 }
                 if stop == Some(StopCollection::Retiring) {
                     let event = match &cleanup {

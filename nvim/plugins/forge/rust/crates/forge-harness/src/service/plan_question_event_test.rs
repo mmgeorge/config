@@ -10,7 +10,7 @@ const OWNER_TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(360
 /// Install normalized plan questions without depending on a provider's question protocol.
 async fn fixture() -> Result<(
     tempfile::TempDir,
-    Arc<SessionController>,
+    Arc<Session>,
     AnswerPlanQuestion,
 )> {
     let (root, controller) = super::question_event_test::controller_fixture().await?;
@@ -70,12 +70,12 @@ async fn fixture() -> Result<(
 }
 
 async fn question_output(
-    controller: &SessionController,
+    controller: &Session,
 ) -> Result<(MessageSender, MessageReceiver)> {
     let (sink, output) = forge_protocol::outbound::channel();
     tokio::time::timeout(
         OWNER_TEST_BOUND,
-        controller.exchange_owner.input_ready(sink.clone()),
+        controller.executor.input_ready(sink.clone()),
     )
     .await
     .context("the plan question owner did not attach outbound delivery")??;
@@ -85,7 +85,7 @@ async fn question_output(
 use crate::broker::ActiveElicitation;
 
 async fn published_answers(
-    controller: &SessionController,
+    controller: &Session,
     sink: &MessageSender,
     mut output: MessageReceiver,
 ) -> Result<Vec<ActiveElicitation>> {
@@ -127,7 +127,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
         )
     };
     database.execute_batch(reject)?;
-    let events = controller.exchange_owner.question_events();
+    let events = controller.executor.question_events();
     let error = tokio::time::timeout(
         OWNER_TEST_BOUND,
         events.answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(

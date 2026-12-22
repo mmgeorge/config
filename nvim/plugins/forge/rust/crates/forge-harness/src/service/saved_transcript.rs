@@ -2,7 +2,7 @@ use crate::protocol::history::{DetailRequest, TranscriptRequest, TranscriptRespo
 
 use super::{
     Arc, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod, RwLockReadGuard,
-    SessionControllerRegistry, SessionRuntime,
+    SessionRegistry, HarnessHost,
 };
 use crate::broker::SessionNotFound;
 use crate::session::SessionStore;
@@ -10,12 +10,12 @@ use crate::storage::HistoryReader;
 
 /// Keep shutdown behind the saved-history read and its response publication.
 pub struct SessionHistory<'runtime> {
-    runtime: &'runtime SessionRuntime,
+    runtime: &'runtime HarnessHost,
     _activity: RwLockReadGuard<'runtime, ()>,
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
 }
 
-impl SessionRuntime {
+impl HarnessHost {
     /// Admit a history read without acquiring a live conversation owner.
     pub async fn history(&self, sink: &MessageSender) -> Result<SessionHistory<'_>> {
         let (activity, registry) = self.admit_initialized(sink).await?;

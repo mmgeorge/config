@@ -23,7 +23,7 @@ pub(super) enum WakeEnd {
     RestartStep,
 }
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply one wake through the handler that owns its state changes.
     pub(super) async fn wake_apply(
         &mut self,
@@ -40,7 +40,7 @@ impl ExchangeDriver {
         {
             runtime.read_handoff(&env.session_id, step);
             if let TurnDispatch::Dispatched(confirmation) = &runtime.handoff {
-                if let Some(input) = self.input_delivery.as_mut() {
+                if let Some(input) = self.inputs.prompt.as_mut() {
                     input.observe_dispatch(runtime.id);
                 }
                 if let Some(command) = state.command.as_mut() {
@@ -134,7 +134,7 @@ impl ExchangeDriver {
                 self.check_collected_wake(env, state, step, foreground_status, closed, wake)
                     .await
             }
-            DriverWake::ObservationRecovery(wake) => {
+            DriverWake::Restart(wake) => {
                 self.observation_recovery_wake(env, state, step, foreground_status, closed, wake)
                     .await
             }
@@ -216,7 +216,7 @@ impl ExchangeDriver {
             }
         }
         let task_delivery = admission.task_delivery;
-        let steering_active = !self.steering.is_empty();
+        let steering_active = !self.inputs.steering.is_empty();
         let handoff = foreground.as_mut().and_then(ActiveTurn::pending_handoff);
         let question_gate_open = admission.open_question_tools;
         let question_tool_ready = self.question_tools.iter().any(|request| {
@@ -280,16 +280,16 @@ impl ExchangeDriver {
                         } => {},
                     }
                 } => DriverWake::Publication,
-                observed = async { match steering_ready.take() { Some(observed) => observed, None => next_steering(&mut self.steering, input_status.clone()).await } } => {
+                observed = async { match steering_ready.take() { Some(observed) => observed, None => next_steering(&mut self.inputs.steering, input_status.clone()).await } } => {
                     DriverWake::InputDelivery(InputDeliveryTarget::Steering(observed.0), observed.1)
                 },
-                event = self.observation_recovery.next(), if self.observation_recovery.active() => DriverWake::ObservationRecovery(event),
-                event = async { match self.input_delivery.as_mut() {
+                event = self.restart.next(), if self.restart.active() => DriverWake::Restart(event),
+                event = async { match self.inputs.prompt.as_mut() {
                     Some(run) => run.next(input_status.clone()).await,
                     None => std::future::pending().await,
                 }} => DriverWake::InputDelivery(InputDeliveryTarget::Foreground, event),
                 collected = input_cleanup.join_next(), if !input_cleanup.is_empty() => DriverWake::InputCollected(collected),
-                receipt = self.input_receipts.next() => DriverWake::InputReceipt(receipt),
+                receipt = self.inputs.pending.next() => DriverWake::InputReceipt(receipt),
                 event = check_events.recv(), if !closed => DriverWake::CheckEvent(event),
                 _ = group_ready.notified() => DriverWake::CheckGroupReady,
                 completed = check_runs.next(), if check_runs.has_workers() => DriverWake::CheckCollected(completed),
@@ -363,7 +363,7 @@ impl ExchangeDriver {
         event_budget: usize,
     ) -> (Option<DriverWake>, TurnStatus) {
         let task_delivery = self.admission(&env.services, state, closed).task_delivery;
-        let steering_active = !self.steering.is_empty();
+        let steering_active = !self.inputs.steering.is_empty();
         let event_status = self.collection_status(state);
         let input_status = self.turn_status(state);
         let DriverState {
@@ -443,15 +443,13 @@ impl ExchangeDriver {
                 });
             }
             if ready_wake.is_none() {
-                ready_wake = self
-                    .input_delivery
+                ready_wake = self.inputs.prompt
                     .as_mut()
                     .and_then(|run| run.next(input_status.clone()).now_or_never())
                     .map(|event| DriverWake::InputDelivery(InputDeliveryTarget::Foreground, event));
             }
             if ready_wake.is_none() {
-                ready_wake = self
-                    .input_receipts
+                ready_wake = self.inputs.pending
                     .next()
                     .now_or_never()
                     .map(DriverWake::InputReceipt);

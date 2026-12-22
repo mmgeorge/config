@@ -21,15 +21,13 @@ pub(crate) use forge_exchange::MessageAddress;
 pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, MessageChange, ToolEdit};
 pub(crate) mod provider_lifecycle;
 #[cfg(test)]
-pub(crate) use input_delivery::SteeringDeliveryOffer;
+pub(crate) use input_delivery::SteeringOffer;
 mod input_receipts;
-#[cfg(test)]
-pub(crate) use input_receipts::InputReceiptFact;
 mod services;
 mod task_command;
 mod task_input;
 mod transition;
-pub(crate) use services::OwnerServices;
+pub(crate) use services::ExecutionServices;
 mod driver;
 pub(crate) mod journal;
 mod live_effect_queue;
@@ -61,7 +59,7 @@ pub(crate) use reconnect::{ReconnectConfirmation, ReconnectError, ReconnectSnaps
 mod settings;
 mod shutdown;
 pub(crate) use forge_exchange::ConversationSection;
-pub(crate) use owner::ExchangeOwner;
+pub(crate) use owner::Executor;
 mod record;
 use forge_exchange::source_sequence;
 pub(crate) use record::ExchangeObservation;

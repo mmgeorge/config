@@ -1,6 +1,6 @@
 //! Select pending task work from committed task state at the exchange boundary.
 
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 use crate::input::{InputOfferError, questions_block_task_work};
 
 impl From<InputOfferError> for crate::error::HarnessError {
@@ -15,7 +15,7 @@ use crate::{
 
 /// Select the task's exact pending instruction, ready for the shared native receipt path.
 pub(super) fn pending(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     task: Option<&Task>,
     input: &InputSnapshot,
 ) -> Result<Option<InputMessage>, InputOfferError> {
@@ -101,7 +101,7 @@ pub(super) fn pending(
 
 /// Retire preexisting task copies after receipt recovery. Pending work lives on the task.
 pub(super) fn retire_queue_copies(
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<Option<InputUpdate>, InputOfferError> {
     let input = services.input.snapshot().map_err(InputOfferError::Queue)?;
     let copies = input

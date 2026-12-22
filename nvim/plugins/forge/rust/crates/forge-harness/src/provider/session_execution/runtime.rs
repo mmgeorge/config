@@ -12,7 +12,7 @@ use forge_provider_api::lifecycle::{ExecutionFault, SubmissionId};
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
 use super::{
-    DeliveryState, ExecutionReadiness, ExecutionState, InputPresentation, OwnerObservation,
+    DeliveryState, ExecutionReadiness, ExecutionState, InputPresentation, QueueItem,
 };
 use crate::provider::{
     HarnessEvent, HarnessEventSink, InvocationScope, Provider, ProviderCompletion, ProviderError,
@@ -55,7 +55,7 @@ impl From<ProviderError> for RegistryError {
 }
 
 /// Retain one engine for each independent execution owner in a shared provider runtime.
-pub(crate) struct SessionExecutionRegistry {
+pub(crate) struct ThreadRegistry {
     provider: Arc<Provider>,
     trace: Arc<forge_trace::TraceStore>,
     owners: Mutex<HashMap<ThreadOwner, Arc<OwnerExecution>>>,
@@ -65,15 +65,17 @@ pub(crate) struct SessionExecutionRegistry {
 }
 
 struct OwnerExecution {
+    lifecycle: tokio::sync::Mutex<()>,
     thread_id: forge_provider_api::ThreadId,
-    engine: OnceCell<Arc<SessionExecution>>,
-    observer: Arc<super::SessionObservationInbox>,
+    engine: OnceCell<Arc<ThreadExecution>>,
+    observer: Arc<super::EventQueue>,
 }
 
 impl OwnerExecution {
     /// Register a stable host thread before opening its provider binding.
-    fn new(owner: &ThreadOwner, observer: Arc<super::SessionObservationInbox>) -> Self {
+    fn new(owner: &ThreadOwner, observer: Arc<super::EventQueue>) -> Self {
         Self {
+            lifecycle: tokio::sync::Mutex::new(()),
             thread_id: owner.thread_id(),
             engine: OnceCell::new(),
             observer,
@@ -81,7 +83,7 @@ impl OwnerExecution {
     }
 }
 
-impl SessionExecutionRegistry {
+impl ThreadRegistry {
     /// Check whether every execution owner has finished draining this generation.
     pub(crate) fn has_owners(&self) -> bool {
         !self
@@ -95,7 +97,7 @@ impl SessionExecutionRegistry {
     pub(crate) fn existing_owner(
         &self,
         owner: &ThreadOwner,
-    ) -> Result<Option<Arc<SessionExecution>>, ProviderError> {
+    ) -> Result<Option<Arc<ThreadExecution>>, ProviderError> {
         Ok(self
             .owners
             .lock()
@@ -120,10 +122,11 @@ impl SessionExecutionRegistry {
     }
 
     /// Create replacement infrastructure while preserving the host's observer handle.
+    #[cfg(test)]
     pub(crate) fn with_observer(
         provider: Arc<Provider>,
         owner: ThreadOwner,
-        observer: Arc<super::SessionObservationInbox>,
+        observer: Arc<super::EventQueue>,
         trace: Arc<forge_trace::TraceStore>,
     ) -> Self {
         let mut owners = HashMap::new();
@@ -172,17 +175,35 @@ impl SessionExecutionRegistry {
             .or_insert_with(|| {
                 Arc::new(OwnerExecution::new(
                     owner,
-                    Arc::new(super::SessionObservationInbox::default()),
+                    Arc::new(super::EventQueue::default()),
                 ))
             })
             .clone())
+    }
+
+    fn existing_slot(&self, owner: &ThreadOwner) -> Result<Option<Arc<OwnerExecution>>, ProviderError> {
+        Ok(self.owners.lock().map_err(|_| protocol("execution registry poisoned"))?
+            .get(owner).cloned())
+    }
+
+    /// Reject a waiter whose binding was replaced while it waited for the previous owner.
+    async fn lock_slot<'a>(
+        &self,
+        owner: &ThreadOwner,
+        slot: &'a Arc<OwnerExecution>,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, ProviderError> {
+        let guard = slot.lifecycle.lock().await;
+        if !self.existing_slot(owner)?.is_some_and(|current| Arc::ptr_eq(&current, slot)) {
+            return Err(protocol("execution owner changed during admission"));
+        }
+        Ok(guard)
     }
 
     /// Get the owner queue without starting a provider or creating another observation stream.
     pub(crate) fn observer(
         &self,
         owner: ThreadOwner,
-    ) -> Result<Arc<super::SessionObservationInbox>, ProviderError> {
+    ) -> Result<Arc<super::EventQueue>, ProviderError> {
         Ok(self.slot(&owner)?.observer.clone())
     }
 
@@ -190,13 +211,14 @@ impl SessionExecutionRegistry {
     pub(crate) async fn owner(
         &self,
         owner: ThreadOwner,
-    ) -> Result<Arc<SessionExecution>, ProviderError> {
+    ) -> Result<Arc<ThreadExecution>, ProviderError> {
         let _gate = self.gate.read().await;
         let slot = self.slot(&owner)?;
+        let _owner = self.lock_slot(&owner, &slot).await?;
         let thread_id = slot.thread_id.clone();
         slot.engine
             .get_or_try_init(|| async {
-                SessionExecution::open(
+                ThreadExecution::open(
                     self.provider.clone(),
                     owner,
                     thread_id,
@@ -215,14 +237,10 @@ impl SessionExecutionRegistry {
 
     /// Retire an existing owner without starting a new generation.
     pub(crate) async fn fence(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
-        let _gate = self.gate.write().await;
-        let slot = self
-            .owners
-            .lock()
-            .map_err(|_| protocol("execution registry poisoned"))?
-            .get(owner)
-            .cloned();
+        let _gate = self.gate.read().await;
+        let slot = self.existing_slot(owner)?;
         if let Some(slot) = slot {
+            let _owner = self.lock_slot(owner, &slot).await?;
             if let Some(engine) = slot.engine.get() {
                 engine.close().await?;
             } else {
@@ -232,34 +250,23 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
-    /// Retire one binding through native cleanup without closing sibling owners.
-    pub(crate) async fn retire(
+    /// Retire one binding while holding its lifecycle lock.
+    async fn retire_slot(
         &self,
         owner: &ThreadOwner,
+        slot: &OwnerExecution,
         reason: OwnerCloseReason,
     ) -> Result<(), ProviderError> {
-        let _gate = self.gate.write().await;
-        let slot = self
-            .owners
-            .lock()
-            .map_err(|_| protocol("execution registry poisoned"))?
-            .get(owner)
-            .cloned();
-        if let Some(slot) = slot {
-            if let Some(engine) = slot.engine.get() {
-                engine.begin_orderly_shutdown();
-            }
-            // Reader closure is not native collection evidence. Perform this
-            // even if an earlier fence already joined the reader, and retain
-            // the binding on any failure so a later close retries it.
-            if let Some(binding) = self.provider.close_owner_before_shutdown(owner).await? {
-                slot.observer.record_retired_binding(binding)?;
-            }
-            if let Some(engine) = slot.engine.get() {
-                engine.close().await?;
-            }
-            slot.observer.close_collected(reason);
+        if let Some(engine) = slot.engine.get() {
+            engine.begin_orderly_shutdown();
         }
+        if let Some(binding) = self.provider.close_owner_before_shutdown(owner).await? {
+            slot.observer.record_retired_binding(binding)?;
+        }
+        if let Some(engine) = slot.engine.get() {
+            engine.close().await?;
+        }
+        slot.observer.close_collected(reason);
         Ok(())
     }
 
@@ -268,12 +275,15 @@ impl SessionExecutionRegistry {
         &self,
         owner: &ThreadOwner,
     ) -> Result<(), ProviderError> {
-        let primary = match self.retire(owner, OwnerCloseReason::Shutdown).await {
+        let _gate = self.gate.read().await;
+        let Some(slot) = self.existing_slot(owner)? else { return Ok(()) };
+        let _owner = self.lock_slot(owner, &slot).await?;
+        let primary = match self.retire_slot(owner, &slot, OwnerCloseReason::Shutdown).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
         match self.provider.recover_retained_owner(owner, &primary).await {
-            Ok(true) => self.retire(owner, OwnerCloseReason::Shutdown).await,
+            Ok(true) => self.retire_slot(owner, &slot, OwnerCloseReason::Shutdown).await,
             Ok(false) => Err(primary),
             Err(cleanup) => Err(ProviderError::Combined {
                 primary: Box::new(primary),
@@ -290,16 +300,12 @@ impl SessionExecutionRegistry {
     /// The provider runtime and sibling owners are untouched. The slot is kept on any failure, so
     /// a later close still collects it.
     pub(crate) async fn forget(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
-        self.retire(owner, OwnerCloseReason::Shutdown).await?;
-        let _gate = self.gate.write().await;
-        let removed = self
-            .owners
-            .lock()
-            .map_err(|_| protocol("execution registry poisoned"))?
-            .remove(owner);
-        if let Some(slot) = removed {
-            slot.observer.retire()?;
-        }
+        let _gate = self.gate.read().await;
+        let Some(slot) = self.existing_slot(owner)? else { return Ok(()) };
+        let _owner = self.lock_slot(owner, &slot).await?;
+        self.retire_slot(owner, &slot, OwnerCloseReason::Shutdown).await?;
+        slot.observer.retire()?;
+        self.owners.lock().map_err(|_| protocol("execution registry poisoned"))?.remove(owner);
         Ok(())
     }
 
@@ -309,7 +315,9 @@ impl SessionExecutionRegistry {
         owner: &ThreadOwner,
         failure: ProviderError,
     ) -> Result<(), ProviderError> {
+        let _gate = self.gate.read().await;
         let slot = self.slot(owner)?;
+        let _owner = self.lock_slot(owner, &slot).await?;
         let engine = slot.engine.get().map(Arc::as_ref);
         if let Err(error) = self.provider.close_owner_before_shutdown(owner).await
             && let Err(shutdown) = self.provider.recover_uncollected_owner(owner, engine, &error).await
@@ -337,12 +345,12 @@ impl SessionExecutionRegistry {
         owner: &ThreadOwner,
         primary: &ProviderError,
     ) -> Result<Option<ProviderError>, ProviderError> {
-        let slot = self
-            .owners
-            .lock()
-            .map_err(|_| protocol("execution registry poisoned"))?
-            .get(owner)
-            .cloned();
+        let _gate = self.gate.read().await;
+        let slot = self.existing_slot(owner)?;
+        let _owner = match &slot {
+            Some(slot) => Some(self.lock_slot(owner, slot).await?),
+            None => None,
+        };
         let engine = slot
             .as_ref()
             .and_then(|slot| slot.engine.get())
@@ -351,7 +359,7 @@ impl SessionExecutionRegistry {
             .recover_uncollected_owner(owner, engine, primary)
             .await?;
         let mut diagnostic = None;
-        if let Some(slot) = slot {
+        if let Some(slot) = &slot {
             if let Some(engine) = slot.engine.get()
                 && let Err(error) = engine.close().await
             {
@@ -378,12 +386,13 @@ impl SessionExecutionRegistry {
     pub(crate) async fn replace(
         &self,
         owner: ThreadOwner,
-    ) -> Result<Arc<super::SessionObservationInbox>, RegistryError> {
+    ) -> Result<Arc<super::EventQueue>, RegistryError> {
         self.collect_cleanup()
             .await
             .map_err(RegistryError::RetainedWork)?;
-        let _gate = self.gate.write().await;
+        let _gate = self.gate.read().await;
         let old = self.slot(&owner)?;
+        let _owner = self.lock_slot(&owner, &old).await?;
         let Some(engine) = old.engine.get().cloned() else {
             // Native open is deferred to the first prompt, so a failure before that
             // prompt fences only the observer. No binding exists to close; install a
@@ -399,7 +408,7 @@ impl SessionExecutionRegistry {
                     .remove(&owner);
                 return Ok(old.observer.clone());
             }
-            let observer = Arc::new(super::SessionObservationInbox::default());
+            let observer = Arc::new(super::EventQueue::default());
             self.owners
                 .lock()
                 .map_err(|_| protocol("execution registry poisoned"))?
@@ -428,9 +437,9 @@ impl SessionExecutionRegistry {
                 .remove(&owner);
             return Ok(old.observer.clone());
         }
-        let observer = Arc::new(super::SessionObservationInbox::default());
+        let observer = Arc::new(super::EventQueue::default());
         let engine = Arc::new(
-            SessionExecution::open(
+            ThreadExecution::open(
                 self.provider.clone(),
                 owner.clone(),
                 old.thread_id.clone(),
@@ -514,7 +523,7 @@ impl SessionExecutionRegistry {
 }
 
 /// Share an owner's event-driven execution without transferring its reader to a caller.
-pub(crate) struct SessionExecution {
+pub(crate) struct ThreadExecution {
     owner: ThreadOwner,
     thread_id: forge_provider_api::ThreadId,
     provider: Arc<Provider>,
@@ -524,7 +533,7 @@ pub(crate) struct SessionExecution {
     forced_stop: tokio_util::sync::CancellationToken,
     /// Tells the provider bridge that the driver releases its event stream on purpose.
     stream_stop: crate::provider::bridge::OwnerStop,
-    observer: Arc<super::SessionObservationInbox>,
+    observer: Arc<super::EventQueue>,
     task: tokio::sync::Mutex<ExecutionTask>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
     admitted: AdmittedInvocationMap,
@@ -1279,13 +1288,13 @@ enum Command {
 
 enum Delivery {
     Inbox {
-        inbox: Arc<super::SessionObservationInbox>,
-        event: OwnerObservation,
+        inbox: Arc<super::EventQueue>,
+        event: QueueItem,
     },
     Event {
         sink: HarnessEventSink,
-        event: Box<OwnerObservation>,
-        fallback: Arc<super::SessionObservationInbox>,
+        event: Box<QueueItem>,
+        fallback: Arc<super::EventQueue>,
     },
     Complete {
         reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
@@ -1493,7 +1502,7 @@ struct Driver {
     /// refusal record names the event even when the refusal surfaces from the receive loop.
     cleanup_failure: Option<Arc<forge_provider_api::error::ObservationCleanup>>,
     retiring: Option<OwnerCloseReason>,
-    idle: Arc<super::SessionObservationInbox>,
+    idle: Arc<super::EventQueue>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
     admitted: AdmittedInvocationMap,
     attempts: HashMap<InvocationScope, AttemptControl>,
@@ -1509,7 +1518,7 @@ struct Driver {
     submission_exits: HashMap<tokio::task::Id, tokio::sync::watch::Sender<bool>>,
 }
 
-impl SessionExecution {
+impl ThreadExecution {
     /// Transfer exact prepared input authority to the owner before foreground scheduling is externally committed.
     pub(crate) fn reserve_invocation(
         &self,
@@ -1691,7 +1700,7 @@ impl SessionExecution {
         provider: Arc<Provider>,
         owner: ThreadOwner,
         thread_id: forge_provider_api::ThreadId,
-        observer: Arc<super::SessionObservationInbox>,
+        observer: Arc<super::EventQueue>,
         trace: Arc<forge_trace::TraceStore>,
     ) -> Result<Self, ProviderError> {
         let mut events = provider.session_events(owner.clone()).await?;
@@ -2386,7 +2395,7 @@ impl SessionExecution {
     }
 }
 
-impl Drop for SessionExecution {
+impl Drop for ThreadExecution {
     fn drop(&mut self) {
         if let ExecutionTask::Running(task) = self.task.get_mut() {
             task.abort();
@@ -2534,7 +2543,7 @@ impl Driver {
     async fn native_event(&mut self, envelope: crate::provider::bridge::ProviderObservation) {
         let crate::provider::bridge::ProviderObservation { event, native } = envelope;
         let event = match event {
-            OwnerObservation::Event(event) => {
+            QueueItem::Event(event) => {
                 if let HarnessEvent::Native { source, scope, event } = &event
                     && tracing::enabled!(target: "forge::record", tracing::Level::TRACE)
                 {
@@ -2565,7 +2574,7 @@ impl Driver {
                 }
                 event
             }
-            OwnerObservation::HostFileChange {
+            QueueItem::HostFileChange {
                 binding_id,
                 scope,
                 change,
@@ -2581,14 +2590,14 @@ impl Driver {
                     self.fail_execution(ExecutionFault::ownership_conflict());
                     return;
                 }
-                self.idle_observation(OwnerObservation::HostFileChange {
+                self.idle_observation(QueueItem::HostFileChange {
                     binding_id,
                     scope,
                     change,
                 });
                 return;
             }
-            OwnerObservation::InputAcceptance {
+            QueueItem::InputAcceptance {
                 scope,
                 receipt,
                 presentation,
@@ -4075,7 +4084,7 @@ impl Driver {
         }
         if !self.enqueue(Delivery::Event {
             sink: output,
-            event: Box::new(OwnerObservation::Event(event)),
+            event: Box::new(QueueItem::Event(event)),
             fallback: self.idle.clone(),
         }) {
             self.fail_execution(ExecutionFault::EventStreamClosed);
@@ -4161,7 +4170,7 @@ impl Driver {
             );
             return;
         }
-        let observation = OwnerObservation::InputAcceptance {
+        let observation = QueueItem::InputAcceptance {
             scope: scope.clone(),
             receipt,
             presentation,
@@ -4182,11 +4191,11 @@ impl Driver {
 
     /// Retain initialization and late output under the owner-wide observer.
     fn idle_event(&mut self, event: HarnessEvent) {
-        self.idle_observation(OwnerObservation::Event(event));
+        self.idle_observation(QueueItem::Event(event));
     }
 
     /// Preserve acceptance and activity ordering when foreground delivery has retired.
-    fn idle_observation(&mut self, observation: OwnerObservation) {
+    fn idle_observation(&mut self, observation: QueueItem) {
         if !self.enqueue(Delivery::Inbox {
             inbox: self.idle.clone(),
             event: observation,
@@ -4791,7 +4800,7 @@ async fn collect_failed_execution(
     provider: &Provider,
     owner: &ThreadOwner,
     failure: ExecutionFault,
-    observer: Option<&super::SessionObservationInbox>,
+    observer: Option<&super::EventQueue>,
 ) -> forge_provider_api::error::ObservationCleanup {
     use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
 

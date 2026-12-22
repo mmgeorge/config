@@ -32,7 +32,7 @@ struct Baseline {
     execution_ready: bool,
 }
 
-impl SessionRuntime {
+impl HarnessHost {
     /// Attach the first session after its controller has been registered.
     pub async fn attach_initial(
         &self,
@@ -58,7 +58,7 @@ impl SessionRuntime {
     }
 }
 
-impl SessionController {
+impl Session {
     /// Start the provider before rendering. The response and watcher share one startup attempt,
     /// including when that attempt fails while the transcript is being prepared.
     pub(super) async fn send_attached(
@@ -191,8 +191,8 @@ impl SessionController {
         &self,
         presentation: &mut crate::buffer::session::SessionPresentation,
     ) -> Result<crate::input::InputSnapshot> {
-        let admitted = self.exchange_owner.admitted_prompts()?;
-        let input = self.coordinator.submissions.snapshot()?;
+        let admitted = self.executor.admitted_prompts()?;
+        let input = self.input.snapshot()?;
         let route = self.automatic_prompt_status_route()?;
         let steering = self
             .parent_input

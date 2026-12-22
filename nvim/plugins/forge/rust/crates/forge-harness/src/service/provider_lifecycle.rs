@@ -46,7 +46,7 @@ impl Future for ProviderStartupTask {
 
 /// Retain the precise inbox alongside its one observation task.
 pub(super) struct SessionObservationTask {
-    inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    inbox: Arc<crate::provider::session_execution::EventQueue>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -69,7 +69,7 @@ impl Future for SessionObservationTask {
     }
 }
 
-impl SessionController {
+impl Session {
     /// Create a weak callback so retained owner work cannot form a controller cycle.
     pub(super) fn provider_lifecycle(self: &Arc<Self>) -> ProviderLifecycle {
         let controller = Arc::downgrade(self);
@@ -95,7 +95,7 @@ impl SessionController {
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ProviderLifecycleFailure::ControllerClosed);
         }
-        let revision = self.mcp_revision.load(Ordering::Acquire);
+        let revision = self.provider.revision.load(Ordering::Acquire);
         let session_id = self.observer.session_id();
         let owner = crate::provider::ThreadOwner::root(session_id);
         provider
@@ -235,7 +235,7 @@ impl SessionController {
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ProviderLifecycleFailure::ControllerClosed);
         }
-        if revision != self.mcp_revision.load(Ordering::Acquire)
+        if revision != self.provider.revision.load(Ordering::Acquire)
             || !Arc::ptr_eq(&provider, &self.provider_handle())
         {
             return Err(ProviderLifecycleFailure::GenerationChanged);
@@ -316,7 +316,7 @@ impl SessionController {
                 .await;
             let commit_started = Instant::now();
             let mut result = controller
-                .exchange_owner
+                .executor
                 .initialize_provider(initialized, Some(sink.clone()))
                 .await;
             let owner = crate::provider::ThreadOwner::root(session_id);
@@ -325,7 +325,7 @@ impl SessionController {
                     ProviderLifecycleFailure::SessionUnavailable(error.to_string())
                 });
             }
-            if result.is_ok() && controller.coordinator.submissions.is_provisional() {
+            if result.is_ok() && controller.input.is_provisional() {
                 result = controller
                     .attach_session_events(&sink)
                     .await
@@ -486,7 +486,7 @@ impl SessionController {
                             return Ok(());
                         }
                         match controller
-                            .exchange_owner
+                            .executor
                             .observe_provider_retained(messages.clone())
                             .await
                         {
@@ -506,7 +506,7 @@ impl SessionController {
                     if events.is_closed() {
                         if let Some(controller) = controller.upgrade() {
                             match controller
-                                .exchange_owner
+                                .executor
                                 .observe_provider_retained(messages.clone())
                                 .await
                             {

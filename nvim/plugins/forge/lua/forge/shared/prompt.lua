@@ -337,9 +337,7 @@ function M.configure(editor, selection)
         settled(editor, failure ~= nil)
       end)
   else
-    controller().with_state(state, function()
-      controller().configure(selection, function(applied) settled(editor, not applied) end)
-    end)
+    controller().configure(selection, function(applied) settled(editor, not applied) end, state)
   end
 end
 
@@ -495,14 +493,14 @@ local function register_controls(editor)
     if method and not commands.action(set, spec.id) then
       commands.register(set, spec.id, function()
         M.open_picker(editor, function()
-          controller().with_state(target.session, function()
-            if method == "open_config" or method == "open_permissions"
-              or method == "open_mcp_picker" or method == "open_skill_picker" then
-              controller()[method](editor)
-            else
-              controller()[method]()
-            end
-          end)
+          if method == "open_config" or method == "open_permissions"
+            or method == "open_mcp_picker" or method == "open_skill_picker" then
+            controller()[method](editor)
+          elseif method == "reopen_question" then
+            controller().reopen_question(nil, target.session)
+          else
+            controller()[method](target.session)
+          end
         end)
       end)
     end

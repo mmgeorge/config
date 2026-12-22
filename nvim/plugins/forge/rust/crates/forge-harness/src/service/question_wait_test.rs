@@ -3,12 +3,12 @@ use super::*;
 
 /// Commit a decision through production owner intake without running a native provider turn.
 async fn answer(
-    controller: &SessionController,
+    controller: &Session,
     question: &crate::question::QuestionId,
     message: &str,
 ) -> Result<()> {
     controller
-        .exchange_owner
+        .executor
         .question_events()
         .change(crate::exchange::QuestionChange::user(
             crate::question::QuestionCommand {
@@ -28,7 +28,7 @@ async fn answer(
 }
 
 /// Observe the reply recovered after the owner retires an abandoned wait.
-async fn await_outbox(controller: &SessionController, message: &str) -> Result<()> {
+async fn await_outbox(controller: &Session, message: &str) -> Result<()> {
     let mut changed = controller.questions.changed.subscribe();
     loop {
         if controller
@@ -48,7 +48,7 @@ async fn await_outbox(controller: &SessionController, message: &str) -> Result<(
 async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result<()> {
     let (_root, controller, exchange) = fixture().await?;
     let wait = controller
-        .exchange_owner
+        .executor
         .question_events()
         .begin_wait(creation(
             &context(&controller, &exchange),
@@ -58,24 +58,22 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
         .await?;
     let question = wait.question_ids()[0].clone();
     answer(&controller, &question, "answer-before-abandonment").await?;
-    controller.exchange_owner.reconcile_questions(None).await?;
+    controller.executor.reconcile_questions(None).await?;
     assert!(controller.questions.outbox()?.is_empty());
     assert!(
         controller
-            .coordinator
-            .submissions
+            .input
             .snapshot()?
             .messages
             .is_empty()
     );
     drop(wait);
     await_outbox(&controller, "answer-before-abandonment").await?;
-    controller.exchange_owner.reconcile_questions(None).await?;
+    controller.executor.reconcile_questions(None).await?;
     assert_eq!(controller.questions.outbox()?.len(), 1);
     assert!(
         controller
-            .coordinator
-            .submissions
+            .input
             .snapshot()?
             .messages
             .is_empty()

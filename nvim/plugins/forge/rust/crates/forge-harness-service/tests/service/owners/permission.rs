@@ -477,3 +477,75 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
     assert_eq!(test.settled(&next).await?.state(), ExchangeState::Complete);
     test.shutdown().await
 }
+
+#[tokio::test(start_paused = true)]
+async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result<()> {
+    use forge_harness::protocol::session::NewSessionRequest;
+    use forge_provider_api::{ItemEvent, ItemStart, ToolItemEvent};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(descriptor());
+    let interrupted = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    native.with_interrupt_settlement({
+        let interrupted = interrupted.clone();
+        let release = release.clone();
+        move |_| {
+            let release = release.clone();
+            interrupted.notify_one();
+            async move {
+                release.notified().await;
+                Ok(())
+            }
+        }
+    });
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let client = &mut test.client;
+    let first = test.session.as_str();
+    let sibling = client.rpc(Some(first), NewSessionRequest::default()).await?;
+    let second = sibling.session.id.as_str();
+    let policy = client.state(second).await?.session;
+    client.submit(second, "notes", "Review notes").await?;
+    let notes = turns.recv().await.context("missing sibling turn")?;
+    client.submit(first, "index", "Build the index").await?;
+    let original = turns.recv().await.context("missing index turn")?;
+    let item = forge_provider_api::ItemId::new("indexer")?;
+    let tool = forge_provider_api::ToolDescriptor {
+        name: "indexer".into(),
+        title: "Index records".into(),
+        semantics: Default::default(),
+        arguments: forge_provider_api::InspectableArguments::empty(),
+    };
+    original.item(&item, ItemEvent::Started(ItemStart::CommandExecution(tool))).await?;
+    original.item(&item, ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }).await?;
+    let mut editor = client.observer();
+    let change = editor.rpc_response(Some(first), SetPermission::new("index-access", PermissionChange::ToggleYolo));
+    let stop = async {
+        interrupted.notified().await;
+        let receipt = client.stop(first, "cancel-index").await?;
+        release.notify_one();
+        Ok::<_, forge_harness::error::HarnessError>(receipt)
+    };
+    let (change, stop) = tokio::try_join!(change, stop)?;
+    assert!(stop.cancel_requested);
+    if let Some(receipt) = change.decode_result::<forge_harness::protocol::configuration::ConfigurationReceipt>()? {
+        assert_ne!(receipt.state, ConfigurationState::Completed);
+    }
+    let history = settled(&test.store, first, 1).await?;
+    assert_eq!(history[0].state(), ExchangeState::Cancelled);
+    assert_eq!(history[0].turn.len(), 1);
+    let current = client.state(second).await?.session;
+    assert_eq!(current.approval_mode, policy.approval_mode);
+    assert_eq!(current.access, policy.access);
+    notes.finish(normal_completion())?;
+    assert_eq!(settled(&test.store, second, 1).await?[0].state(), ExchangeState::Complete);
+    client.submit(first, "summary", "Summarize records").await?;
+    turns.recv().await.context("missing subsequent turn")?.finish(normal_completion())?;
+    let history = settled(&test.store, first, 2).await?;
+    assert_eq!(history[1].input_message_id.as_deref(), Some("summary"));
+    assert_eq!(history[1].state(), ExchangeState::Complete);
+    test.shutdown().await
+}

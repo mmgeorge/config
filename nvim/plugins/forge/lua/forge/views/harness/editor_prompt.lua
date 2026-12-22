@@ -208,12 +208,10 @@ local function open_session(prompt)
         for _, pending in ipairs(prompts) do pending.completed(false) end
         return
       end
-      controller.with_state(state, function()
-        controller.configure(remaining, function(applied)
-          if applied then send_all()
-          else for _, pending in ipairs(prompts) do pending.completed(false) end end
-        end)
-      end)
+      controller.configure(remaining, function(applied)
+        if applied then send_all()
+        else for _, pending in ipairs(prompts) do pending.completed(false) end end
+      end, state)
     end
     session_open.when_settled(state, configure)
   end)

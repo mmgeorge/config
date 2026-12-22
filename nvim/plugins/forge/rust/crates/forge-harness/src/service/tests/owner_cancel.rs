@@ -1,5 +1,5 @@
 //! Races at admission, commit, and shutdown that a service client cannot pause.
-use super::super::{HarnessBroker, SessionController};
+use super::super::{HarnessBroker, Session};
 use crate::error::{Context, Result};
 use crate::storage::SqliteStore;
 use forge_protocol::message::Request;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 struct MockOwnerFixture {
-    controller: Arc<SessionController>,
+    controller: Arc<Session>,
     session: String,
     sink: MessageSender,
     reader: tokio::task::JoinHandle<Result<()>>,
@@ -22,7 +22,7 @@ impl MockOwnerFixture {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        let controller = SessionController::new(HarnessBroker::initialize(
+        let controller = Session::new(HarnessBroker::initialize(
             forge_test::provider::catalog(),
             super::super::mock_session(root.path(), client_id),
         )?)
@@ -51,8 +51,7 @@ impl MockOwnerFixture {
     fn submit(&self, text: &str) -> Result<()> {
         use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
         self.controller
-            .coordinator
-            .submissions
+            .input
             .apply(InputOperation {
                 id: "submit-prompt".into(),
                 control_revision: 0,
@@ -137,7 +136,6 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     let fixture = MockOwnerFixture::start("stop-task-preparation").await?;
     let gate = fixture
         .controller
-        .coordinator
         .control
         .clone()
         .acquire_owned()
@@ -152,14 +150,14 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     let sink = fixture.sink.clone();
     let creation = tokio::spawn(async move {
         controller
-            .exchange_owner
+            .executor
             .execute_identified(request, sink)
             .await
     });
     loop {
         let record = fixture
             .controller
-            .exchange_owner
+            .executor
             .command_status(operation.clone())
             .await?;
         if record.is_some_and(|record| matches!(record.state, CommandState::Active { .. })) {
@@ -188,7 +186,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     assert!(creation.await?.is_err());
     let receipt = fixture
         .controller
-        .exchange_owner
+        .executor
         .command_status(operation)
         .await?
         .context("missing goal command receipt")?;
@@ -243,7 +241,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     .context("mock did not publish the held native start")??;
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        fixture.controller.exchange_owner.execute_identified(
+        fixture.controller.executor.execute_identified(
             write_scope_command("reject-write-scope")?,
             fixture.sink.clone(),
         ),
@@ -284,9 +282,9 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn exit_during_input_preparation_keeps_the_unsent_prompt_queued() -> Result<()> {
     let fixture = MockOwnerFixture::start("exit-preparation").await?;
-    let generation = fixture.controller.provider_lane.write().await;
+    let generation = fixture.controller.provider.lane.write().await;
     fixture.submit("Keep this unsent prompt")?;
-    let queue = &fixture.controller.coordinator.submissions;
+    let queue = &fixture.controller.input;
     while !queue
         .snapshot()?
         .messages
@@ -295,10 +293,10 @@ async fn exit_during_input_preparation_keeps_the_unsent_prompt_queued() -> Resul
     {
         tokio::task::yield_now().await;
     }
-    fixture.controller.exchange_owner.close().await;
+    fixture.controller.executor.close().await;
     while fixture
         .controller
-        .exchange_owner
+        .executor
         .input_ready(fixture.sink.clone())
         .await
         .is_ok()

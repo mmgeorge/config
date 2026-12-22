@@ -1,6 +1,6 @@
 //! Keep a root turn's todo list live only while its foreground owns the binding.
 
-use super::{ForegroundTransaction, HarnessBroker, OwnerObservation, native_turn_address};
+use super::{ForegroundTransaction, HarnessBroker, QueueItem, native_turn_address};
 use crate::buffer::session::SessionPresentation;
 use crate::error::Result;
 use crate::provider::{HarnessEvent, NativeBindingStatus, Provider, ProviderError, ScopeOwner};
@@ -91,9 +91,9 @@ impl Drop for TodoRefresh {
 pub(super) fn observe(
     broker: &HarnessBroker,
     transaction: &mut ForegroundTransaction,
-    observation: &OwnerObservation,
+    observation: &QueueItem,
 ) -> bool {
-    let OwnerObservation::Event(native @ HarnessEvent::Native { source, event, .. }) = observation
+    let QueueItem::Event(native @ HarnessEvent::Native { source, event, .. }) = observation
     else {
         return false;
     };

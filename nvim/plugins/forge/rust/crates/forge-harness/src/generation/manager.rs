@@ -110,7 +110,7 @@ struct RetainedBackground {
     ownership: Arc<fs::File>,
     trace: Arc<forge_trace::TraceStore>,
     session_id: String,
-    observer: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    observer: Arc<crate::provider::session_execution::EventQueue>,
     leased: AtomicBool,
     last_used: std::sync::Mutex<std::time::Instant>,
 }
@@ -409,7 +409,7 @@ impl BackgroundManager {
                 match observed {
                     Ok(Ok(Some(events))) => {
                         for event in events {
-                            if let crate::provider::session_execution::OwnerObservation::Event(
+                            if let crate::provider::session_execution::QueueItem::Event(
                                 crate::provider::HarnessEvent::Native {
                                     event: boxed_native_event,
                                     ..

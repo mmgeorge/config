@@ -363,11 +363,13 @@ impl ProviderInstanceRegistry {
 
     /// Get the driver cache key without exposing allocation policy to sessions.
     pub fn runtime_key(&self, provider: &ProviderId, session: &str) -> SessionRuntimeKey {
-        let shared = self.source
-            .catalog()
-            .lookup(provider.as_str())
-            .is_some_and(|definition| definition.allocation == ProviderAllocation::Shared);
-        SessionRuntimeKey((!shared).then(|| session.to_owned()))
+        SessionRuntimeKey((!self.shares_runtime(provider)).then(|| session.to_owned()))
+    }
+
+    /// Check whether a compatible runtime can serve more sessions after one closes.
+    pub fn shares_runtime(&self, provider: &ProviderId) -> bool {
+        self.catalog().lookup(provider.as_str())
+            .is_some_and(|definition| definition.allocation == ProviderAllocation::Shared)
     }
 
     /// Join the one automatic replacement attempt for a collected generation.

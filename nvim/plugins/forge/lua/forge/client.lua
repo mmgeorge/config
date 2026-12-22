@@ -1411,22 +1411,6 @@ function M.generation_request(params, callback, on_model, selection)
   end
 end
 
----@param request_state ForgeHarnessPresentationState
----@param callback fun(result?: any, error?: string, error_detail?: table)
----@return fun(result?: any, error?: string, error_detail?: table)
-local function session_scope_callback(request_state, callback)
-  local deliver = protect_consumer(callback, "session request")
-  return function(result, request_error, error_detail)
-    local active_state = session.harness
-    session.activate_harness(request_state)
-    local selection = session.harness_selection()
-    deliver(result, request_error, error_detail)
-    if active_state ~= request_state and session.harness_selection() == selection then
-      session.activate_harness(active_state)
-    end
-  end
-end
-
 ---@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, fork?: boolean, attachment?: ForgeHarnessAttachmentRequest}
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 function M.session_create(options, callback)
@@ -1451,9 +1435,8 @@ end
 ---@param params? table
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 send_request = function(session_id, method, params, callback, sending, progress)
-  local owner = session_id and session.harness_by_id[session_id]
   callback = callback or function() end
-  local receive = owner and session_scope_callback(owner, callback) or protect_consumer(callback, method)
+  local receive = protect_consumer(callback, method)
   local id = host_admit_request(method, receive)
   if not id then return end
   local client = host_state()

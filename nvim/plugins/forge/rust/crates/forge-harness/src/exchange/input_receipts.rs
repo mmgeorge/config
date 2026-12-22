@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use forge_provider_api::SubmissionId;
 use futures_util::StreamExt;
 
-use super::{command::InputRevision, services::OwnerServices};
+use super::{command::InputRevision, services::ExecutionServices};
 use crate::{
     input::{
         InputDelivery, InputDeliveryGuard, InputMessage, InputPurpose, InputRoute, InputUpdate,
@@ -59,17 +59,7 @@ pub(crate) enum InputAbandonment {
 }
 
 /// Carry native facts to the owner without allowing the producer to select queue state.
-pub(crate) enum InputReceiptFact {
-    /// Report a failed preparation/dispatch worker at its original claimed revision.
-    WorkerFailed {
-        input: InputRevision,
-        reason: String,
-    },
-    /// Bind a prepared receipt to the exact claimed input revision before dispatch.
-    Prepared {
-        input: InputRevision,
-        submission: Arc<Submission>,
-    },
+pub(super) enum InputOutcome {
     /// Read fresh durable evidence before making acceptance visible to input consumers.
     Acceptance { submission: SubmissionId },
     /// Settle delivery after native reconciliation and execution collection.
@@ -85,36 +75,10 @@ pub(crate) enum InputReceiptFact {
     },
 }
 
-impl InputReceiptFact {
-    /// Get a stable log name without logging input content or provider tokens.
-    #[cfg(test)]
-    pub(super) fn name(&self) -> &'static str {
-        match self {
-            Self::WorkerFailed { .. } => "input_worker_failed",
-            Self::Prepared { .. } => "input_receipt_prepared",
-            Self::Acceptance { .. } => "input_receipt_acceptance",
-            Self::Settled { .. } => "input_receipt_settled",
-            Self::Abandoned { .. } => "input_receipt_abandoned",
-        }
-    }
-
-    /// Get the host-created receipt identity shared by native and host observations.
-    #[cfg(test)]
-    pub(super) fn submission(&self) -> Option<&SubmissionId> {
-        match self {
-            Self::WorkerFailed { .. } => None,
-            Self::Prepared { submission, .. } => Some(submission.receipt_id()),
-            Self::Acceptance { submission }
-            | Self::Settled { submission, .. }
-            | Self::Abandoned { submission, .. } => Some(submission),
-        }
-    }
-}
-
 /// Retain receipt-to-input authority until host settlement commits successfully.
 #[derive(Default)]
-pub(super) struct InputReceipts {
-    pending: HashMap<SubmissionId, TrackedInput>,
+pub(super) struct PendingInputs {
+    pending: HashMap<SubmissionId, PendingInput>,
 }
 
 /// Identify independently observed receipt evidence without retaining a caller's wait.
@@ -125,7 +89,7 @@ pub(super) enum InputReceiptWake {
     Unavailable(SubmissionId),
 }
 
-impl InputReceipts {
+impl PendingInputs {
     /// Find the receipt registered for the exact input revision a worker claimed.
     pub(super) fn registered_input(&self, input: &InputRevision) -> Option<SubmissionId> {
         self.pending
@@ -141,7 +105,7 @@ impl InputReceipts {
         &self,
         input: &InputRevision,
         submission: &SubmissionId,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<crate::input::InputMessage, InputReceiptError> {
         let tracked = self
             .pending
@@ -222,54 +186,56 @@ impl InputReceipts {
         }
     }
 
+    /// Fail the registered send or the exact revision the worker claimed.
+    pub(super) fn fail(
+        &mut self,
+        input: InputRevision,
+        reason: String,
+        services: &ExecutionServices,
+    ) -> Result<Option<InputUpdate>, InputReceiptError> {
+        if let Some(submission) = self.registered_input(&input) {
+            return self.apply(
+                InputOutcome::Settled {
+                    submission,
+                    result: InputExecutionResult::Failed(reason),
+                    activity: InputDispatchActivity::Active,
+                },
+                services,
+            );
+        }
+        services
+            .input
+            .delivery_if_current(
+                input.id.as_str(),
+                InputDeliveryGuard::Claimed(input.revision),
+                Some(InputDelivery::Failed),
+                None,
+                Some(reason),
+            )
+            .map_err(InputReceiptError::Queue)
+    }
+
     /// Apply one correlated receipt fact and retain authority if its commit fails.
     pub(super) fn apply(
         &mut self,
-        fact: InputReceiptFact,
-        services: &OwnerServices,
+        fact: InputOutcome,
+        services: &ExecutionServices,
     ) -> Result<Option<InputUpdate>, InputReceiptError> {
         let receipt = match &fact {
-            InputReceiptFact::Acceptance { submission }
-            | InputReceiptFact::Settled { submission, .. }
-            | InputReceiptFact::Abandoned { submission, .. } => Some(submission),
-            _ => None,
+            InputOutcome::Acceptance { submission }
+            | InputOutcome::Settled { submission, .. }
+            | InputOutcome::Abandoned { submission, .. } => submission,
         };
-        if let Some(receipt) = receipt
-            && self
-                .pending
-                .get(receipt)
-                .is_some_and(|tracked| tracked.direct.is_some())
+        if self
+            .pending
+            .get(receipt)
+            .is_some_and(|tracked| tracked.direct.is_some())
         {
-            self.apply_direct_fact(receipt, &fact, services)?;
+            self.apply_direct(receipt, &fact, services)?;
             return Ok(None);
         }
         match fact {
-            InputReceiptFact::WorkerFailed { input, reason } => {
-                if let Some(submission) = self.registered_input(&input) {
-                    return self.apply(
-                        InputReceiptFact::Settled {
-                            submission,
-                            result: InputExecutionResult::Failed(reason),
-                            activity: InputDispatchActivity::Active,
-                        },
-                        services,
-                    );
-                }
-                services
-                    .input
-                    .delivery_if_current(
-                        input.id.as_str(),
-                        InputDeliveryGuard::Claimed(input.revision),
-                        Some(InputDelivery::Failed),
-                        None,
-                        Some(reason),
-                    )
-                    .map_err(InputReceiptError::Queue)
-            }
-            InputReceiptFact::Prepared { input, submission } => {
-                self.register(input, submission, None, services)
-            }
-            InputReceiptFact::Acceptance { submission } => {
+            InputOutcome::Acceptance { submission } => {
                 self.observe_one(&submission, services)?;
                 let tracked = self
                     .pending
@@ -310,7 +276,7 @@ impl InputReceipts {
                 };
                 Ok(update)
             }
-            InputReceiptFact::Settled {
+            InputOutcome::Settled {
                 submission,
                 result,
                 activity,
@@ -433,7 +399,7 @@ impl InputReceipts {
                 }
                 Ok(Some(update))
             }
-            InputReceiptFact::Abandoned { submission, reason } => {
+            InputOutcome::Abandoned { submission, reason } => {
                 self.observe_one(&submission, services)?;
                 let tracked = self
                     .pending
@@ -521,18 +487,18 @@ impl InputReceipts {
     }
 
     /// Finish direct task delivery against its original task revision and provider receipt.
-    fn apply_direct_fact(
+    fn apply_direct(
         &mut self,
         receipt: &SubmissionId,
-        fact: &InputReceiptFact,
-        services: &OwnerServices,
+        fact: &InputOutcome,
+        services: &ExecutionServices,
     ) -> Result<(), InputReceiptError> {
         let tracked = self
             .pending
             .get_mut(receipt)
             .ok_or(InputReceiptError::Unknown)?;
         tracked.observe_acceptance(services)?;
-        if matches!(fact, InputReceiptFact::Acceptance { .. }) {
+        if matches!(fact, InputOutcome::Acceptance { .. }) {
             if !tracked.accepted {
                 return Err(InputReceiptError::AcceptanceUnconfirmed);
             }
@@ -543,7 +509,7 @@ impl InputReceipts {
             return Ok(());
         }
         let retirement = match fact {
-            InputReceiptFact::Abandoned {
+            InputOutcome::Abandoned {
                 reason: InputAbandonment::Cancelled,
                 ..
             } if matches!(
@@ -553,7 +519,7 @@ impl InputReceipts {
             {
                 tracked.submission.retire_prepared_for_queue()
             }
-            InputReceiptFact::Abandoned {
+            InputOutcome::Abandoned {
                 reason:
                     InputAbandonment::ReturnToQueue
                     | InputAbandonment::Shutdown
@@ -569,7 +535,7 @@ impl InputReceipts {
             || retirement == SubmissionRetirement::Cancelled
                 && matches!(
                     fact,
-                    InputReceiptFact::Settled {
+                    InputOutcome::Settled {
                         result: InputExecutionResult::Failed(_) | InputExecutionResult::Refused(_),
                         ..
                     }
@@ -588,7 +554,7 @@ impl InputReceipts {
     /// Apply receipt evidence before terminal foreground reducers can inspect task progress.
     pub(super) fn observe_acceptance(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), InputReceiptError> {
         for tracked in self.pending.values_mut() {
             tracked.observe_acceptance(services)?;
@@ -603,18 +569,18 @@ impl InputReceipts {
         submission: Arc<Submission>,
         message: InputMessage,
         route: InputRoute,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<Option<InputUpdate>, InputReceiptError> {
         self.register(input, submission, Some((message, route)), services)
     }
 
     /// Register only a receipt for this session and the exact claimed input content.
-    fn register(
+    pub(super) fn register(
         &mut self,
         input: InputRevision,
         submission: Arc<Submission>,
         direct: Option<(InputMessage, InputRoute)>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<Option<InputUpdate>, InputReceiptError> {
         let record = submission.record().map_err(InputReceiptError::Receipt)?;
         if record.request.harness_session_id != services.observer.session_id()
@@ -665,7 +631,7 @@ impl InputReceipts {
         }
         self.pending.insert(
             id.clone(),
-            TrackedInput {
+            PendingInput {
                 persisted_pending: direct.is_some() && services.pending.contains(input.id.as_str()),
                 input,
                 purpose: message.purpose,
@@ -706,7 +672,7 @@ impl InputReceipts {
     fn observe_one(
         &mut self,
         id: &SubmissionId,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), InputReceiptError> {
         self.pending
             .get_mut(id)
@@ -718,7 +684,7 @@ impl InputReceipts {
 /// Capture the task's observation fence before native callbacks can advance its control revision.
 fn captured_task_receipt_authority(
     purpose: &InputPurpose,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<Option<crate::task::TaskReceiptPermit>, InputReceiptError> {
     let Some((_, revision, _)) = purpose.task_receipt() else {
         return Ok(None);
@@ -732,7 +698,7 @@ fn captured_task_receipt_authority(
 }
 
 /// Retain the exact task purpose selected before native dispatch.
-struct TrackedInput {
+struct PendingInput {
     persisted_pending: bool,
     input: InputRevision,
     purpose: InputPurpose,
@@ -766,7 +732,7 @@ enum ReceiptBinding {
     Bound,
 }
 
-impl TrackedInput {
+impl PendingInput {
     /// Keep an unresolved handoff observable until its original attempt is accepted or retired.
     fn can_acknowledge(&self) -> Result<bool, InputReceiptError> {
         let record = self.submission.record().map_err(InputReceiptError::Receipt)?;
@@ -804,7 +770,7 @@ impl TrackedInput {
     /// Atomically reject a stale worker before it can overwrite a newer input attempt.
     fn commit_delivery(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         delivery: Option<InputDelivery>,
         error: Option<String>,
     ) -> Result<InputUpdate, InputReceiptError> {
@@ -826,7 +792,7 @@ impl TrackedInput {
     /// Retire the retracted input and keep a user prompt as an unsent queue entry.
     fn commit_retraction(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<InputUpdate, InputReceiptError> {
         let update = services
             .input
@@ -846,7 +812,7 @@ impl TrackedInput {
     }
 
     /// Commit task activation before exposing native acceptance to host reducers.
-    fn observe_acceptance(&mut self, services: &OwnerServices) -> Result<(), InputReceiptError> {
+    fn observe_acceptance(&mut self, services: &ExecutionServices) -> Result<(), InputReceiptError> {
         if self.accepted
             || !matches!(
                 self.submission
@@ -906,12 +872,12 @@ impl TrackedInput {
     }
 
     /// Pause only the task that owns this entry or continuation.
-    fn pause_task(&self, services: &OwnerServices) -> Result<(), InputReceiptError> {
+    fn pause_task(&self, services: &ExecutionServices) -> Result<(), InputReceiptError> {
         Self::pause_task_input(services, &self.purpose)
     }
 
     fn pause_task_input(
-        services: &OwnerServices,
+        services: &ExecutionServices,
         purpose: &InputPurpose,
     ) -> Result<(), InputReceiptError> {
         let Some((_, revision, _)) = purpose.task_receipt() else {
@@ -936,7 +902,7 @@ impl TrackedInput {
 
 /// Prevent an automatic retry after a failed delivery, even before receipt creation.
 pub(super) fn fail_direct_source(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     purpose: &InputPurpose,
     id: &str,
 ) -> Result<(), InputReceiptError> {
@@ -949,7 +915,7 @@ pub(super) fn fail_direct_source(
             .questions
             .retire_explicit_continuation(id)
             .map_err(InputReceiptError::Queue),
-        _ => TrackedInput::pause_task_input(services, purpose),
+        _ => PendingInput::pause_task_input(services, purpose),
     }
 }
 
@@ -959,14 +925,6 @@ pub(crate) enum InputReceiptError {
     /// Receipt evidence already forbids starting another invocation for this input.
     #[error("input receipt does not authorize a new foreground dispatch")]
     DispatchUnavailable,
-    /// Intake ended before this fact was admitted.
-    #[error("exchange owner closed before input receipt intake")]
-    #[cfg(test)]
-    OwnerClosed,
-    /// The owner retains admitted work even when its acknowledgment cannot be observed.
-    #[error("input receipt application was not observed")]
-    #[cfg(test)]
-    ObservationLost,
     /// This owner has no registered dispatch for the given receipt.
     #[error("input receipt is not registered with this exchange owner")]
     Unknown,
@@ -1007,8 +965,6 @@ impl InputReceiptError {
     pub(super) fn fences_execution(&self) -> bool {
         match self {
             Self::Receipt(_) | Self::Queue(_) | Self::Task(_) | Self::Clock => true,
-            #[cfg(test)]
-            Self::OwnerClosed | Self::ObservationLost => false,
             Self::Unknown
             | Self::AlreadyRegistered
             | Self::IdentityMismatch

@@ -3,7 +3,7 @@
 use futures_util::FutureExt;
 
 use super::{
-    services::OwnerServices,
+    services::ExecutionServices,
     transition::{
         ExchangeStop, RetainedTransition, TransitionEvent, TransitionFailure, TransitionProgress,
         TurnStatus,
@@ -20,7 +20,7 @@ pub(super) struct OwnerShutdown {
 
 impl OwnerShutdown {
     /// Start internal cancellation after the admitted command has reached its finite result.
-    pub(super) fn start(services: &OwnerServices) -> Self {
+    pub(super) fn start(services: &ExecutionServices) -> Self {
         Self {
             state: ShutdownState::Collecting(ExchangeStop::for_shutdown(services)),
             attempt_count: 1,
@@ -48,7 +48,7 @@ impl OwnerShutdown {
     }
 
     /// Retry a settled shutdown transaction only after a new explicit close request.
-    pub(super) fn retry(&mut self, services: &OwnerServices) {
+    pub(super) fn retry(&mut self, services: &ExecutionServices) {
         if matches!(self.state, ShutdownState::RetirementFailed { .. }) {
             let ShutdownState::RetirementFailed {
                 _resources: retirement,
@@ -111,7 +111,7 @@ impl OwnerShutdown {
         event: ShutdownEvent,
         foreground: TurnStatus,
         broker: &mut crate::broker::HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> ShutdownProgress {
         match event {
             ShutdownEvent::Transition(event) => {
@@ -242,7 +242,7 @@ impl OwnerShutdown {
     /// Preserve collection ownership even if a cleanup future panics.
     fn collect(
         mut retained: RetainedTransition,
-        services: OwnerServices,
+        services: ExecutionServices,
     ) -> tokio::task::JoinHandle<ShutdownCollection> {
         tokio::spawn(async move {
             let result = std::panic::AssertUnwindSafe(retained.collect(&services))
@@ -326,9 +326,9 @@ enum ShutdownState {
 
 /// Keep the exact final generation alive until native and observation collection succeeds.
 pub(super) struct ShutdownRetirement {
-    registry: std::sync::Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: std::sync::Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
-    inbox: std::sync::Arc<crate::provider::session_execution::SessionObservationInbox>,
+    inbox: std::sync::Arc<crate::provider::session_execution::EventQueue>,
 }
 
 impl ShutdownRetirement {

@@ -206,6 +206,7 @@ impl Children {
     /// in their original order, never pending tool requests.
     pub(super) fn link(
         &mut self,
+        rpc: &crate::transport::rpc::NativeRpc,
         root: &NativeTurnAddress,
         scope: &InvocationScope,
         params: &NoticeParameters<'_>,
@@ -255,6 +256,10 @@ impl Children {
             };
             if let Some(reason) = reason {
                 warnings.push(reason);
+                return false;
+            }
+            if !rpc.bind_child(sender, thread) {
+                warnings.push("Codex child link skipped because another binding owns the thread.");
                 return false;
             }
             if interaction {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Admit caller intent and internal evidence without running nested lifecycle commands.
     pub(super) async fn receive(
         &mut self,
@@ -177,7 +177,7 @@ impl ExchangeDriver {
                 messages: output,
                 reply,
             } => {
-                let SteeringDeliveryOffer {
+                let SteeringOffer {
                     input,
                     direct,
                     control,
@@ -192,12 +192,11 @@ impl ExchangeDriver {
                     || services.tasks.configuration_is_uncertain()
                     || self.commands.storage_unavailable()
                     || !pending.is_empty()
-                    || self
-                        .input_delivery
+                    || self.inputs.prompt
                         .as_ref()
-                        .is_some_and(InputDeliveryRun::blocks_input_admission)
-                    || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
-                    || self.steering.contains_key(&input.id)
+                        .is_some_and(InputSend::blocks_input_admission)
+                    || self.inputs.steering.len() >= crate::provider::SteeringLane::CAPACITY
+                    || self.inputs.steering.contains_key(&input.id)
                     || !matches!(self.execution_state, ExecutionState::Ready);
                 let outcome = async {
                     if unavailable {
@@ -270,15 +269,15 @@ impl ExchangeDriver {
                         &input,
                         step,
                     );
-                    let target = SteeringDispatchTarget::parent(
+                    let target = SteeringRoute::parent(
                         parent,
                         broker.execution_registry(),
                         crate::provider::ThreadOwner::root(session),
                     );
                     if outbox_reply {
-                        self.steering.insert(
+                        self.inputs.steering.insert(
                             input.id.clone(),
-                            InputDeliveryRun::start_steering(
+                            InputSend::start_steering(
                                 message,
                                 control,
                                 order,
@@ -300,9 +299,9 @@ impl ExchangeDriver {
                         return Ok(false);
                     };
                     let message = claim.message;
-                    self.steering.insert(
+                    self.inputs.steering.insert(
                         input.id.clone(),
-                        InputDeliveryRun::start_steering(
+                        InputSend::start_steering(
                             message,
                             control,
                             order,
@@ -324,7 +323,7 @@ impl ExchangeDriver {
                 messages: output,
                 reply,
             } => {
-                let InputDeliveryOffer {
+                let PromptOffer {
                     input,
                     direct,
                     execution,
@@ -337,8 +336,8 @@ impl ExchangeDriver {
                     || services.binding_lost()
                     || services.tasks.configuration_is_uncertain()
                     || self.commands.storage_unavailable()
-                    || self.input_delivery.is_some()
-                    || !self.steering.is_empty()
+                    || self.inputs.prompt.is_some()
+                    || !self.inputs.steering.is_empty()
                     || !pending.is_empty()
                     || !matches!(self.execution_state, ExecutionState::Ready)
                 {
@@ -432,7 +431,7 @@ impl ExchangeDriver {
                             return Ok(false);
                         }
                         services.cancellation.arm();
-                        self.input_delivery = Some(InputDeliveryRun::start(
+                        self.inputs.prompt = Some(InputSend::start(
                             current,
                             execution,
                             control,
@@ -565,7 +564,7 @@ impl ExchangeDriver {
                         }
                         let message = claim.message;
                         services.cancellation.arm();
-                        self.input_delivery = Some(InputDeliveryRun::start(
+                        self.inputs.prompt = Some(InputSend::start(
                             message,
                             execution,
                             control,
@@ -586,40 +585,6 @@ impl ExchangeDriver {
                         notify_input_offer(reply, Err(error), session, &input, step);
                     }
                 }
-            }
-            #[cfg(test)]
-            OwnerEvent::InputReceipt {
-                fact,
-                messages: output,
-                reply,
-            } => {
-                if let Some(output) = output {
-                    *messages = Some(output);
-                }
-                let source = fact.name();
-                let submission = fact.submission().cloned();
-                let result = self.input_receipts.apply(fact, services);
-                if let Ok(Some(update)) = &result {
-                    publish_input_observation(
-                        update.clone(),
-                        messages.as_ref(),
-                        services,
-                        session,
-                        step,
-                    );
-                }
-                if result
-                    .as_ref()
-                    .err()
-                    .is_some_and(InputReceiptError::fences_execution)
-                {
-                    services.execution.close();
-                    if let Some(submission) = &submission {
-                        self.input_receipts.suspend_observation(submission);
-                    }
-                }
-                let observed = reply.send(result).is_ok();
-                tracing::debug!(session, step, source, observed, "input receipt handled");
             }
             OwnerEvent::CommandStorageFailed(reason) => {
                 tracing::error!(session, step, ?reason, "command storage failed");
@@ -670,7 +635,7 @@ impl ExchangeDriver {
                     ));
                     return;
                 }
-                self.observation_recovery.request(
+                self.restart.request(
                     inbox,
                     &services.observer.session_events(),
                     reply,
@@ -694,7 +659,7 @@ impl ExchangeDriver {
                     let catalog = { broker.lock().await.provider_catalog_request() };
                     match catalog {
                         Ok(catalog) => {
-                            services.catalog_publish(catalog).await;
+                            services.provider.publish(catalog).await;
                         }
                         Err(_) => result = Err(
                             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable,
@@ -723,7 +688,7 @@ impl ExchangeDriver {
                 }
                 let observed = {
                     let mut broker = broker.lock().await;
-                    self.input_receipts
+                    self.inputs.pending
                         .observe_acceptance(services)
                         .map_err(crate::error::HarnessError::from)
                         .and_then(|()| broker.drain_session_events())

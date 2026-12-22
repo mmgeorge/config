@@ -3742,6 +3742,9 @@ impl ExchangeHeading {
         if let Some(layout) = &mut block.metadata.layout {
             layout.marker = marker;
         }
+        if !block.metadata.fold.is_empty() {
+            TranscriptRenderer::fold_marker(&mut block);
+        }
         TranscriptRenderer::resolve_marker(&mut block)?;
         Ok(block)
     }

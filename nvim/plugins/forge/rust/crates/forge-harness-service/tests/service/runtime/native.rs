@@ -80,7 +80,8 @@ fn capturing_provider() -> (
 #[tokio::test]
 async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result<()> {
     use forge_provider_api::{
-        ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SessionHistory,
+        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        ProviderPhase, SessionHistory,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -104,10 +105,13 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
             }
             async move {
                 if refused {
-                    let error = ProviderError::from(ProviderFailure::new(
-                        ProviderOperation::TurnStart,
-                        ProviderFailureKind::Rejected,
-                    ));
+                    let error = ProviderError::from(
+                        ProviderFailure::new(
+                            ProviderOperation::TurnStart,
+                            ProviderFailureKind::BindingInvalidated,
+                        )
+                        .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                    );
                     request.receipt.record_rejected(error.clone()).await?;
                     return Err(error);
                 }
@@ -179,7 +183,7 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     );
     test.client.rpc(owner, request).await?;
     let (turn, _, release) = turns.recv().await.context("missing retry")?;
-    // Recovering a failed foreground opens a new binding with no delivery history.
+    // Replacing the invalidated binding starts a new context delivery record.
     assert_ne!(turn.context.record, changed.record);
     assert_eq!(turn.context.permissions, changed.permissions);
     assert_eq!(sections(&turn.context), (true, true));

@@ -76,7 +76,7 @@ pub(crate) struct ForegroundAdmission {
     pub(crate) staged_interaction: Option<StagedInteraction>,
     local_interaction: Option<(PromptMode, Option<ExchangeAdmission>, ProviderInput)>,
     pub(crate) provider_prepared: bool,
-    pub(crate) engine: Option<Arc<crate::provider::session_execution::SessionExecution>>,
+    pub(crate) engine: Option<Arc<crate::provider::session_execution::ThreadExecution>>,
     phase: AdmissionPhase,
     collection: Option<AdmissionCollection>,
 }
@@ -233,14 +233,14 @@ impl ForegroundAdmission {
 /// Acquire the exact session execution owner without retaining broker state.
 pub(crate) struct ProviderPrepareJob {
     cancellation: Arc<TurnCancellationSignal>,
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
 }
 
 impl ProviderPrepareJob {
     pub(crate) async fn run(
         self,
-    ) -> Result<Arc<crate::provider::session_execution::SessionExecution>> {
+    ) -> Result<Arc<crate::provider::session_execution::ThreadExecution>> {
         tokio::select! {
             biased;
             () = self.cancellation.cancelled() => Err(TurnCancelled.into()),
@@ -273,7 +273,7 @@ pub(crate) struct StagedInteraction {
     pub(crate) input: ProviderInput,
     pub(crate) submission: Arc<crate::provider::submission::Submission>,
     resumed_user_steer: bool,
-    prepared_execution: Option<Arc<crate::provider::session_execution::SessionExecution>>,
+    prepared_execution: Option<Arc<crate::provider::session_execution::ThreadExecution>>,
     task_configuration: Option<TaskInvocationConfiguration>,
     pub(crate) events: Vec<SessionEvent>,
     pub(crate) effects: Vec<AppliedProviderEvent>,
@@ -2142,7 +2142,7 @@ impl HarnessBroker {
     pub(crate) fn construct_foreground_transaction(
         &mut self,
         staged_interaction: &mut Option<StagedInteraction>,
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
     ) -> Result<ForegroundTransaction> {
         crate::error::ensure!(
             self.pending_host_settlement.is_none(),

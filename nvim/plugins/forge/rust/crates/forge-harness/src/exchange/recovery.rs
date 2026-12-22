@@ -78,6 +78,7 @@ impl Recovery {
                 })
             }
             HarnessError::TurnCancelled(_)
+            | HarnessError::TaskProgressRolledBack(_)
             | HarnessError::TurnRetracted(_)
             | HarnessError::Io(_)
             | HarnessError::InputRejection(_)

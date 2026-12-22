@@ -202,7 +202,7 @@ pub(crate) struct ConfigurationReconcileJob {
     selection: crate::settings::PortableSettings,
     authority: Box<ConfigurationAuthority>,
     completed: Option<Arc<std::sync::atomic::AtomicBool>>,
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
     controller: Arc<crate::task::SessionTaskController>,
 }
@@ -216,7 +216,7 @@ pub(crate) struct ConfigurationReconcileResult {
 
 /// Fence an owner if an in-flight provider settings write loses its completion.
 struct ConfigurationWriteGuard {
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
     controller: Arc<crate::task::SessionTaskController>,
     armed: bool,
@@ -1604,9 +1604,9 @@ impl HarnessBroker {
                     .is_some()
                 {
                     self.task_controller.mark_configuration_uncertain();
-                    let registry = self.execution_registry.clone();
+                    let registry = self.provider_runtime.execution.clone();
                     let owner = crate::provider::ThreadOwner::root(&session_id);
-                    if let Err(cleanup) = self.execution_registry.retain_cleanup(
+                    if let Err(cleanup) = self.provider_runtime.execution.retain_cleanup(
                         crate::provider::session_execution::CleanupWorkKind::OwnerFence,
                         async move {
                             registry.fence(&owner).await.map_err(
@@ -1614,7 +1614,7 @@ impl HarnessBroker {
                             )
                         },
                     ) {
-                        self.execution_registry.record_cleanup_failure(cleanup);
+                        self.provider_runtime.execution.record_cleanup_failure(cleanup);
                     }
                     return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
                 }
@@ -1623,9 +1623,9 @@ impl HarnessBroker {
         };
         if let Err(error) = self.store.clear_configuration_intent(&intent) {
             self.task_controller.mark_configuration_uncertain();
-            let registry = self.execution_registry.clone();
+            let registry = self.provider_runtime.execution.clone();
             let owner = crate::provider::ThreadOwner::root(&session_id);
-            if let Err(cleanup) = self.execution_registry.retain_cleanup(
+            if let Err(cleanup) = self.provider_runtime.execution.retain_cleanup(
                 crate::provider::session_execution::CleanupWorkKind::OwnerFence,
                 async move {
                     registry
@@ -1634,7 +1634,7 @@ impl HarnessBroker {
                         .map_err(crate::provider::session_execution::CleanupWorkFailure::Provider)
                 },
             ) {
-                self.execution_registry.record_cleanup_failure(cleanup);
+                self.provider_runtime.execution.record_cleanup_failure(cleanup);
             }
             return Err(error.context(crate::provider::ProviderError::MutationUnconfirmed));
         }
@@ -1728,7 +1728,7 @@ impl HarnessBroker {
             selection,
             authority: self.capture_configuration_authority()?,
             completed: None,
-            registry: Arc::clone(&self.execution_registry),
+            registry: Arc::clone(&self.provider_runtime.execution),
             owner: crate::provider::ThreadOwner::root(&self.session.id),
             controller: Arc::clone(&self.task_controller),
         })
@@ -2422,9 +2422,9 @@ mod owned_tests {
         let second_identity: forge_provider_api::ProviderSessionId =
             "configured-history-1".to_owned().try_into()?;
         let is_identity =
-            |observation: &crate::provider::session_execution::OwnerObservation,
+            |observation: &crate::provider::session_execution::QueueItem,
              expected: &forge_provider_api::ProviderSessionId| {
-                if let crate::provider::session_execution::OwnerObservation::Event(
+                if let crate::provider::session_execution::QueueItem::Event(
                     HarnessEvent::Native { event, .. },
                 ) = observation
                 {

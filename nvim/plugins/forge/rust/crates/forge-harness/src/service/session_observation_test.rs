@@ -44,7 +44,7 @@ fn install_observation_provider(
 /// that injects binding-scoped observations must first run real input through owner intake.
 /// The fixture's provider must complete that prompt without blocking.
 async fn open_root_binding_through_first_prompt(
-    controller: &Arc<SessionController>,
+    controller: &Arc<Session>,
     provider: &crate::provider::test_support::EventFixtureProvider,
     owner: &ThreadOwner,
     message_sink: &forge_protocol::outbound::MessageSender,
@@ -55,7 +55,7 @@ async fn open_root_binding_through_first_prompt(
 
 /// Submit one prompt through owner intake and wait until it completes with a live root binding.
 async fn open_root_binding_through_prompt(
-    controller: &Arc<SessionController>,
+    controller: &Arc<Session>,
     provider: &crate::provider::test_support::EventFixtureProvider,
     owner: &ThreadOwner,
     message_sink: &forge_protocol::outbound::MessageSender,
@@ -99,8 +99,7 @@ async fn open_root_binding_through_prompt(
             };
             if settled
                 && controller
-                    .coordinator
-                    .submissions
+                    .input
                     .snapshot()?
                     .messages
                     .is_empty()
@@ -143,7 +142,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         },
     );
     install_observation_provider(&mut broker, &provider);
-    let controller = SessionController::new(broker).await?;
+    let controller = Session::new(broker).await?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     controller.attach_session_events(&message_sink).await?;
     open_root_binding_through_first_prompt(&controller, &provider, &owner, &message_sink).await?;
@@ -403,7 +402,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     });
     install_observation_provider(&mut broker, &provider);
     let execution = broker.execution_registry();
-    let controller = SessionController::new(broker).await?;
+    let controller = Session::new(broker).await?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -412,8 +411,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     controller.attach_session_events(&message_sink).await?;
     controller.attach_input(&message_sink).await?;
     controller
-        .coordinator
-        .submissions
+        .input
         .apply(crate::input::InputOperation {
             id: "submit-background-command".into(),
             control_revision: 0,
@@ -456,7 +454,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     .context("background exchange's native turn did not settle")??;
     use crate::exchange::command::{CancellationOutcome, Command, CommandOutcome};
     let stopped = controller
-        .exchange_owner
+        .executor
         .execute_command(Command::CancelExchange(Default::default()))
         .await?;
     assert!(
@@ -465,7 +463,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     );
     let released = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        controller.coordinator.execution.clone().acquire_owned(),
+        controller.execution.clone().acquire_owned(),
     )
     .await
     .context("native Stop did not release its exchange")??;
@@ -511,7 +509,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
 
 struct BackgroundTerminalFixture {
     _workspace: tempfile::TempDir,
-    controller: Arc<SessionController>,
+    controller: Arc<Session>,
     native: Arc<crate::provider::test_support::EventFixtureProvider>,
     finish_first_turn: Arc<Notify>,
     calls: tokio::sync::mpsc::UnboundedReceiver<crate::provider::InvocationScope>,
@@ -588,7 +586,7 @@ impl BackgroundTerminalFixture {
             },
         );
         install_observation_provider(&mut broker, &native);
-        let controller = SessionController::new(broker).await?;
+        let controller = Session::new(broker).await?;
         let (sink, mut output) = forge_protocol::outbound::channel();
         let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
         let reported_errors = errors.clone();
@@ -630,13 +628,11 @@ impl BackgroundTerminalFixture {
     fn submit(&self, id: &str) -> Result<()> {
         let control_revision = self
             .controller
-            .coordinator
-            .submissions
+            .input
             .snapshot()?
             .control_revision;
         self.controller
-            .coordinator
-            .submissions
+            .input
             .apply(crate::input::InputOperation {
                 id: id.into(),
                 control_revision,
@@ -847,7 +843,6 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
         std::time::Duration::from_secs(2),
         fixture
             .controller
-            .coordinator
             .execution
             .clone()
             .acquire_owned(),
@@ -867,7 +862,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     drop(execution);
     fixture
         .controller
-        .exchange_owner
+        .executor
         .input_ready(fixture.sink.clone())
         .await?;
     let check_continuation = fixture.next_call("the owed check continuation").await?;
@@ -969,7 +964,7 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
         std::time::Duration::from_secs(2),
         fixture
             .controller
-            .exchange_owner
+            .executor
             .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
     )
     .await

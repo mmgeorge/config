@@ -131,7 +131,7 @@ pub(crate) struct BrokerObserver {
     pub(crate) subagent_tools: AtomicBool,
     pub(crate) completion_queue: crate::checks::CompletionQueue,
     pub(crate) session_events:
-        RwLock<Arc<crate::provider::session_execution::SessionObservationInbox>>,
+        RwLock<Arc<crate::provider::session_execution::EventQueue>>,
     pub(super) data_root: PathBuf,
     pub(super) session_id: String,
     pub(super) session_metadata: crate::storage::lifecycle::SessionMetadataWriter,
@@ -335,7 +335,7 @@ impl BrokerObserver {
     /// Get the current owner observation generation.
     pub(crate) fn session_events(
         &self,
-    ) -> Arc<crate::provider::session_execution::SessionObservationInbox> {
+    ) -> Arc<crate::provider::session_execution::EventQueue> {
         self.session_events
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -345,7 +345,7 @@ impl BrokerObserver {
     /// Install a replacement only after the previous observer has drained.
     pub(crate) fn replace_session_events(
         &self,
-        inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+        inbox: Arc<crate::provider::session_execution::EventQueue>,
     ) {
         *self
             .session_events

@@ -31,7 +31,7 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     let controller = service.registry().await?.resolve(session).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     controller
-        .exchange_owner
+        .executor
         .attach_publications(sink.clone())
         .await?;
 
@@ -166,7 +166,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
     });
     let provider =
         host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
-    *controller.provider.write().unwrap() = provider.clone();
+    controller.provider.replace(provider.clone());
     controller
         .broker
         .lock()
@@ -251,7 +251,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         .unwrap_err();
     assert!(stale.to_string().contains("changed"), "{stale}");
 
-    let catalog_request = controller.catalog_request.read().await.clone();
+    let catalog_request = controller.provider.catalog.read().await.clone();
     let owner = catalog_request.inspection_owner()?;
     assert_eq!(detail_count.load(Ordering::Acquire), 2);
     let retire = async {

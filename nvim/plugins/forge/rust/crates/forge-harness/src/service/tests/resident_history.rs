@@ -1,6 +1,6 @@
 //! Exercise live history transactions through the native owner and MockProvider.
 
-use super::super::{InitializeRequest, SessionController, SessionFixture};
+use super::super::{InitializeRequest, Session, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::owner_transition::submit_input;
 use crate::buffer::session::PresentationRequest;
@@ -334,10 +334,10 @@ async fn resident_exchange() -> Result<()> {
             tokio::task::yield_now().await;
         }
         finish_check()?;
-        fixture.controller.exchange_owner.input_ready(fixture.sink.clone()).await?;
+        fixture.controller.executor.input_ready(fixture.sink.clone()).await?;
         fixture.wait_for_text("The resident exchange finished.").await?;
         wait_for_close(&database, exchange_id).await?;
-        while fixture.controller.coordinator.execution.available_permits() == 0 {
+        while fixture.controller.execution.available_permits() == 0 {
             tokio::task::yield_now().await;
         }
         let (closing, turn_count, with_boundary, input, output): (String, i64, i64, i64, i64) = database.query_row(
@@ -498,7 +498,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
         if !output_free {
             fixture.wait_for_text("Preserve the visible prefix").await?;
             audit.phase("queuing the next input");
-            let control_revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
+            let control_revision = fixture.controller.input.snapshot()?.control_revision;
             fixture.service.dispatch(
                 Some(fixture.session.clone()),
                 forge_protocol::RpcRequest::into_request({
@@ -510,7 +510,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
         }
         audit.phase("stopping the resident exchange");
         let requested = tokio::time::Instant::now();
-        let stopped = fixture.controller.exchange_owner.execute_identified(
+        let stopped = fixture.controller.executor.execute_identified(
             CommandRequest {
                 id: CommandId::new("resident-stop")?,
                 command: Command::CancelExchange(CancelExchangeRequest {
@@ -570,7 +570,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
         )?;
         assert_eq!((state, cause.as_str(), retracted), (5, "stopped", output_free));
         if !output_free {
-            let pending = fixture.controller.coordinator.submissions.snapshot()?;
+            let pending = fixture.controller.input.snapshot()?;
             assert!(pending.messages.iter().any(|message| message.id == "queued-input"));
             let settled: (i64, i64) = database.query_row(
                 "SELECT (SELECT count(*) FROM tool_call WHERE exchange_id = ?1 AND outcome IS NOT NULL),
@@ -642,7 +642,7 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
     let first = fixture.wait_for_started_exchange(&database).await?;
     fixture
         .controller
-        .exchange_owner
+        .executor
         .execute_identified(
             CommandRequest {
                 id: CommandId::new("stop-goal")?,
@@ -693,7 +693,7 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
 
 struct LiveHistoryFixture {
     service: SessionFixture,
-    controller: Arc<SessionController>,
+    controller: Arc<Session>,
     session: String,
     control: MockResponseControl,
     writer: HistoryWriter,

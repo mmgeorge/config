@@ -72,7 +72,7 @@ impl SteeringCall {
 struct Fixture {
     native: Arc<EventFixtureProvider>,
     session: ProviderTestSession,
-    registry: SessionExecutionRegistry,
+    registry: ThreadRegistry,
     store: Arc<SubmissionStore>,
     calls: mpsc::UnboundedReceiver<NativeCall>,
     steering: mpsc::UnboundedReceiver<SteeringCall>,
@@ -157,7 +157,7 @@ impl Fixture {
             }
         });
         let session = ProviderTestSession::from_native_in(native.clone(), directory.clone())?;
-        let registry = SessionExecutionRegistry::new(session.provider_handle(), trace);
+        let registry = ThreadRegistry::new(session.provider_handle(), trace);
         Ok(Self {
             directory,
             native,
@@ -175,7 +175,7 @@ impl Fixture {
         owner: &ThreadOwner,
         exchange: &str,
     ) -> Result<(
-        Arc<SessionExecution>,
+        Arc<ThreadExecution>,
         InvocationScope,
         crate::provider::events::HarnessEventStream,
         JoinHandle<Result<NativeReady, ProviderError>>,
@@ -309,7 +309,7 @@ async fn boundary(
             .recv()
             .await?
             .context("owner observation ended before boundary")?;
-        if let OwnerObservation::Event(HarnessEvent::Native {
+        if let QueueItem::Event(HarnessEvent::Native {
             event: boxed_native_event,
             ..
         }) = event

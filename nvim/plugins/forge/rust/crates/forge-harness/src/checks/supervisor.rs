@@ -345,7 +345,7 @@ impl CheckSupervisor {
         crate::timeline::TimelineOwner::session(&self.session_id)
     }
 
-    pub(crate) fn exchange_owner(
+    pub(crate) fn executor(
         &self,
         exchange_id: &str,
     ) -> Result<crate::timeline::TimelineOwner> {

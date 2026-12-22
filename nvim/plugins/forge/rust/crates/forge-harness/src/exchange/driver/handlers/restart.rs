@@ -3,7 +3,7 @@
 use super::super::*;
 use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply one provider restart fact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn observation_recovery_wake(
@@ -19,20 +19,20 @@ impl ExchangeDriver {
             broker, services, ..
         } = env;
         if self.commands.storage_unavailable() {
-            self.observation_recovery
+            self.restart
                 .block(ProviderLifecycleFailure::StateUnavailable);
             self.execution_fail(services);
         }
         let result = {
             let mut broker = broker.lock().await;
-            self.observation_recovery.apply(wake, &mut broker, services)
+            self.restart.apply(wake, &mut broker, services)
         };
         match result {
             Ok(true) => {
                 let catalog = { broker.lock().await.provider_catalog_request() };
                 match catalog {
                     Ok(catalog) => {
-                        services.catalog_publish(catalog).await;
+                        services.provider.publish(catalog).await;
                         self.restart_succeeded(env, state, step);
                     }
                     Err(_) => self.restart_failed(
@@ -82,7 +82,7 @@ impl ExchangeDriver {
             let reason = self.failure_reason.get_or_insert_with(|| {
                 "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.".into()
             });
-            self.observation_recovery
+            self.restart
                 .block(ProviderLifecycleFailure::SessionUnavailable(reason.clone()));
         }
         if recovery == Recovery::Block(BlockReason::Host)
@@ -131,10 +131,10 @@ impl ExchangeDriver {
         let DriverEnv {
             session_id, services, ..
         } = env;
-        if self.observation_recovery.is_closing() {
+        if self.restart.is_closing() {
             return;
         }
-        if let Some(first) = self.observation_recovery
+        if let Some(first) = self.restart
             .request_after_failure(services.observer.session_events(), step)
         {
             tracing::debug!(
@@ -170,10 +170,10 @@ impl ExchangeDriver {
         } = env;
         tracing::info!(
             target: "forge::record", event_name = "provider.recovery.finished",
-            session_id, step, recovery_step = self.observation_recovery.failure_step(), succeeded = true,
+            session_id, step, recovery_step = self.restart.failure_step(), succeeded = true,
         );
-        if self.observation_recovery.active() {
-            self.observation_recovery.finish(Ok(()));
+        if self.restart.active() {
+            self.restart.finish(Ok(()));
         }
         if let Some(FailedWork::Turn(runtime)) = state.failed_work.take() {
             tracing::debug!(session_id, step, work_id = %runtime.id, "retired failed turn after restart");
@@ -192,7 +192,7 @@ impl ExchangeDriver {
     ) {
         tracing::error!(
             target: "forge::record", event_name = "provider.recovery.finished",
-            session_id = %env.session_id, step, recovery_step = self.observation_recovery.failure_step(),
+            session_id = %env.session_id, step, recovery_step = self.restart.failure_step(),
             succeeded = false, %error,
         );
         if matches!(
@@ -204,7 +204,7 @@ impl ExchangeDriver {
                 "the session controller closed",
                 env.context(step),
             );
-            self.observation_recovery.finish(Err(error));
+            self.restart.finish(Err(error));
             self.execution_fail(&env.services);
             return;
         }
@@ -224,7 +224,7 @@ impl ExchangeDriver {
             "the provider could not be restarted",
             env.context(step),
         );
-        self.observation_recovery.finish(Err(
+        self.restart.finish(Err(
             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::SessionUnavailable(
                 reason.clone(),
             ),

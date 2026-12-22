@@ -1,11 +1,11 @@
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 use crate::error::Result;
 use crate::input::{InputDraft, InputIntent, InputMessage, InputPurpose};
 use forge_provider_api::InvocationScope;
 
 /// Select an owed deliverable only for the exchange still resident in this owner.
 pub(super) fn pending(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     exchange_id: &str,
     active: Option<&InvocationScope>,
     in_flight: impl Fn(&str) -> bool,

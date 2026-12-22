@@ -3,7 +3,7 @@
 use super::super::*;
 use crate::exchange::input_receipts::InputReceiptError;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply one finished phase of a command stop.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn stop_finished_wake(
@@ -145,15 +145,11 @@ impl ExchangeDriver {
                     } else {
                         recovery.apply(&mut broker)
                     };
-                    *services
-                        .provider
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        broker.provider_handle();
+                    services.provider.replace(broker.provider_handle());
                     (result, broker.provider_catalog_request())
                 };
                 if let Ok(catalog) = catalog {
-                    services.catalog_publish(catalog).await;
+                    services.provider.publish(catalog).await;
                 }
                 match result {
                     Ok(events) => {
@@ -315,7 +311,7 @@ fn collection_result(
 }
 
 fn input_cleanup_recovery(
-    work: &RetainedInput,
+    work: &InputCleanup,
     collection: Result<(), TransitionFailure>,
     host: Result<()>,
     abandonment: Result<()>,

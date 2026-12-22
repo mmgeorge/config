@@ -1,13 +1,13 @@
 //! Commit revision-scoped plan decisions at the owner event boundary.
 
-use super::{QuestionEventError, services::OwnerServices};
+use super::{QuestionEventError, services::ExecutionServices};
 use crate::plan::{PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest};
 
 /// Commit an answer and its retained notification, then wake independent output delivery.
 pub(super) fn commit(
     permit: &super::QuestionUpdatePermit<'_>,
     request: &PlanQuestionAnswerRequest,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<PlanQuestionAnswerCommit, QuestionEventError> {
     let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
         .map_err(|error| PlanQuestionAnswerError::State(error.into()))

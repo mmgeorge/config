@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Start, advance, and apply automatic check work under the current resource gates.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn automatic_checks_advance(

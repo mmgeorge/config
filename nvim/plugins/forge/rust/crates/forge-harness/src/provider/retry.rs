@@ -43,7 +43,7 @@ pub(crate) struct RetryState {
 
 /// A stale attempt has not crossed the native admission boundary.
 pub(crate) async fn execute_until_ready(
-    engine: &super::session_execution::SessionExecution,
+    engine: &super::session_execution::ThreadExecution,
     mut request: ProviderRequest,
     event_sink: HarnessEventSink,
     submission_store: &std::sync::Arc<super::submission::SubmissionStore>,

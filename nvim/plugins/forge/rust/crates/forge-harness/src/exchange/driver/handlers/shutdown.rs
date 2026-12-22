@@ -2,7 +2,7 @@
 
 use super::super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply one shutdown fact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn shutdown_wake(

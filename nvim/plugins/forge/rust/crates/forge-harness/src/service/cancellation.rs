@@ -18,7 +18,7 @@ pub(super) fn handles(request: &Request) -> bool {
 
 /// Acknowledge the committed Stop outcome.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
@@ -96,8 +96,7 @@ pub(super) async fn apply(
     };
     if let Some((stopped, input)) =
         controller
-            .coordinator
-            .submissions
+            .input
             .stop_provisional(id.as_str(), &stop, || {
                 foreground.admits(None, &controller.observer, &controller.checks)
             })?
@@ -137,7 +136,7 @@ pub(super) async fn apply(
     let result = execute_stop(controller, id, input, foreground, messages).await;
     let response = match result {
         Ok(result) => {
-            let input = controller.coordinator.submissions.snapshot()?;
+            let input = controller.input.snapshot()?;
             Response::success(
                 request.id,
                 cancel_receipt(
@@ -195,7 +194,7 @@ fn cancel_receipt(
 
 /// Capture the foreground before validating the saved card so Stop cannot select a successor.
 pub(super) fn thread_foreground(
-    controller: &SessionController,
+    controller: &Session,
     change_input: Option<&str>,
 ) -> Result<Option<uuid::Uuid>> {
     let foreground = controller
@@ -221,7 +220,7 @@ pub(super) fn thread_foreground(
 
 /// Stop the captured work while retaining the accepted input in the archived session.
 pub(super) async fn stop_thread(
-    controller: &SessionController,
+    controller: &Session,
     foreground: uuid::Uuid,
     messages: &MessageSender,
 ) -> Result<()> {
@@ -238,14 +237,14 @@ pub(super) async fn stop_thread(
 
 /// Commit a standard Stop through the exchange owner, including its foreground check.
 async fn execute_stop(
-    controller: &SessionController,
+    controller: &Session,
     id: CommandId,
     input: CancelledInputPolicy,
     foreground: StopForeground,
     messages: &MessageSender,
 ) -> std::result::Result<CommandResult, ExecuteCommandError> {
     controller
-        .exchange_owner
+        .executor
         .execute_identified(
             CommandRequest {
                 id,
@@ -263,12 +262,12 @@ async fn execute_stop(
 
 /// Interrupt the root invocation active when the owner handles pending user steering.
 async fn interrupt_for_steering(
-    controller: &SessionController,
+    controller: &Session,
     request_id: u64,
     id: CommandId,
     messages: &MessageSender,
 ) -> Result<()> {
-    let command = if let Some(previous) = controller.exchange_owner.retained_command(&id)? {
+    let command = if let Some(previous) = controller.executor.retained_command(&id)? {
         ensure!(
             matches!(&previous.request.command, Command::CancelExchange(cancel) if !cancel.steering.is_empty()),
             "command identity was reused for a different intent"
@@ -284,7 +283,7 @@ async fn interrupt_for_steering(
     use crate::protocol::input::InterruptReceipt;
     let response = if let Some(command) = command {
         match controller
-            .exchange_owner
+            .executor
             .execute_identified(command, messages.clone())
             .await
         {
@@ -310,7 +309,7 @@ async fn interrupt_for_steering(
 
 /// Select admitted or queued user steers and steers awaiting an echo for the root foreground.
 pub(super) fn capture_steering_interrupt(
-    controller: &SessionController,
+    controller: &Session,
 ) -> Result<Option<CancelExchangeRequest>> {
     let target = controller
         .parent_input
@@ -319,8 +318,8 @@ pub(super) fn capture_steering_interrupt(
     let Some(exchange_id) = target.as_ref().and_then(|target| target.exchange()) else {
         return Ok(None);
     };
-    let admitted = controller.exchange_owner.admitted_prompts()?;
-    let queue = controller.coordinator.submissions.snapshot()?;
+    let admitted = controller.executor.admitted_prompts()?;
+    let queue = controller.input.snapshot()?;
     let steering = {
         let presentation = controller.presentation.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("session presentation lock poisoned")

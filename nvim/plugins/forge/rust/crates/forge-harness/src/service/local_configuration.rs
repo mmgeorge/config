@@ -49,7 +49,7 @@ pub(super) fn handles(request: &Request) -> bool {
 
 /// Normalize a local policy patch, execute it in FIFO order, and translate only at the RPC boundary.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
@@ -103,7 +103,7 @@ pub(super) async fn apply(
         ConfigurationRoute::CheckOverrides => {
             let values =
                 PolicyRequest::<crate::checks::CheckOverrides>::deserialize(&request.params)?.patch;
-            if let Some(previous) = controller.exchange_owner.command_status(id.clone()).await? {
+            if let Some(previous) = controller.executor.command_status(id.clone()).await? {
                 let Command::ConfigureSession(ConfigurationChange::CheckPreferences(patch)) =
                     previous.request.command
                 else {

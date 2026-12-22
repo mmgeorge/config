@@ -7,7 +7,7 @@ use super::command::{
 use super::compaction::{CompactionEvent, CompactionProgress, ContextCompactionRun};
 use super::failure::OperationFailure;
 use super::queue::QueuedCommand;
-use super::services::{OwnerServices, ProviderGenerationPermit};
+use super::services::{ExecutionServices, GenerationGuard};
 use super::settings::{SettingsEvent, SettingsProgress, SettingsRun};
 use super::transition::{
     ExchangeStop, RetainedTransition, StopIntent, TransitionEvent, TransitionFailure,
@@ -39,7 +39,7 @@ pub(super) struct NativeCommandRun {
     /// Execution policy observed when a permission change resolved, before its commit.
     policy_baseline: Option<crate::broker::PolicyBaseline>,
     execution: Option<ExecutionPermit>,
-    generation: Option<ProviderGenerationPermit>,
+    generation: Option<GenerationGuard>,
     control: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: Option<tokio::time::Instant>,
 }
@@ -147,7 +147,7 @@ impl NativeCommandRun {
     }
 
     /// Acquire compatibility control before generation observation and any configuration effect.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(command: QueuedCommand, services: &ExecutionServices) -> Self {
         let (work, native_authority) = match &command.record.request.command {
             Command::CancelExchange(request) if !request.steering.is_empty() => (
                 NativeWork::SteeringInterrupt {
@@ -307,7 +307,7 @@ impl NativeCommandRun {
         foreground: TurnStatus,
         running: Option<(uuid::Uuid, &super::Exchange)>,
         broker: &mut HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         can_commit: bool,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         let event = match event {
@@ -854,7 +854,7 @@ impl NativeCommandRun {
     /// Return drafts that could not have reached either invocation to the explicit input queue.
     fn steering_preparation_failed(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         unsent: &[crate::input::InputMessage],
         error: crate::error::HarnessError,
     ) -> Result<NativeCommandProgress, OperationFailure> {
@@ -872,7 +872,7 @@ impl NativeCommandRun {
     fn replacement_failed(
         &mut self,
         _broker: &HarnessBroker,
-        _services: &OwnerServices,
+        _services: &ExecutionServices,
         error: crate::error::HarnessError,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         if !self.settings_committed_before_replacement() {
@@ -893,7 +893,7 @@ impl NativeCommandRun {
     fn begin_write_scope(
         &mut self,
         foreground: TurnStatus,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         let wait = match &foreground {
             TurnStatus::Running(scope) => {
@@ -943,7 +943,7 @@ impl NativeCommandRun {
         &mut self,
         intent: StopIntent,
         foreground: TurnStatus,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         if self.generation.is_none()
             || self.control.is_none() && !matches!(intent, StopIntent::SteeringInterrupt)
@@ -1074,7 +1074,7 @@ pub(super) enum NativeCommandEvent {
     /// End command observation while every stage retains its native or host worker.
     Deadline,
     Control(Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>),
-    Observation(Result<ProviderGenerationPermit, CommandFailure>),
+    Observation(Result<GenerationGuard, CommandFailure>),
     Settings(SettingsEvent),
     WriteScopeDrained(crate::error::Result<()>),
     ReplayAccepted,
@@ -1135,7 +1135,7 @@ enum NativeCommandStage {
     AcquiringControl(
         tokio::task::JoinHandle<Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>>,
     ),
-    AcquiringObservation(tokio::task::JoinHandle<Result<ProviderGenerationPermit, CommandFailure>>),
+    AcquiringObservation(tokio::task::JoinHandle<Result<GenerationGuard, CommandFailure>>),
     Work,
     DrainingWriteScope,
     Collecting,

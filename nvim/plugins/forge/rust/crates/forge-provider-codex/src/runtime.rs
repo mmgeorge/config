@@ -124,6 +124,8 @@ enum ServerSource {
 /// Own one app-server or connect to a server whose lifetime the caller controls.
 pub struct CodexRuntime {
     source: ServerSource,
+    /// Binding routes shared by readers in each server generation.
+    pub(crate) routes: std::sync::Mutex<crate::transport::rpc::ThreadRoutes>,
     pub(super) models: Arc<crate::transport::rpc::ModelCatalog>,
     server: Arc<Mutex<Option<CodexAppServer>>>,
     loss_reporter: InstanceLossReporter,
@@ -159,6 +161,7 @@ impl CodexRuntime {
     fn from_source(source: ServerSource, models: Arc<crate::transport::rpc::ModelCatalog>) -> Self {
         Self {
             source,
+            routes: std::sync::Mutex::default(),
             models,
             server: Arc::default(),
             loss_reporter: InstanceLossReporter::default(),

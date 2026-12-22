@@ -153,7 +153,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     let terminal_id = "plan_acceptance:accept-while-planning";
     let acceptance = tokio::spawn(async move {
         accepted_owner
-            .exchange_owner
+            .executor
             .execute_identified(command, accepted_sink)
             .await?;
         Ok::<(), crate::error::HarnessError>(())
@@ -168,7 +168,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             }
             if acceptance.is_finished() {
                 let decision = controller
-                    .exchange_owner
+                    .executor
                     .command_status(CommandId::new(
                         terminal_id.strip_prefix("plan_acceptance:").unwrap(),
                     )?)
@@ -191,7 +191,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         tokio::time::timeout(
             Duration::from_secs(2),
             controller
-                .exchange_owner
+                .executor
                 .execute_command(Command::CancelExchange(Default::default())),
         )
         .await??;
@@ -206,7 +206,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         // Stop acknowledges before native collection releases the provider for shutdown.
         let permit = tokio::time::timeout(
             Duration::from_secs(2),
-            controller.coordinator.execution.acquire(),
+            controller.execution.acquire(),
         )
         .await
         .context("the interrupted planning turn did not release execution")??;
@@ -247,7 +247,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         let duplicate_sink = sink.clone();
         let duplicate = tokio::spawn(async move {
             duplicate_owner
-                .exchange_owner
+                .executor
                 .execute_identified(duplicate_command, duplicate_sink)
                 .await
         });
@@ -300,7 +300,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         }
         repeated_command.command = Command::Task(TaskCommand::ExecutePlan(repeated_selection));
         controller
-            .exchange_owner
+            .executor
             .execute_identified(repeated_command, sink.clone())
             .await?;
         assert_eq!(
@@ -390,7 +390,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 controller.task_controller.current()?.unwrap().phase(),
                 crate::task::TaskPhase::Implement
             );
-            assert_eq!(controller.coordinator.execution.available_permits(), 0);
+            assert_eq!(controller.execution.available_permits(), 0);
             script
                 .dispatch(
                     &session_id,
@@ -401,7 +401,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if controller.task_controller.current()?.is_none()
-                    && controller.coordinator.execution.available_permits() == 1
+                    && controller.execution.available_permits() == 1
                 {
                     break Ok::<(), crate::error::HarnessError>(());
                 }

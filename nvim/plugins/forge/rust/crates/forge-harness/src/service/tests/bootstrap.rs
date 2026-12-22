@@ -6,7 +6,7 @@ use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
 use std::sync::Arc;
 
-use super::super::{InitializationMode, InitializeRequest, SessionQuestion, SessionRuntime};
+use super::super::{InitializationMode, InitializeRequest, SessionQuestion, HarnessHost};
 use crate::error::Result;
 use forge_protocol::{
     message::{Request, Response},
@@ -14,11 +14,11 @@ use forge_protocol::{
 };
 
 /// Drive real owners directly, without the host router or an editor connection.
-pub(crate) struct SessionFixture(SessionRuntime);
+pub(crate) struct SessionFixture(HarnessHost);
 
 impl std::ops::Deref for SessionFixture {
-    type Target = SessionRuntime;
-    fn deref(&self) -> &SessionRuntime {
+    type Target = HarnessHost;
+    fn deref(&self) -> &HarnessHost {
         &self.0
     }
 }
@@ -30,7 +30,7 @@ impl SessionFixture {
         diff: Arc<DiffEngine>,
         syntax: Arc<SourceAnalysis>,
     ) -> Self {
-        Self(SessionRuntime::new(providers, repository, diff, syntax))
+        Self(HarnessHost::new(providers, repository, diff, syntax))
     }
 
     pub(crate) async fn open_session(

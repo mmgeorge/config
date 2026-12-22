@@ -186,7 +186,7 @@ async fn workspace_models_reuse_the_initialized_catalog_without_opening_a_socket
     provider.shutdown(context()).await.unwrap();
 }
 
-/// Discovery and interactive leases reuse the model catalog across dedicated adapters.
+/// Discovery and interactive leases reuse the same app-server and model catalog.
 #[tokio::test]
 async fn interactive_and_discovery_leases_share_the_model_catalog() {
     use forge_provider_api::{
@@ -255,7 +255,7 @@ async fn interactive_and_discovery_leases_share_the_model_catalog() {
     let models = models.unwrap();
     assert_eq!(models[0].id, "native-model");
     let second = acquire(ProviderPurpose::Session);
-    assert!(!Arc::ptr_eq(first.adapter(), second.adapter()));
+    assert!(Arc::ptr_eq(first.adapter(), second.adapter()));
     let cached = tokio::select! {
         result = second.adapter().model_list(context(), query) => result.unwrap(),
         _ = listener.accept() => panic!("second lease reopened the discovery connection"),

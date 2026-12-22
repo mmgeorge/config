@@ -1,4 +1,4 @@
-use super::super::SessionController;
+use super::super::Session;
 use super::bootstrap::initialize;
 use super::owner_fixture::owner_transition_fixture;
 use crate::error::{Context, Result};
@@ -92,7 +92,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         controller.permission.clone(),
         provider,
     );
-    *controller.provider.write().unwrap() = provider.clone();
+    controller.provider.replace(provider.clone());
     controller
         .broker
         .lock()
@@ -115,7 +115,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     while !controller.parent_input.is_active() {
         tokio::task::yield_now().await;
     }
-    let paused = controller.coordinator.submissions.suspend(true, None)?;
+    let paused = controller.input.suspend(true, None)?;
     controller
         .input_request(
             forge_protocol::RpcRequest::into_request(
@@ -143,7 +143,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         }],
     )?;
     let control = if stop_before_delivery {
-        Some(controller.coordinator.control.acquire().await?)
+        Some(controller.control.acquire().await?)
     } else {
         None
     };
@@ -214,9 +214,9 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         steers.try_recv().is_err(),
         "the accepted reply was sent again"
     );
-    let queued = controller.coordinator.submissions.snapshot()?;
+    let queued = controller.input.snapshot()?;
     assert!(!crate::input::has_admitted_input(
-        &controller.coordinator.submissions,
+        &controller.input,
         "outbox-answer"
     )?);
     if !stop_before_delivery {
@@ -240,7 +240,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         tokio::task::yield_now().await;
     }
     controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.changed.notify_one();
+    controller.input.changed.notify_one();
     controller.finish_exchange_owner().await?;
     reader.abort();
     Ok(())
@@ -295,8 +295,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     assert!(
         !fixture
             .controller
-            .coordinator
-            .submissions
+            .input
             .snapshot()?
             .messages
             .iter()
@@ -532,7 +531,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     });
     let provider =
         host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
-    *controller.provider.write().unwrap() = provider.clone();
+    controller.provider.replace(provider.clone());
     controller
         .broker
         .lock()
@@ -656,7 +655,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         );
     }
     if turn_changes {
-        controller.coordinator.submissions.apply({
+        controller.input.apply({
             let mut input =
                 ApplyInput::submit("successor", "Run the next request", InputIntent::Queue)
                     .operation;
@@ -667,8 +666,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         let successor = starts.recv().await.context("successor did not start")?;
         assert_ne!(successor.scope.exchange_id, opening.scope.exchange_id);
     }
-    let control = controller.coordinator.control.acquire().await?;
-    let mut interrupt = std::pin::pin!(controller.exchange_owner.execute_identified(
+    let control = controller.control.acquire().await?;
+    let mut interrupt = std::pin::pin!(controller.executor.execute_identified(
         CommandRequest {
             id: CommandId::new("interrupt-captured")?,
             command: Command::CancelExchange(captured),
@@ -707,7 +706,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
 
 /// Wait until every submitted input settled into a finished exchange and the owner is idle.
 pub(super) async fn settle_exchanges(
-    controller: &SessionController,
+    controller: &Session,
     session_id: &str,
     count: usize,
 ) -> Result<()> {
@@ -716,10 +715,9 @@ pub(super) async fn settle_exchanges(
         // store at every poll validated the schema each time and contended with the owner's own
         // writes, which cost most of half a second per settled exchange; the pooled read-only
         // handle sees every queued write without either cost.
-        if controller.coordinator.execution.available_permits() == 1
+        if controller.execution.available_permits() == 1
             && controller
-                .coordinator
-                .submissions
+                .input
                 .snapshot()?
                 .messages
                 .is_empty()
@@ -738,7 +736,7 @@ pub(super) async fn settle_exchanges(
 /// submitted after a control operation such as undo resumes the suspended queue.
 pub(super) async fn submit_input(
     service: &super::super::SessionFixture,
-    controller: &SessionController,
+    controller: &Session,
     session_id: &str,
     request_id: u64,
     input_id: &str,
@@ -746,8 +744,7 @@ pub(super) async fn submit_input(
     sink: &forge_protocol::outbound::MessageSender,
 ) -> Result<()> {
     let control_revision = controller
-        .coordinator
-        .submissions
+        .input
         .snapshot()?
         .control_revision;
     service

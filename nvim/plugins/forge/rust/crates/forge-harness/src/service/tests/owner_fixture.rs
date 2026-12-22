@@ -1,4 +1,4 @@
-use super::super::{SessionController, SessionFixture};
+use super::super::{Session, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::error::{Context, Result};
 use crate::protocol::input::{ApplyInput, InputIntent};
@@ -8,10 +8,10 @@ use std::sync::Arc;
 /// Keep real owner admission and held generic provider work under deterministic test control.
 pub(super) struct OwnerTransitionFixture {
     pub(super) service: SessionFixture,
-    pub(super) controller: Arc<SessionController>,
+    pub(super) controller: Arc<Session>,
     pub(super) session: String,
     /// Holds the root execution owner so the held invocation stays admitted.
-    _engine: Arc<crate::provider::session_execution::SessionExecution>,
+    _engine: Arc<crate::provider::session_execution::ThreadExecution>,
     pub(super) sink: MessageSender,
     pub(super) reader: tokio::task::JoinHandle<Result<()>>,
     // Declared last: fields drop in order, and Windows cannot delete files still open.

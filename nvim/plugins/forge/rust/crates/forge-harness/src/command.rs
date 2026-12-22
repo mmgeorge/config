@@ -39,7 +39,7 @@ pub(crate) struct ExecutionAdmission {
 }
 
 impl ExecutionAdmission {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(1)),
             fence: tokio::sync::watch::channel(ExecutionFence::Open).0,
@@ -166,11 +166,8 @@ enum CommandReceiptStatus<'receipt> {
     Completed { response: &'receipt Response },
 }
 
-/// Coordinates one session independently of every other session in the host.
-pub(crate) struct SessionCoordinator {
-    pub(crate) execution: Arc<ExecutionAdmission>,
-    pub(crate) control: Arc<Semaphore>,
-    pub(crate) submissions: Arc<crate::input::SessionInputQueue>,
+/// Retain attempts and replies for requests outside the exchange journal.
+pub(crate) struct RequestReceipts {
     record: Mutex<HashMap<String, CommandRecord>>,
 }
 
@@ -182,16 +179,13 @@ pub(crate) enum CommandAdmission {
 
 pub(crate) struct CommandLease {
     pub(crate) attempt: uuid::Uuid,
-    owner: Arc<SessionCoordinator>,
+    owner: Arc<RequestReceipts>,
     id: String,
 }
 
-impl SessionCoordinator {
-    pub(crate) fn new(submissions: Arc<crate::input::SessionInputQueue>) -> Arc<Self> {
+impl RequestReceipts {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            execution: Arc::new(ExecutionAdmission::new()),
-            control: Arc::new(Semaphore::new(1)),
-            submissions,
             record: Mutex::new(HashMap::new()),
         })
     }
@@ -311,24 +305,24 @@ mod tests {
 
     #[test]
     fn replay_rebinds_the_first_response_of_the_current_attempt() -> Result<()> {
-        let coordinator = SessionCoordinator::new(Arc::default());
+        let receipts = RequestReceipts::new();
         let identity = CommandIdentity {
             id: "apply".into(),
             runtime_epoch: None,
         };
         let mut request = Request::new(1, "session.example", ())?;
-        let CommandAdmission::Execute(first) = coordinator.admit(&identity, &request)? else {
+        let CommandAdmission::Execute(first) = receipts.admit(&identity, &request)? else {
             panic!("fresh command must execute");
         };
         let rejected = Response::failure(1, "not_admitted", "retry");
-        coordinator.complete(&identity.id, first.attempt, &rejected)?;
+        receipts.complete(&identity.id, first.attempt, &rejected)?;
 
         request.id = 2;
-        let CommandAdmission::Execute(retry) = coordinator.admit(&identity, &request)? else {
+        let CommandAdmission::Execute(retry) = receipts.admit(&identity, &request)? else {
             panic!("a locally rejected command can retry");
         };
-        coordinator.complete(&identity.id, first.attempt, &Response::success(1, ())?)?;
-        let status = coordinator.status_response(&identity.id, 3)?;
+        receipts.complete(&identity.id, first.attempt, &Response::success(1, ())?)?;
+        let status = receipts.status_response(&identity.id, 3)?;
         assert!(matches!(
             status.decode_result::<Receipt>()?.unwrap(),
             Receipt::Running
@@ -336,15 +330,15 @@ mod tests {
 
         let failure =
             Response::failure_with_details(2, "conflict", "lease held", Conflict { owner: "a" })?;
-        coordinator.complete(&identity.id, retry.attempt, &failure)?;
-        coordinator.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
+        receipts.complete(&identity.id, retry.attempt, &failure)?;
+        receipts.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
 
         request.id = 4;
-        let CommandAdmission::Recorded(replay) = coordinator.admit(&identity, &request)? else {
+        let CommandAdmission::Recorded(replay) = receipts.admit(&identity, &request)? else {
             panic!("completed command must replay");
         };
         assert_eq!(replay.id, 4);
-        let status = coordinator.status_response(&identity.id, 5)?;
+        let status = receipts.status_response(&identity.id, 5)?;
         let Receipt::Completed { response } = status.decode_result::<Receipt>()?.unwrap() else {
             panic!("completed command must retain its receipt")
         };

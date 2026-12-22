@@ -2,7 +2,7 @@
 
 use super::super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Apply one input delivery or steering fact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exchange::driver) async fn input_delivery_wake(
@@ -33,11 +33,7 @@ impl ExchangeDriver {
             ..
         } = state;
         let (target, event) = wake;
-        let mut run = match &target {
-            InputDeliveryTarget::Foreground => self.input_delivery.take(),
-            InputDeliveryTarget::Steering(id) => self.steering.remove(id),
-        }
-        .expect("input event belongs to its retained delivery");
+        let mut run = self.inputs.take(&target);
         let input = run.input.clone();
         let output = run.messages.clone();
         let progress = run.update(
@@ -45,7 +41,7 @@ impl ExchangeDriver {
             foreground_status.clone(),
             &mut *broker.lock().await,
             services,
-            &mut self.input_receipts,
+            &mut self.inputs.pending,
             crate::exchange::input_delivery::InputEffectAdmission {
                 owner_closed: *closed || self.receiver.is_closed(),
                 can_commit: !self.commands.storage_unavailable(),
@@ -69,7 +65,7 @@ impl ExchangeDriver {
                 if let Some(changed) = changed {
                     publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
-                self.restore_delivery(&target, run);
+                self.inputs.restore(target, run);
             }
             Ok(InputDeliveryProgress::Foreground(start)) => {
                 if let Some(ActiveCommand::Task(run)) = command.as_mut()
@@ -96,7 +92,7 @@ impl ExchangeDriver {
                     updates: Some(start.updates),
                     execution: start.execution,
                 });
-                self.restore_delivery(&target, run);
+                self.inputs.restore(target, run);
             }
             Ok(InputDeliveryProgress::Finished {
                 events,
@@ -164,19 +160,16 @@ impl ExchangeDriver {
                 {
                     Ok(None)
                 } else {
-                    let direct_unregistered = self.input_receipts.registered_input(&input).is_none();
-                    self.input_receipts.apply(
-                        InputReceiptFact::WorkerFailed {
-                            input: input.clone(),
-                            reason: error.diagnostic(),
-                        },
-                        services,
-                    ).and_then(|update| {
-                        if direct_unregistered {
-                            run.fail_direct_source(services)?;
-                        }
-                        Ok(update)
-                    })
+                    let direct_unregistered = self.inputs.pending.registered_input(&input).is_none();
+                    self.inputs
+                        .pending
+                        .fail(input.clone(), error.diagnostic(), services)
+                        .and_then(|update| {
+                            if direct_unregistered {
+                                run.fail_direct_source(services)?;
+                            }
+                            Ok(update)
+                        })
                 };
                 let (changed, receipt_failure) = match receipt {
                     Ok(changed) => (changed, None),
@@ -252,14 +245,14 @@ impl ExchangeDriver {
         let submission = match wake {
             InputReceiptWake::Evidence(id) => id,
             InputReceiptWake::Unavailable(id) => {
-                self.input_receipts.suspend_observation(&id);
+                self.inputs.pending.suspend_observation(&id);
                 tracing::warn!(session_id, step, "input receipt observation ended without new evidence");
                 return WakeEnd::RestartStep;
             }
         };
-        let carries_task_input = self.input_receipts.carries_task_input(&submission);
-        match self.input_receipts.apply(
-            InputReceiptFact::Acceptance {
+        let carries_task_input = self.inputs.pending.carries_task_input(&submission);
+        match self.inputs.pending.apply(
+            InputOutcome::Acceptance {
                 submission: submission.clone(),
             },
             services,
@@ -283,7 +276,7 @@ impl ExchangeDriver {
             }
             Err(error) => {
                 tracing::error!(session_id, step, %error, "input receipt acceptance failed");
-                self.input_receipts.suspend_observation(&submission);
+                self.inputs.pending.suspend_observation(&submission);
                 if error.fences_execution() {
                     self.execution_fail(services);
                 }

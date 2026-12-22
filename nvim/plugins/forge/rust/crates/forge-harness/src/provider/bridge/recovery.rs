@@ -1,7 +1,7 @@
 //! Recover owners whose native work could not be collected normally.
 
 use super::*;
-use crate::provider::session_execution::SessionExecution;
+use crate::provider::session_execution::ThreadExecution;
 use std::time::Duration;
 
 /// Bound session closure independently of instance shutdown.
@@ -12,7 +12,7 @@ impl ProviderBridge {
     pub(crate) async fn retire_interrupted_owner(
         &self,
         owner: &ThreadOwner,
-        engine: &SessionExecution,
+        engine: &ThreadExecution,
     ) -> Result<(), ProviderError> {
         // The unanswered interrupt can still hold the execution driver. Revoke its
         // dispatch before closing the binding, independently of native escalation.
@@ -116,7 +116,7 @@ impl ProviderBridge {
     pub(crate) async fn recover_uncollected_owner(
         &self,
         owner: &ThreadOwner,
-        engine: Option<&SessionExecution>,
+        engine: Option<&ThreadExecution>,
         primary: &ProviderError,
     ) -> Result<(), ProviderError> {
         if let Some(engine) = engine {

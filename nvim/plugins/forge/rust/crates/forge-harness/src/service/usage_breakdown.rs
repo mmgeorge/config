@@ -9,7 +9,7 @@ use forge_provider_api::usage::{CreditSubtotal, NativeUsageBreakdown};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
-use super::SessionController;
+use super::Session;
 use crate::session::SessionStore;
 use crate::storage::{HistoryReader, ReportedTokenAmount, SqliteStore, TokenAmount};
 
@@ -245,14 +245,14 @@ pub(super) async fn saved(
 
 /// Read native billing and attribute it alongside committed token counts for the same view.
 pub(super) async fn respond_billing(
-    controller: &SessionController,
+    controller: &Session,
     session_id: String,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
     let Query { view } = request.decode_params()?;
     let provider = controller.provider_handle();
-    let catalog = controller.catalog_request.read().await.clone();
+    let catalog = controller.provider.catalog.read().await.clone();
     let binding = provider.query_context(&catalog).await?;
     let data_root = controller.data_root.clone();
     let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
@@ -336,7 +336,7 @@ pub(super) async fn respond_billing(
         };
         usage.add_native(view, owner, native);
     }
-    let current_catalog = controller.catalog_request.read().await.clone();
+    let current_catalog = controller.provider.catalog.read().await.clone();
     ensure!(
         Arc::ptr_eq(&provider, &controller.provider_handle())
             && catalog.provider_session_id == current_catalog.provider_session_id

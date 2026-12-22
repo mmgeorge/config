@@ -157,6 +157,9 @@ M.empty_diff_rows = {}
 ---@field active_wait table?
 ---@field approval table[]
 ---@field approval_open boolean
+---@field approval_instance? ForgeApprovalSession
+---@field held_popups? {state: ForgeHarnessPresentationState, kind: "approval"|"plan_question"|"questions", present: fun(), origin: ForgePopupOrigin}[]
+---@field questions_auto_pending? boolean
 ---@field artifact table[]
 ---@field timeline table[]
 ---@field timeline_revision integer
@@ -251,10 +254,6 @@ M.harness_by_id = {}
 ---@type ForgeHarnessPresentationState
 M.harness = new_harness_state()
 
--- The presentation the user last selected. `M.harness` also names the presentation a host reply or
--- a render is scoped to, so code that decides whether to take focus reads this record instead.
-local selected_harness = M.harness
-
 ---@class ForgeActiveHarnessSession
 ---@field id string
 ---@field model_status string
@@ -289,27 +288,20 @@ end
 ---@return ForgeHarnessPresentationState state Newly initialized presentation state.
 function M.new_harness_state() return new_harness_state() end
 
---- Sets the active Harness presentation state used by the current window or tab.
----@param state ForgeHarnessPresentationState Target presentation state.
-function M.activate_harness(state)
-  M.harness = state
-end
-
---- Select the user-visible session independently of temporary callback/rendering scopes.
+---Select the Harness view for editor actions.
 ---@param state ForgeHarnessPresentationState
 function M.select_harness(state)
-  local previous = selected_harness
+  local previous = M.harness
   M.harness = state
-  selected_harness = state
   harness_selection = harness_selection + 1
   if previous ~= state and previous.provider_usage_panel then
     previous.provider_usage_panel.close()
   end
 end
 
---- The presentation the user last selected, whatever presentation a callback is scoped to now.
+---Get the selected Harness view.
 ---@return ForgeHarnessPresentationState
-function M.selected_harness() return selected_harness end
+function M.selected_harness() return M.harness end
 
 --- Get the generation of the last intentional session selection.
 ---@return integer

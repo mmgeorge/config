@@ -4,7 +4,7 @@ use crate::provider::ProviderModel;
 
 /// Resolve explicit defaults before the revisioned settings write. Leave unrelated patches offline.
 pub(super) async fn resolve(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     provider: &str,
     workspace: &str,
     initial: crate::settings::InitialModel,
@@ -52,7 +52,7 @@ pub(super) fn save(
 }
 
 pub(super) fn workspace_adapter(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     provider: &str,
     workspace: &str,
 ) -> Result<Arc<crate::provider::Provider>> {
@@ -91,7 +91,7 @@ pub(super) fn workspace_context(workspace: &str) -> forge_provider_api::QueryCon
 
 /// Query provider metadata in a workspace before a prompt has a conversation.
 pub(super) async fn catalog(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     provider: &str,
     workspace: &str,
     mut initial_model: crate::settings::InitialModel,
@@ -123,7 +123,7 @@ pub(super) async fn catalog(
 
 /// Query available skills for the workspace and provider of an unsent prompt.
 pub(super) async fn skills(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     provider: &str,
     workspace: &str,
 ) -> Result<Vec<crate::provider::SkillDefinition>> {

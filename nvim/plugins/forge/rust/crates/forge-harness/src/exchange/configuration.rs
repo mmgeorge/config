@@ -4,12 +4,12 @@ use crate::session::SessionStore;
 
 use super::command::{Command, ConfigurationChange, ConfigurationOutcome, PermissionChange};
 use super::queue::QueuedCommand;
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 
 /// Commit a validated local policy without taking native execution or cleanup ownership.
 pub(super) fn apply_configuration(
     command: &QueuedCommand,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     broker: &mut crate::broker::HarnessBroker,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
     let outcome = commit_configuration(command, services, broker)?;
@@ -37,7 +37,7 @@ pub(super) fn apply_configuration(
 /// Apply the local policy before publishing its complete committed projection.
 fn commit_configuration(
     command: &QueuedCommand,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     broker: &mut crate::broker::HarnessBroker,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
     let change = match &command.record.request.command {

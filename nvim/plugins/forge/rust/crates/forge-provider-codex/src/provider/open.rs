@@ -112,6 +112,7 @@ impl CodexProvider {
         // open failed with "no rollout found", which left the session refusing each prompt.
         // Codex holds no conversation for such an id, so the open starts a new thread.
         let mut resume = request.history.resume_id().cloned();
+        let candidates = rpc.route_candidates();
         let (result, native_agents) = loop {
             let model = resolve_model(
                 &rpc,
@@ -165,7 +166,19 @@ impl CodexProvider {
                 failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
                     .with_source(source)
             })?;
+        if let Err(error) = rpc.bind_root(session_id.as_str(), ProviderOperation::ThreadOpen) {
+            if matches!(&error, ProviderError::Failure { failure, .. }
+                if failure.kind() == ProviderFailureKind::HistoryConflict)
+            {
+                // Cleanup must not unsubscribe a different binding's confirmed writer.
+                *pending.history.lock().await = None;
+            } else {
+                *pending.history.lock().await = Some(session_id);
+            }
+            return Err(error);
+        }
         *pending.history.lock().await = Some(session_id.clone());
+        drop(candidates);
         let binding = SessionBinding {
             thread_id: request.thread_id.clone(),
             id: binding_id.clone(),

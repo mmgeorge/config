@@ -3,7 +3,7 @@
 //! Each case reaches a submitted plan through the mock planner, then exercises one review
 //! decision, revision outcome, or cleanup boundary that the editor relies on.
 
-use super::super::{SessionController, SessionFixture};
+use super::super::{Session, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
 use crate::error::{Context, Result};
@@ -18,7 +18,7 @@ use std::time::Duration;
 struct ReviewFixture {
     root: tempfile::TempDir,
     service: SessionFixture,
-    controller: Arc<SessionController>,
+    controller: Arc<Session>,
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
     frame_list: Arc<Mutex<Vec<Message>>>,
@@ -333,7 +333,7 @@ impl ReviewFixture {
     async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                if self.controller.coordinator.execution.available_permits() == 1
+                if self.controller.execution.available_permits() == 1
                     && condition(self)?
                 {
                     break Ok::<(), crate::error::HarnessError>(());
@@ -355,8 +355,7 @@ impl ReviewFixture {
         let task = self.controller.task_controller.current().ok().flatten();
         let queue = self
             .controller
-            .coordinator
-            .submissions
+            .input
             .snapshot()
             .ok()
             .map(|snapshot| {

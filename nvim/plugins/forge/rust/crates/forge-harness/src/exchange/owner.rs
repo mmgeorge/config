@@ -8,16 +8,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::driver::*;
-use super::input_delivery::{InputDeliveryOffer, SteeringDeliveryOffer};
-#[cfg(test)]
-use super::input_receipts::{InputReceiptError, InputReceiptFact};
+use super::input_delivery::{PromptOffer, SteeringOffer};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 use super::queue::{CommandQueue, CommandReply, QueueAvailability};
 use crate::input::{InputOfferError, InputReadiness};
 
 /// Submit caller intent and normalized facts to the session's persistent exchange owner.
 /// A dropped response waiter never owns or cancels admitted work.
-pub(crate) struct ExchangeOwner {
+pub(crate) struct Executor {
     sender: mpsc::Sender<OwnerEvent>,
     intake: Arc<CommandIntake>,
     shutdown_retry: Arc<tokio::sync::Notify>,
@@ -189,7 +187,7 @@ impl QuestionEvents {
     }
 }
 
-impl ExchangeOwner {
+impl Executor {
     /// Read an admitted command directly so a control request can capture its current target.
     pub(crate) fn retained_command(
         &self,
@@ -309,7 +307,7 @@ impl ExchangeOwner {
     pub(crate) fn channel(
         root: &std::path::Path,
         session: &str,
-    ) -> Result<(Self, ExchangeDriver), CommandJournalError> {
+    ) -> Result<(Self, ExecutionLoop), CommandJournalError> {
         let commands = CommandQueue::open(root, session)?;
         let (sender, receiver) = mpsc::channel(OWNER_QUEUE_CAPACITY);
         let intake = Arc::new(CommandIntake {
@@ -325,7 +323,7 @@ impl ExchangeOwner {
                 intake: intake.clone(),
                 shutdown_retry: shutdown_retry.clone(),
             },
-            ExchangeDriver::new(receiver, shutdown_retry, commands, intake),
+            ExecutionLoop::new(receiver, shutdown_retry, commands, intake),
         ))
     }
 
@@ -417,7 +415,7 @@ impl ExchangeOwner {
     #[cfg(test)]
     pub(crate) async fn offer_steering(
         &self,
-        offer: SteeringDeliveryOffer,
+        offer: SteeringOffer,
         messages: MessageSender,
     ) -> Result<bool, InputOfferError> {
         let (reply, response) = oneshot::channel();
@@ -457,7 +455,7 @@ impl ExchangeOwner {
     /// Recover only the selected observation generation through owner-retained stages.
     pub(crate) async fn recover_observation(
         &self,
-        inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+        inbox: Arc<crate::provider::session_execution::EventQueue>,
     ) -> Result<(), super::provider_lifecycle::ProviderLifecycleFailure> {
         self.request_observation_recovery(inbox).await?.await
     }
@@ -469,7 +467,7 @@ impl ExchangeOwner {
     /// own command behind it.
     pub(crate) async fn request_observation_recovery(
         &self,
-        inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+        inbox: Arc<crate::provider::session_execution::EventQueue>,
     ) -> Result<
         impl std::future::Future<
             Output = Result<(), super::provider_lifecycle::ProviderLifecycleFailure>,
@@ -516,28 +514,6 @@ impl ExchangeOwner {
             })
     }
 
-    /// Apply an internal input receipt fact and await its host commit acknowledgment.
-    /// This is not a caller command and cannot recursively occupy the command FIFO.
-    #[cfg(test)]
-    pub(crate) async fn observe_input_receipt(
-        &self,
-        fact: InputReceiptFact,
-        messages: Option<MessageSender>,
-    ) -> Result<Option<crate::input::InputUpdate>, InputReceiptError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::InputReceipt {
-                fact,
-                messages,
-                reply,
-            })
-            .await
-            .map_err(|_| InputReceiptError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputReceiptError::ObservationLost)?
-    }
-
     /// Close intake and let admitted work settle before the driver ends.
     pub(crate) async fn close(&self) {
         self.shutdown_retry.notify_one();
@@ -548,7 +524,7 @@ impl ExchangeOwner {
 /// Carry one caller request or internal fact into the driver's intake.
 pub(super) enum OwnerEvent {
     RecoverObservation {
-        inbox: Arc<crate::provider::session_execution::SessionObservationInbox>,
+        inbox: Arc<crate::provider::session_execution::EventQueue>,
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleFailure>>,
     },
     ApprovalTimeout {
@@ -601,20 +577,14 @@ pub(super) enum OwnerEvent {
         reply: oneshot::Sender<Result<InputReadiness, InputOfferError>>,
     },
     SteeringOffer {
-        offer: SteeringDeliveryOffer,
+        offer: SteeringOffer,
         messages: MessageSender,
         reply: InputOfferReply,
     },
     InputOffer {
-        offer: InputDeliveryOffer,
+        offer: PromptOffer,
         messages: MessageSender,
         reply: InputOfferReply,
-    },
-    #[cfg(test)]
-    InputReceipt {
-        fact: InputReceiptFact,
-        messages: Option<MessageSender>,
-        reply: oneshot::Sender<Result<Option<crate::input::InputUpdate>, InputReceiptError>>,
     },
     CommandStorageFailed(String),
     Command {

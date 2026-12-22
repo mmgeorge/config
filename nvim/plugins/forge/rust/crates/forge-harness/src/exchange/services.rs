@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 
 /// Retain services for owner-issued preparation, local policy commits, and resource collection.
 #[derive(Clone)]
-pub(crate) struct OwnerServices {
+pub(crate) struct ExecutionServices {
     /// Publish a shutdown failure that requires an explicit retry.
     pub(crate) shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
     /// Reattach and initialize replacements through a weak service callback.
@@ -19,14 +19,8 @@ pub(crate) struct OwnerServices {
     pub(crate) pending: Arc<crate::storage::pending_messages::PendingInbox>,
     /// Independent native receipt journal used to prove safe retry.
     pub(crate) submissions: Arc<SubmissionStore>,
-    /// Current provider generation, selected only while its retirement permit is held.
-    pub(crate) provider: Arc<std::sync::RwLock<Arc<crate::provider::Provider>>>,
-    /// Exclude binding replacement throughout native receipt reconciliation.
-    pub(crate) provider_lane: Arc<tokio::sync::RwLock<()>>,
-    /// Published effective configuration used by read-only discovery and future input preparation.
-    pub(crate) catalog: Arc<tokio::sync::RwLock<crate::provider::ProviderCatalogRequest>>,
-    /// Invalidate stale resource discovery when the owner publishes a committed configuration.
-    pub(crate) resource_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// Shared provider state for generation reads and replacement.
+    pub(crate) provider: Arc<crate::service::SessionProvider>,
     /// Root of retained attachments and command storage.
     pub(crate) root: PathBuf,
     /// The state root's history writer, watched for failed write-behind saves.
@@ -53,13 +47,10 @@ pub(crate) struct OwnerServices {
     pub(crate) goal_max_turns: u32,
 }
 
-impl OwnerServices {
+impl ExecutionServices {
     /// Check whether the current binding has lost native admission.
     pub(super) fn binding_lost(&self) -> bool {
-        self.provider
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session_lost()
+        self.provider.snapshot().session_lost()
     }
 
     /// Publish changed settled task notices independently of the command's durable result.
@@ -95,22 +86,11 @@ impl OwnerServices {
         let _ = updated;
     }
 
-    /// Replace the provider catalog and advance the resource revision its readers watch.
-    pub(crate) async fn catalog_publish(&self, catalog: crate::provider::ProviderCatalogRequest) {
-        *self.catalog.write().await = catalog;
-        self.resource_revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-
     /// Capture the provider only after excluding retirement for all cloned users of this permit.
-    pub(super) async fn observe_provider_generation(&self) -> ProviderGenerationPermit {
-        let lease = self.provider_lane.clone().read_owned().await;
-        let provider = self
-            .provider
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        ProviderGenerationPermit {
+    pub(super) async fn observe_provider_generation(&self) -> GenerationGuard {
+        let lease = self.provider.lane.clone().read_owned().await;
+        let provider = self.provider.snapshot();
+        GenerationGuard {
             provider,
             _lease: Arc::new(lease),
         }
@@ -119,12 +99,12 @@ impl OwnerServices {
 
 /// Share one admitted provider generation without recursively acquiring a fair read lock.
 #[derive(Clone)]
-pub(super) struct ProviderGenerationPermit {
+pub(super) struct GenerationGuard {
     provider: Arc<crate::provider::Provider>,
     _lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
-impl ProviderGenerationPermit {
+impl GenerationGuard {
     /// Get the provider selected under this still-live retirement exclusion.
     pub(super) fn provider(&self) -> &Arc<crate::provider::Provider> {
         &self.provider

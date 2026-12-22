@@ -4,7 +4,7 @@ use super::*;
 
 /// Send the current state before attaching the reconnecting transport to live notifications.
 pub(super) async fn respond(
-    controller: &SessionController,
+    controller: &Session,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -26,7 +26,7 @@ pub(super) async fn respond(
             return Ok(());
         }
     };
-    let snapshot = match controller.exchange_owner.reconnect_snapshot(cursor).await {
+    let snapshot = match controller.executor.reconnect_snapshot(cursor).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             sink.send_response(Response::failure(
@@ -60,7 +60,7 @@ pub(super) async fn respond(
         .await?;
     // The response has already completed; a lost confirmation must never produce a second RPC reply.
     if controller
-        .exchange_owner
+        .executor
         .confirm_reconnect_to(confirmation, Some(sink.clone()))
         .await
         .is_err()

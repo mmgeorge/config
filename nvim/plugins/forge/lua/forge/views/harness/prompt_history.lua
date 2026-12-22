@@ -196,8 +196,8 @@ end
 ---draft, such as one saved outside the composer, is recorded as given.
 ---@param entry string|ForgePromptDraft
 ---@return nil
-function M.record(entry)
-  local harness = state()
+function M.record(entry, target_state)
+  local harness = target_state or state()
   local draft
   if type(entry) == "table" then
     draft = { text = entry.text, attachments = entry.attachments or {}, placement = entry.placement }

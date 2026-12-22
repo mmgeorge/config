@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::Notify;
 
-use super::OwnerObservation;
+use super::QueueItem;
 use crate::provider::tool_admission::ToolAdmission;
 use crate::provider::{HarnessEvent, ProviderError};
 use forge_provider_bridge::inbox::{InboxReceipts, inbox_poisoned};
@@ -14,8 +14,8 @@ type Result<T> = std::result::Result<T, ProviderError>;
 
 /// Retain provider session events while the foreground request owns the broker.
 #[derive(Default)]
-pub(crate) struct SessionObservationInbox {
-    pending: Mutex<VecDeque<OwnerObservation>>,
+pub(crate) struct EventQueue {
+    pending: Mutex<VecDeque<QueueItem>>,
     ready: Notify,
     /// Live foregrounds that consume this inbox themselves, in their own publication order.
     foreground_claims: AtomicUsize,
@@ -29,7 +29,7 @@ pub(crate) struct SessionObservationInbox {
     admissions: Mutex<HashMap<forge_provider_api::ExchangeId, Weak<ToolAdmission>>>,
 }
 
-impl SessionObservationInbox {
+impl EventQueue {
     /// Determine whether native instance disposal retired the binding.
     pub(crate) fn binding_lost(&self) -> bool {
         self.binding_lost.load(Ordering::Acquire)
@@ -101,21 +101,21 @@ impl SessionObservationInbox {
 
     /// Queue a complete event before notifying either idle or active broker delivery.
     pub(crate) fn push(&self, event: HarnessEvent) -> Result<()> {
-        self.push_observation(OwnerObservation::Event(event))
+        self.push_observation(QueueItem::Event(event))
     }
 
     /// Preserve events and committed input receipts in one ordered owner queue.
-    pub(crate) fn push_observation(&self, observation: OwnerObservation) -> Result<()> {
+    pub(crate) fn push_observation(&self, observation: QueueItem) -> Result<()> {
         match &observation {
-            OwnerObservation::Event(event) => self.observe_tools(event)?,
-            OwnerObservation::HostFileChange { scope, change, .. } => {
+            QueueItem::Event(event) => self.observe_tools(event)?,
+            QueueItem::HostFileChange { scope, change, .. } => {
                 if scope != &change.scope {
                     return Err(ProviderError::Execution(
                         forge_provider_api::ExecutionFault::ownership_conflict(),
                     ));
                 }
             }
-            OwnerObservation::InputAcceptance { .. } => {}
+            QueueItem::InputAcceptance { .. } => {}
         }
         let mut pending = self.pending.lock().map_err(|_| inbox_poisoned())?;
         if self.is_closed() {
@@ -131,7 +131,7 @@ impl SessionObservationInbox {
                     forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow,
                 ));
             }
-            if let OwnerObservation::Event(HarnessEvent::Native { source, event, .. }) =
+            if let QueueItem::Event(HarnessEvent::Native { source, event, .. }) =
                 &observation
             {
                 self.receipts
@@ -193,12 +193,12 @@ impl SessionObservationInbox {
     }
 
     /// Take queued events in provider order without holding the lock during delivery.
-    pub(crate) fn drain(&self) -> Result<Vec<OwnerObservation>> {
+    pub(crate) fn drain(&self) -> Result<Vec<QueueItem>> {
         self.drain_up_to(usize::MAX)
     }
 
     /// Take only the prefix that fits its next owner, preserving sticky failure until a nonzero drain.
-    pub(crate) fn drain_up_to(&self, limit: usize) -> Result<Vec<OwnerObservation>> {
+    pub(crate) fn drain_up_to(&self, limit: usize) -> Result<Vec<QueueItem>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -240,9 +240,9 @@ impl SessionObservationInbox {
     /// acknowledgment, while the session-wide intake drains it directly. With both consuming, the
     /// intake applied a native child's later events while the foreground still held its earlier
     /// ones, and the child's record then refused the earlier events as a sequence regression.
-    pub(crate) fn claim_for_foreground(self: &Arc<Self>) -> SessionInboxClaim {
+    pub(crate) fn claim_for_foreground(self: &Arc<Self>) -> ForegroundClaim {
         self.foreground_claims.fetch_add(1, Ordering::AcqRel);
-        SessionInboxClaim {
+        ForegroundClaim {
             inbox: Arc::clone(self),
         }
     }
@@ -306,18 +306,18 @@ impl SessionObservationInbox {
 
 /// Hold a foreground's sole consumption of the session inbox; dropping it hands any events
 /// left behind back to the session-wide intake.
-pub(crate) struct SessionInboxClaim {
-    inbox: Arc<SessionObservationInbox>,
+pub(crate) struct ForegroundClaim {
+    inbox: Arc<EventQueue>,
 }
 
-impl Drop for SessionInboxClaim {
+impl Drop for ForegroundClaim {
     fn drop(&mut self) {
         self.inbox.foreground_claims.fetch_sub(1, Ordering::AcqRel);
         self.inbox.unclaimed_ready.notify_one();
     }
 }
 
-impl crate::provider::events::EventObserver for SessionObservationInbox {
+impl crate::provider::events::EventObserver for EventQueue {
     /// Route active invocation events through the same admission path as queued events.
     fn before_delivery(
         &self,
@@ -377,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_claim_keeps_the_intake_off_the_inbox_until_it_ends() -> Result<()> {
         use futures_util::FutureExt;
-        let inbox = Arc::new(SessionObservationInbox::default());
+        let inbox = Arc::new(EventQueue::default());
         let child = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
             "exchange",
@@ -413,7 +413,7 @@ mod tests {
         use forge_provider_api::{ItemCompletion, ItemEvent, ToolCompletion, ToolOutcome};
         use futures_util::FutureExt;
 
-        let inbox = SessionObservationInbox::default();
+        let inbox = EventQueue::default();
         let scope = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
             "exchange",

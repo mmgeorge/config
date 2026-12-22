@@ -4,8 +4,8 @@ use super::*;
 
 /// Record whether the owner may start provider execution.
 ///
-/// Only the transition methods on `ExchangeDriver` change this state, and each one updates
-/// `OwnerServices::execution` in the same call, so the owner's state and the admission fence that
+/// Only the transition methods on `ExecutionLoop` change this state, and each one updates
+/// `ExecutionServices::execution` in the same call, so the owner's state and the admission fence that
 /// other session components read can never disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExecutionState {
@@ -22,12 +22,12 @@ pub(super) enum ExecutionState {
     Failed,
 }
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Pause execution admission while a stop collects its work.
     ///
     /// Only a ready owner starts stopping: a restart already holds admission, and a failed owner
     /// never reopens.
-    pub(super) fn execution_stop_begin(&mut self, services: &OwnerServices) {
+    pub(super) fn execution_stop_begin(&mut self, services: &ExecutionServices) {
         services.execution.fence_collection_pending();
         if self.execution_state == ExecutionState::Ready {
             self.execution_state = ExecutionState::Stopping;
@@ -35,13 +35,13 @@ impl ExchangeDriver {
     }
 
     /// Fence execution after Stop without keeping the retired work visible as busy.
-    pub(super) fn execution_retire(&mut self, services: &OwnerServices) {
+    pub(super) fn execution_retire(&mut self, services: &ExecutionServices) {
         services.execution.fence_collection_pending();
         self.execution_state = ExecutionState::Retiring;
     }
 
     /// Pause execution admission while the provider restarts.
-    pub(super) fn execution_restart_begin(&mut self, services: &OwnerServices) {
+    pub(super) fn execution_restart_begin(&mut self, services: &ExecutionServices) {
         services.execution.fence_collection_pending();
         if !matches!(
             self.execution_state,
@@ -52,7 +52,7 @@ impl ExchangeDriver {
     }
 
     /// Resume execution after a stop proved the provider idle or a restart succeeded.
-    pub(super) fn execution_reopen(&mut self, services: &OwnerServices) {
+    pub(super) fn execution_reopen(&mut self, services: &ExecutionServices) {
         if self.execution_state == ExecutionState::Failed {
             return;
         }
@@ -62,7 +62,7 @@ impl ExchangeDriver {
     }
 
     /// Close execution for the session's lifetime.
-    pub(super) fn execution_fail(&mut self, services: &OwnerServices) {
+    pub(super) fn execution_fail(&mut self, services: &ExecutionServices) {
         services.execution.close();
         self.execution_state = ExecutionState::Failed;
         self.failure_reason
@@ -72,7 +72,7 @@ impl ExchangeDriver {
     /// Preserve the first startup failure for UI status and rejected commands.
     pub(super) fn startup_fail(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         stage: &str,
         error: &crate::error::HarnessError,
     ) {

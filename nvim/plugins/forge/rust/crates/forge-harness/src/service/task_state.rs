@@ -6,7 +6,7 @@ use crate::task::command::SessionCommand;
 
 /// Answer a review freshness check without admitting a task command.
 pub(super) async fn respond_plan_freshness(
-    controller: &SessionController,
+    controller: &Session,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -21,12 +21,12 @@ pub(super) async fn respond_plan_freshness(
     Ok(())
 }
 
-pub(super) fn handles(_controller: &SessionController, request: &Request) -> Result<bool> {
+pub(super) fn handles(_controller: &Session, request: &Request) -> Result<bool> {
     Ok(is_plan_edit_method(&request.method) || SessionCommand::parse_request(request)?.is_some())
 }
 
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     session_id: &str,
     request: &Request,
     goal_max_turns: u32,
@@ -52,7 +52,7 @@ pub(super) async fn apply(
 }
 
 pub(super) async fn apply_command(
-    controller: &SessionController,
+    controller: &Session,
     _session_id: &str,
     command: &SessionCommand,
     request_id: Option<u64>,
@@ -70,7 +70,7 @@ pub(super) async fn apply_command(
 
 /// Normalize legacy task controls once, then await the owner's durable command result.
 async fn apply_owned_command(
-    controller: &SessionController,
+    controller: &Session,
     command: &SessionCommand,
     request_id: Option<u64>,
     sink: &MessageSender,
@@ -78,7 +78,7 @@ async fn apply_owned_command(
     use crate::exchange::command::{Command, CommandId, CommandRequest, TaskCommand};
     let id = CommandId::new(command.operation_id.clone())?;
     let result = async {
-        let previous = controller.exchange_owner.command_status(id.clone()).await?;
+        let previous = controller.executor.command_status(id.clone()).await?;
         let current = if previous.is_none() {
             controller.task_controller.current().map_err(|_| {
                 ExecuteCommandError::Failed(CommandFailure::Task(
@@ -278,7 +278,7 @@ async fn apply_owned_command(
 
 /// Normalize explicit question continuation before the root service chooses execution admission.
 pub(super) async fn apply_continuation(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     sink: &MessageSender,
 ) -> Result<bool> {
@@ -298,7 +298,7 @@ pub(super) async fn apply_continuation(
 
 /// Route legacy resume and continue aliases through one immutable continuation envelope.
 async fn apply_legacy_continuation(
-    controller: &SessionController,
+    controller: &Session,
     command: &SessionCommand,
     request_id: Option<u64>,
     sink: &MessageSender,
@@ -325,7 +325,7 @@ async fn apply_legacy_continuation(
 
 /// Capture once for fresh admission; retries compare caller intent before reading mutable sources.
 async fn submit_continuation(
-    controller: &SessionController,
+    controller: &Session,
     ingress: ContinueQuestion,
     request_id: Option<u64>,
     sink: &MessageSender,
@@ -337,7 +337,7 @@ async fn submit_continuation(
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let previous = controller.exchange_owner.command_status(id.clone()).await?;
+    let previous = controller.executor.command_status(id.clone()).await?;
     let request = if let Some(previous) = previous {
         let Command::ContinueWorkflow(request) = previous.request.command else {
             crate::error::bail!("command identity was reused for a different intent");
@@ -436,7 +436,7 @@ fn continuation_matches(
 
 /// Bind the current source once while preserving explicit plan, question, and turn constraints.
 fn capture_continuation(
-    controller: &SessionController,
+    controller: &Session,
     ingress: &ContinueQuestion,
 ) -> Result<crate::exchange::command::WorkflowContinuationRequest> {
     use crate::exchange::command::{
@@ -581,7 +581,7 @@ fn is_plan_edit_method(method: &str) -> bool {
 
 /// Normalize a direct review edit and retain its selected source before command admission.
 async fn apply_plan_edit(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -590,7 +590,7 @@ async fn apply_plan_edit(
 
 /// Execute direct plan edits and optionally refresh the existing read-only review projection.
 pub(super) async fn apply_plan_edit_review(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     sink: &MessageSender,
     syntax: &Arc<SourceAnalysis>,
@@ -604,7 +604,7 @@ pub(super) async fn apply_plan_edit_review(
 
 /// Preserve the edit's durable result independently of an optional presentation refresh.
 async fn apply_plan_edit_inner(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     sink: &MessageSender,
     syntax: Option<&Arc<SourceAnalysis>>,
@@ -620,7 +620,7 @@ async fn apply_plan_edit_inner(
             .and_then(OperationIdentity::id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let previous = controller.exchange_owner.command_status(id.clone()).await?;
+    let previous = controller.executor.command_status(id.clone()).await?;
     let edit = if let Some(previous) = previous {
         let Command::Task(TaskCommand::EditPlan(edit)) = previous.request.command else {
             crate::error::bail!("command identity was reused for a different edit");
@@ -803,7 +803,7 @@ enum RetainedReview<'a> {
 
 /// Rehydrate an identified review retry from its original intent before reading or saving UI documents.
 pub(super) async fn normalize_review_retry(
-    controller: &SessionController,
+    controller: &Session,
     request: &mut Request,
 ) -> Result<bool> {
     use crate::exchange::command::{
@@ -817,7 +817,7 @@ pub(super) async fn normalize_review_retry(
         return Ok(false);
     };
     let Some(record) = controller
-        .exchange_owner
+        .executor
         .command_status(CommandId::new(id)?)
         .await?
     else {
@@ -902,7 +902,7 @@ pub(super) async fn normalize_review_retry(
 
 /// Rebuild only the retained edit revision; a newer plan cannot be reported as its completion.
 async fn refresh_edited_review(
-    controller: &SessionController,
+    controller: &Session,
     result: &crate::exchange::command::CommandResult,
     document: &forge_buffer::identity::DocumentId,
     syntax: &Arc<SourceAnalysis>,

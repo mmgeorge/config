@@ -157,7 +157,7 @@ function M.open_message(address, source_window)
       if presentation.timeline_key ~= "main" or state.selected_agent_run_id then
         -- Return both the composer and the transcript to Main before locating the exchange.
         local controller = require("forge.views.harness.controller")
-        controller.with_state(state, function() controller.select_agent("main") end)
+        controller.select_agent("main", nil, state)
       elseif message_row(presentation.transcript, exchange_block or block_id) then
         show()
         return

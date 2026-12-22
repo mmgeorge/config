@@ -2,7 +2,7 @@
 
 use super::super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Steer a task-change notice into the running root turn through the ordinary steering lane.
     ///
     /// Returns whether the steer was installed. A turn that cannot take one, because it is
@@ -21,8 +21,8 @@ impl ExchangeDriver {
             return false;
         };
         if !matches!(self.execution_state, ExecutionState::Ready)
-            || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
-            || self.steering.contains_key(&input)
+            || self.inputs.steering.len() >= crate::provider::SteeringLane::CAPACITY
+            || self.inputs.steering.contains_key(&input)
             || !env
                 .services
                 .observer
@@ -31,7 +31,7 @@ impl ExchangeDriver {
         {
             return false;
         }
-        let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
+        let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
             return false;
         };
         let target = {
@@ -43,15 +43,15 @@ impl ExchangeDriver {
             else {
                 return false;
             };
-            SteeringDispatchTarget::parent(
+            SteeringRoute::parent(
                 parent,
                 broker.execution_registry(),
                 crate::provider::ThreadOwner::root(&env.session_id),
             )
         };
-        self.steering.insert(
+        self.inputs.steering.insert(
             input,
-            InputDeliveryRun::start_steering(
+            InputSend::start_steering(
                 start.message,
                 start.control,
                 order,
@@ -197,11 +197,7 @@ impl ExchangeDriver {
                         &progress,
                         Ok(RollbackProgress::Finished { outcome: Ok(_), .. })
                     ) {
-                        *services
-                            .provider
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            broker.provider_handle();
+                        services.provider.replace(broker.provider_handle());
                         Some(broker.provider_catalog_request())
                     } else {
                         None
@@ -212,7 +208,7 @@ impl ExchangeDriver {
                 if let Some(catalog) = catalog {
                     match catalog {
                         Ok(catalog) => {
-                            services.catalog_publish(catalog).await;
+                            services.provider.publish(catalog).await;
                         }
                         Err(error) => {
                             tracing::error!(session_id, step, %error, "configuration catalog refresh failed");
@@ -282,7 +278,7 @@ impl ExchangeDriver {
                     has_task = task.is_some(),
                     "updating task command"
                 );
-                let progress = match self.input_receipts.observe_acceptance(services) {
+                let progress = match self.inputs.pending.observe_acceptance(services) {
                     Ok(()) => run.update(
                         event,
                         foreground_status.clone(),
@@ -333,7 +329,7 @@ impl ExchangeDriver {
                             "delivering task input"
                         );
                         services.cancellation.arm();
-                        self.input_delivery = Some(InputDeliveryRun::start(
+                        self.inputs.prompt = Some(InputSend::start(
                             start.message,
                             start.capabilities.execution,
                             start.capabilities.control,
@@ -570,7 +566,7 @@ impl ExchangeDriver {
                 } else {
                     event.name()
                 };
-                let progress = match self.input_receipts.observe_acceptance(services) {
+                let progress = match self.inputs.pending.observe_acceptance(services) {
                     Ok(()) => {
                         let mut broker = broker.lock().await;
                         let running = foreground.as_ref().and_then(|turn| {

@@ -1,6 +1,6 @@
 //! Prepare input I/O independently and apply its results only in the exchange owner.
 
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 
 use super::command::{Command, CommandFailure, InputCommand};
 use super::queue::QueuedCommand;
@@ -16,7 +16,7 @@ pub(super) struct InputCommandRun {
 
 impl InputCommandRun {
     /// Prepare a command only after its active revision has committed.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(command: QueuedCommand, services: &ExecutionServices) -> Self {
         let input = match &command.record.request.command {
             Command::Input(input) => input,
             Command::ContinueWorkflow(_)
@@ -217,7 +217,7 @@ fn prepare_attachments(
 pub(super) fn apply_input(
     run: &InputCommandRun,
     prepared: &PreparedInput,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<InputUpdate, InputCommandFailure> {
     let policy = services
         .input

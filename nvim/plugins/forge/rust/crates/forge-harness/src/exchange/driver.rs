@@ -22,18 +22,16 @@ use super::failure::OperationFailure;
 use super::foreground_publication::{forward_signal, run_foreground_job};
 use super::input_command::{InputCommandFailure, InputCommandRun, PreparedInput, apply_input};
 use super::input_delivery::{
-    InputDeliveryEvent, InputDeliveryOffer, InputDeliveryProgress, InputDeliveryRun,
-    InputForegroundSource, RetainedInput, SteeringDeliveryOffer, SteeringDispatchTarget,
+    InputDeliveryEvent, PromptOffer, InputDeliveryProgress, InputSend,
+    InputForegroundSource, InputCleanup, SteeringOffer, SteeringRoute,
 };
-#[cfg(test)]
-use super::input_receipts::InputReceiptError;
-use super::input_receipts::{InputReceiptFact, InputReceiptWake, InputReceipts};
+use super::input_receipts::{InputOutcome, InputReceiptWake, PendingInputs};
 use super::journal::CommandJournalError;
 use super::native_command::NativeCommandProgress;
 use super::queue::{CommandAdmission, CommandQueue};
 use super::recovery::{BlockReason, Recovery};
 use super::rollback_run::{RollbackProgress, RollbackRecovery};
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 use super::task_command::TaskCommandProgress;
 use super::transition::{RetainedTransition, TransitionFailure, TurnStatus};
 use crate::provider::ScopeOwner;
@@ -71,13 +69,13 @@ struct OwnerIntake<'a> {
 /// Keep one owner update's services and diagnostic identity together across helpers.
 #[derive(Clone, Copy)]
 struct OwnerUpdateContext<'a> {
-    services: &'a OwnerServices,
+    services: &'a ExecutionServices,
     session: &'a str,
     step: u64,
 }
 
 /// Hold the unique receiver and advance command and foreground state through update steps.
-pub(crate) struct ExchangeDriver {
+pub(crate) struct ExecutionLoop {
     receiver: mpsc::Receiver<OwnerEvent>,
     shutdown_retry: Arc<tokio::sync::Notify>,
     commands: CommandQueue,
@@ -92,16 +90,48 @@ pub(crate) struct ExchangeDriver {
     /// Why the failed command's parked exchange did not run again, when the failure names it.
     failed_parking_reason: Option<String>,
     failed_steering_exchange: Option<crate::provider::ExchangeId>,
-    input_receipts: InputReceipts,
-    input_delivery: Option<InputDeliveryRun>,
+    /// Active sends and durable acceptance for this session.
+    inputs: Inputs,
     question_inputs: super::question_input::QuestionInputs,
     question_waits: super::question_wait::QuestionWaits,
     question_tools: VecDeque<super::question_tool::QuestionTool>,
     pending_approval_timeout: Option<u64>,
-    observation_recovery: super::observation_recovery::ObservationRecovery,
-    steering: HashMap<super::command::InputId, InputDeliveryRun>,
-    steering_order: Arc<tokio::sync::Semaphore>,
+    /// Replacement work for the selected provider binding.
+    restart: super::observation_recovery::Restart,
     reconnect_requests: VecDeque<PendingReconnect>,
+}
+
+/// Independently schedule the opening prompt, steering sends and provider acceptance.
+struct Inputs {
+    /// Opening prompt being prepared or sent.
+    prompt: Option<InputSend>,
+    /// Steering sends indexed by the exact input identity.
+    steering: HashMap<super::command::InputId, InputSend>,
+    /// Preparation order for this session's steering sends.
+    order: Arc<tokio::sync::Semaphore>,
+    /// Submissions awaiting a host commit.
+    pending: PendingInputs,
+}
+
+impl Inputs {
+    /// Take the send whose wake the loop is processing.
+    fn take(&mut self, target: &InputDeliveryTarget) -> InputSend {
+        match target {
+            InputDeliveryTarget::Foreground => self.prompt.take(),
+            InputDeliveryTarget::Steering(id) => self.steering.remove(id),
+        }
+        .expect("input event belongs to its retained send")
+    }
+
+    /// Return a waiting send to its original slot.
+    fn restore(&mut self, target: InputDeliveryTarget, send: InputSend) {
+        match target {
+            InputDeliveryTarget::Foreground => self.prompt = Some(send),
+            InputDeliveryTarget::Steering(id) => {
+                self.steering.insert(id, send);
+            }
+        }
+    }
 }
 
 /// Preserve the actual source boundary captured before an immutable configuration attempt.
@@ -120,7 +150,7 @@ struct PendingReconnect {
     reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
 }
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Create the driver for an owner whose intake channel and command journal are already open.
     pub(super) fn new(
         receiver: mpsc::Receiver<OwnerEvent>,
@@ -140,15 +170,17 @@ impl ExchangeDriver {
             failed_parking_command: None,
             failed_parking_reason: None,
             failed_steering_exchange: None,
-            input_receipts: InputReceipts::default(),
-            input_delivery: None,
+            inputs: Inputs {
+                prompt: None,
+                steering: HashMap::new(),
+                order: Arc::new(tokio::sync::Semaphore::new(1)),
+                pending: PendingInputs::default(),
+            },
             question_inputs: super::question_input::QuestionInputs::default(),
             question_waits: super::question_wait::QuestionWaits::default(),
             question_tools: VecDeque::new(),
             pending_approval_timeout: None,
-            observation_recovery: Default::default(),
-            steering: HashMap::new(),
-            steering_order: Arc::new(tokio::sync::Semaphore::new(1)),
+            restart: Default::default(),
             reconnect_requests: VecDeque::new(),
         }
     }
@@ -174,7 +206,7 @@ impl ExchangeDriver {
         };
         let has_work = state.foreground.is_some()
             || !state.pending.is_empty()
-            || !self.steering.is_empty()
+            || !self.inputs.steering.is_empty()
             || !state.tasks.input_stops.is_empty()
             || checks_active;
         match self.execution_state {
@@ -266,7 +298,7 @@ impl ExchangeDriver {
         mut self,
         broker: Arc<Mutex<HarnessBroker>>,
         session_id: String,
-        services: OwnerServices,
+        services: ExecutionServices,
         check_runs: crate::checks::owner::CheckOwnerRuns,
     ) {
         let env = DriverEnv {
@@ -420,15 +452,7 @@ impl ExchangeDriver {
         }
     }
 
-    /// Restore a pending delivery to the same root or steering owner that produced its event.
-    fn restore_delivery(&mut self, target: &InputDeliveryTarget, run: InputDeliveryRun) {
-        match target {
-            InputDeliveryTarget::Foreground => self.input_delivery = Some(run),
-            InputDeliveryTarget::Steering(id) => {
-                self.steering.insert(id.clone(), run);
-            }
-        }
-    }
+
 
     /// Consume input evidence, commit domain state, then notify completion observers.
     async fn finish_input(
@@ -449,7 +473,7 @@ impl ExchangeDriver {
             self.commands.lose_observation(&mut command, session, step);
             return;
         }
-        if let Err(error) = self.input_receipts.observe_acceptance(services) {
+        if let Err(error) = self.inputs.pending.observe_acceptance(services) {
             services.execution.close();
             self.commands.uncommitted(
                 run.command,
@@ -564,10 +588,9 @@ impl ExchangeDriver {
             || services.binding_lost()
             || services.tasks.configuration_is_uncertain()
             || self.commands.storage_unavailable()
-            || self
-                .input_delivery
+            || self.inputs.prompt
                 .as_ref()
-                .is_some_and(InputDeliveryRun::blocks_input_admission)
+                .is_some_and(InputSend::blocks_input_admission)
             || !matches!(self.execution_state, ExecutionState::Ready)
         {
             return Ok(CandidateAdmission::Waiting);
@@ -636,7 +659,7 @@ impl ExchangeDriver {
         let reply_turn_available = !checks_running && services.execution.available_permits() > 0;
         let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
             let reply = super::question_input::pending_reply(services, reply_scope, |id| {
-                self.steering.keys().any(|input| input.as_str() == id)
+                self.inputs.steering.keys().any(|input| input.as_str() == id)
             })
             .map_err(InputOfferError::Queue)?;
             if reply.is_none() && reply_turn_available {
@@ -695,7 +718,7 @@ impl ExchangeDriver {
                 {
                     return Ok(CandidateAdmission::Waiting);
                 }
-                return Ok(CandidateAdmission::Foreground(InputDeliveryOffer {
+                return Ok(CandidateAdmission::Foreground(PromptOffer {
                     input,
                     direct: direct.map(Box::new),
                     execution,
@@ -710,10 +733,10 @@ impl ExchangeDriver {
         {
             return Ok(CandidateAdmission::WaitExecution);
         }
-        let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
+        let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
             return Ok(CandidateAdmission::Waiting);
         };
-        Ok(CandidateAdmission::Steering(SteeringDeliveryOffer {
+        Ok(CandidateAdmission::Steering(SteeringOffer {
             input,
             direct: direct.map(Box::new),
             control,
@@ -724,8 +747,8 @@ impl ExchangeDriver {
 
 /// Hold owner-acquired capabilities until admission installs their retained delivery pipeline.
 enum CandidateAdmission {
-    Foreground(InputDeliveryOffer),
-    Steering(SteeringDeliveryOffer),
+    Foreground(PromptOffer),
+    Steering(SteeringOffer),
     Waiting,
     WaitExecution,
 }
@@ -785,7 +808,7 @@ enum InputDeliveryTarget {
 
 /// Observe one steering stage without consuming any ready sibling's join handle.
 async fn next_steering(
-    runs: &mut HashMap<super::command::InputId, InputDeliveryRun>,
+    runs: &mut HashMap<super::command::InputId, InputSend>,
     foreground: TurnStatus,
 ) -> (super::command::InputId, InputDeliveryEvent) {
     let mut waiting = futures_util::stream::FuturesUnordered::new();
@@ -814,7 +837,7 @@ enum DriverWake {
     HistoryWriteFailed,
     QuestionTool,
     PublicationRetry,
-    ObservationRecovery(super::observation_recovery::RecoveryEvent),
+    Restart(super::observation_recovery::RecoveryEvent),
     ToolCheckUpdate(std::io::Result<Option<crate::broker::publication::SessionUpdate>>),
     ShutdownRetry,
     Shutdown(super::shutdown::ShutdownEvent),
@@ -884,7 +907,7 @@ impl AutomaticPublication {
 
 /// Retain actual input cleanup work until its owner has applied collection evidence.
 struct CollectedInput {
-    work: RetainedInput,
+    work: InputCleanup,
     phase: InputCleanupPhase,
 }
 enum InputCleanupPhase {
@@ -911,7 +934,7 @@ pub(super) enum InputOfferReply {
 /// Validate steering without allowing task execution preparation to be skipped.
 fn steering_input_eligible(
     message: &crate::input::InputMessage,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     outbox_reply: bool,
     admission: SteeringAdmission,
 ) -> Result<bool, InputOfferError> {
@@ -1052,7 +1075,7 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
 fn publish_input_events(
     events: Vec<forge_protocol::message::SessionEvent>,
     _messages: Option<&MessageSender>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     session: &str,
     input: &super::command::InputRevision,
     step: u64,
@@ -1066,7 +1089,7 @@ fn publish_input_events(
 fn publish_input_observation(
     update: crate::input::InputUpdate,
     messages: Option<&MessageSender>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     session: &str,
     step: u64,
 ) {
@@ -1097,7 +1120,7 @@ fn publish_input_observation(
 /// projected again.
 pub(super) fn refresh_idle_status(
     broker: &mut HarnessBroker,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     session: &str,
     step: u64,
     source: &str,
@@ -1168,7 +1191,7 @@ enum CancellationCleanupPhase {
 }
 
 /// Materialize a due document batch before the next delivery opportunity.
-fn flush_visual_batch(services: &OwnerServices, session: &str, step: u64) {
+fn flush_visual_batch(services: &ExecutionServices, session: &str, step: u64) {
     if !services
         .publications
         .document_deadline()
@@ -1290,10 +1313,7 @@ async fn publish_updates(
             if let crate::broker::publication::SessionUpdate::Configuration { catalog, .. } =
                 &*update
             {
-                services
-                    .resource_revision
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                *services.catalog.write().await = catalog.as_ref().clone();
+                services.provider.publish(catalog.as_ref().clone()).await;
             }
             *metadata_applied = true;
         }
@@ -1335,7 +1355,7 @@ async fn publish_updates(
 fn retain_publication(
     event: forge_protocol::message::SessionEvent,
     messages: Option<&MessageSender>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
     session: &str,
     step: u64,
 ) -> Result<(), super::publication::PublicationError> {
@@ -1374,14 +1394,14 @@ enum ForegroundRetirement {
     /// Collect an explicit Stop that the owner already committed.
     Stop {
         background_interrupt: Option<Box<crate::provider::InvocationScope>>,
-        engine: Result<Option<Arc<crate::provider::session_execution::SessionExecution>>, crate::provider::ProviderError>,
+        engine: Result<Option<Arc<crate::provider::session_execution::ThreadExecution>>, crate::provider::ProviderError>,
         provider: Arc<crate::provider::Provider>,
         settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
-        services: Box<OwnerServices>,
+        services: Box<ExecutionServices>,
     },
 }
 
-type StopEngine = Arc<crate::provider::session_execution::SessionExecution>;
+type StopEngine = Arc<crate::provider::session_execution::ThreadExecution>;
 type StopInvocation = (
     StopEngine,
     Result<Option<crate::provider::InvocationScope>, crate::provider::ProviderError>,
@@ -1551,10 +1571,10 @@ async fn collect_failed_foreground(
                     {
                         return Ok(());
                     }
-                    let Ok(_generation) = services.provider_lane.try_read() else {
+                    let Ok(_generation) = services.provider.lane.try_read() else {
                         return Ok(());
                     };
-                    if !Arc::ptr_eq(&services.provider.read().unwrap_or_else(std::sync::PoisonError::into_inner), &provider) {
+                    if !Arc::ptr_eq(&services.provider.snapshot(), &provider) {
                         return Ok(());
                     }
                     stop = Some(StopCollection::Retiring);
@@ -1659,7 +1679,7 @@ fn stop_scope_unavailable(reason: &'static str) -> crate::provider::ProviderErro
 
 /// Report only time spent awaiting the adapter. Keep watching host collection separately.
 async fn observe_stop_interrupt(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     mut observer: tokio::sync::watch::Receiver<crate::provider::NativeInterrupt>,
 ) -> Option<StopInterruptFailure> {
     use crate::provider::NativeInterrupt;
@@ -1700,7 +1720,7 @@ async fn observe_stop_interrupt(
 }
 
 fn answered_interrupt_failure(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     interrupt: crate::provider::NativeInterrupt,
 ) -> Option<StopInterruptFailure> {
     let crate::provider::NativeInterrupt::Answered { scope, result: Err(error) } = interrupt else {
@@ -1719,7 +1739,7 @@ fn answered_interrupt_failure(
 }
 
 fn report_interrupt_failure(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     scope: crate::provider::InvocationScope,
     code: &'static str,
     message: String,
@@ -1732,7 +1752,7 @@ fn report_interrupt_failure(
 
 /// Publish the interrupt failure before starting binding recovery.
 pub(super) fn publish_stop_interrupt(
-    services: &OwnerServices,
+    services: &ExecutionServices,
     code: &'static str,
     message: &str,
     severity: Option<crate::exchange::notification::Severity>,
@@ -2413,7 +2433,7 @@ fn stop_collect_spawn(
     running_stops: &mut JoinSet<CollectedCancellation>,
     command_id: CommandId,
     mut retained: RetainedTransition,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) {
     let services = services.clone();
     running_stops.spawn(async move {

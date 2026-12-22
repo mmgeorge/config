@@ -145,6 +145,8 @@ impl CodexProvider {
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
+            current_rpc.retire_routes();
+            let candidates = next_rpc.route_candidates();
             let method = match &history {
                 NativeHistory::Virgin(_) => "thread/start",
                 NativeHistory::Established(_) => "thread/resume",
@@ -183,6 +185,8 @@ impl CodexProvider {
                     ProviderFailureKind::HistoryConflict,
                 ));
             }
+            next_rpc.bind_root(next_id.as_str(), ProviderOperation::ThreadConfigure)?;
+            drop(candidates);
             let model_provider = applied.model_provider.clone();
             Ok::<_, ProviderError>((
                 next_id,

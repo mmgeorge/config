@@ -278,7 +278,7 @@ fn incompatible_launches_keep_independent_owners() {
         let sibling = acquire(launch, root, root);
         assert_eq!(
             Arc::ptr_eq(session.adapter(), sibling.adapter()),
-            name == "copilot",
+            matches!(name, "codex" | "copilot"),
             "{name}",
         );
     }

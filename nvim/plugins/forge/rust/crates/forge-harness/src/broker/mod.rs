@@ -2,7 +2,7 @@ use crate::exchange::ExchangeObservation as _;
 use crate::provider::ScopeOwner;
 mod continuation_policy;
 mod observed_agents;
-use crate::provider::session_execution::{InputPresentation, OwnerObservation};
+use crate::provider::session_execution::{InputPresentation, QueueItem};
 use crate::provider::{HostEvent, PermissionApprovalEvent};
 use forge_provider_api::ProviderEvent;
 mod clarification;
@@ -530,7 +530,7 @@ pub(crate) struct ForegroundWait<T: Send + 'static> {
 /// Describe one event returned by the independently owned native wait.
 pub(crate) enum NativeForegroundSignal<T> {
     Cancelled,
-    ProviderEvent(OwnerObservation),
+    ProviderEvent(QueueItem),
     NativeReady(T),
 }
 
@@ -669,7 +669,7 @@ pub(crate) enum ForegroundSignal {
     FinalizeEffectsRequested,
     PublicationDrained,
     QuestionCatalog(Result<configuration::ModelCatalogResult>),
-    ProviderPrepared(Result<Arc<crate::provider::session_execution::SessionExecution>>),
+    ProviderPrepared(Result<Arc<crate::provider::session_execution::ThreadExecution>>),
     Native(NativeForegroundSignal<ProviderAttempt>),
     QuestionChanged,
     QuestionStopped(Box<Result<ProviderCompletion>>),
@@ -943,14 +943,14 @@ pub(crate) enum ForegroundJob {
     Compaction(Box<compaction::CompactionJob>),
     CleanupForeground {
         recovery: crate::exchange::recovery::Recovery,
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
         native: tokio::task::JoinSet<Result<ProviderAttempt>>,
         original: crate::error::HarnessError,
         scope: crate::provider::InvocationScope,
     },
     QuestionStop {
         provider: Arc<Provider>,
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
         scope: crate::provider::InvocationScope,
         fallback: Option<forge_provider_api::ProviderSessionId>,
         checkpoint: Option<String>,
@@ -980,7 +980,7 @@ pub(crate) enum ForegroundJob {
     AutomaticCheckRun(Box<check_admission::AutomaticCheckRun>),
     FinalCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
     SettlementRefresh {
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
         scope: crate::provider::InvocationScope,
         checkout: crate::provider::session_execution::SettlementCheckout,
     },
@@ -991,7 +991,7 @@ pub(crate) enum ForegroundJob {
     },
     UserSteering {
         flight: SteeringDeliveryGuard,
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
         scope: crate::provider::InvocationScope,
         input: crate::provider::SteerCommand,
     },
@@ -1429,7 +1429,7 @@ impl ExternalCompaction {
 /// Signature shared by the exchange methods that record accepted typed input.
 pub(crate) struct ProviderSubmission {
     request: ProviderRequest,
-    engine: Arc<crate::provider::session_execution::SessionExecution>,
+    engine: Arc<crate::provider::session_execution::ThreadExecution>,
     sink: crate::provider::HarnessEventSink,
     store: Arc<crate::provider::submission::SubmissionStore>,
     continuation: Option<crate::provider::SteerCommand>,
@@ -1691,15 +1691,14 @@ pub struct BrokerRuntime {
     pub(crate) settings_cache: crate::settings::SettingsCache,
     provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
     provider_runtimes: std::sync::Mutex<HashMap<ProviderRuntimeKey, Arc<ProviderRuntimeStart>>>,
-    retired_runtimes: Arc<std::sync::Mutex<Vec<Arc<RootProviderRuntime>>>>,
+    retired_runtimes: Arc<std::sync::Mutex<Vec<Arc<ProviderRuntime>>>>,
     data_root: PathBuf,
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
-    permission_coordinator: Arc<PermissionCoordinator>,
     trace: Arc<TraceStore>,
 }
 
 type ProviderRuntimeStart =
-    std::sync::OnceLock<std::result::Result<Arc<RootProviderRuntime>, ProviderError>>;
+    std::sync::OnceLock<std::result::Result<Arc<ProviderRuntime>, ProviderError>>;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ProviderRuntimeKey {
@@ -1731,16 +1730,16 @@ enum SessionStartup<'source> {
 }
 
 /// Keeps an adapter and its execution owners under the same lifetime.
-struct RootProviderRuntime {
+struct ProviderRuntime {
     provider: Arc<Provider>,
-    execution: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    execution: Arc<crate::provider::session_execution::ThreadRegistry>,
     collected: tokio::sync::OnceCell<()>,
 }
 
-impl RootProviderRuntime {
+impl ProviderRuntime {
     fn new(provider: Arc<Provider>, trace: Arc<TraceStore>) -> Self {
         let execution = Arc::new(
-            crate::provider::session_execution::SessionExecutionRegistry::new(
+            crate::provider::session_execution::ThreadRegistry::new(
                 provider.clone(),
                 trace,
             ),
@@ -1850,8 +1849,6 @@ impl BrokerRuntime {
             permission_file,
             PathBuf::from(&workspace),
         )?));
-        let permission_coordinator =
-            Arc::new(PermissionCoordinator::new(Arc::clone(&permission_store)));
 
         let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
         provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
@@ -1873,7 +1870,6 @@ impl BrokerRuntime {
             retired_runtimes: Default::default(),
             data_root,
             permission_store,
-            permission_coordinator,
             trace,
         }))
     }
@@ -1901,7 +1897,7 @@ impl BrokerRuntime {
         launch: &ProviderLaunch,
         session_id: &str,
         previous: Option<&Provider>,
-    ) -> Result<Arc<RootProviderRuntime>> {
+    ) -> Result<Arc<ProviderRuntime>> {
         let workspace = match &self.workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => path,
         };
@@ -1918,7 +1914,7 @@ impl BrokerRuntime {
         owner: ProviderRuntimeOwner,
         workspace: &std::path::Path,
         previous: Option<&Provider>,
-    ) -> Result<Arc<RootProviderRuntime>> {
+    ) -> Result<Arc<ProviderRuntime>> {
         let purpose = match &owner {
             ProviderRuntimeOwner::Discovery(_) => forge_provider_api::registry::ProviderPurpose::Discovery,
             ProviderRuntimeOwner::Session(_) => {
@@ -1963,12 +1959,12 @@ impl BrokerRuntime {
                     &self.provider_instances,
                     purpose,
                     configured,
-                    self.permission_coordinator.clone(),
+                    Arc::new(PermissionCoordinator::new(self.permission_store.clone())),
                     self.data_root.clone(),
                     workspace,
                 ),
             }?;
-            Ok(Arc::new(RootProviderRuntime::new(
+            Ok(Arc::new(ProviderRuntime::new(
                 provider,
                 self.trace.clone(),
             )))
@@ -1992,7 +1988,7 @@ impl BrokerRuntime {
     }
 
     /// Keep the old execution registry available until each sibling has drained its own inbox.
-    fn retire_runtime(&self, runtime: Arc<RootProviderRuntime>) {
+    fn retire_runtime(&self, runtime: Arc<ProviderRuntime>) {
         self.retired_runtimes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2000,7 +1996,7 @@ impl BrokerRuntime {
         self.collect_drained_runtime(&runtime);
     }
 
-    fn collect_drained_runtime(&self, runtime: &Arc<RootProviderRuntime>) {
+    fn collect_drained_runtime(&self, runtime: &Arc<ProviderRuntime>) {
         if runtime.execution.has_owners() || !runtime.provider.session_lost() {
             return;
         }
@@ -2049,17 +2045,16 @@ impl BrokerRuntime {
         Ok(self.acquire_runtime(launch, owner, Path::new(workspace), None)?.provider.clone())
     }
 
-    /// Locate the interactive bridge a saved session acquires when it opens.
-    pub(crate) fn session_provider_handle(
-        &self,
-        provider: &str,
-        session_id: &str,
-    ) -> Result<Arc<Provider>> {
-        let launch = self.provider_launch(provider)?;
-        Ok(self
-            .provider_runtime(&launch, session_id, None)?
-            .provider
-            .clone())
+    /// Drain the exact dedicated generation outside the registry lock.
+    async fn release_session_provider(&self, runtime: Arc<ProviderRuntime>) -> Result<()> {
+        if self.provider_instances.shares_runtime(&runtime.provider.descriptor().kind) {
+            return Ok(());
+        }
+        runtime.shutdown().await?;
+        self.provider_runtimes.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, slot| !matches!(slot.get(), Some(Ok(active)) if Arc::ptr_eq(active, &runtime)));
+        Ok(())
     }
 
     /// Get the workspace that this host can admit sessions for.
@@ -2415,7 +2410,7 @@ struct ProvisionalSession {
 
 struct ProvisionalFork {
     preparation: fork::ForkPreparation,
-    source_provider: Arc<Provider>,
+    source_provider: Option<Arc<Provider>>,
     copied_identity: Option<forge_provider_api::ProviderSessionId>,
 }
 
@@ -2478,7 +2473,7 @@ pub struct HarnessBroker {
     pub(crate) data_root: PathBuf,
     client_id: String,
     provider: Arc<Provider>,
-    execution_registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    provider_runtime: Arc<ProviderRuntime>,
     session: HarnessSession,
     capability: ProviderCapability,
     latest_manifest: Option<forge_provider_api::CapabilityManifest>,
@@ -2536,7 +2531,7 @@ impl HarnessBroker {
         request.source = target.clone();
         request.source.harness_session_id = source_id;
         request.source.provider_session_id = source_history;
-        Some((fork.source_provider.clone(), request))
+        Some((fork.source_provider.clone().unwrap_or_else(|| self.provider.clone()), request))
     }
 
     pub(crate) fn retain_native_fork_identity(
@@ -2602,31 +2597,42 @@ impl HarnessBroker {
     /// Reacquire the configured runtime only after the old session's observations drain.
     pub(crate) fn replace_invalidated_instance(
         &mut self,
-    ) -> Result<Arc<crate::provider::session_execution::SessionObservationInbox>> {
+    ) -> Result<Arc<crate::provider::session_execution::EventQueue>> {
         let launch = self.runtime.provider_launch(&self.session.provider)?;
         let runtime = self.runtime.provider_runtime(&launch, &self.session.id, Some(&self.provider))?;
         let inbox = runtime
             .execution
             .observer(crate::provider::ThreadOwner::root(&self.session.id))?;
         self.provider = runtime.provider.clone();
-        self.execution_registry = runtime.execution.clone();
+        self.provider_runtime = runtime;
         Ok(inbox)
+    }
+
+    /// Capture this generation so cleanup can run after the caller releases the broker.
+    pub(crate) fn drain_provider(&self) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let host = self.runtime.clone();
+        let runtime = self.provider_runtime.clone();
+        async move { host.release_session_provider(runtime).await }
     }
 
     pub(crate) fn execution_registry(
         &mut self,
-    ) -> Arc<crate::provider::session_execution::SessionExecutionRegistry> {
-        if !self.execution_registry.matches(&self.provider) {
-            self.execution_registry = Arc::new(
-                crate::provider::session_execution::SessionExecutionRegistry::with_observer(
-                    self.provider.clone(),
-                    crate::provider::ThreadOwner::root(&self.session.id),
-                    self.observer.session_events(),
-                    self.trace.clone(),
-                ),
+    ) -> Arc<crate::provider::session_execution::ThreadRegistry> {
+        #[cfg(test)]
+        if !self.provider_runtime.execution.matches(&self.provider) {
+            let execution = crate::provider::session_execution::ThreadRegistry::with_observer(
+                self.provider.clone(),
+                crate::provider::ThreadOwner::root(&self.session.id),
+                self.observer.session_events(),
+                self.trace.clone(),
             );
+            self.provider_runtime = Arc::new(ProviderRuntime {
+                provider: self.provider.clone(),
+                execution: Arc::new(execution),
+                collected: Default::default(),
+            });
         }
-        self.execution_registry.clone()
+        self.provider_runtime.execution.clone()
     }
 
     /// Get the retained host settlement owner without transferring its ticket.
@@ -2831,7 +2837,7 @@ impl HarnessBroker {
         mut request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
         preparation: fork::ForkPreparation,
-        source_provider: Arc<Provider>,
+        source_provider: Option<Arc<Provider>>,
     ) -> Result<Self> {
         request.session_id = None;
         request.new_session_name = Some(preparation.child.name.clone());
@@ -2911,7 +2917,7 @@ impl HarnessBroker {
         };
         let now_ms = clock.now_ms();
         let permission_store = Arc::clone(&runtime.permission_store);
-        let permission_coordinator = Arc::clone(&runtime.permission_coordinator);
+        let permission_coordinator = Arc::new(PermissionCoordinator::new(permission_store.clone()));
         let requested_new_session_name = request.new_session_name.as_deref().map(str::trim);
         let force_new_session = requested_new_session_name.is_some();
         let selected = if let Some(session_id) =
@@ -3387,7 +3393,7 @@ impl HarnessBroker {
             workspace_kind,
             data_root,
             client_id: request.client_id,
-            execution_registry: provider_runtime.execution.clone(),
+            provider_runtime,
             provider,
             session,
             capability,
@@ -3543,6 +3549,7 @@ impl HarnessBroker {
             let mut context = crate::tools::ControlTurnContext::inactive(mode);
             context.task_controller = Some(self.task_controller.clone());
             context.permission_required = true;
+            context.session_permissions = Some(self.permission_coordinator.clone());
             context.permission_policy = Some(permission_policy);
             context.task_generation = Some(generation);
             context.task_permit = task.map(|task| task.permit());
@@ -3579,6 +3586,7 @@ impl HarnessBroker {
             None
         };
         Ok(crate::tools::ControlTurnContext {
+            session_permissions: Some(self.permission_coordinator.clone()),
             provider_completion: Default::default(),
             questions: Some(self.questions.clone()),
             question_events: self.question_events.clone(),
@@ -5661,10 +5669,10 @@ impl HarnessBroker {
     pub(crate) fn apply_foreground_observation(
         &mut self,
         transaction: &mut ForegroundTransaction,
-        observation: OwnerObservation,
+        observation: QueueItem,
     ) -> Result<PendingProviderDelivery> {
         let observation = match observation {
-            OwnerObservation::HostFileChange {
+            QueueItem::HostFileChange {
                 binding_id,
                 scope,
                 change,
@@ -5672,8 +5680,8 @@ impl HarnessBroker {
                 let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
                 return self.prepare_provider_delivery(applied);
             }
-            OwnerObservation::Event(event) => event,
-            OwnerObservation::InputAcceptance {
+            QueueItem::Event(event) => event,
+            QueueItem::InputAcceptance {
                 scope,
                 receipt,
                 presentation,
@@ -8561,10 +8569,10 @@ impl HarnessBroker {
     /// Retain session notifications after provider execution has released the broker.
     pub(crate) fn observe_session_event(
         &mut self,
-        observation: OwnerObservation,
+        observation: QueueItem,
     ) -> Result<Vec<SessionEvent>> {
         let observation = match observation {
-            OwnerObservation::HostFileChange {
+            QueueItem::HostFileChange {
                 binding_id,
                 scope,
                 change,
@@ -8572,8 +8580,8 @@ impl HarnessBroker {
                 let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
                 return Ok(self.prepare_provider_delivery(applied)?.events);
             }
-            OwnerObservation::Event(event) => event,
-            OwnerObservation::InputAcceptance {
+            QueueItem::Event(event) => event,
+            QueueItem::InputAcceptance {
                 scope,
                 receipt,
                 presentation,

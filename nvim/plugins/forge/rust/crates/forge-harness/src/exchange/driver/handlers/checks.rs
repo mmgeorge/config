@@ -2,7 +2,7 @@
 
 use super::super::*;
 
-impl ExchangeDriver {
+impl ExecutionLoop {
     /// Deliver retained results directly from the owner loop, independent of caller queue controls.
     pub(in crate::exchange::driver) async fn deliverables_advance(
         &mut self,
@@ -59,7 +59,7 @@ impl ExchangeDriver {
             services,
             &exchange_id,
             active_scope.as_ref(),
-            |id| self.steering.keys().any(|input| input.as_str() == id),
+            |id| self.inputs.steering.keys().any(|input| input.as_str() == id),
         )?
         else {
             return Ok(());
@@ -69,10 +69,9 @@ impl ExchangeDriver {
             || self.commands.storage_unavailable()
             || state.command.is_some()
             || !state.pending.is_empty()
-            || self
-                .input_delivery
+            || self.inputs.prompt
                 .as_ref()
-                .is_some_and(InputDeliveryRun::blocks_input_admission)
+                .is_some_and(InputSend::blocks_input_admission)
             || !matches!(self.execution_state, ExecutionState::Ready)
             || services.tasks.configuration_is_uncertain()
             || services.observer.input_readiness()?.has_approval
@@ -96,7 +95,7 @@ impl ExchangeDriver {
         };
         let event = match services.execution.clone().try_acquire_owned() {
             Ok(execution) => OwnerEvent::InputOffer {
-                offer: InputDeliveryOffer {
+                offer: PromptOffer {
                     direct: Some(Box::new(message)),
                     input,
                     execution,
@@ -107,15 +106,15 @@ impl ExchangeDriver {
             },
             Err(_) => {
                 if !services.observer.native_steer_supported()?
-                    || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
+                    || self.inputs.steering.len() >= crate::provider::SteeringLane::CAPACITY
                 {
                     return Ok(());
                 }
-                let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
+                let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
                     return Ok(());
                 };
                 OwnerEvent::SteeringOffer {
-                    offer: SteeringDeliveryOffer {
+                    offer: SteeringOffer {
                         direct: Some(Box::new(message)),
                         input,
                         control,

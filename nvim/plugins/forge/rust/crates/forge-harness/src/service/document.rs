@@ -72,14 +72,14 @@ impl DocumentReply {
 
 /// One document operation against the admitted owner, including its presentation state.
 pub struct SessionDocument<'runtime> {
-    runtime: &'runtime SessionRuntime,
+    runtime: &'runtime HarnessHost,
     _activity: RwLockReadGuard<'runtime, ()>,
-    _registry: Arc<SessionControllerRegistry>,
-    controller: Arc<SessionController>,
+    _registry: Arc<SessionRegistry>,
+    controller: Arc<Session>,
     session_id: String,
 }
 
-impl SessionRuntime {
+impl HarnessHost {
     /// Resolve the exact controller and block shutdown until the document operation finishes.
     pub async fn document(&self, session_id: Option<String>) -> Result<SessionDocument<'_>> {
         let activity = self.admit().await?;
@@ -182,7 +182,7 @@ impl SessionDocument<'_> {
         .context("read the session naming outline")??;
         let workspace = self
             .controller
-            .catalog_request
+            .provider.catalog
             .read()
             .await
             .workspace
@@ -205,7 +205,7 @@ impl SessionDocument<'_> {
         };
         let workspace = self
             .controller
-            .catalog_request
+            .provider.catalog
             .read()
             .await
             .workspace
@@ -228,7 +228,7 @@ impl SessionDocument<'_> {
 
     /// Ask the owning provider to terminate only the addressed terminal.
     pub async fn terminate_terminal(self, id: String) -> Result<()> {
-        let request = self.controller.catalog_request.read().await.clone();
+        let request = self.controller.provider.catalog.read().await.clone();
         tokio::time::timeout(
             Duration::from_secs(8),
             self.controller
@@ -268,7 +268,7 @@ impl SessionDocument<'_> {
                     .capture_syntax(document)?;
                 if let Some(job) = job {
                     let workspace =
-                        PathBuf::from(&controller.catalog_request.read().await.workspace);
+                        PathBuf::from(&controller.provider.catalog.read().await.workspace);
                     let highlighted = job
                         .analyze(
                             &self.runtime.syntax,

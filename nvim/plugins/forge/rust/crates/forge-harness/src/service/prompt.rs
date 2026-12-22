@@ -30,7 +30,7 @@ impl Drop for PromptAdmission {
 
 /// Admit exactly one normalized user input and retain only its presentation observer.
 pub(super) async fn apply(
-    controller: &Arc<SessionController>,
+    controller: &Arc<Session>,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -41,7 +41,7 @@ pub(super) async fn apply(
         _ => unreachable!("prompt normalization creates user input submission"),
     };
     let prior = controller
-        .exchange_owner
+        .executor
         .command_status(command.id.clone())
         .await?;
     let mut workers = controller.prompt_workers.lock().await;
@@ -269,7 +269,7 @@ fn merge_choice<T: PartialEq>(nested: &mut InputChoice<T>, direct: InputChoice<T
     Ok(())
 }
 
-impl SessionController {
+impl Session {
     /// Wait for domain/composer settlement while retaining backpressured UI delivery independently.
     pub(super) async fn finish_prompt_workers(&self) -> Result<()> {
         let mut workers = self.prompt_workers.lock().await;

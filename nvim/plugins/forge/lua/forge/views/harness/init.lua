@@ -54,7 +54,7 @@ local function finish_start(state, result, start_error, callback)
       -- reporting that Harness is still initializing.
       state.start_failure = start_error
       notifications.error("Harness failed to start: " .. start_error, "ForgeHarness")
-      controller.with_state(state, controller.render)
+      controller.render(state)
     end
     return
   end
@@ -207,8 +207,8 @@ end
 
 ---Explain why this tab cannot leave its current session for another provider.
 ---@return string?
-function M.provider_switch_refusal()
-  local state = session.harness
+function M.provider_switch_refusal(target_state)
+  local state = target_state or session.harness
   if state.session == nil then
     return "Cannot switch providers yet: Harness is still opening this tab's session."
   end
@@ -232,8 +232,8 @@ end
 ---Explain why this tab cannot open a new chat or resume another session. A busy source keeps
 ---running in the background, so only a missing or still-loading session refuses here.
 ---@return string?
-function M.provider_open_refusal()
-  local state = session.harness
+function M.provider_open_refusal(target_state)
+  local state = target_state or session.harness
   if state.session == nil then
     return "Cannot switch providers yet: Harness is still opening this tab's session."
   end
@@ -264,7 +264,7 @@ function M.reconnect(state, require_live)
   if state.switching_provider then return true end
   local session_id = state.session.id
   state.switching_provider, state.switch_notice = true, "Reconnecting Harness"
-  controller.with_state(state, controller.render)
+  controller.render(state)
   local composer_insert = state.composer_win ~= nil and vim.api.nvim_get_current_win() == state.composer_win
     and vim.fn.mode(1):sub(1, 1) == "i"
   local function settle() state.switching_provider, state.switch_notice = false, nil end
@@ -274,12 +274,12 @@ function M.reconnect(state, require_live)
     on_settled = settle,
     on_ready = function()
       settle()
-      controller.with_state(state, controller.render)
+      controller.render(state)
     end,
     on_error = function(reconnect_error)
       settle()
       notifications.error("Failed to reconnect Harness: " .. reconnect_error, "ForgeHarness")
-      controller.with_state(state, controller.render)
+      controller.render(state)
     end,
   }, require_live)
   return true
@@ -300,8 +300,8 @@ end
 ---@param provider string
 ---@param destination ForgeHarnessProviderDestination
 ---@return boolean started
-function M.switch_provider(provider, destination)
-  local state = session.harness
+function M.switch_provider(provider, destination, target_state)
+  local state = target_state or session.harness
   if not destination or (destination.kind ~= "new" and destination.kind ~= "resume" and destination.kind ~= "fork")
     or (destination.kind == "resume" and not destination.session_id) then
     notifications.error("Select a new chat, a fork, or a session to resume", "Harness provider")
@@ -314,7 +314,7 @@ function M.switch_provider(provider, destination)
   end
   -- Only a fork reads the source conversation, so only a fork needs it idle. New and resume
   -- leave a busy source running in the background.
-  local refusal = destination.kind == "fork" and M.provider_switch_refusal() or M.provider_open_refusal()
+  local refusal = destination.kind == "fork" and M.provider_switch_refusal(state) or M.provider_open_refusal(state)
   if refusal then
     notifications.warn(refusal, "Harness provider")
     return false
@@ -333,12 +333,12 @@ function M.switch_provider(provider, destination)
   end
   diagnostic.set(state, "switch_failure", nil)
   state.switching_provider, state.switch_notice = true, "Switching Harness to " .. provider_label
-  controller.with_state(state, controller.render)
+  controller.render(state)
 
   local function settle()
     state.switching_provider, state.switch_notice = false, nil
     if destination.on_settled then destination.on_settled() end
-    if open_mode == "tab" then controller.with_state(state, controller.render) end
+    if open_mode == "tab" then controller.render(state) end
   end
 
   local function failed(failure)
@@ -346,7 +346,7 @@ function M.switch_provider(provider, destination)
     diagnostic.set(state, "switch_failure", message,
       { category = "provider", severity = "error", recovery = "switch", clear_when = "next provider switch" })
     notifications.error(message, "Harness provider")
-    controller.with_state(state, controller.render)
+    controller.render(state)
   end
 
   local function save_default()

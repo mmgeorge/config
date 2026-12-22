@@ -1,18 +1,18 @@
 use super::*;
 
 /// Initialize the actual question owner without a native provider protocol.
-pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionController>)> {
+pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<Session>)> {
     let root = tempfile::tempdir()?;
     let broker = HarnessBroker::initialize(
         forge_test::provider::catalog(),
         mock_session(root.path(), "question-owner-events"),
     )?;
-    let controller = SessionController::new(broker).await?;
+    let controller = Session::new(broker).await?;
     Ok((root, controller))
 }
 
 /// Admit an unfinished root exchange to the live presentation used by question intake.
-pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, String)> {
+pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<Session>, String)> {
     let (root, controller) = controller_fixture().await?;
     let session = controller.observer.session_id();
     let exchange = crate::exchange::Exchange {
@@ -74,7 +74,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
     Ok((root, controller, id))
 }
 
-fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<()> {
+fn settle_fixture(controller: &Session, exchange_id: &str) -> Result<()> {
     let mut store = SqliteStore::open(&controller.data_root)?;
     let exchange = store
         .load_exchange(exchange_id)?
@@ -88,7 +88,7 @@ fn settle_fixture(controller: &SessionController, exchange_id: &str) -> Result<(
 }
 
 fn close_fixture_exchange(
-    controller: &SessionController,
+    controller: &Session,
     store: &mut SqliteStore,
     mut exchange: crate::exchange::Exchange,
     outcome: crate::exchange::ExchangeOutcome,
@@ -193,7 +193,7 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
     let admitted = crate::input::has_admitted_input(
-        &controller.coordinator.submissions,
+        &controller.input,
         &format!("question-continuation:{exchange_id}"),
     )?;
     script
@@ -210,13 +210,13 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
 
 /// Capture the real owner event handle and task authority used by a tool callback.
 pub(super) fn context(
-    controller: &Arc<SessionController>,
+    controller: &Arc<Session>,
     exchange: &str,
 ) -> crate::tools::ControlTurnContext {
     let mut context = crate::tools::ControlTurnContext::inactive(crate::provider::PromptMode::Chat);
     context.bind_test_task_controller(controller.task_controller.clone());
     context.questions = Some(controller.questions.clone());
-    context.question_events = Some(controller.exchange_owner.question_events());
+    context.question_events = Some(controller.executor.question_events());
     context.question_exchange_id = Some(exchange.into());
     context
 }

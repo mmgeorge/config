@@ -22,7 +22,7 @@ pub(super) fn handles(method: RuntimeMethod, request: &Request) -> bool {
 
 /// Reuse retained intent before capturing mutable preview or journal authority.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     method: RuntimeMethod,
     sink: &MessageSender,
@@ -32,7 +32,7 @@ pub(super) async fn apply(
             .id()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let command = if let Some(previous) = controller.exchange_owner.command_status(id.clone()).await? {
+    let command = if let Some(previous) = controller.executor.command_status(id.clone()).await? {
         let command = previous.request.command;
         let matches = match &command {
             Command::Rollback(command) => rollback_matches(command, method, request)?,
@@ -74,7 +74,7 @@ pub(super) async fn apply(
 
 /// Capture fresh authority only after ruling out a retained command with this identity.
 async fn capture_rollback(
-    controller: &SessionController,
+    controller: &Session,
     method: RuntimeMethod,
     request: &Request,
 ) -> Result<RollbackCommand> {

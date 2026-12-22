@@ -11,7 +11,7 @@ use super::{
     failure::OperationFailure,
     queue::QueuedCommand,
     rollback::{RollbackFailure, RollbackOutcome},
-    services::OwnerServices,
+    services::ExecutionServices,
     transition::{
         ExchangeStop, RetainedTransition, StopIntent, TransitionEvent, TransitionOutcome,
         TransitionProgress, TurnStatus,
@@ -43,7 +43,7 @@ impl RollbackRun {
         intent.requires_collection()
     }
     /// Install collection before file mutation, or acquire control for read-only preparation.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(command: QueuedCommand, services: &ExecutionServices) -> Self {
         let Command::Rollback(intent) = &command.record.request.command else {
             unreachable!("rollback stages receive rollback commands")
         };
@@ -121,7 +121,7 @@ impl RollbackRun {
         event: RollbackEvent,
         foreground: TurnStatus,
         broker: &mut crate::broker::HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         can_commit: bool,
     ) -> Result<RollbackProgress, OperationFailure> {
         if !can_commit {
@@ -215,7 +215,7 @@ impl RollbackRun {
                     unreachable!("rollback retains its original typed intent")
                 };
                 if intent.requires_collection() && self.retirement.is_none() {
-                    let lane = services.provider_lane.clone();
+                    let lane = services.provider.lane.clone();
                     self.stage = RollbackStage::Retiring(tokio::spawn(async move {
                         tokio::time::timeout(std::time::Duration::from_secs(60), lane.write_owned())
                             .await

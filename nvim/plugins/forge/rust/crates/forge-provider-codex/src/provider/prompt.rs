@@ -243,6 +243,7 @@ impl CodexProvider {
         }
         session.history.lock_unpoisoned().establish();
         admitting.native_may_exist.store(true, Ordering::Release);
+        let route_candidates = session.rpc.lock().await.route_candidates();
         let pending_request = match session
             .rpc
             .lock()
@@ -325,6 +326,7 @@ impl CodexProvider {
             thread_id: session.history_id().as_str().to_owned(),
             turn_id: NativeTurnId::new(turn_id.clone())?,
         };
+        session.rpc.lock().await.bind_turn(&native_address.thread_id, native_address.turn_id.as_str());
         let address = match session.normalization.lock().await.admit_turn(
             &native_address.thread_id,
             native_address.turn_id.as_str(),
@@ -365,6 +367,7 @@ impl CodexProvider {
             Arc::new(CodexTurnDriver {
                 session: session.clone(),
                 started_at_ms: native_started_at_ms,
+                route_candidates: Mutex::new(route_candidates),
                 native_confirmation,
                 admission_model,
                 invalid_model,

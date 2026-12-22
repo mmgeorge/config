@@ -694,3 +694,71 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
     );
     service.sessions.shutdown(Duration::from_secs(5)).await
 }
+
+#[tokio::test(start_paused = true)]
+async fn approval_answers_require_the_requesting_session() -> Result<()> {
+    use forge_harness::protocol::approval::{ApprovalAnswer, PermissionApprovalRequest, Resolve};
+    use forge_harness::protocol::session::NewSessionRequest;
+
+    #[derive(serde::Deserialize)]
+    struct Review {
+        kind: String,
+        data: PermissionApprovalRequest,
+    }
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = forge_test::provider::held_provider(descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let client = &mut test.client;
+    let first = test.session.as_str();
+    let sibling = client.rpc(Some(first), NewSessionRequest::default()).await?;
+    let second = sibling.session.id.as_str();
+    client.submit(first, "maps", "Review maps").await?;
+    let maps = turns.recv().await.context("missing maps turn")?;
+    client.submit(second, "routes", "Review routes").await?;
+    let routes = turns.recv().await.context("missing routes turn")?;
+    let request = |name: &str| PermissionRequest {
+        id: name.into(),
+        provider: descriptor().kind,
+        subject: PermissionSubject::Unattached,
+        reason: None,
+        target_list: vec![PermissionTarget::Tool { target: name.into() }],
+    };
+    let answer = |pending: &PermissionApprovalRequest| Resolve {
+        approval_id: pending.request_id.clone().into(),
+        answer_list: vec![ApprovalAnswer {
+            item_id: pending.targets[0].target_id.as_str().into(),
+            choice_id: "allow_once".into(),
+        }],
+    };
+    {
+        let a = maps.request.permissions.authorize(&maps.request.scope, request("map-reader"));
+        let b = routes.request.permissions.authorize(&routes.request.scope, request("route-reader"));
+        tokio::pin!(a, b);
+        let review = tokio::select! {
+            response = &mut a => panic!("unexpected maps response {response:?}"),
+            event = client.wait_for_event::<Review>(|_, event| event.kind == "approval_requested") => event?.data,
+        };
+        let other = tokio::select! {
+            response = &mut b => panic!("unexpected routes response {response:?}"),
+            event = client.wait_for_event::<Review>(|_, event| event.kind == "approval_requested") => event?.data,
+        };
+        let error = client.rpc_response(Some(second), answer(&review)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("no longer pending"));
+        tokio::select! {
+            biased;
+            response = &mut a => panic!("cross-session answer reached maps {response:?}"),
+            response = &mut b => panic!("cross-session answer reached routes {response:?}"),
+            result = client.rpc(Some(first), answer(&review)) => { result?; }
+        }
+        assert!(matches!(a.await, PermissionResponse::Allow));
+        client.rpc(Some(second), answer(&other)).await?;
+        assert!(matches!(b.await, PermissionResponse::Allow));
+    }
+    maps.finish(normal_completion())?;
+    routes.finish(normal_completion())?;
+    settled(&test.store, first, 1).await?;
+    settled(&test.store, second, 1).await?;
+    test.shutdown().await
+}

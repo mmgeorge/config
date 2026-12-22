@@ -48,7 +48,7 @@ pub struct ProviderBridge {
     permissions: Arc<PermissionCoordinator>,
     core_events: crate::exchange::core_log::CoreEventLog,
     root: std::path::PathBuf,
-    sessions: Mutex<HashMap<ThreadOwner, Arc<HostSession>>>,
+    sessions: Mutex<HashMap<ThreadOwner, Arc<ProviderThread>>>,
     binding_collection: Arc<BindingCollection>,
     /// Provider-wide gate. Every operation holds it shared while it prepares host state, and only
     /// `shutdown` takes it exclusively. Nothing holds it across a native wait that shutdown does
@@ -66,7 +66,7 @@ struct StartupResourceSettings {
     selection: crate::settings::PortableSettings,
 }
 
-struct HostSession {
+struct ProviderThread {
     process_scope: Option<Arc<super::process_scope::ProcessScope>>,
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
@@ -87,7 +87,7 @@ struct HostSession {
     context_delivery: std::sync::Mutex<super::context_delivery::ContextDelivery>,
 }
 
-impl HostSession {
+impl ProviderThread {
     /// Reject a settings operation when the owner has started retiring its current binding.
     fn ensure_resource_admission(&self) -> Result<(), ProviderError> {
         use std::sync::atomic::Ordering;
@@ -139,7 +139,7 @@ struct NativeBindingLifetime {
 
 /// Retain an admitted host query across a dropped caller while allowing close to revoke native work.
 struct HostObservation {
-    host: Arc<HostSession>,
+    host: Arc<ProviderThread>,
 }
 
 impl Drop for HostObservation {
@@ -244,7 +244,7 @@ pub(crate) struct ConfiguredBindingReceipt {
     before_history: Option<forge_provider_api::ProviderSessionId>,
     after_history: Option<forge_provider_api::ProviderSessionId>,
     watermark: forge_provider_api::EventSequence,
-    host: Weak<HostSession>,
+    host: Weak<ProviderThread>,
     provider_closed: Weak<std::sync::atomic::AtomicBool>,
 }
 
@@ -323,7 +323,7 @@ impl ConfiguredBindingReceipt {
     }
 
     /// Resolve only the original live owner and public binding generation through weak metadata.
-    fn live_host(&self, owner: &ThreadOwner) -> Result<Arc<HostSession>, ProviderError> {
+    fn live_host(&self, owner: &ThreadOwner) -> Result<Arc<ProviderThread>, ProviderError> {
         if owner != &self.owner {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
@@ -358,7 +358,7 @@ impl ConfiguredBindingReceipt {
 /// Carry native sequence evidence separately from host-generated publications.
 #[derive(Debug)]
 pub(crate) struct ProviderObservation {
-    pub(crate) event: super::session_execution::OwnerObservation,
+    pub(crate) event: super::session_execution::QueueItem,
     pub(crate) native: Option<(BindingId, forge_provider_api::EventSequence)>,
 }
 
@@ -366,7 +366,7 @@ impl ProviderObservation {
     /// Wrap a host publication without assigning a native stream position.
     pub(crate) fn host(event: super::events::HarnessEvent) -> Self {
         Self {
-            event: super::session_execution::OwnerObservation::Event(event),
+            event: super::session_execution::QueueItem::Event(event),
             native: None,
         }
     }
@@ -871,7 +871,7 @@ impl ProviderBridge {
     async fn prepare_binding_open(
         &self,
         owner: &ThreadOwner,
-        session: &Arc<HostSession>,
+        session: &Arc<ProviderThread>,
         request: &ProviderRequest,
     ) -> Result<(SessionRequest, Arc<crate::settings::SessionResources>), ProviderError> {
         let descriptor = self.descriptor();
@@ -967,7 +967,7 @@ impl ProviderBridge {
     fn install_session(
         &self,
         owner: &ThreadOwner,
-        session: &Arc<HostSession>,
+        session: &Arc<ProviderThread>,
         opened: forge_provider_api::OpenedSession,
         resources: Option<Arc<crate::settings::SessionResources>>,
     ) -> BoundSession {
@@ -1178,6 +1178,12 @@ impl ProviderBridge {
         request: ProviderRequest,
         scope: forge_provider_api::InvocationScope,
     ) -> Result<PreparedOperation, ProviderError> {
+        let authority = match request.control_context.as_ref() {
+            Some(context) if context.permission_required => context.session_permissions.as_ref()
+                .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?,
+            context => context.and_then(|context| context.session_permissions.as_ref())
+                .unwrap_or(&self.permissions),
+        };
         let owner = request.owner().map_err(|error| {
             failure_with_source(
                 ProviderOperation::TurnStart,
@@ -1274,8 +1280,7 @@ impl ProviderBridge {
                     .map_err(resource_error)?,
                 )
             };
-            let skills = self
-                .permissions
+            let skills = authority
                 .skills(&request, &resources.selected_skill)
                 .map_err(resource_error)?;
             // Retained skill and server catalogs need not freeze per-turn role choices.
@@ -1306,7 +1311,7 @@ impl ProviderBridge {
         if scope.owner().is_root() && request.mode != super::PromptMode::Background {
             context.report = Some(Arc::new(crate::tools::report::Scope::new(
                 self.root.clone(),
-                self.permissions.clone(),
+                authority.clone(),
                 sink.clone(),
             )));
         }
@@ -1320,15 +1325,13 @@ impl ProviderBridge {
             );
         }
         context.bind_task_authority_progress();
-        let directories = self
-            .permissions
+        let directories = authority
             .directories(Some(&self.root), &request, &scope)
             .map_err(|error| {
                 super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
             })?;
         if let Some(lsp) = &context.lsp {
-            let protected_path = self
-                .permissions
+            let protected_path = authority
                 .store()
                 .read()
                 .map_err(|_| {
@@ -1362,7 +1365,7 @@ impl ProviderBridge {
             }
         };
         let permissions = Arc::new(
-            crate::permissions::provider::ProviderPermissionContext::new(self.permissions.clone())
+            crate::permissions::provider::ProviderPermissionContext::new(authority.clone())
                 .with_ownership(self.binding_collection.registry(&binding.id)?)
                 .with_host_tools(&tools)
                 .track_tool_work(context.tool_admission.clone()),
@@ -3557,7 +3560,7 @@ impl ProviderBridge {
     }
 
     /// Find the live host whose current ownership registry still matches `binding`'s original.
-    async fn consuming_host(&self, binding: &BindingId) -> Result<Arc<HostSession>, ProviderError> {
+    async fn consuming_host(&self, binding: &BindingId) -> Result<Arc<ProviderThread>, ProviderError> {
         let original = self.binding_collection.registry(binding)?;
         let sessions = self.sessions.lock().await;
         sessions
@@ -3762,7 +3765,7 @@ impl ProviderBridge {
     }
 
     /// Allocate only host delivery state; native initialization remains explicit.
-    async fn session(&self, owner: ThreadOwner) -> Arc<HostSession> {
+    async fn session(&self, owner: ThreadOwner) -> Arc<ProviderThread> {
         self.sessions
             .lock()
             .await
@@ -3771,7 +3774,7 @@ impl ProviderBridge {
                 self.binding_collection.begin_owner(&owner);
                 let (sender, receiver) = mpsc::unbounded_channel();
                 let owner_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                Arc::new(HostSession {
+                Arc::new(ProviderThread {
                     process_scope: owner.is_root().then(|| {
                         let scope = Arc::new(super::process_scope::ProcessScope::new(&self.root));
                         self.instance.register_processes(scope.clone());
@@ -3914,7 +3917,7 @@ where
 async fn relay_events(
     owner: ThreadOwner,
     mut events: ProviderEventStream,
-    host: Arc<HostSession>,
+    host: Arc<ProviderThread>,
     lifetime: NativeBindingLifetime,
     mut stopping: tokio::sync::watch::Receiver<Option<forge_provider_api::EventSequence>>,
 ) -> Result<(), ProviderError> {
@@ -3924,7 +3927,7 @@ async fn relay_events(
         retired,
         collection,
     } = lifetime;
-    struct ClosedObservation(Arc<HostSession>);
+    struct ClosedObservation(Arc<ProviderThread>);
     impl Drop for ClosedObservation {
         fn drop(&mut self) {
             let mut state = self
@@ -4158,7 +4161,7 @@ async fn relay_events(
                 }
                 if sender
                     .send(Ok(ProviderObservation {
-                        event: super::session_execution::OwnerObservation::Event(
+                        event: super::session_execution::QueueItem::Event(
                             super::events::HarnessEvent::Native {
                                 source: super::events::NativeEventSource {
                                     binding_id: binding.clone(),
@@ -4247,7 +4250,7 @@ async fn relay_events(
 /// An owner that announced its stop collects the binding itself. The relay closes
 /// the binding only when the receiver disappeared without an [`OwnerStop`].
 async fn retire_closed_owner(
-    host: &HostSession,
+    host: &ProviderThread,
     binding: &BindingId,
     retired: &Mutex<bool>,
     retiring: &std::sync::atomic::AtomicBool,
@@ -4270,7 +4273,7 @@ async fn retire_closed_owner(
 }
 
 /// Join retained host event producers before forgetting their invocation authority.
-async fn collect_invocations(session: &HostSession) -> Result<(), ProviderError> {
+async fn collect_invocations(session: &ProviderThread) -> Result<(), ProviderError> {
     let invocations = session
         .invocations
         .lock()
@@ -4309,7 +4312,7 @@ async fn collect_selected_invocations(
 /// Configuration, settlement, and compaction need proof of consumption, so an owner that
 /// refused the position or exited fails the wait.
 async fn wait_for_watermark(
-    host: &HostSession,
+    host: &ProviderThread,
     watermark: forge_provider_api::EventSequence,
 ) -> Result<(), ProviderError> {
     match wait_for_consumption(host, watermark).await? {
@@ -4326,7 +4329,7 @@ async fn wait_for_watermark(
 /// past the watermark, or its receiver is gone. Without that, a close holding provider
 /// admission would wait forever on a fenced or exited owner.
 async fn wait_for_consumption(
-    host: &HostSession,
+    host: &ProviderThread,
     watermark: forge_provider_api::EventSequence,
 ) -> Result<WatermarkProgress, ProviderError> {
     loop {

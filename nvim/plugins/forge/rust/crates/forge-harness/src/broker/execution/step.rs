@@ -689,7 +689,7 @@ impl HarnessBroker {
             }
             let is_root_turn_completed = matches!(
                 &observation,
-                OwnerObservation::Event(HarnessEvent::Native { scope, event, .. })
+                QueueItem::Event(HarnessEvent::Native { scope, event, .. })
                     if scope.owner() == transaction.state.scope.owner()
                     && matches!(
                         event.as_ref(),
@@ -700,7 +700,7 @@ impl HarnessBroker {
                     )
             );
             let root_thread_event = matches!(&observation,
-            OwnerObservation::Event(HarnessEvent::Native { event, scope, .. })
+            QueueItem::Event(HarnessEvent::Native { event, scope, .. })
                 if scope.owner() == transaction.state.scope.owner()
                 && matches!(event.as_ref(), ProviderEvent::Thread {
                     event: forge_provider_api::ThreadEvent::ContextUsage(_)
@@ -709,7 +709,7 @@ impl HarnessBroker {
                 }));
             // Keep late child items on their original observation path even after a successor starts.
             let delivery = if root_thread_event
-                || matches!(&observation, OwnerObservation::Event(event) if observed_agents::is_child(event))
+                || matches!(&observation, QueueItem::Event(event) if observed_agents::is_child(event))
                 || observation.scope().invocation().is_some_and(|scope| {
                     scope.exchange_id
                         == forge_provider_api::ExchangeId::from(
@@ -721,12 +721,12 @@ impl HarnessBroker {
             } else {
                 let mut events = Vec::new();
                 let applied = match &observation {
-                    crate::provider::session_execution::OwnerObservation::HostFileChange {
+                    crate::provider::session_execution::QueueItem::HostFileChange {
                         binding_id,
                         scope,
                         change,
                     } => Some(self.apply_observed_file_change(binding_id, scope, change)?),
-                    crate::provider::session_execution::OwnerObservation::Event(
+                    crate::provider::session_execution::QueueItem::Event(
                         crate::provider::HarnessEvent::Native {
                             scope,
                             event: native_event,
@@ -744,8 +744,8 @@ impl HarnessBroker {
                         );
                         None
                     }
-                    crate::provider::session_execution::OwnerObservation::Event(_)
-                    | crate::provider::session_execution::OwnerObservation::InputAcceptance {
+                    crate::provider::session_execution::QueueItem::Event(_)
+                    | crate::provider::session_execution::QueueItem::InputAcceptance {
                         ..
                     } => {
                         events.extend(self.observe_session_event(observation)?);
@@ -807,7 +807,7 @@ impl HarnessBroker {
         {
             match transaction.native.events.try_next() {
                 Ok(Some(event)) => {
-                    crate::provider::session_execution::OwnerObservation::retain_in(
+                    crate::provider::session_execution::QueueItem::retain_in(
                         &mut transaction.pending_session_observations,
                         event,
                     );
@@ -831,7 +831,7 @@ impl HarnessBroker {
                         transaction.inbox_claim = None;
                     }
                     for event in events {
-                        crate::provider::session_execution::OwnerObservation::retain_in(
+                        crate::provider::session_execution::QueueItem::retain_in(
                             &mut transaction.pending_session_observations,
                             event,
                         );

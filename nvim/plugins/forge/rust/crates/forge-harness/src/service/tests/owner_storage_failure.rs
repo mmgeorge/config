@@ -1,5 +1,5 @@
 use super::super::native_permission;
-use super::super::{HarnessBroker, SessionController, prompt};
+use super::super::{HarnessBroker, Session, prompt};
 use super::bootstrap::initialize;
 use crate::error::{Context, Result};
 use crate::protocol::configuration::{PermissionChange, PermissionCommand};
@@ -82,7 +82,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         broker.permission_coordinator(),
         native,
     ));
-    let controller = SessionController::new(broker).await?;
+    let controller = Session::new(broker).await?;
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
@@ -113,7 +113,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     )?;
     let mut operation = Box::pin(
         controller
-            .exchange_owner
+            .executor
             .execute_identified(command.clone(), sink.clone()),
     );
     tokio::select! {
@@ -122,7 +122,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     }
     let mut duplicate = Box::pin(
         controller
-            .exchange_owner
+            .executor
             .execute_identified(command.clone(), sink.clone()),
     );
     assert!(futures_util::poll!(duplicate.as_mut()).is_pending());
@@ -130,12 +130,12 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     queued_command.id = crate::exchange::command::CommandId::new("storage-failed-queued")?;
     let mut queued = Box::pin(
         controller
-            .exchange_owner
+            .executor
             .execute_identified(queued_command.clone(), sink.clone()),
     );
     assert!(futures_util::poll!(queued.as_mut()).is_pending());
     let queued_state = controller
-        .exchange_owner
+        .executor
         .command_status(queued_command.id.clone())
         .await?
         .context("the owner did not admit the queued command")?;
@@ -207,7 +207,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         );
     }
     let rejected = controller
-        .exchange_owner
+        .executor
         .execute_identified(queued_command, sink.clone())
         .await;
     assert!(
@@ -239,7 +239,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     assert_eq!(release.available_permits(), 0);
     release.add_permits(1);
     controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.changed.notify_one();
+    controller.input.changed.notify_one();
     async {
         while !collected.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -258,7 +258,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         history.failure(&scope).is_some(),
         "the failed scope must stay fenced"
     );
-    controller.exchange_owner.close().await;
+    controller.executor.close().await;
     reader.abort();
     Ok(())
 }

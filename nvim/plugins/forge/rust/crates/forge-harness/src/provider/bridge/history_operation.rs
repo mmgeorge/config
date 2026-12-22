@@ -15,7 +15,7 @@ use forge_provider_api::{
 use tokio::sync::OnceCell;
 
 use super::super::operation::{self, OperationControl};
-use super::HostSession;
+use super::ProviderThread;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HistoryKind {
@@ -61,14 +61,14 @@ struct RetainedRequest<T> {
 
 /// Bind compaction to the exact reader whose watermark must settle, including after replacement.
 pub(super) struct CompactionTarget {
-    host: Arc<HostSession>,
+    host: Arc<ProviderThread>,
     owner: ThreadOwner,
     binding: BindingId,
 }
 
 impl CompactionTarget {
     /// Create a target while bridge admission still protects the binding and its reader.
-    pub(super) fn new(host: Arc<HostSession>, owner: ThreadOwner, binding: BindingId) -> Self {
+    pub(super) fn new(host: Arc<ProviderThread>, owner: ThreadOwner, binding: BindingId) -> Self {
         Self {
             host,
             owner,

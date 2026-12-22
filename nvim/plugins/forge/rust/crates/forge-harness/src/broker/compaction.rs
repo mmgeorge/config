@@ -35,7 +35,7 @@ pub(crate) struct OwnedCompaction {
     provenance: CompactionProvenance,
     provider_session_id: forge_provider_api::ProviderSessionId,
     task: Option<crate::task::TaskPermit>,
-    observer: Arc<crate::provider::session_execution::SessionObservationInbox>,
+    observer: Arc<crate::provider::session_execution::EventQueue>,
     compaction: crate::provider::Compaction,
     record: CompactionRecord,
 }

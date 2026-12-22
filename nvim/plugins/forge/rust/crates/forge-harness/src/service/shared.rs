@@ -61,8 +61,8 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
 }
 
 pub(super) async fn dispatch(
-    runtime: &SessionRuntime,
-    registry: Arc<SessionControllerRegistry>,
+    runtime: &HarnessHost,
+    registry: Arc<SessionRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -300,7 +300,7 @@ pub(super) async fn dispatch(
 
 /// Archive an existing card without opening its session or following a link to another owner.
 async fn archive_thread(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     id: String,
     target: ArchiveThread,
     messages: &MessageSender,
@@ -343,7 +343,7 @@ impl InitializeRequest {
 
 /// Apply the same provider and model defaults to fresh chats and standalone discussions.
 fn new_session_request(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     provider: Option<&str>,
     workspace: Option<&str>,
 ) -> Result<InitializeRequest> {
@@ -366,7 +366,7 @@ fn new_session_request(
 
 /// Reserve a discussion or reopen the owner of the matching persisted reservation.
 async fn open_thread(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     origin_session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -446,7 +446,7 @@ async fn open_thread(
         })
         .await
         .context("standalone discussion initialization worker failed")??;
-        let child = SessionController::new(broker).await?;
+        let child = Session::new(broker).await?;
         registry
             .controller_by_id
             .write()
@@ -502,7 +502,7 @@ struct Resources {
 }
 
 async fn settings(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -526,7 +526,7 @@ async fn settings(
         None => None,
     };
     let workspace = if let Some(controller) = &controller {
-        controller.catalog_request.read().await.workspace.clone()
+        controller.provider.catalog.read().await.workspace.clone()
     } else {
         let path = query
             .target
@@ -953,12 +953,12 @@ async fn settings(
 
 /// Protect a session edit before saving. Detached requests save defaults for future opens.
 async fn commit_resource_settings<T>(
-    controller: Option<&SessionController>,
+    controller: Option<&Session>,
     changes: Vec<CapabilityId>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     if let Some(controller) = controller.filter(|_| !changes.is_empty()) {
-        let request = controller.catalog_request.read().await.clone();
+        let request = controller.provider.catalog.read().await.clone();
         return controller
             .provider_handle()
             .commit_resource_settings(request, &changes, commit)
@@ -969,8 +969,8 @@ async fn commit_resource_settings<T>(
 
 /// Keep workspace probes disposable and reject replies from a replaced binding.
 pub(super) async fn query_catalog<T, F>(
-    registry: &SessionControllerRegistry,
-    controller: Option<&SessionController>,
+    registry: &SessionRegistry,
+    controller: Option<&Session>,
     provider: &str,
     workspace: &str,
     read: impl FnOnce(Arc<crate::provider::Provider>, forge_provider_api::QueryContext) -> F,
@@ -984,7 +984,7 @@ where
             adapter.descriptor().kind.as_str() == provider,
             "session provider changed"
         );
-        let request = controller.catalog_request.read().await.clone();
+        let request = controller.provider.catalog.read().await.clone();
         let query = adapter.query_context(&request).await?;
         (adapter, query)
     } else {
@@ -1000,7 +1000,7 @@ where
     .await
     .context("provider discovery exceeded 30 seconds");
     if let Some(controller) = controller {
-        let request = controller.catalog_request.read().await.clone();
+        let request = controller.provider.catalog.read().await.clone();
         ensure!(
             Arc::ptr_eq(&adapter, &controller.provider_handle())
                 && adapter.query_context(&request).await? == query,
@@ -1015,7 +1015,7 @@ where
 }
 
 async fn profiles(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -1030,7 +1030,7 @@ async fn profiles(
         .map(|owner| owner.provider_handle().descriptor().kind.clone())
         .unwrap_or_else(|| registry.initialize.provider.kind.clone());
     let workspace = match &controller {
-        Some(owner) => owner.catalog_request.read().await.workspace.clone(),
+        Some(owner) => owner.provider.catalog.read().await.workspace.clone(),
         None => registry.initialize.workspace.clone(),
     };
     let change = (method == RuntimeMethod::AgentProfileSave)
@@ -1087,7 +1087,7 @@ async fn profiles(
 }
 
 async fn pins(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
@@ -1119,7 +1119,7 @@ async fn pins(
 }
 
 async fn trace(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -1196,7 +1196,7 @@ async fn preview_native_import(
 }
 
 async fn permissions(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
@@ -1235,7 +1235,7 @@ async fn permissions(
 }
 
 async fn list_sessions(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     request: Request,
 ) -> Result<Vec<SessionListEntry>> {
     let params = request
@@ -1254,7 +1254,7 @@ async fn list_sessions(
         .await
         .iter()
         .map(|(session_id, controller)| {
-            let queue = controller.coordinator.submissions.snapshot()?;
+            let queue = controller.input.snapshot()?;
             Ok((session_id.clone(), !queue.messages.is_empty()))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
@@ -1280,7 +1280,7 @@ async fn list_sessions(
 /// transaction checks its saved exchanges and checks. The returned permit keeps a turn
 /// from starting until creation commits.
 async fn require_idle_source(
-    registry: &SessionControllerRegistry,
+    registry: &SessionRegistry,
     source_id: &str,
 ) -> Result<Option<crate::command::ExecutionPermit>> {
     let Some(controller) = registry
@@ -1292,11 +1292,11 @@ async fn require_idle_source(
     else {
         return Ok(None);
     };
-    let permit = controller.coordinator.execution.try_acquire().map_err(|_| {
+    let permit = controller.execution.try_acquire().map_err(|_| {
         crate::error::HarnessError::Rejected("cannot fork to another provider while the chat is working; wait for it to finish or stop it".to_string())
     })?;
     ensure!(
-        !controller.coordinator.submissions.has_pending()?.1,
+        !controller.input.has_pending()?.1,
         "cannot fork to another provider while the chat has queued input; send or clear it first"
     );
     ensure!(
@@ -1316,7 +1316,7 @@ async fn require_idle_source(
 /// An explicit model and optional reasoning effort must match the destination catalog before
 /// creation. The selection belongs to the new conversation, not its workspace defaults.
 pub(super) async fn create_session(
-    registry: Arc<SessionControllerRegistry>,
+    registry: Arc<SessionRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
@@ -1396,7 +1396,7 @@ pub(super) async fn create_session(
     .await
     .context("new session initialization worker failed")??;
     drop(idle);
-    let controller = SessionController::new(broker).await?;
+    let controller = Session::new(broker).await?;
     let session_id = controller.observer.session_id().to_owned();
     registry
         .controller_by_id

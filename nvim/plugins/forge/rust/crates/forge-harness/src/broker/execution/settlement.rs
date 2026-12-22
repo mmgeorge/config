@@ -471,7 +471,7 @@ impl ForegroundFinalization {
 
     pub(crate) fn settlement_committed(
         &mut self,
-        engine: Arc<crate::provider::session_execution::SessionExecution>,
+        engine: Arc<crate::provider::session_execution::ThreadExecution>,
         scope: crate::provider::InvocationScope,
         result: Result<(), crate::provider::session_execution::SettlementError>,
     ) -> Result<ForegroundAction> {
@@ -2695,6 +2695,9 @@ impl HarnessBroker {
                 guard.cancel_definite()?;
                 return self.finish_goal_effects(finalization);
             }
+            if matches!(error.kind(), crate::error::HarnessError::TaskProgressRolledBack(_)) {
+                guard.cancel_definite()?;
+            }
             return Err(error);
         }
         let id = interaction::goal_evidence_id(staged)?;
@@ -2782,7 +2785,7 @@ mod cancellation_tests {
     async fn indexed_mock_exchange_closes_after_interrupted_check_and_native_ack() -> Result<()> {
         use crate::{
             checks::{CheckState, ConfigSnapshot},
-            provider::{mock_response::MockResponseCommand, session_execution::OwnerObservation},
+            provider::{mock_response::MockResponseCommand, session_execution::QueueItem},
             storage::test::event_history,
         };
         use forge_provider_api::testing::{
@@ -2871,7 +2874,7 @@ mod cancellation_tests {
         let outcome = (*outcome)?;
         broker.collect_foreground_observations(&mut transaction)?;
         while let Some(observation) = transaction.pending_session_observations.pop_front() {
-            if matches!(&observation, OwnerObservation::Event(crate::provider::HarnessEvent::Native { event, .. })
+            if matches!(&observation, QueueItem::Event(crate::provider::HarnessEvent::Native { event, .. })
                 if matches!(event.as_ref(), forge_provider_api::ProviderEvent::Turn { .. }))
             {
                 broker

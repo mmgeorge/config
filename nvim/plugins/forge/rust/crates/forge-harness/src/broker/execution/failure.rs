@@ -88,14 +88,14 @@ pub(crate) struct FailureBaselineResult {
 /// Transfer an uncollected baseline to the registry if its foreground waiter disappears.
 struct AbortedBaseline {
     task: Option<crate::checkpoint::CheckpointTask>,
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
 }
 
 impl AbortedBaseline {
     /// Stop the baseline while retaining its handle until an explicit join.
     fn new(
         task: Option<crate::checkpoint::CheckpointTask>,
-        registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+        registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     ) -> Self {
         if let Some(task) = &task {
             task.0.abort();
@@ -219,7 +219,7 @@ impl FailureBaselineJob {
 
 /// Own the staged admission's provider fence and activated baseline worker.
 pub(crate) struct AdmissionCleanupJob {
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
     baseline: AdmissionBaseline,
     native: AdmissionNativeCollection,

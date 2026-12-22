@@ -14,10 +14,10 @@ use super::{
     compaction::{CompactionEvent, CompactionProgress, ContextCompactionRun},
     failure::OperationFailure,
     input_receipts::{
-        InputAbandonment, InputDispatchActivity, InputExecutionResult, InputReceiptFact,
-        InputReceipts,
+        InputAbandonment, InputDispatchActivity, InputExecutionResult, InputOutcome,
+        PendingInputs,
     },
-    services::{OwnerServices, ProviderGenerationPermit},
+    services::{ExecutionServices, GenerationGuard},
     settings::{SettingsEvent, SettingsProgress, SettingsRun},
     transition::{
         CheckCollectionPolicy, ExchangeStop, RetainedTransition, TransitionEvent,
@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// Retain owner-acquired root capabilities until a queue claim installs its delivery stages.
-pub(crate) struct InputDeliveryOffer {
+pub(crate) struct PromptOffer {
     /// Exact queued revision selected at the owner mutation boundary.
     pub(crate) input: InputRevision,
     /// Pending work selected directly from its owning domain state.
@@ -47,7 +47,7 @@ pub(crate) struct InputDeliveryOffer {
 }
 
 /// Retain owner-acquired steering capabilities until its claimed input is installed.
-pub(crate) struct SteeringDeliveryOffer {
+pub(crate) struct SteeringOffer {
     /// Exact queued revision selected at the owner mutation boundary.
     pub(crate) input: InputRevision,
     pub(crate) direct: Option<Box<InputMessage>>,
@@ -59,18 +59,18 @@ pub(crate) struct SteeringDeliveryOffer {
 
 /// Capture a steering destination without selecting a newer invocation after asynchronous preparation.
 #[derive(Clone)]
-pub(super) struct SteeringDispatchTarget {
+pub(super) struct SteeringRoute {
     parent: crate::provider::SteeringTarget,
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    registry: Arc<crate::provider::session_execution::ThreadRegistry>,
     owner: crate::provider::ThreadOwner,
-    engine: Arc<tokio::sync::OnceCell<Arc<crate::provider::session_execution::SessionExecution>>>,
+    engine: Arc<tokio::sync::OnceCell<Arc<crate::provider::session_execution::ThreadExecution>>>,
 }
 
-impl SteeringDispatchTarget {
+impl SteeringRoute {
     /// Capture one active parent receiver, retaining the corresponding execution registry.
     pub(super) fn parent(
         target: crate::provider::SteeringTarget,
-        registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+        registry: Arc<crate::provider::session_execution::ThreadRegistry>,
         owner: crate::provider::ThreadOwner,
     ) -> Self {
         Self {
@@ -84,7 +84,7 @@ impl SteeringDispatchTarget {
     /// Deliver to the captured receiver/scope using one retained engine for dispatch and collection.
     async fn steer(
         &self,
-        generation: &ProviderGenerationPermit,
+        generation: &GenerationGuard,
         input: crate::provider::SteeringInput,
     ) -> Result<(), crate::provider::ProviderError> {
         self.execution(generation).await?;
@@ -94,9 +94,9 @@ impl SteeringDispatchTarget {
     /// Get one immutable engine binding under the admitted provider generation.
     async fn execution(
         &self,
-        generation: &ProviderGenerationPermit,
+        generation: &GenerationGuard,
     ) -> Result<
-        &Arc<crate::provider::session_execution::SessionExecution>,
+        &Arc<crate::provider::session_execution::ThreadExecution>,
         crate::provider::ProviderError,
     > {
         if !self.registry.matches(generation.provider()) {
@@ -118,7 +118,7 @@ enum InputDestination {
         check_owner: Option<crate::provider::ExchangeId>,
     },
     Steering {
-        target: SteeringDispatchTarget,
+        target: SteeringRoute,
         order: Option<OwnedSemaphorePermit>,
     },
 }
@@ -146,7 +146,7 @@ impl InputDestination {
 }
 
 /// Retain one claimed input from preparation through its final receipt application.
-pub(super) struct InputDeliveryRun {
+pub(super) struct InputSend {
     pub(super) input: InputRevision,
     pub(super) messages: Option<MessageSender>,
     message: InputMessage,
@@ -160,12 +160,12 @@ pub(super) struct InputDeliveryRun {
     collected: bool,
     execution: Option<ExecutionPermit>,
     control: Option<OwnedSemaphorePermit>,
-    generation: Option<ProviderGenerationPermit>,
+    generation: Option<GenerationGuard>,
     terminal_events: Vec<SessionEvent>,
     destination: InputDestination,
 }
 
-impl InputDeliveryRun {
+impl InputSend {
     pub(super) fn direct_task(&self) -> bool {
         self.message.route().is_none() && self.message.purpose.task_receipt().is_some()
     }
@@ -186,7 +186,7 @@ impl InputDeliveryRun {
 
     pub(super) fn fail_direct_source(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), super::input_receipts::InputReceiptError> {
         if self.direct_source() {
             super::input_receipts::fail_direct_source(
@@ -205,7 +205,7 @@ impl InputDeliveryRun {
         control: OwnedSemaphorePermit,
         messages: Option<MessageSender>,
         check_owner: Option<crate::provider::ExchangeId>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Self {
         Self::start_preparation(
             message,
@@ -222,9 +222,9 @@ impl InputDeliveryRun {
         message: InputMessage,
         control: OwnedSemaphorePermit,
         order: OwnedSemaphorePermit,
-        target: SteeringDispatchTarget,
+        target: SteeringRoute,
         messages: MessageSender,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Self {
         Self::start_preparation(
             message,
@@ -245,7 +245,7 @@ impl InputDeliveryRun {
         execution: Option<ExecutionPermit>,
         control: OwnedSemaphorePermit,
         messages: Option<MessageSender>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         destination: InputDestination,
     ) -> Self {
         let input = InputRevision {
@@ -428,8 +428,8 @@ impl InputDeliveryRun {
         event: InputDeliveryEvent,
         foreground: TurnStatus,
         broker: &mut HarnessBroker,
-        services: &OwnerServices,
-        receipts: &mut InputReceipts,
+        services: &ExecutionServices,
+        receipts: &mut PendingInputs,
         admission: InputEffectAdmission,
     ) -> Result<InputDeliveryProgress, OperationFailure> {
         let can_commit = admission.can_commit;
@@ -797,13 +797,7 @@ impl InputDeliveryRun {
                         services,
                     )
                 } else {
-                    receipts.apply(
-                        InputReceiptFact::Prepared {
-                            input: self.input.clone(),
-                            submission: submission.clone(),
-                        },
-                        services,
-                    )
+                    receipts.register(self.input.clone(), submission.clone(), None, services)
                 }
                 .map_err(|error| OperationFailure::Domain(error.into()))?;
                 if matches!(
@@ -832,7 +826,7 @@ impl InputDeliveryRun {
                 {
                     let changed = receipts
                         .apply(
-                            InputReceiptFact::Abandoned {
+                            InputOutcome::Abandoned {
                                 submission: submission.receipt_id().clone(),
                                 reason,
                             },
@@ -989,7 +983,7 @@ impl InputDeliveryRun {
                         if let Some(reason) = reason {
                             let input = receipts
                                 .apply(
-                                    InputReceiptFact::Abandoned {
+                                    InputOutcome::Abandoned {
                                         submission: submission.receipt_id().clone(),
                                         reason,
                                     },
@@ -1083,7 +1077,7 @@ impl InputDeliveryRun {
                 if outcome.is_err() && undispatched {
                     let input = receipts
                         .apply(
-                            InputReceiptFact::Abandoned {
+                            InputOutcome::Abandoned {
                                 submission: submission.receipt_id().clone(),
                                 reason: if returned_follow_up {
                                     InputAbandonment::FollowUp
@@ -1149,7 +1143,7 @@ impl InputDeliveryRun {
                 }
                 let input = receipts
                     .apply(
-                        InputReceiptFact::Settled {
+                        InputOutcome::Settled {
                             submission: submission.receipt_id().clone(),
                             result: execution,
                             activity,
@@ -1267,7 +1261,7 @@ impl InputDeliveryRun {
         self,
         failure: OperationFailure,
         receipt_failure: Option<super::input_receipts::InputReceiptError>,
-    ) -> RetainedInput {
+    ) -> InputCleanup {
         let mut completion = None;
         let collects_foreground = self.transition.is_some();
         let mut retained = self
@@ -1322,7 +1316,7 @@ impl InputDeliveryRun {
                 completion = Some(InputDeliveryCompletion { work, response })
             }
         }
-        RetainedInput {
+        InputCleanup {
             input: self.input,
             failure,
             receipt_failure,
@@ -1338,7 +1332,7 @@ impl InputDeliveryRun {
     /// Detect steering deferral without failing or discarding a provably unsent draft.
     fn steering_block_reason(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
         if matches!(self.destination, InputDestination::Foreground { .. }) {
             return Ok(None);
@@ -1369,7 +1363,7 @@ impl InputDeliveryRun {
     fn finish_unprepared_steering(
         &mut self,
         reason: InputAbandonment,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<InputDeliveryProgress, OperationFailure> {
         let delivery = match reason {
             InputAbandonment::FollowUp
@@ -1406,13 +1400,13 @@ impl InputDeliveryRun {
         &mut self,
         reason: InputAbandonment,
         submission: Option<&Arc<Submission>>,
-        receipts: &mut InputReceipts,
-        services: &OwnerServices,
+        receipts: &mut PendingInputs,
+        services: &ExecutionServices,
     ) -> Result<InputDeliveryProgress, OperationFailure> {
         let input = if let Some(submission) = submission {
             receipts
                 .apply(
-                    InputReceiptFact::Abandoned {
+                    InputOutcome::Abandoned {
                         submission: submission.receipt_id().clone(),
                         reason,
                     },
@@ -1458,7 +1452,7 @@ impl InputDeliveryRun {
     /// Classify owner-observed interruption before issuing another input effect.
     fn interruption(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         owner_closed: bool,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
         let snapshot = (!self.direct_source())
@@ -1497,7 +1491,7 @@ impl InputDeliveryRun {
     }
 
     /// Reuse root collection without waiting for this input preparation to collect itself.
-    fn collect(&mut self, checks: CheckCollectionPolicy, services: &OwnerServices) {
+    fn collect(&mut self, checks: CheckCollectionPolicy, services: &ExecutionServices) {
         let control = self.control.take().or_else(|| {
             self.transition
                 .as_mut()
@@ -1514,7 +1508,7 @@ impl InputDeliveryRun {
     }
 
     /// Select local compaction or capture attachments after queued settings have committed.
-    fn after_settings(&mut self, services: &OwnerServices) {
+    fn after_settings(&mut self, services: &ExecutionServices) {
         match self.kind {
             DeliveryKind::Compact => {
                 self.work = PreparationWork::Compaction(ContextCompactionRun::new());
@@ -1556,7 +1550,7 @@ impl InputDeliveryRun {
     }
 
     /// Release ordering at queue handoff while retaining native receipt and transport ownership.
-    fn release_steering_order(&mut self, services: &OwnerServices) {
+    fn release_steering_order(&mut self, services: &ExecutionServices) {
         if let InputDestination::Steering { order, .. } = &mut self.destination
             && order.take().is_some()
         {
@@ -1573,7 +1567,7 @@ impl InputDeliveryRun {
 }
 
 /// Retain failed internal input work until actual collection and owner-side fact application.
-pub(super) struct RetainedInput {
+pub(super) struct InputCleanup {
     pub(super) input: InputRevision,
     pub(super) failure: OperationFailure,
     pub(super) receipt_failure: Option<super::input_receipts::InputReceiptError>,
@@ -1666,7 +1660,7 @@ pub(super) struct InputEffectAdmission {
 
 /// Correlate a retained input job or preparation stage with its unique delivery owner.
 pub(super) enum InputDeliveryEvent {
-    Observation(Result<ProviderGenerationPermit, tokio::task::JoinError>),
+    Observation(Result<GenerationGuard, tokio::task::JoinError>),
     Settings(SettingsEvent),
     Compaction(CompactionEvent),
     Transition(TransitionEvent),
@@ -1706,14 +1700,14 @@ enum PreparationWork {
 
 /// Retain the actual send's generation and receipt flight, independently of any waiting observer.
 struct SteeringFlight {
-    target: SteeringDispatchTarget,
-    generation: ProviderGenerationPermit,
+    target: SteeringRoute,
+    generation: GenerationGuard,
     _receipt: crate::provider::submission::SubmissionFlight,
 }
 
 enum DeliveryStage {
     Observation {
-        task: JoinHandle<ProviderGenerationPermit>,
+        task: JoinHandle<GenerationGuard>,
     },
     Work,
     Collecting,

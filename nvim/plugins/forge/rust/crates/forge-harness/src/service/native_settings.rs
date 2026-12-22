@@ -57,7 +57,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 
 /// Submit one settings command; its caller never owns collection or the replacement response.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {

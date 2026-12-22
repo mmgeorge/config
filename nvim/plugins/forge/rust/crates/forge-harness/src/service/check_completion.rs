@@ -4,7 +4,7 @@ use super::*;
 
 /// Wait for owner-controlled completion checks without retaining the broker or transition authority.
 pub(super) async fn drive(
-    controller: &SessionController,
+    controller: &Session,
     broker: MutexGuard<'_, HarnessBroker>,
     request: Request,
     sink: crate::broker::publication::SessionUpdateSink,

@@ -143,7 +143,7 @@ impl CommandQueue {
     /// Prevent interrupted task startup from becoming an automatic readiness resend after recovery.
     pub(super) fn restore_task_delivery(
         &self,
-        services: &super::services::OwnerServices,
+        services: &super::services::ExecutionServices,
     ) -> Result<Option<crate::input::InputUpdate>, CommandJournalError> {
         let task = services
             .tasks

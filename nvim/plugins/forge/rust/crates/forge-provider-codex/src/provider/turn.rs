@@ -58,6 +58,7 @@ pub(super) struct CollectedInvocation {
 pub(super) struct CodexTurnDriver {
     pub(super) session: Arc<CodexBinding>,
     pub(super) started_at_ms: i64,
+    pub(super) route_candidates: Mutex<Option<crate::transport::rpc::RoutingWindow>>,
     pub(super) native_confirmation: Option<forge_provider_api::ResolvedModel>,
     pub(super) admission_model: Option<forge_provider_api::ResolvedModel>,
     pub(super) invalid_model: bool,
@@ -77,6 +78,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
         &self,
         start: forge_provider_api::NativeTurnStart,
     ) -> Result<forge_provider_api::TurnResult, ProviderError> {
+        let _route_candidates = self.route_candidates.lock().await.take();
         start
             .observed_with_native_id(
                 self.started_at_ms,
@@ -558,7 +560,9 @@ async fn observe_execution(
             };
             if native_agents && !lifecycle.is_empty() {
                 session.normalization.lock().await.replay_sensitive = true;
+                let rpc = session.rpc.lock().await;
                 children.link(
+                    &rpc,
                     &native_address,
                     &request.scope,
                     &params,

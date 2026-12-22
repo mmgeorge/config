@@ -15,7 +15,8 @@ local function close(reason)
   if not review then return end
   active = nil
   review.close_reason = reason
-  popup.close(review.window)
+  local focused_tab = vim.api.nvim_win_get_tabpage(review.window) == vim.api.nvim_get_current_tabpage()
+  popup.close(review.window, focused_tab)
 end
 
 ---@param request ForgeApprovalRequest
@@ -35,10 +36,11 @@ function M.open(request, host, path)
   local preview_id = "report-review:" .. request.request_id
   local rendered, submitting = false, false
   local function resolve(choice, complete)
+    if not host.current() then return end
     host.resolve(request.request_id, { { item_id = target.target_id, choice_id = choice } }, complete)
   end
   local function decide(choice)
-    if active ~= review or submitting then return end
+    if active ~= review or not host.current() or submitting then return end
     submitting = true
     resolve(choice, function(resolved)
       submitting = false

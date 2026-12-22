@@ -34,7 +34,7 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 
 /// Submit one immutable policy change and wait for committed policy plus any required handoff.
 pub(super) async fn apply(
-    controller: &SessionController,
+    controller: &Session,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {

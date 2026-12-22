@@ -13,7 +13,7 @@ use super::{
     },
     failure::OperationFailure,
     queue::QueuedCommand,
-    services::OwnerServices,
+    services::ExecutionServices,
     transition::{
         CheckCollectionPolicy, ExchangeStop, RetainedTransition, StopIntent, TransitionEvent,
         TransitionFailure, TransitionOutcome, TransitionProgress, TurnStatus,
@@ -51,7 +51,7 @@ pub(super) struct TaskCommandRun {
 impl TaskCommandRun {
     /// Acquire compatibility control once for lifecycle commands; collection inherits that capability.
     /// Local policy changes rely on the task mutation fence and do not acquire native lanes.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(command: QueuedCommand, services: &ExecutionServices) -> Self {
         let stage = Self::first_stage(&command, services);
         Self {
             command,
@@ -66,7 +66,7 @@ impl TaskCommandRun {
         }
     }
 
-    fn first_stage(command: &QueuedCommand, services: &OwnerServices) -> TaskStage {
+    fn first_stage(command: &QueuedCommand, services: &ExecutionServices) -> TaskStage {
         let local = matches!(
             &command.record.request.command,
             Command::Task(TaskCommand::SetAutoAccept(_))
@@ -89,7 +89,7 @@ impl TaskCommandRun {
         selection: &super::command::PlanExecutionSelection,
         validated: &crate::broker::ValidatedPlanExecution,
         owner: Option<crate::timeline::TimelineOwner>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> crate::error::Result<Option<crate::timeline::TimelineOwner>> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
         let session = services.observer.session_id();
@@ -146,7 +146,7 @@ impl TaskCommandRun {
     /// Preserve a definite failed acceptance instead of leaving its timeline waiting forever.
     pub(super) fn reject_recorded_acceptance(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         reason: &str,
     ) -> crate::error::Result<()> {
         use crate::storage::TerminalDisposition;
@@ -220,7 +220,7 @@ impl TaskCommandRun {
     /// change replaced or revised, is left as it is.
     pub(super) fn pause_undispatched_task(
         &self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> crate::error::Result<bool> {
         let committed = match &self.checkpoint {
             Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
@@ -530,7 +530,7 @@ impl TaskCommandRun {
         event: TaskCommandEvent,
         foreground: TurnStatus,
         broker: &mut crate::broker::HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         can_commit: bool,
         can_deliver: bool,
     ) -> Result<TaskCommandProgress, OperationFailure> {
@@ -1124,7 +1124,7 @@ impl TaskCommandRun {
     fn prepare(
         &mut self,
         broker: &mut crate::broker::HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         foreground: TurnStatus,
     ) -> Result<TaskCommandProgress, OperationFailure> {
         let current = services.tasks.current().map_err(OperationFailure::Domain)?;
@@ -1450,7 +1450,7 @@ impl TaskCommandRun {
         &mut self,
         intent: TaskCommand,
         prior: Option<crate::task::TaskPermit>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), OperationFailure> {
         let current = services.tasks.current().map_err(OperationFailure::Domain)?;
         match &prior {
@@ -1531,7 +1531,7 @@ impl TaskCommandRun {
         selection: super::command::PlanExecutionSelection,
         validated: crate::broker::ValidatedPlanExecution,
         prior: Option<crate::task::TaskPermit>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), OperationFailure> {
         let current = services.tasks.current().map_err(OperationFailure::Domain)?;
         match &prior {
@@ -1585,7 +1585,7 @@ impl TaskCommandRun {
         &mut self,
         request: TaskCreation,
         prior: Option<crate::task::TaskPermit>,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), OperationFailure> {
         let current = services.tasks.current().map_err(OperationFailure::Domain)?;
         match &prior {
@@ -1680,7 +1680,7 @@ impl TaskCommandRun {
         &mut self,
         mutation: TaskCollection,
         broker: &mut crate::broker::HarnessBroker,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<TaskCommandProgress, OperationFailure> {
         self.outcome_owner = broker
             .owner_task_outcome_notice()
@@ -1706,7 +1706,7 @@ impl TaskCommandRun {
     /// Claim the committed task's original input and transfer capabilities into shared delivery.
     fn prepare_input(
         &mut self,
-        services: &OwnerServices,
+        services: &ExecutionServices,
         capabilities: TaskDeliveryCapabilities,
     ) -> Result<TaskCommandProgress, OperationFailure> {
         // Revalidate task authority before enabling delivery or producing any task input.
@@ -1794,7 +1794,7 @@ impl TaskCommandRun {
     fn withdraw_refused_acceptance(
         &self,
         failure: &TaskCommandFailure,
-        services: &OwnerServices,
+        services: &ExecutionServices,
     ) -> Result<(), OperationFailure> {
         if !matches!(
             failure,
@@ -1820,7 +1820,7 @@ impl TaskCommandRun {
         Ok(())
     }
 
-    fn reconcile_source_artifacts(&self, services: &OwnerServices) -> Result<(), OperationFailure> {
+    fn reconcile_source_artifacts(&self, services: &ExecutionServices) -> Result<(), OperationFailure> {
         let source = match &self.command.record.request.command {
             Command::Task(intent) => intent
                 .plan_source()
@@ -2104,7 +2104,7 @@ fn task_owns_plan(current: Option<&crate::task::Task>, source: &PlanSelection) -
 fn validate_question_continuation(
     request: &super::command::WorkflowContinuationRequest,
     current: Option<&crate::task::Task>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<(), OperationFailure> {
     use super::command::{QuestionWorkflow, WorkflowContinuationTarget};
     let WorkflowContinuationTarget::Questions(selection) = &request.target else {
@@ -2169,7 +2169,7 @@ fn validate_question_continuation(
 fn prepare_workflow_continuation(
     request: super::command::WorkflowContinuationRequest,
     current: Option<&crate::task::Task>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<TaskCommit, OperationFailure> {
     use super::command::{QuestionWorkflow, WorkflowContinuationTarget};
     let store = crate::storage::HistoryReader::current(&services.root)

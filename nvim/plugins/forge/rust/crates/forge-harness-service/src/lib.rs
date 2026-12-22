@@ -10,7 +10,7 @@ use forge_harness::{
     buffer::session::PresentationRequest,
     markdown_math::MarkdownMath,
     protocol::RuntimeMethod,
-    service::{self, InitializationMode, SessionHandle, SessionQuestion, SessionRuntime},
+    service::{self, InitializationMode, SessionHandle, SessionQuestion, HarnessHost},
 };
 use forge_protocol::{
     message::{Request, Response},
@@ -38,7 +38,7 @@ pub struct PreparedOwner(SessionHandle);
 /// Translate host requests while Harness owns session state and execution.
 pub struct HarnessService {
     /// Shared application runtime for direct operations such as generation and shutdown.
-    pub sessions: SessionRuntime,
+    pub sessions: HarnessHost,
 }
 
 impl HarnessService {
@@ -50,7 +50,7 @@ impl HarnessService {
         syntax: Arc<SourceAnalysis>,
     ) -> Self {
         Self {
-            sessions: SessionRuntime::new(providers, repositories, diff, syntax),
+            sessions: HarnessHost::new(providers, repositories, diff, syntax),
         }
     }
 

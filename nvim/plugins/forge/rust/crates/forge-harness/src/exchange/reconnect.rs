@@ -1,7 +1,7 @@
 //! Capture a coherent owner snapshot while a bounded lease pauses outbound publication.
 
 use super::publication::{PublicationError, PublicationLease};
-use super::services::OwnerServices;
+use super::services::ExecutionServices;
 
 /// Keep response content and its output barrier together until transport reports complete admission.
 pub(crate) struct ReconnectSnapshot {
@@ -32,7 +32,7 @@ pub(crate) struct ReconnectResponse {
 
 impl ReconnectConfirmation {
     /// Confirm that the admitted response still holds the current output lease.
-    pub(super) fn confirm(self, services: &OwnerServices) -> Result<(), ReconnectError> {
+    pub(super) fn confirm(self, services: &ExecutionServices) -> Result<(), ReconnectError> {
         services.publications.confirm_reconciliation(&self.lease)?;
         Ok(())
     }
@@ -79,7 +79,7 @@ impl ReconnectError {
 /// Capture state at a coherent boundary in the live publication queue.
 pub(super) fn capture(
     snapshot: impl FnOnce() -> crate::error::Result<crate::broker::BrokerSnapshot>,
-    services: &OwnerServices,
+    services: &ExecutionServices,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
     let lease = services.publications.begin_reconciliation()?;
     let live_boundary = services.publications.live_boundary();
