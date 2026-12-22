@@ -206,7 +206,7 @@ impl BindingState {
         if result.is_err() && self.turn.is_active() {
             session
                 .generation
-                .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
+                .fail(forge_provider_api::ExecutionFault::CompletionUnconfirmed);
         }
         result
     }

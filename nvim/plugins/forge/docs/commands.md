@@ -1867,17 +1867,21 @@ the frame that shows `Cancelled`, while reasoning, commentary, and tool rows sta
 Its text remains in session history. Completed responses remain visible, including those
 completed before the provider consumes a steering message.
 
+When the provider confirms a turn ended but Forge cannot establish its outcome,
+the exchange shows a yellow dot and the `Unknown` label. You can send a follow-up
+after the exchange settles. Automatic retries and plan or goal advancement require
+their usual confirmed outcomes.
+
 Copilot can finish processing after commentary without a separately labeled final
 answer. In that case, Forge also displays the last commentary as a final response,
 with the same text in both places. The original commentary keeps its tools.
 An explicitly empty final answer does not produce a replacement response.
 
-`Tools · successful/total` groups stay folded while calls run. Only a denied count
-appears in parentheses before the duration, when nonzero; failed, cancelled, and
-interrupted calls lower the successful count without a count of their own. Expand a
-group to see its calls, then expand an individual call to read its output. Each call's
-bullet shows its outcome: green for a successful or running call, red for a failed one,
-orange for a denied one, and gray for one that was cancelled or interrupted.
+`Tools · successful/total` groups stay folded while calls run. A nonzero denied count
+appears in parentheses before the duration. Expand a group to see its calls, then expand
+a call to read its output. Green dots mark running or successful calls, red marks failed,
+orange marks denied, and gray marks cancelled. Interrupted calls and calls with an
+unknown result both use yellow, with a separate label for each outcome.
 Completion folds the group again.
 The group duration counts overlapping calls once and excludes gaps between calls.
 Individual rows show each call's duration, so their sum can exceed the group duration.

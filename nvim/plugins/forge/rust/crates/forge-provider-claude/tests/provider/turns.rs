@@ -28,6 +28,42 @@ async fn malformed_terminal_usage_preserves_success_and_binding() {
 }
 
 #[tokio::test]
+async fn unattributed_progress_and_unknown_result_preserve_the_binding() {
+    use forge_provider_api::turn::TurnOutcome;
+
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut answer = answering_peer(&["Chart the inlet", "Record the tide"]);
+        let mut first = true;
+        Box::new(move |frame| {
+            let mut replies = answer(frame)?;
+            if std::mem::take(&mut first) {
+                replies.pop().unwrap();
+                replies.push(Reply::ToolProgressWithoutIdentity {
+                    elapsed_time_seconds: 2,
+                });
+                replies.push(Reply::ResultWithMalformedUsage {
+                    subtype: "new_terminal_result",
+                    is_error: false,
+                    uuid: uuid::Uuid::new_v4(),
+                    usage: "unavailable",
+                });
+            }
+            Some(replies)
+        })
+    });
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let first = run_turn(&provider, &mut opened, "Chart the inlet", false).await;
+    assert_eq!(first.result().outcome(), TurnOutcome::Unknown);
+    let follow_up = run_turn(&provider, &mut opened, "Record the tide", false).await;
+    assert!(matches!(
+        follow_up.result().outcome(),
+        TurnOutcome::Completed { .. }
+    ));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
 async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
     use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity};
     let directory = tempfile::tempdir().unwrap();

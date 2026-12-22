@@ -416,8 +416,8 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
             async move {
                 start.observed(1).await?;
                 loss.notified().await;
-                Err(forge_provider_api::ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable.with_cause(
+                Err(forge_provider_api::ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed.with_cause(
                         "fixture result delivery",
                         forge_provider_api::ProviderError::from_failure(
                             forge_provider_api::ProviderFailure::new(

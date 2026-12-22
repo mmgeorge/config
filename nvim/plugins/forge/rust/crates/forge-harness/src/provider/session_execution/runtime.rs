@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use forge_provider_api::lifecycle::{ObservationFailure, SubmissionId};
+use forge_provider_api::lifecycle::{ExecutionFault, SubmissionId};
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
 use super::{
@@ -323,7 +323,7 @@ impl SessionExecutionRegistry {
                 && let Err(error) = engine.close().await
             {
                 match &error {
-                    ProviderError::Observation(_) => diagnostic = Some(error),
+                    ProviderError::Execution(_) => diagnostic = Some(error),
                     ProviderError::Cleanup(report) if report.collected() => {
                         diagnostic = Some(error)
                     }
@@ -1415,7 +1415,7 @@ enum CancellationKind {
 }
 
 enum FailureOrigin {
-    Observation,
+    Execution,
     Error(ProviderError),
 }
 
@@ -1447,7 +1447,7 @@ struct Driver {
     committed_tickets: HashMap<(TurnId, u64), InvocationScope>,
     failed: bool,
     healthy: Arc<AtomicBool>,
-    first_failure: Option<ObservationFailure>,
+    first_failure: Option<ExecutionFault>,
     pending_cleanup_failures: Vec<ProviderError>,
     /// Identifiers of the last native observation this driver began reducing, so an ownership
     /// refusal record names the event even when the refusal surfaces from the receive loop.
@@ -1724,9 +1724,9 @@ impl SessionExecution {
                             },
                             Err(_) => {
                                 for delivery in driver.pending_delivery.drain(..) {
-                                    delivery.fail(ObservationFailure::Disconnected);
+                                    delivery.fail(ExecutionFault::EventStreamClosed);
                                 }
-                                driver.fail_observation(ObservationFailure::Disconnected);
+                                driver.fail_execution(ExecutionFault::EventStreamClosed);
                             },
                         }
                     },
@@ -1741,11 +1741,19 @@ impl SessionExecution {
                                     },
                                     Err(crate::provider::events::EventDeliveryError::Empty) => break,
                                     Err(crate::provider::events::EventDeliveryError::Closed) => {
-                                        if !driver_shutdown.load(Ordering::Acquire) { driver.fail_observation(ObservationFailure::Disconnected); }
+                                        if !driver_shutdown.load(Ordering::Acquire) {
+                                            driver.fail_execution(ExecutionFault::EventStreamClosed);
+                                        }
                                         break;
                                     },
-                                    Err(crate::provider::events::EventDeliveryError::Observation(failure)) => { driver.fail_observation(failure); break; },
-                                    Err(crate::provider::events::EventDeliveryError::OwnershipMismatch { .. }) => { driver.fail_observation(ObservationFailure::ownership_conflict()); break; },
+                                    Err(crate::provider::events::EventDeliveryError::Execution(failure)) => {
+                                        driver.fail_execution(failure);
+                                        break;
+                                    },
+                                    Err(crate::provider::events::EventDeliveryError::OwnershipMismatch { .. }) => {
+                                        driver.fail_execution(ExecutionFault::ownership_conflict());
+                                        break;
+                                    },
                                     Err(crate::provider::events::EventDeliveryError::Transport(source)) => {
                                         driver.fail_with_source(
                                             "provider transport delivery failed",
@@ -1753,7 +1761,10 @@ impl SessionExecution {
                                         );
                                         break;
                                     },
-                                    Err(error) => { driver.fail_with_source("provider event delivery failed", error); break; },
+                                    Err(error) => {
+                                        driver.fail_with_source("provider event delivery failed", error);
+                                        break;
+                                    },
                                 }
                             }
                             if let Some(reason) = reason
@@ -1765,7 +1776,7 @@ impl SessionExecution {
                             if !driver.failed
                                 && (!driver.invocations.is_empty() || driver.state.active_scope().is_some())
                             {
-                                driver.fail_observation(ObservationFailure::Disconnected);
+                                driver.fail_execution(ExecutionFault::EventStreamClosed);
                             }
                             // Native close waits for its final events to be consumed.
                             // Keep this owner reading until that cleanup finishes.
@@ -1782,7 +1793,7 @@ impl SessionExecution {
                         Ok(Some(event)) => driver.native_event(event).await,
                         Ok(None) => {
                             if !driver_shutdown.load(Ordering::Acquire) {
-                                driver.fail_observation(ObservationFailure::Disconnected);
+                                driver.fail_execution(ExecutionFault::EventStreamClosed);
                                 break;
                             }
                             if driver.retiring.is_none() { break; }
@@ -1792,28 +1803,33 @@ impl SessionExecution {
                             if driver.retiring.is_none() { break; }
                             events_closed = true;
                         },
-                        Err(crate::provider::events::EventDeliveryError::Observation(failure)) => {
-                            driver.fail_observation(failure); break;
+                        Err(crate::provider::events::EventDeliveryError::Execution(failure)) => {
+                            driver.fail_execution(failure);
+                            break;
                         },
                         Err(crate::provider::events::EventDeliveryError::OwnershipMismatch { .. }) => {
-                            driver.fail_observation(ObservationFailure::ownership_conflict()); break;
+                            driver.fail_execution(ExecutionFault::ownership_conflict());
+                            break;
                         },
-                        Err(error) => { driver.fail_with_source("provider event delivery failed", error); break; }
+                        Err(error) => {
+                            driver.fail_with_source("provider event delivery failed", error);
+                            break;
+                        }
                     },
                     delivered = driver.submissions.join_next_with_id(), if !driver.submissions.is_empty() => {
                         match delivered {
                             Some(Ok((id, outcome))) => { driver.submission_finished(id); driver.acceptance(outcome); },
                             Some(Err(error)) if error.is_cancelled() => { driver.submission_finished(error.id()); },
-                            Some(Err(error)) => { driver.submission_finished(error.id()); driver.fail_operation(ObservationFailure::LifecycleUnavailable, forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)); },
+                            Some(Err(error)) => { driver.submission_finished(error.id()); driver.fail_operation(ExecutionFault::new(forge_provider_api::ExecutionFaultKind::ExecutionTaskLost), forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)); },
                             None => {},
                         }
                     },
                     result = driver.deliveries.join_next(), if !driver.deliveries.is_empty() => {
                         match result {
                             Some(Ok(Ok(()))) | None => {},
-                            Some(Ok(Err(ProviderError::Observation(failure)))) => driver.fail_observation(failure),
-                            Some(Ok(Err(error))) => driver.fail_operation(ObservationFailure::Disconnected, forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)),
-                            Some(Err(error)) => driver.fail_operation(ObservationFailure::LifecycleUnavailable, forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)),
+                            Some(Ok(Err(ProviderError::Execution(failure)))) => driver.fail_execution(failure),
+                            Some(Ok(Err(error))) => driver.fail_operation(ExecutionFault::EventStreamClosed, forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)),
+                            Some(Err(error)) => driver.fail_operation(ExecutionFault::new(forge_provider_api::ExecutionFaultKind::ExecutionTaskLost), forge_provider_api::error::ProviderOperation::TurnStart, Arc::new(error)),
                         }
                     },
                     result = driver.cleanup.join_next(), if !driver.cleanup.is_empty() => { driver.cleanup_finished(result); },
@@ -1831,10 +1847,10 @@ impl SessionExecution {
                                 crate::provider::events::EventDeliveryError::Empty
                                 | crate::provider::events::EventDeliveryError::Closed,
                             ) => break,
-                            Err(crate::provider::events::EventDeliveryError::Observation(
+                            Err(crate::provider::events::EventDeliveryError::Execution(
                                 failure,
                             )) => {
-                                driver.fail_observation(failure);
+                                driver.fail_execution(failure);
                                 break;
                             }
                             Err(
@@ -1842,7 +1858,7 @@ impl SessionExecution {
                                     ..
                                 },
                             ) => {
-                                driver.fail_observation(ObservationFailure::ownership_conflict());
+                                driver.fail_execution(ExecutionFault::ownership_conflict());
                                 break;
                             }
                             Err(
@@ -1869,7 +1885,7 @@ impl SessionExecution {
                             Err(error) => {
                                 driver.submission_finished(error.id());
                                 driver.fail_operation(
-                                    ObservationFailure::LifecycleUnavailable,
+                                    ExecutionFault::CompletionUnconfirmed,
                                     forge_provider_api::error::ProviderOperation::TurnStart,
                                     Arc::new(error),
                                 );
@@ -1881,7 +1897,7 @@ impl SessionExecution {
                         && driver.submissions.is_empty()
                         && driver.state.active_scope().is_some()
                     {
-                        driver.fail_observation(ObservationFailure::LifecycleUnavailable);
+                        driver.fail_execution(ExecutionFault::CompletionUnconfirmed);
                     }
                 }
                 let retirement_collected = driver.retiring.is_some()
@@ -1910,7 +1926,7 @@ impl SessionExecution {
                 && driver.retiring.is_none()
                 && (!driver.invocations.is_empty() || driver.state.active_scope().is_some())
             {
-                driver.fail_observation(ObservationFailure::Disconnected);
+                driver.fail_execution(ExecutionFault::EventStreamClosed);
             }
             driver.submissions.abort_all();
             while let Some(result) = driver.submissions.join_next_with_id().await {
@@ -1934,10 +1950,10 @@ impl SessionExecution {
             if let Some(delivery) = delivery {
                 while let Some(retained) = driver.pending_delivery.pop_front() {
                     if let Err(error) = delivery.send(retained).await {
-                        error.0.fail(ObservationFailure::Disconnected);
+                        error.0.fail(ExecutionFault::EventStreamClosed);
                         driver.retain_collection_failure(
                             forge_provider_api::ProviderOperation::TurnStart,
-                            Arc::new(ProviderError::Observation(ObservationFailure::Disconnected)),
+                            Arc::new(ProviderError::Execution(ExecutionFault::EventStreamClosed)),
                         );
                     }
                 }
@@ -1948,12 +1964,13 @@ impl SessionExecution {
                     Ok(Ok(())) => {}
                     Ok(Err(ProviderError::Cancelled | ProviderError::MutationUnconfirmed))
                         if forced => {}
-                    Ok(Err(ProviderError::Observation(failure)))
+                    Ok(Err(ProviderError::Execution(failure)))
                         if forced
                             && matches!(
                                 failure.kind(),
-                                forge_provider_api::lifecycle::ObservationFailureKind::Disconnected
-                                    | forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable
+                                forge_provider_api::lifecycle::ExecutionFaultKind::TransportDisconnected
+                                    | forge_provider_api::lifecycle::ExecutionFaultKind::EventStreamClosed
+                                    | forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed
                             ) => {}
                     Ok(Err(error)) => driver.retain_collection_failure(
                         forge_provider_api::error::ProviderOperation::TurnStart,
@@ -1990,7 +2007,7 @@ impl SessionExecution {
             if driver.retiring.is_some()
                 && let Some(failure) = driver.first_failure
             {
-                return Err(ProviderError::Observation(failure));
+                return Err(ProviderError::Execution(failure));
             }
             Ok(())
         });
@@ -2084,17 +2101,17 @@ impl SessionExecution {
                 *task = ExecutionTask::Closed;
                 Ok(())
             }
-            Err(ProviderError::Observation(failure)) => {
+            Err(ProviderError::Execution(failure)) => {
                 // Resources were joined; the original unknown observation still
                 // must be consumed before replacement may acquire this owner.
                 *task = ExecutionTask::Closed;
-                Err(ProviderError::Observation(failure))
+                Err(ProviderError::Execution(failure))
             }
             Err(error) => {
                 let report = match error {
                     ProviderError::Cleanup(report) => report,
                     error => Arc::new(forge_provider_api::error::ObservationCleanup::new(
-                        ObservationFailure::Disconnected,
+                        ExecutionFault::EventStreamClosed,
                         None,
                         None,
                         Some(forge_provider_api::error::CleanupFailure::Failed(Box::new(
@@ -2460,7 +2477,7 @@ impl Driver {
                         .observed_scope(&scope)
                         .is_ok_and(|association| association.binding_id() == &binding_id)
                 {
-                    self.fail_observation(ObservationFailure::ownership_conflict());
+                    self.fail_execution(ExecutionFault::ownership_conflict());
                     return;
                 }
                 self.idle_observation(OwnerObservation::HostFileChange {
@@ -2476,7 +2493,7 @@ impl Driver {
                 presentation,
             } => {
                 if native.is_some() || scope.owner() != self.owner || !self.state.contains(&scope) {
-                    self.fail_observation(ObservationFailure::ownership_conflict());
+                    self.fail_execution(ExecutionFault::ownership_conflict());
                     return;
                 }
                 self.publish_acceptance(scope, receipt, presentation);
@@ -2494,8 +2511,8 @@ impl Driver {
             {
                 self.refuse_native_event(
                     native.as_ref(),
-                    ObservationFailure::ownership_conflict(),
-                    FailureOrigin::Observation,
+                    ExecutionFault::ownership_conflict(),
+                    FailureOrigin::Execution,
                 )
                 .await;
                 return;
@@ -2519,8 +2536,8 @@ impl Driver {
         {
             self.refuse_native_event(
                 native.as_ref(),
-                ObservationFailure::ownership_conflict(),
-                FailureOrigin::Observation,
+                ExecutionFault::ownership_conflict(),
+                FailureOrigin::Execution,
             )
             .await;
             return;
@@ -2528,7 +2545,7 @@ impl Driver {
         if native.is_some()
             && let Err(failure) = self.validate_native_event(&event)
         {
-            self.refuse_native_event(native.as_ref(), failure, FailureOrigin::Observation)
+            self.refuse_native_event(native.as_ref(), failure, FailureOrigin::Execution)
                 .await;
             return;
         }
@@ -2536,8 +2553,8 @@ impl Driver {
             let HarnessEvent::Native { source, .. } = &event else {
                 self.refuse_native_event(
                     native.as_ref(),
-                    ObservationFailure::Protocol,
-                    FailureOrigin::Observation,
+                    ExecutionFault::InvalidRequiredEvent,
+                    FailureOrigin::Execution,
                 )
                 .await;
                 return;
@@ -2545,8 +2562,8 @@ impl Driver {
             if &source.binding_id != binding || source.sequence != *sequence {
                 self.refuse_native_event(
                     native.as_ref(),
-                    ObservationFailure::ownership_conflict(),
-                    FailureOrigin::Observation,
+                    ExecutionFault::ownership_conflict(),
+                    FailureOrigin::Execution,
                 )
                 .await;
                 return;
@@ -2563,8 +2580,8 @@ impl Driver {
         if let Some((binding, sequence)) = native
             && let Err(error) = self.provider.event_consumed(&binding, sequence).await
         {
-            self.fail_observation_with_origin(
-                ObservationFailure::Protocol,
+            self.fail_execution_with_origin(
+                ExecutionFault::InvalidRequiredEvent,
                 FailureOrigin::Error(error),
             );
             return;
@@ -2577,7 +2594,7 @@ impl Driver {
     }
 
     /// Validate lifecycle ownership before durable consumption or publication.
-    fn validate_native_event(&self, event: &HarnessEvent) -> Result<(), ObservationFailure> {
+    fn validate_native_event(&self, event: &HarnessEvent) -> Result<(), ExecutionFault> {
         let HarnessEvent::Native { scope, event, .. } = event else {
             return Ok(());
         };
@@ -2589,7 +2606,7 @@ impl Driver {
             return Ok(());
         }
         if !self.state.contains(scope) {
-            return Err(ObservationFailure::ownership_conflict());
+            return Err(ExecutionFault::ownership_conflict());
         }
         let NativeEvent::Turn {
             thread_id,
@@ -2612,17 +2629,17 @@ impl Driver {
             | TurnEvent::InstructionRead(_)
             | TurnEvent::TodosChanged => {
                 let expected_turn_id = scope.turn_id().map_err(|error| {
-                    ObservationFailure::ownership_conflict()
+                    ExecutionFault::ownership_conflict()
                         .with_cause("native event scope has an invalid turn identity", error)
                 })?;
                 if &scope.owner().thread_id() != thread_id || &expected_turn_id != turn_id {
-                    return Err(ObservationFailure::ownership_conflict());
+                    return Err(ExecutionFault::ownership_conflict());
                 }
                 Ok(())
             }
         }
         .map_err(|error| {
-            ObservationFailure::Protocol.with_cause("native turn event validation failed", error)
+            ExecutionFault::InvalidRequiredEvent.with_cause("native turn event validation failed", error)
         })
     }
     /// Preserve a failed owned task while keeping the first observation cause immutable.
@@ -2634,7 +2651,7 @@ impl Driver {
         let next = classified_with_source(operation, source);
         let failure = self
             .first_failure
-            .get_or_insert(ObservationFailure::LifecycleUnavailable)
+            .get_or_insert(ExecutionFault::CompletionUnconfirmed)
             .clone();
         let report = self.cleanup_failure.get_or_insert_with(|| {
             Arc::new(forge_provider_api::error::ObservationCleanup::new(
@@ -2658,12 +2675,12 @@ impl Driver {
     /// Retain a task or delivery failure as the origin of sticky observation loss.
     fn fail_operation(
         &mut self,
-        failure: ObservationFailure,
+        failure: ExecutionFault,
         operation: forge_provider_api::error::ProviderOperation,
         source: Arc<dyn std::error::Error + Send + Sync>,
     ) {
         let classified = classified_with_source(operation, source);
-        self.fail_observation_with_origin(failure, FailureOrigin::Error(classified));
+        self.fail_execution_with_origin(failure, FailureOrigin::Error(classified));
     }
     /// Own deliberate cancellation while preserving independently observed terminal evidence.
     fn begin_retirement(&mut self, reason: OwnerCloseReason) {
@@ -2691,7 +2708,7 @@ impl Driver {
                 Err(error) => Some(CleanupFailure::Failed(Box::new(error))),
             };
             ObservationCleanup::new(
-                ObservationFailure::LifecycleUnavailable,
+                ExecutionFault::CompletionUnconfirmed,
                 None,
                 None,
                 classify(collection),
@@ -2706,8 +2723,8 @@ impl Driver {
                 if let Err(error) =
                     self.reserve_input(scope, reservation, ReservationOrigin::PreparedForeground)
                 {
-                    self.fail_observation_with_origin(
-                        ObservationFailure::ownership_conflict(),
+                    self.fail_execution_with_origin(
+                        ExecutionFault::ownership_conflict(),
                         FailureOrigin::Error(error),
                     );
                 }
@@ -2863,8 +2880,8 @@ impl Driver {
                     Ok(()) => invocation.host_collection = HostCollection::Settled,
                     Err(error) => {
                         tracing::warn!(?operation_id, %error, "host effect collection failed");
-                        self.fail_observation_with_origin(
-                            ObservationFailure::LifecycleUnavailable,
+                        self.fail_execution_with_origin(
+                            ExecutionFault::CompletionUnconfirmed,
                             FailureOrigin::Error(error),
                         );
                         return;
@@ -3010,8 +3027,8 @@ impl Driver {
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            self.fail_observation(
-                                ObservationFailure::ownership_conflict().with_cause(
+                            self.fail_execution(
+                                ExecutionFault::ownership_conflict().with_cause(
                                     "execution state rejected native cancellation",
                                     error,
                                 ),
@@ -3644,8 +3661,8 @@ impl Driver {
         {
             Ok(state) => state,
             Err(error) => {
-                self.fail_observation_with_origin(
-                    ObservationFailure::LifecycleUnavailable,
+                self.fail_execution_with_origin(
+                    ExecutionFault::CompletionUnconfirmed,
                     FailureOrigin::Error(crate::provider::submission::journal_failure(error)),
                 );
                 return;
@@ -3677,7 +3694,7 @@ impl Driver {
         let collected_without_start = not_started.is_some();
         if let Some(error) = not_started {
             if control_reply.is_some() || !matches!(self.state.cancel_unstarted(&scope), Ok(true)) {
-                self.fail_observation(ObservationFailure::ownership_conflict());
+                self.fail_execution(ExecutionFault::ownership_conflict());
                 return;
             }
             result = Err(error);
@@ -3699,7 +3716,7 @@ impl Driver {
                 self.fail_with_source("provider turn validation failed", error);
             }
             if delivery == DeliveryState::Failed {
-                self.fail_observation(ObservationFailure::Disconnected);
+                self.fail_execution(ExecutionFault::EventStreamClosed);
             }
             if let Some(reply) = control_reply {
                 let _ = reply.send(result);
@@ -3746,7 +3763,7 @@ impl Driver {
             {
                 self.idle_event(event);
             } else {
-                self.fail_observation(ObservationFailure::ownership_conflict());
+                self.fail_execution(ExecutionFault::ownership_conflict());
             }
             return;
         }
@@ -3765,12 +3782,12 @@ impl Driver {
                 )
             });
             let observation = match failure.primary_cause().outcome() {
-                ProviderError::Observation(observation) => observation.clone(),
-                _ => ObservationFailure::LifecycleUnavailable,
+                ProviderError::Execution(observation) => observation.clone(),
+                _ => ExecutionFault::CompletionUnconfirmed,
             };
             self.idle_event(event);
             self.state.unavailable(observation.clone());
-            self.fail_observation_with_origin(observation, FailureOrigin::Error(failure));
+            self.fail_execution_with_origin(observation, FailureOrigin::Error(failure));
             return;
         }
         let Some(scope) = event_scope.invocation().cloned() else {
@@ -3778,7 +3795,7 @@ impl Driver {
             return;
         };
         if !self.state.contains(&scope) {
-            self.fail_observation(ObservationFailure::ownership_conflict());
+            self.fail_execution(ExecutionFault::ownership_conflict());
             return;
         }
         // A native agent's start and finish come from the delegating turn, but its own content
@@ -3811,7 +3828,7 @@ impl Driver {
             if let Some((thread_id, turn_id, turn)) = native_turn {
                 match turn {
                     TurnEvent::Started(_) => {
-                        self.fail_observation(ObservationFailure::ownership_conflict());
+                        self.fail_execution(ExecutionFault::ownership_conflict());
                         return;
                     }
                     TurnEvent::Completed(completed) => {
@@ -3947,7 +3964,7 @@ impl Driver {
             event: Box::new(OwnerObservation::Event(event)),
             fallback: self.idle.clone(),
         }) {
-            self.fail_observation(ObservationFailure::Disconnected);
+            self.fail_execution(ExecutionFault::EventStreamClosed);
             return;
         }
         self.settle(&scope.turn_id);
@@ -3995,8 +4012,8 @@ impl Driver {
         let record = match receipt.record() {
             Ok(record) => record,
             Err(error) => {
-                self.fail_observation_with_origin(
-                    ObservationFailure::LifecycleUnavailable,
+                self.fail_execution_with_origin(
+                    ExecutionFault::CompletionUnconfirmed,
                     FailureOrigin::Error(crate::provider::submission::journal_failure(error)),
                 );
                 return;
@@ -4005,8 +4022,8 @@ impl Driver {
         let request_owner = match record.request.owner() {
             Ok(owner) => owner,
             Err(error) => {
-                self.fail_observation(
-                    ObservationFailure::ownership_conflict()
+                self.fail_execution(
+                    ExecutionFault::ownership_conflict()
                         .with_cause("accepted input has an invalid owner identity", error),
                 );
                 return;
@@ -4017,15 +4034,15 @@ impl Driver {
             crate::provider::submission::SendAttemptState::Accepted { .. }
         ) || request_owner != scope.owner()
         {
-            self.fail_observation(ObservationFailure::ownership_conflict());
+            self.fail_execution(ExecutionFault::ownership_conflict());
             return;
         }
         if let Err(error) =
             self.state
                 .validate_acceptance(&scope, receipt.receipt_id(), &record.attempt_id)
         {
-            self.fail_observation(
-                ObservationFailure::ownership_conflict()
+            self.fail_execution(
+                ExecutionFault::ownership_conflict()
                     .with_cause("accepted input failed execution-state validation", error),
             );
             return;
@@ -4042,7 +4059,7 @@ impl Driver {
                 event: Box::new(observation),
                 fallback: self.idle.clone(),
             }) {
-                self.fail_observation(ObservationFailure::Disconnected);
+                self.fail_execution(ExecutionFault::EventStreamClosed);
             }
             return;
         }
@@ -4060,7 +4077,7 @@ impl Driver {
             inbox: self.idle.clone(),
             event: observation,
         }) {
-            self.fail_observation(ObservationFailure::Disconnected);
+            self.fail_execution(ExecutionFault::EventStreamClosed);
         }
     }
 
@@ -4070,7 +4087,7 @@ impl Driver {
             return true;
         }
         let Some(sender) = self.delivery.as_ref() else {
-            delivery.fail(ObservationFailure::Disconnected);
+            delivery.fail(ExecutionFault::EventStreamClosed);
             return false;
         };
         let delivery = if self.pending_delivery.is_empty() {
@@ -4078,7 +4095,7 @@ impl Driver {
                 Ok(()) => return true,
                 Err(mpsc::error::TrySendError::Full(delivery)) => delivery,
                 Err(mpsc::error::TrySendError::Closed(delivery)) => {
-                    delivery.fail(ObservationFailure::Disconnected);
+                    delivery.fail(ExecutionFault::EventStreamClosed);
                     return false;
                 }
             }
@@ -4089,7 +4106,7 @@ impl Driver {
             self.pending_delivery.push_back(delivery);
             return true;
         }
-        delivery.fail(ObservationFailure::Overflow);
+        delivery.fail(ExecutionFault::EventStreamOverflow);
         false
     }
 
@@ -4128,16 +4145,16 @@ impl Driver {
                 .as_ref()
                 .and_then(|result| result.as_ref().err())
                 .cloned()
-                .map_or(FailureOrigin::Observation, FailureOrigin::Error),
-            _ => FailureOrigin::Observation,
+                .map_or(FailureOrigin::Execution, FailureOrigin::Error),
+            _ => FailureOrigin::Execution,
         };
         let failure = match ready {
             Ok(ExecutionReadiness::Waiting) => return,
             Ok(ExecutionReadiness::Complete) => None,
-            Ok(ExecutionReadiness::ObservationLost(failure)) => Some(failure),
-            Ok(ExecutionReadiness::InputFailed) => Some(ObservationFailure::LifecycleUnavailable),
+            Ok(ExecutionReadiness::ExecutionFailed(failure)) => Some(failure),
+            Ok(ExecutionReadiness::InputFailed) => Some(ExecutionFault::CompletionUnconfirmed),
             Err(error) => {
-                Some(ObservationFailure::Protocol.with_cause("execution readiness failed", error))
+                Some(ExecutionFault::InvalidRequiredEvent.with_cause("execution readiness failed", error))
             }
         };
         if let Some(failure) = failure {
@@ -4148,7 +4165,7 @@ impl Driver {
                 // Stop joins the foreground waiter before replacing the binding. Answer both
                 // waiters while retaining the invocation for the old generation's cleanup.
                 let error = match origin {
-                    FailureOrigin::Observation => ProviderError::Observation(failure),
+                    FailureOrigin::Execution => ProviderError::Execution(failure),
                     FailureOrigin::Error(error) => error,
                 };
                 if let Some(reply) = reply.take() {
@@ -4159,7 +4176,7 @@ impl Driver {
                 }
                 return;
             }
-            self.fail_observation_with_origin(failure, origin);
+            self.fail_execution_with_origin(failure, origin);
             return;
         }
         let not_started = self.state.not_started(&invocation.scope);
@@ -4333,7 +4350,7 @@ impl Driver {
                 let report = forge_provider_api::error::ObservationCleanup::new(
                     self.first_failure
                         .clone()
-                        .unwrap_or(ObservationFailure::Disconnected),
+                        .unwrap_or(ExecutionFault::EventStreamClosed),
                     None,
                     None,
                     Some(forge_provider_api::error::CleanupFailure::Failed(Box::new(
@@ -4367,7 +4384,7 @@ impl Driver {
             if self.retiring.is_some() && !self.failed {
                 self.failed = true;
                 self.first_failure
-                    .get_or_insert(ObservationFailure::LifecycleUnavailable);
+                    .get_or_insert(ExecutionFault::CompletionUnconfirmed);
                 self.idle.fail(
                     self.first_failure
                         .clone()
@@ -4398,7 +4415,7 @@ impl Driver {
         for FailedWaiter { reply, original } in std::mem::take(&mut self.failed_waiters) {
             let error = if report.collected() {
                 let primary = original
-                    .unwrap_or_else(|| ProviderError::Observation(report.observation().clone()));
+                    .unwrap_or_else(|| ProviderError::Execution(report.observation().clone()));
                 if additional.is_empty() {
                     primary
                 } else {
@@ -4415,8 +4432,8 @@ impl Driver {
     }
 
     fn fail_all(&mut self, diagnostic: &'static str) {
-        self.fail_observation(
-            ObservationFailure::Protocol
+        self.fail_execution(
+            ExecutionFault::InvalidRequiredEvent
                 .with_cause(diagnostic, ExecutionInvariantError(diagnostic.to_owned())),
         );
     }
@@ -4425,7 +4442,7 @@ impl Driver {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.fail_observation(ObservationFailure::Protocol.with_cause(diagnostic, source));
+        self.fail_execution(ExecutionFault::InvalidRequiredEvent.with_cause(diagnostic, source));
     }
 
     /// Fence this owner for an event it cannot accept, and release that event's native stream
@@ -4440,10 +4457,10 @@ impl Driver {
             forge_provider_api::BindingId,
             forge_provider_api::EventSequence,
         )>,
-        failure: ObservationFailure,
+        failure: ExecutionFault,
         origin: FailureOrigin,
     ) {
-        self.fail_observation_with_origin(failure, origin);
+        self.fail_execution_with_origin(failure, origin);
         if let Some((binding, sequence)) = native
             && let Err(error) = self.provider.event_rejected(binding, *sequence).await
         {
@@ -4455,15 +4472,15 @@ impl Driver {
     }
 
     #[track_caller]
-    fn fail_observation(&mut self, failure: ObservationFailure) {
-        self.fail_observation_with_origin(failure, FailureOrigin::Observation);
+    fn fail_execution(&mut self, failure: ExecutionFault) {
+        self.fail_execution_with_origin(failure, FailureOrigin::Execution);
     }
 
     #[track_caller]
-    fn fail_observation_with_origin(&mut self, failure: ObservationFailure, origin: FailureOrigin) {
+    fn fail_execution_with_origin(&mut self, failure: ExecutionFault, origin: FailureOrigin) {
         if self.failed {
             let additional = match origin {
-                FailureOrigin::Observation => ProviderError::Observation(failure),
+                FailureOrigin::Execution => ProviderError::Execution(failure),
                 FailureOrigin::Error(error) => error,
             };
             if let Some(report) = self.cleanup_failure.as_mut() {
@@ -4491,7 +4508,7 @@ impl Driver {
         let owner = self.owner.clone();
         let observation = failure.clone();
         let cleanup_origin = match &origin {
-            FailureOrigin::Observation => None,
+            FailureOrigin::Execution => None,
             FailureOrigin::Error(error) => Some(error.clone()),
         };
         let observer = self.idle.clone();
@@ -4519,12 +4536,12 @@ impl Driver {
             })
             .collect();
         for (_scope, output, reply) in waiters {
-            output.fail(crate::provider::events::EventDeliveryError::Observation(
+            output.fail(crate::provider::events::EventDeliveryError::Execution(
                 failure.clone(),
             ));
             if let Some(reply) = reply {
                 let original = match &origin {
-                    FailureOrigin::Observation => None,
+                    FailureOrigin::Execution => None,
                     FailureOrigin::Error(error) => Some(error.clone()),
                 };
                 self.failed_waiters.push(FailedWaiter { reply, original });
@@ -4613,7 +4630,7 @@ fn classified_with_source(
 async fn collect_failed_execution(
     provider: &Provider,
     owner: &ThreadOwner,
-    failure: ObservationFailure,
+    failure: ExecutionFault,
     observer: Option<&super::SessionObservationInbox>,
 ) -> forge_provider_api::error::ObservationCleanup {
     use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
@@ -4636,14 +4653,14 @@ async fn collect_failed_execution(
 
 impl Delivery {
     /// Resolve a rejected delivery without stranding the associated completion waiter.
-    fn fail(self, failure: ObservationFailure) {
+    fn fail(self, failure: ExecutionFault) {
         match self {
             Self::Inbox { inbox, .. } => inbox.fail(failure),
             Self::Event { sink, .. } => sink.fail(
-                crate::provider::events::EventDeliveryError::Observation(failure.clone()),
+                crate::provider::events::EventDeliveryError::Execution(failure.clone()),
             ),
             Self::Complete { reply, .. } => {
-                let _ = reply.send(Err(ProviderError::Observation(failure)));
+                let _ = reply.send(Err(ProviderError::Execution(failure)));
             }
         }
     }
@@ -4657,7 +4674,7 @@ async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderEr
         let result = match delivery {
             Delivery::Inbox { inbox, event } => {
                 let result = inbox.push_observation(event);
-                if let Err(ProviderError::Observation(failure)) = &result {
+                if let Err(ProviderError::Execution(failure)) = &result {
                     inbox.fail(failure.clone());
                 }
                 result
@@ -4680,8 +4697,8 @@ async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderEr
         };
         if let Err(error) = result {
             let failure = match &error {
-                ProviderError::Observation(failure) => failure.clone(),
-                _ => ObservationFailure::Disconnected,
+                ProviderError::Execution(failure) => failure.clone(),
+                _ => ExecutionFault::EventStreamClosed,
             };
             pending.close();
             while let Some(delivery) = pending.recv().await {

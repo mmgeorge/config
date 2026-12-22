@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 /// The immutable outcome of one provider execution.
 pub enum TurnOutcome {
+    /// Execution ended without a reliable result.
+    Unknown,
     /// The provider finished its execution normally.
     Completed {
         /// Preserve the native terminal stop condition.
@@ -78,6 +80,7 @@ impl TurnOutcome {
                     | TurnCompletionReason::Refusal,
             }
             | Self::Failed { .. }
+            | Self::Unknown
             | Self::Interrupted => false,
         }
     }

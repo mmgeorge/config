@@ -31,6 +31,8 @@ pub(crate) enum PromptOutcome {
     Completed(forge_provider_api::turn::TurnCompletionReason),
     /// The agent acknowledged native cancellation.
     Cancelled,
+    /// The prompt ended with an unrecognized stop reason.
+    Unknown,
 }
 
 /// Token counts Antigravity reports on the reply that ends a turn.
@@ -100,10 +102,10 @@ impl NativePromptEnd {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Terminal {
-            stop_reason: agent_client_protocol::v1::schema::StopReason,
+            stop_reason: String,
         }
         Ok(Self {
-            outcome: prompt_outcome(Terminal::deserialize(value)?.stop_reason)?,
+            outcome: prompt_outcome(&Terminal::deserialize(value)?.stop_reason),
             completed_at_ms,
             observed_order,
             usage: Report::deserialize(value)
@@ -136,30 +138,17 @@ impl NativePromptEnd {
     }
 }
 
-/// Decode known ACP stop reasons without treating missing or unknown values as success.
-fn prompt_outcome(
-    reason: agent_client_protocol::v1::schema::StopReason,
-) -> Result<PromptOutcome, serde_json::Error> {
-    use agent_client_protocol::v1::schema::StopReason;
-    use serde::de::Error as _;
+/// Decode ACP stop reasons without treating an unknown reason as success.
+fn prompt_outcome(reason: &str) -> PromptOutcome {
+    use forge_provider_api::turn::TurnCompletionReason;
 
     match reason {
-        StopReason::Cancelled => Ok(PromptOutcome::Cancelled),
-        StopReason::EndTurn => Ok(PromptOutcome::Completed(
-            forge_provider_api::turn::TurnCompletionReason::Normal,
-        )),
-        StopReason::MaxTokens => Ok(PromptOutcome::Completed(
-            forge_provider_api::turn::TurnCompletionReason::TokenLimit,
-        )),
-        StopReason::MaxTurnRequests => Ok(PromptOutcome::Completed(
-            forge_provider_api::turn::TurnCompletionReason::RequestLimit,
-        )),
-        StopReason::Refusal => Ok(PromptOutcome::Completed(
-            forge_provider_api::turn::TurnCompletionReason::Refusal,
-        )),
-        _ => Err(serde_json::Error::custom(
-            "unsupported ACP prompt stop reason",
-        )),
+        "cancelled" => PromptOutcome::Cancelled,
+        "end_turn" => PromptOutcome::Completed(TurnCompletionReason::Normal),
+        "max_tokens" => PromptOutcome::Completed(TurnCompletionReason::TokenLimit),
+        "max_turn_requests" => PromptOutcome::Completed(TurnCompletionReason::RequestLimit),
+        "refusal" => PromptOutcome::Completed(TurnCompletionReason::Refusal),
+        _ => PromptOutcome::Unknown,
     }
 }
 

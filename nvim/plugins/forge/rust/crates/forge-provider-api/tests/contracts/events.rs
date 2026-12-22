@@ -421,8 +421,8 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address).unwrap();
     publisher.start_handle().observed(1).await.unwrap();
-    sink.fail(EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::Disconnected,
+    sink.fail(EventDeliveryError::Execution(
+        forge_provider_api::ExecutionFault::EventStreamClosed,
     ));
     publisher
         .unavailable(
@@ -440,12 +440,12 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
             ..
         }
     ));
-    let Err(EventDeliveryError::Observation(failure)) = stream.recv().await else {
+    let Err(EventDeliveryError::Execution(failure)) = stream.recv().await else {
         panic!("the retained stream failure was not delivered");
     };
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ObservationFailureKind::Disconnected
+        forge_provider_api::ExecutionFaultKind::EventStreamClosed
     );
 }
 

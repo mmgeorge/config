@@ -547,7 +547,7 @@ impl CopilotProvider {
                 drop(self.pending_inputs.fence_binding(&state.binding.id));
                 state
                     .sink
-                    .fail(events::EventDeliveryError::Observation(failed.failure()));
+                    .fail(events::EventDeliveryError::Execution(failed.failure()));
                 state.callbacks.retire_all(&state.binding.id).await?;
                 bindings.push(state);
             }

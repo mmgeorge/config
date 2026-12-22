@@ -163,8 +163,8 @@ fn finished_turn(
     coverage.extend(steered);
     forge_provider_api::TurnResult::new(outcome, 2, None, coverage, Vec::new(), None).map_err(
         |_| {
-            forge_provider_api::ProviderError::Observation(
-                forge_provider_api::ObservationFailure::Protocol,
+            forge_provider_api::ProviderError::Execution(
+                forge_provider_api::ExecutionFault::InvalidRequiredEvent,
             )
         },
     )

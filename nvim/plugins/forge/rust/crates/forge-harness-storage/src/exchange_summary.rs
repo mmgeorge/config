@@ -5,7 +5,7 @@ use forge_exchange::{Exchange, TerminalTurn, ToolCounter, tool_duration::ToolInt
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod record;
-const TERMINAL: &str = "owner.closed_at_ms IS NOT NULL AND owner.state IN (3, 4, 5)";
+const TERMINAL: &str = "owner.closed_at_ms IS NOT NULL AND owner.state IN (3, 4, 5, 7)";
 
 /// Test if the addressed session owns a terminal summary.
 pub fn has_exchange_summary(
@@ -163,7 +163,7 @@ pub fn saved(
          FROM exchange_summary AS saved
              JOIN exchange AS owner ON owner.id = saved.exchange_id
              WHERE owner.session_id = ?1 AND owner.id = ?2 AND owner.closed_at_ms IS NOT NULL
-               AND owner.state IN (3, 4, 5)",
+               AND owner.state IN (3, 4, 5, 7)",
             params![session_id, id],
             record::CompletedExchangeSummary::read,
         )

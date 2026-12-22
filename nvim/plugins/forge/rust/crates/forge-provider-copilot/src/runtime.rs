@@ -282,7 +282,7 @@ impl CopilotRuntime {
             Some(RuntimeClient::Ready { client, .. }) => {
                 client
                     .generation
-                    .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
+                    .fail(forge_provider_api::ExecutionFault::CompletionUnconfirmed);
                 client.force_stop();
             }
             Some(RuntimeClient::Unvalidated(client)) => client.force_stop(),

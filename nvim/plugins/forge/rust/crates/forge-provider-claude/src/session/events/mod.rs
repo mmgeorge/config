@@ -47,11 +47,11 @@ impl FrameHandler for ClaudeSessionState {
             StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
         };
         if let Err(error) = self.handle_frame(frame).await {
-            let observation = lifecycle::ObservationFailure::Protocol.at_provider_stage(stage, &error);
+            let observation = lifecycle::ExecutionFault::InvalidRequiredEvent.at_provider_stage(stage, &error);
             if let Some(sink) = self.publication_sink().await {
-                sink.fail(events::EventDeliveryError::Observation(observation.clone()));
+                sink.fail(events::EventDeliveryError::Execution(observation.clone()));
             }
-            self.invalidate_binding(ProviderError::Observation(observation)).await;
+            self.invalidate_binding(ProviderError::Execution(observation)).await;
         }
     }
 
@@ -119,7 +119,11 @@ impl ClaudeSessionState {
             StdoutFrame::ToolProgress(progress) => {
                 let Some(elapsed) = progress.elapsed_time_seconds else { return Ok(()) };
                 let text = format!("Running for {elapsed} seconds");
-                self.tool_progress(&progress.tool_use_id, text).await
+                let Some(id) = progress.tool_use_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                    tracing::warn!("Claude tool progress omitted its tool ID");
+                    return Ok(());
+                };
+                self.tool_progress(id, text).await
             }
             StdoutFrame::ToolSummary(summary) => {
                 let Some(text) = summary.summary else { return Ok(()) };
@@ -563,8 +567,8 @@ impl ClaudeSessionState {
             .map(|active| (active.address.clone(), active.interrupting));
         let Some((address, interrupting)) = active else {
             if result.unsolicited() {
-                return Err(ProviderError::Observation(
-                    lifecycle::ObservationFailure::LifecycleUnavailable,
+                return Err(ProviderError::Execution(
+                    lifecycle::ExecutionFault::CompletionUnconfirmed,
                 ));
             }
             return Ok(());

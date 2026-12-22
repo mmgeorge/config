@@ -3,12 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use copilot_sdk::SessionEvent;
 use forge_provider_api::completion::ProviderCompletion;
-use forge_provider_api::lifecycle::ObservationFailure;
+use forge_provider_api::lifecycle::ExecutionFault;
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, ProviderError, ProviderFailureKind, ProviderOperation,
 };
-use copilot_sdk::SessionEvent;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -56,14 +56,14 @@ enum IntakeState {
 
 enum TurnReceiveState {
     Live,
-    Failed(ObservationFailure),
+    Failed(ExecutionFault),
 }
 
 /// Own the session reader independently of each temporary foreground subscriber.
 pub(crate) struct SessionIntake {
     pub(crate) mcp: Arc<std::sync::Mutex<crate::mcp::StatusMap>>,
     commands: mpsc::UnboundedSender<Command>,
-    failure: watch::Receiver<Option<ObservationFailure>>,
+    failure: watch::Receiver<Option<ExecutionFault>>,
     client: ClientGeneration,
     task: Mutex<Option<JoinHandle<Result<(), ProviderError>>>>,
     observation_times: ObservationTimes,
@@ -74,7 +74,7 @@ pub(crate) struct TurnReceiver {
     receiver: mpsc::UnboundedReceiver<SessionEvent>,
     commands: mpsc::UnboundedSender<Command>,
     generation: DeliveryGeneration,
-    failure: watch::Receiver<Option<ObservationFailure>>,
+    failure: watch::Receiver<Option<ExecutionFault>>,
     state: TurnReceiveState,
     observation_times: ObservationTimes,
 }
@@ -97,11 +97,11 @@ impl SessionIntake {
             let mut session_diagnostics = HashMap::new();
             let result: Result<(), ProviderError> = async {
                 loop {
-                    if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Observation(failure)); }
+                    if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Execution(failure)); }
                     tokio::select! {
                         changed = failures.changed() => {
                             if changed.is_err() { return Ok(()); }
-                            if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Observation(failure)); }
+                            if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Execution(failure)); }
                         },
                         command = receive.recv() => match command {
                             Some(Command::Bind { writer, reply }) => {
@@ -133,7 +133,7 @@ impl SessionIntake {
                                 }
                                 if let IntakeState::Unbound(pending) = &mut state {
                                     for event in pending.drain(..) {
-                                        sender.send(event).map_err(|_| ProviderError::Observation(ObservationFailure::Disconnected))?;
+                                        sender.send(event).map_err(|_| ProviderError::Execution(ExecutionFault::EventStreamClosed))?;
                                     }
                                 }
                                 state = IntakeState::Active { generation, context, sender };
@@ -179,7 +179,7 @@ impl SessionIntake {
                             for retained in &retired {
                                 if retained.lock().await.decoder.owns_event(&event) {
                                     if original.is_some() {
-                                        return Err(ProviderError::Observation(ObservationFailure::ownership_conflict()));
+                                        return Err(ProviderError::Execution(ExecutionFault::ownership_conflict()));
                                     }
                                     original = Some(retained.clone());
                                 }
@@ -225,13 +225,13 @@ impl SessionIntake {
                 } else {
                     "Copilot SDK subscription cleanup"
                 };
-                native.fail(ObservationFailure::Protocol.at_provider_stage(stage, error));
+                native.fail(ExecutionFault::InvalidRequiredEvent.at_provider_stage(stage, error));
                 let reason = native
                     .failure()
                     .expect("generation failure is sticky after publication");
                 if let Some(context) = &current {
                     context.lock().await.sink.fail(
-                        forge_provider_api::events::EventDeliveryError::Observation(reason),
+                        forge_provider_api::events::EventDeliveryError::Execution(reason),
                     );
                 }
             }
@@ -273,7 +273,7 @@ impl SessionIntake {
         context: Arc<Mutex<TurnContext>>,
     ) -> Result<TurnReceiver, ProviderError> {
         if let Some(failure) = self.failure.borrow().clone() {
-            return Err(ProviderError::Observation(failure));
+            return Err(ProviderError::Execution(failure));
         }
         let generation = DeliveryGeneration(uuid::Uuid::new_v4());
         context.lock().await.sink.invocation_scope()?;
@@ -322,11 +322,11 @@ impl SessionIntake {
     }
 
     fn closed(&self) -> ProviderError {
-        ProviderError::Observation(
+        ProviderError::Execution(
             self.failure
                 .borrow()
                 .clone()
-                .unwrap_or(ObservationFailure::Disconnected),
+                .unwrap_or(ExecutionFault::EventStreamClosed),
         )
     }
 }
@@ -348,7 +348,7 @@ impl TurnReceiver {
     /// Preserve sticky observation loss during an auxiliary history read.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         match self.failure.borrow().clone() {
-            Some(failure) => Err(ProviderError::Observation(failure)),
+            Some(failure) => Err(ProviderError::Execution(failure)),
             None => Ok(()),
         }
     }
@@ -361,7 +361,7 @@ impl TurnReceiver {
                 return self
                     .receiver
                     .try_recv()
-                    .map_err(|_| ProviderError::Observation(reason.clone()));
+                    .map_err(|_| ProviderError::Execution(reason.clone()));
             }
             let reported = failure.borrow().clone();
             if let Some(reason) = reported {
@@ -374,13 +374,13 @@ impl TurnReceiver {
                 changed = failure.changed() => {
                     if changed.is_err() {
                         self.receiver.close();
-                        self.state = TurnReceiveState::Failed(ObservationFailure::Disconnected);
+                        self.state = TurnReceiveState::Failed(ExecutionFault::EventStreamClosed);
                     }
                 }
                 event = self.receiver.recv() => match event {
                     Some(event) => return Ok(event),
                     None => {
-                        let reason = failure.borrow().clone().unwrap_or(ObservationFailure::Disconnected);
+                        let reason = failure.borrow().clone().unwrap_or(ExecutionFault::EventStreamClosed);
                         self.state = TurnReceiveState::Failed(reason);
                     }
                 }
@@ -415,23 +415,14 @@ async fn decode_retained(
             .root_address()
             .is_none_or(|address| address.turn_id.as_str() != event.id)
     {
-        return Err(ProviderError::Observation(
-            ObservationFailure::UnexpectedExecution,
+        return Err(ProviderError::Execution(
+            ExecutionFault::UnexpectedExecution,
         ));
     }
     decoder
         .decode_at(&event, observations.observed_at(&event), output, sink)
         .await?;
     Ok(())
-}
-
-/// Identify malformed SDK error events without retaining their payloads in notices.
-#[derive(Debug, thiserror::Error)]
-enum SessionErrorViolation {
-    #[error("a session error changed after publication")]
-    ConflictingReplay,
-    #[error("a session error has no identity")]
-    MissingIdentity,
 }
 
 /// Deduplicate session errors without assigning them to whichever turn is currently visible.
@@ -476,21 +467,16 @@ async fn publish_session_diagnostic(
     event: &SessionEvent,
     activity: AdapterActivity,
 ) -> Result<(), ProviderError> {
+    if event.id.trim().is_empty() {
+        tracing::warn!("Copilot session diagnostic omitted its event ID");
+        return Ok(());
+    }
     let digest = ReplayDigest::payload(event);
     if let Some(previous) = observed.get(&event.id) {
         if previous != &digest {
-            return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
-                "Copilot reused a session diagnostic ID with different contents",
-                SessionErrorViolation::ConflictingReplay,
-            )));
+            tracing::warn!("Copilot reused a session diagnostic ID with different contents");
         }
         return Ok(());
-    }
-    if event.id.trim().is_empty() {
-        return Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
-            "Copilot session diagnostic omitted its event ID",
-            SessionErrorViolation::MissingIdentity,
-        )));
     }
     writer.send_wait(activity).await?;
     observed.insert(event.id.clone(), digest);
@@ -812,7 +798,7 @@ mod tests {
         let (write, _write_peer) = tokio::io::duplex(4096);
         let client = Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir()).unwrap();
         let generation = ClientGeneration::new(client, None);
-        generation.fail(ObservationFailure::Disconnected);
+        generation.fail(ExecutionFault::EventStreamClosed);
         let (_events, receiver) = mpsc::channel(1);
         let (finished, completed) = oneshot::channel();
         let producer = tokio::spawn(async move {
@@ -829,8 +815,8 @@ mod tests {
         };
         assert!(matches!(
             *primary,
-            ProviderError::Observation(ref failure)
-                if failure.kind() == forge_provider_api::lifecycle::ObservationFailureKind::Disconnected
+            ProviderError::Execution(ref failure)
+                if failure.kind() == forge_provider_api::lifecycle::ExecutionFaultKind::EventStreamClosed
         ));
         assert_eq!(secondary.len(), 1);
         assert_eq!(

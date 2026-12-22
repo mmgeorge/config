@@ -501,7 +501,7 @@ impl ExchangeOwner {
             .map_err(|_| ProviderObservationError::OwnerClosed)?;
         response
             .await
-            .map_err(|_| ProviderObservationError::ObservationLost)?
+            .map_err(ProviderObservationError::IntakeReplyDropped)?
     }
 
     /// Offer the editor transport to the publisher before a direct request or worker queues changes.

@@ -74,8 +74,8 @@ pub(crate) enum CodexError {
 /// still fail.
 pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -> ProviderError {
     if matches!(&error, CodexConnectionError::Overflow) {
-        return ProviderError::Observation(
-            forge_provider_api::lifecycle::ObservationFailure::Overflow
+        return ProviderError::Execution(
+            forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow
                 .with_cause("Codex native event queue overflowed", error),
         );
     }

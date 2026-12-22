@@ -269,7 +269,7 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
         | ProviderError::Contract(_)
         | ProviderError::Cleanup(_)
         | ProviderError::Unsupported(_)
-        | ProviderError::Observation(_)
+        | ProviderError::Execution(_)
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::NotConsumed

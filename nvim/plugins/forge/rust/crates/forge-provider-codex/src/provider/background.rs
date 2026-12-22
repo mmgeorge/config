@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 pub(super) async fn invalidate_background_observer(
     session: &CodexBinding,
     error: ProviderError,
-    observation: forge_provider_api::ObservationFailure,
+    observation: forge_provider_api::ExecutionFault,
 ) -> ProviderError {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
@@ -26,24 +26,7 @@ pub(super) async fn invalidate_background_observer(
         ProviderError::Failure { failure, .. } => *failure,
         _ => ProviderFailure::new(
             ProviderOperation::TurnStart,
-            match observation.kind() {
-                forge_provider_api::lifecycle::ObservationFailureKind::Protocol => {
-                    ProviderFailureKind::Protocol
-                }
-                forge_provider_api::lifecycle::ObservationFailureKind::OwnershipConflict => {
-                    ProviderFailureKind::ResourceConflict
-                }
-                forge_provider_api::lifecycle::ObservationFailureKind::UnexpectedExecution => {
-                    ProviderFailureKind::WrongInvocation
-                }
-                forge_provider_api::lifecycle::ObservationFailureKind::Overflow
-                | forge_provider_api::lifecycle::ObservationFailureKind::Disconnected => {
-                    ProviderFailureKind::Transport
-                }
-                forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable => {
-                    ProviderFailureKind::Runtime
-                }
-            },
+            observation.provider_kind(),
         )
         .at_phase(
             forge_provider_api::ProviderPhase::Observation,
@@ -98,21 +81,21 @@ pub(super) async fn start_background_reader(
                 Ok(message) => message,
                 Err(error) => {
                     let observation = match &error {
-                        ProviderError::Observation(observation)
-                        | ProviderError::Delivery(events::EventDeliveryError::Observation(
+                        ProviderError::Execution(observation)
+                        | ProviderError::Delivery(events::EventDeliveryError::Execution(
                             observation,
                         )) => observation.clone(),
                         ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderFailureKind::Transport =>
                         {
-                            forge_provider_api::ObservationFailure::Disconnected
+                            forge_provider_api::ExecutionFault::new(forge_provider_api::ExecutionFaultKind::TransportDisconnected)
                         }
                         ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderFailureKind::Protocol =>
                         {
-                            forge_provider_api::ObservationFailure::Protocol
+                            forge_provider_api::ExecutionFault::InvalidRequiredEvent
                         }
-                        _ => forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                        _ => forge_provider_api::ExecutionFault::CompletionUnconfirmed,
                     };
                     return Err(
                         invalidate_background_observer(&retained, error, observation).await,
@@ -148,7 +131,7 @@ pub(super) async fn start_background_reader(
                             return Err(invalidate_background_observer(
                                 &retained,
                                 error,
-                                forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                                forge_provider_api::ExecutionFault::CompletionUnconfirmed,
                             )
                             .await);
                         }
@@ -157,7 +140,7 @@ pub(super) async fn start_background_reader(
                 Ok(None) => {}
                 Err(error) => {
                     let error = crate::events::normalization::decode_failure(error);
-                    let observation = forge_provider_api::ObservationFailure::Protocol
+                    let observation = forge_provider_api::ExecutionFault::InvalidRequiredEvent
                         .with_cause("Codex idle event normalization", error.clone());
                     return Err(invalidate_background_observer(
                         &retained,

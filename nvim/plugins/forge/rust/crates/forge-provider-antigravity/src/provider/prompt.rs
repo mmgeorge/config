@@ -395,6 +395,7 @@ async fn settle_prompt(
             }
         }
         crate::PromptOutcome::Cancelled => forge_provider_api::turn::TurnOutcome::Interrupted,
+        crate::PromptOutcome::Unknown => forge_provider_api::turn::TurnOutcome::Unknown,
     };
     if outcome == forge_provider_api::turn::TurnOutcome::Interrupted
         && !session.state.execution_started().await

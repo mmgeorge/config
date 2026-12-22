@@ -61,6 +61,7 @@ pub enum ExchangeOutcome {
     Failed,
     Cancelled,
     Interrupted,
+    Unknown,
 }
 
 impl ExchangeOutcome {
@@ -70,6 +71,7 @@ impl ExchangeOutcome {
             Self::Failed => ExchangeState::Failed,
             Self::Cancelled => ExchangeState::Cancelled,
             Self::Interrupted => ExchangeState::Interrupted,
+            Self::Unknown => ExchangeState::Unknown,
         }
     }
 }
@@ -83,6 +85,7 @@ impl TryFrom<ExchangeState> for ExchangeOutcome {
             ExchangeState::Failed => Ok(Self::Failed),
             ExchangeState::Cancelled => Ok(Self::Cancelled),
             ExchangeState::Interrupted => Ok(Self::Interrupted),
+            ExchangeState::Unknown => Ok(Self::Unknown),
             _ => crate::error::bail!("exchange state has no terminal outcome"),
         }
     }
@@ -149,6 +152,7 @@ pub enum ExchangeState {
     Failed,
     Cancelled,
     Interrupted,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

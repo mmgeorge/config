@@ -526,13 +526,15 @@ pub(super) fn result_outcome(result: &ResultFrame) -> turn::TurnOutcome {
         "error_max_turns" | "error_max_budget_usd" => TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::RequestLimit,
         },
-        _ => failed(
+        "error_during_execution" | "error_max_structured_output_retries" => failed(
             match result.terminal_reason.as_deref() {
                 Some("prompt_too_long" | "blocking_limit") => ProviderFailureKind::ContextLimit,
                 _ => ProviderFailureKind::Runtime,
             },
             RetryDecision::NotAllowed,
         ),
+        _ if result.is_error => failed(ProviderFailureKind::Unknown, RetryDecision::NotAllowed),
+        _ => TurnOutcome::Unknown,
     }
 }
 

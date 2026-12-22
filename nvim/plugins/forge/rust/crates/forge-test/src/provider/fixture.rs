@@ -1076,7 +1076,7 @@ impl EventFixtureProvider {
                         | ProviderError::Unsupported(_)
                         | ProviderError::Delivery(_)
                         | ProviderError::Contract(_)
-                        | ProviderError::Observation(_)
+                        | ProviderError::Execution(_)
                         | ProviderError::Cleanup(_)
                         | ProviderError::MutationUnconfirmed
                         | ProviderError::Retryable(_)

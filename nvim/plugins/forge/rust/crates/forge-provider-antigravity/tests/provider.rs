@@ -55,6 +55,23 @@ async fn wire_invalid_accounting_does_not_erase_prompt_completion() {
 }
 
 #[tokio::test]
+async fn wire_unknown_outcome_and_child_labels_preserve_the_binding() {
+    use forge_provider_api::{provider::Provider, turn::TurnOutcome};
+
+    let (fixture, provider, mut opened) = provider_fixture("degraded_observations", "").await;
+    for prompt in ["Count the pear trees", "Check the nursery"] {
+        let request = fixture_prompt(&opened, prompt);
+        provider
+            .turn_start(operation_context(), &opened.binding.id, request)
+            .await
+            .unwrap();
+        assert_eq!(turn_outcome(&mut opened).await, TurnOutcome::Unknown);
+    }
+    assert_eq!(prompt_count(&fixture), 2);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
 async fn wire_live_fork_releases_only_the_child() {
     use forge_provider_api::provider::Provider;
 

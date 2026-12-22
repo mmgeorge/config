@@ -44,6 +44,7 @@ impl RetryableFailure {
                 result: result.clone(),
             }),
             crate::turn::TurnOutcome::Completed { .. }
+            | crate::turn::TurnOutcome::Unknown
             | crate::turn::TurnOutcome::Interrupted
             | crate::turn::TurnOutcome::Failed {
                 retry: crate::turn::RetryDecision::NotAllowed,
@@ -71,6 +72,7 @@ impl RetryableFailure {
                 ..
             } => retry_after,
             crate::turn::TurnOutcome::Completed { .. }
+            | crate::turn::TurnOutcome::Unknown
             | crate::turn::TurnOutcome::Interrupted
             | crate::turn::TurnOutcome::Failed {
                 retry: crate::turn::RetryDecision::NotAllowed,

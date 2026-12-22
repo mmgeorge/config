@@ -1,7 +1,7 @@
 //! Reduce admitted input attempts and the sole native turn completion.
 use forge_provider_api::{
     CompletedTurn, DeliveryAttemptId, InvocationScope, ThreadId, TurnId,
-    lifecycle::{LifecycleError, ObservationFailure, SubmissionId},
+    lifecycle::{ExecutionFault, LifecycleError, SubmissionId},
 };
 use forge_thread_identity::{ScopeOwner, ThreadOwner};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,7 @@ pub enum DeliveryState {
 pub enum ExecutionReadiness {
     Waiting,
     Complete,
-    ObservationLost(ObservationFailure),
+    ExecutionFailed(ExecutionFault),
     InputFailed,
 }
 /// Retain original ownership and exact attempted-input coverage.
@@ -32,7 +32,7 @@ struct InvocationState {
     submissions: HashMap<SubmissionId, InputState>,
     turn: NativeTurnState,
     covered: HashSet<SubmissionId>,
-    observation_failure: Option<ObservationFailure>,
+    observation_failure: Option<ExecutionFault>,
 }
 /// Preserve the distinction between native lifecycle and an operation collected before native start.
 enum NativeTurnState {
@@ -291,7 +291,7 @@ impl ExecutionState {
     }
 
     /// Fence affected waits without inventing a native result.
-    pub fn unavailable(&mut self, failure: ObservationFailure) {
+    pub fn unavailable(&mut self, failure: ExecutionFault) {
         for state in self.invocations.values_mut() {
             state
                 .observation_failure
@@ -306,7 +306,7 @@ impl ExecutionState {
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)?;
         if let Some(failure) = &state.observation_failure {
-            return Ok(ExecutionReadiness::ObservationLost(failure.clone()));
+            return Ok(ExecutionReadiness::ExecutionFailed(failure.clone()));
         }
         if state
             .submissions

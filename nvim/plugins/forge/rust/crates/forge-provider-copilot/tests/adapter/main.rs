@@ -950,8 +950,8 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
                 ),
                 "missing terminal evidence manufactured a completion"
             ),
-            Err(forge_provider_api::events::EventDeliveryError::Observation(failure))
-                if failure == forge_provider_api::ObservationFailure::LifecycleUnavailable =>
+            Err(forge_provider_api::events::EventDeliveryError::Execution(failure))
+                if failure == forge_provider_api::ExecutionFault::CompletionUnconfirmed =>
             {
                 break;
             }

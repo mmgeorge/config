@@ -134,6 +134,40 @@ async fn malformed_optional_updates_warn_and_allow_native_completion() {
 }
 
 #[tokio::test]
+async fn unattributed_reasoning_and_unknown_result_keep_the_thread() {
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(
+        &provider,
+        &session,
+        &mut socket,
+        request(&session),
+        "harbor",
+    )
+    .await;
+    send(
+        &mut socket,
+        peer::Notification {
+            method: "item/reasoning/summaryTextDelta",
+            params: serde_json::json!({ "threadId": peer::THREAD, "delta": "Chart the bay" }),
+        },
+    )
+    .await;
+    let result = finish(&mut socket, &mut events, "harbor", "new_terminal_status").await;
+    assert_eq!(result.outcome(), TurnOutcome::Unknown);
+    start(
+        &provider,
+        &session,
+        &mut socket,
+        request_for(&session, "follow-up"),
+        "tide",
+    )
+    .await;
+    let follow_up = finish(&mut socket, &mut events, "tide", "completed").await;
+    assert!(matches!(follow_up.outcome(), TurnOutcome::Completed { .. }));
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
 async fn quota_failure_with_invalid_message_keeps_the_original_thread() {
     let (provider, session, mut events, mut socket) = open_durable().await;
     start(&provider, &session, &mut socket, request(&session), "failed-turn").await;
@@ -183,8 +217,8 @@ async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catal
     drop(socket);
     loop {
         match events.recv().await {
-            Err(forge_provider_api::events::EventDeliveryError::Observation(observation)) => {
-                assert_eq!(observation.kind(), forge_provider_api::ObservationFailureKind::Disconnected);
+            Err(forge_provider_api::events::EventDeliveryError::Execution(observation)) => {
+                assert_eq!(observation.kind(), forge_provider_api::ExecutionFaultKind::TransportDisconnected);
                 break;
             }
             Ok(Some(event)) => assert!(!matches!(event.event, ProviderEvent::Turn {

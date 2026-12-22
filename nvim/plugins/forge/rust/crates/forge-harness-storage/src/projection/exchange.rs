@@ -219,7 +219,7 @@ fn exchange_columns(preview_bytes: Option<&str>) -> String {
     format!(
         "{OPENING_COLUMNS}, {SUMMARY_COLUMNS}, owner.id,
          owner.state AS exchange_outcome, owner.closed_at_ms IS NOT NULL AS closed,
-         owner.closed_at_ms IS NOT NULL AND owner.state IN (3, 4, 5) AS committed,
+         owner.closed_at_ms IS NOT NULL AND owner.state IN (3, 4, 5, 7) AS committed,
          owner.baseline_checkpoint_id AS file_checkpoint_before_id,
          owner.closing_checkpoint_id AS file_checkpoint_after_id,
          owner.opening_text_end_byte AS admitted_text_end_byte,

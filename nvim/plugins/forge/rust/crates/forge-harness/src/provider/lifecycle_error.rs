@@ -34,7 +34,7 @@ pub(crate) fn classify(
             classification,
             source,
         } => classify(operation, *classification).with_source(*source),
-        crate::HarnessError::ObservationFailure(failure) => ProviderError::Observation(*failure),
+        crate::HarnessError::ExecutionFault(failure) => ProviderError::Execution(*failure),
         crate::error::HarnessError::ProviderError(error) => *error,
         crate::error::HarnessError::RetryableFailure(error) => ProviderError::Retryable(error),
         crate::error::HarnessError::TurnCancelled(_) => ProviderError::Cancelled,
@@ -72,7 +72,7 @@ pub(crate) fn diagnostic(
         | ProviderError::PreparationCleanup { .. } => unreachable!("primary cause is unwrapped"),
         ProviderError::Contract(_) => ProviderFailureKind::Protocol,
         ProviderError::Cleanup(_)
-        | ProviderError::Observation(_)
+        | ProviderError::Execution(_)
         | ProviderError::Delivery(_)
         | ProviderError::MutationUnconfirmed
         | ProviderError::Retryable(_) => ProviderFailureKind::Transport,

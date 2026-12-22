@@ -427,8 +427,8 @@ fn invalidate_configuration(
     session.fenced.store(true, Ordering::Release);
     // Replacement failure revokes lifecycle observation, even when the native transport
     // remains connected and the cause is rejection, authentication, or version validation.
-    session.sink.fail(events::EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::LifecycleUnavailable.with_cause(
+    session.sink.fail(events::EventDeliveryError::Execution(
+        forge_provider_api::ExecutionFault::CompletionUnconfirmed.with_cause(
             "Codex binding configuration could not be completed",
             error.clone(),
         ),
@@ -471,7 +471,6 @@ fn configuration_failure(
     fallback_phase: forge_provider_api::ProviderPhase,
 ) -> ProviderFailure {
     use forge_provider_api::ProviderPhase as Phase;
-    use forge_provider_api::lifecycle::ObservationFailureKind as Observation;
     use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
     let (kind, phase) = match error {
         ProviderError::Failure { failure: cause, .. } => (
@@ -519,21 +518,15 @@ fn configuration_failure(
         ProviderError::RuntimeLaunch { .. } => {
             (ProviderFailureKind::Initialization, Phase::Preparation)
         }
-        ProviderError::Observation(observation) => (
-            match observation.kind() {
-                Observation::LifecycleUnavailable => ProviderFailureKind::Runtime,
-                Observation::Overflow | Observation::Disconnected => ProviderFailureKind::Transport,
-                Observation::Protocol => ProviderFailureKind::Protocol,
-                Observation::OwnershipConflict => ProviderFailureKind::ResourceConflict,
-                Observation::UnexpectedExecution => ProviderFailureKind::WrongInvocation,
-            },
+        ProviderError::Execution(observation) => (
+            observation.provider_kind(),
             Phase::Observation,
         ),
         ProviderError::Delivery(delivery) => (
             match delivery {
-                events::EventDeliveryError::Observation(observation) => {
+                events::EventDeliveryError::Execution(observation) => {
                     return configuration_failure(
-                        &ProviderError::Observation(observation.clone()),
+                        &ProviderError::Execution(observation.clone()),
                         Phase::Observation,
                     );
                 }

@@ -191,7 +191,7 @@ impl ExchangeOwner<'_> {
              SET history_disposition = ?3,
                  rolled_back_at_ms = COALESCE(rolled_back_at_ms, ?4)
              WHERE session_id = ?1 AND id = ?2 AND closed_at_ms IS NOT NULL
-               AND state IN (3, 4, 5, 6) AND history_disposition IN (0, ?3)",
+               AND state IN (3, 4, 5, 6, 7) AND history_disposition IN (0, ?3)",
             params![
                 self.session_id,
                 row_id(self.exchange_id)?,

@@ -1,5 +1,5 @@
 //! Shared native lifecycle fixtures for reducers that consume retained completions.
-use forge_provider_api::{InvocationScope, ObservationFailure, ProviderError, TurnAddress};
+use forge_provider_api::{ExecutionFault, InvocationScope, ProviderError, TurnAddress};
 use std::sync::Arc;
 
 /// Collect a real retained turn for synchronous reducer fixtures without terminal publication access.
@@ -11,7 +11,7 @@ pub fn completed_turn(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| ProviderError::Observation(ObservationFailure::LifecycleUnavailable))?;
+            .map_err(|_| ProviderError::Execution(ExecutionFault::CompletionUnconfirmed))?;
         runtime.block_on(async move {
             let binding = forge_provider_api::BindingId::new(scope.turn_id.as_str().to_owned())
                 .expect("generated fixture binding is nonempty");
@@ -19,8 +19,8 @@ pub fn completed_turn(
             let address = TurnAddress {
                 thread_id: scope.thread_id.clone(),
                 turn_id: scope.turn_id().map_err(|_| {
-                    ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::OwnershipConflict,
+                    ProviderError::Execution(
+                        forge_provider_api::ExecutionFault::ExecutionOwnershipConflict,
                     )
                 })?,
                 scope,
@@ -42,7 +42,7 @@ pub fn completed_turn(
     })
     .join()
     .map_err(|_| {
-        ProviderError::Observation(forge_provider_api::ObservationFailure::LifecycleUnavailable)
+        ProviderError::Execution(forge_provider_api::ExecutionFault::CompletionUnconfirmed)
     })?
 }
 

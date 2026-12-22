@@ -395,7 +395,7 @@ impl BackgroundManager {
                             }
                             Some(crate::provider::session_execution::ObservationEnd::Lost {
                                 failure,
-                            }) => Ok(Err(crate::provider::ProviderError::Observation(failure))),
+                            }) => Ok(Err(crate::provider::ProviderError::Execution(failure))),
                             None => Ok(Ok(None)),
                         }
                     }

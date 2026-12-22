@@ -846,7 +846,7 @@ fn write_observed_children(
             ObservedAgentState::Finished(AgentOutcome::Interrupted) => "interrupted",
             ObservedAgentState::Finished(AgentOutcome::Closed) => "closed",
             ObservedAgentState::Active(_) => "active",
-            ObservedAgentState::NotObserved => "incomplete",
+            ObservedAgentState::NotObserved | ObservedAgentState::Finished(AgentOutcome::Unknown) => "incomplete",
         };
         let totals = &summary.totals;
         let (additions, deletions) = summary.line_counts.unzip();
@@ -886,7 +886,7 @@ fn write_observed_children(
                 state,
                 summary.started,
                 summary.finished,
-                (state == "failed")
+                matches!(summary.state, ObservedAgentState::Finished(AgentOutcome::Failed(_) | AgentOutcome::Unknown))
                     .then(|| serde_json::to_string(&summary.state))
                     .transpose()?,
                 totals.agent_tool_count,
@@ -1084,6 +1084,7 @@ fn write_observed_children(
                     TurnOutcome::Completed { .. } => 2_i64,
                     TurnOutcome::Failed { .. } => 3_i64,
                     TurnOutcome::Interrupted => 4_i64,
+                    TurnOutcome::Unknown => 5_i64,
                 };
                 tx.execute(
                     "UPDATE turn SET state = ?2, finished_at_ms = ?3, agent_completion_json = ?4
@@ -1101,6 +1102,7 @@ fn write_observed_children(
                     TurnOutcome::Completed { .. } => 2_i64,
                     TurnOutcome::Failed { .. } => 3_i64,
                     TurnOutcome::Interrupted => 4_i64,
+                    TurnOutcome::Unknown => 5_i64,
                 };
                 tx.execute(
                     "UPDATE turn SET state = ?2, finished_at_ms = ?3
@@ -1140,5 +1142,6 @@ fn terminal_values(outcome: TurnOutcome) -> Result<(Lifecycle, Option<String>, O
             Some(serde_json::to_string(&(error, retry))?),
         ),
         TurnOutcome::Interrupted => (Lifecycle::Interrupted, None, None),
+        TurnOutcome::Unknown => (Lifecycle::Unknown, None, None),
     })
 }

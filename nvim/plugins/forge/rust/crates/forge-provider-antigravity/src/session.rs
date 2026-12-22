@@ -4,7 +4,7 @@ use crate::events as wire;
 use crate::tools::permission::permission_reply;
 use crate::tools::{ToolKind, normalize_descriptor};
 use async_trait::async_trait;
-use forge_provider_api::lifecycle::ObservationFailure;
+use forge_provider_api::lifecycle::ExecutionFault;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::*;
 use forge_provider_runtime::agent::ObservedAgent;
@@ -146,6 +146,7 @@ struct AcpToolItem {
     item_id: ItemId,
     kind: ToolKind,
     denial: Option<SanitizedMessage>,
+    outcome_unconfirmed: bool,
 }
 
 /// Describe which visible fields a native tool patch changed.
@@ -596,8 +597,8 @@ impl AcpSessionState {
             .publication_sink()
             .await
             .ok_or_else(|| {
-                ProviderError::Observation(ObservationFailure::new(
-                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                ProviderError::Execution(ExecutionFault::new(
+                    forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed,
                 ))
             })?
             .scope()
@@ -1055,8 +1056,8 @@ impl AcpSessionState {
         let (parent_scope, permissions, revocation, generation) = {
             let active = self.active.read().await;
             let active = active.as_ref().ok_or_else(|| {
-                ProviderError::Observation(ObservationFailure::new(
-                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                ProviderError::Execution(ExecutionFault::new(
+                    forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed,
                 ))
             })?;
             (
@@ -1070,15 +1071,15 @@ impl AcpSessionState {
         let authorizing = async {
             let address = self.tool_owner.lock().await.get(&tool_key).cloned();
             if address.is_none() && !supplied.has_descriptor() {
-                return Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                return Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                 ));
             }
             let address = match address {
                 Some(address) => address,
                 None => self.address(session_id).await.ok_or_else(|| {
-                    ProviderError::Observation(ObservationFailure::new(
-                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                    ProviderError::Execution(ExecutionFault::new(
+                        forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed,
                     ))
                 })?,
             };
@@ -1222,9 +1223,9 @@ impl AcpSessionState {
                 UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk | UpdateKind::Plan
             );
         if starts_unowned_work {
-            return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::new(
-                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+            return Err(ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionFault::new(
+                    forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed,
                 ),
             ));
         }
@@ -1552,9 +1553,9 @@ impl AcpSessionState {
             return if finished {
                 Ok(())
             } else {
-                Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::new(
-                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::new(
+                        forge_provider_api::lifecycle::ExecutionFaultKind::CompletionUnconfirmed,
                     ),
                 ))
             };
@@ -1563,8 +1564,8 @@ impl AcpSessionState {
             return if finished {
                 Ok(())
             } else {
-                Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                 ))
             };
         };
@@ -1578,8 +1579,15 @@ impl AcpSessionState {
         let snapshot = tool_map.entry(key.clone()).or_default();
         let wire_status = update.status.as_deref().or(snapshot.status.as_deref());
         if finished && wire_status != snapshot.status.as_deref() {
-            return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+            let status_only_conflict = matches!(wire_status, Some("completed" | "failed"))
+                && matches!(snapshot.status.as_deref(), Some("completed" | "failed"))
+                && file_changes(&update).is_empty();
+            drop(tool_map);
+            if status_only_conflict {
+                return self.mark_tool_outcome_unconfirmed(&key, &turn).await;
+            }
+            return Err(ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
             ));
         }
         let starts_execution = wire_status.is_some_and(|status| status == "in_progress")
@@ -1613,8 +1621,8 @@ impl AcpSessionState {
             let mut owners = self.tool_owner.lock().await;
             let owner = owners.entry(key.clone()).or_insert_with(|| turn.clone());
             if owner != &turn {
-                return Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                return Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                 ));
             }
         }
@@ -1745,6 +1753,38 @@ impl AcpSessionState {
     }
 
     /// Preserve the first admitted item category as native presentation metadata evolves.
+    async fn mark_tool_outcome_unconfirmed(
+        &self,
+        key: &(String, String),
+        turn: &TurnAddress,
+    ) -> Result<()> {
+        if self.tool_owner.lock().await.get(key) != Some(turn) {
+            return Err(ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
+            ));
+        }
+        let item_id = {
+            let mut tools = self.admitted_tool.lock().await;
+            let tool = tools
+                .get_mut(key)
+                .ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
+            if tool.denial.is_some() || tool.outcome_unconfirmed {
+                return Ok(());
+            }
+            tool.outcome_unconfirmed = true;
+            tool.item_id.clone()
+        };
+        tracing::warn!("Antigravity reported conflicting terminal tool outcomes");
+        self.emit(item_activity(
+            turn,
+            &item_id,
+            ItemEvent::Tool {
+                event: ToolItemEvent::OutcomeUnconfirmed,
+            },
+        ))
+        .await
+    }
+
     async fn admit_tool(
         &self,
         key: &(String, String),
@@ -1765,6 +1805,7 @@ impl AcpSessionState {
                 item_id: item_id.clone(),
                 kind: initial_kind,
                 denial: None,
+                outcome_unconfirmed: false,
             },
         );
         Ok((item_id, initial_kind, true))
@@ -1802,9 +1843,9 @@ fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
     serde_json::to_string_pretty(raw)
         .map(Some)
         .map_err(|source| {
-            ProviderError::Observation(
-                ObservationFailure::new(
-                    forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+            ProviderError::Execution(
+                ExecutionFault::new(
+                    forge_provider_api::lifecycle::ExecutionFaultKind::InvalidRequiredEvent,
                 )
                 .with_cause("Antigravity tool output could not be serialized", source),
             )
@@ -1933,9 +1974,9 @@ impl AcpHandler for AcpSessionState {
         let observation: Result<()> = async {
             let wire::Notification { session_id, kind } =
                 wire::Notification::deserialize(parameter).map_err(|source| {
-                    ProviderError::Observation(
-                        ObservationFailure::new(
-                            forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                    ProviderError::Execution(
+                        ExecutionFault::new(
+                            forge_provider_api::lifecycle::ExecutionFaultKind::InvalidRequiredEvent,
                         )
                         .with_cause("Antigravity session update could not be decoded", source),
                     )
@@ -1963,9 +2004,9 @@ impl AcpHandler for AcpSessionState {
                     wire::UpdateKind::Other(_) => "Antigravity extension update",
                 };
                 let update = kind.decode(parameter).map_err(|source| {
-                    ProviderError::Observation(
-                        ObservationFailure::new(
-                            forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                    ProviderError::Execution(
+                        ExecutionFault::new(
+                            forge_provider_api::lifecycle::ExecutionFaultKind::InvalidRequiredEvent,
                         )
                         .with_cause(stage, source),
                     )
@@ -1978,12 +2019,12 @@ impl AcpHandler for AcpSessionState {
         match observation {
             Ok(()) => Ok(()),
             Err(error) => {
-                let observation = ObservationFailure::Protocol
+                let observation = ExecutionFault::InvalidRequiredEvent
                     .at_provider_stage("Antigravity session/update callback", &error);
                 let cause = error;
                 self.invalidate_binding(cause.clone()).await;
                 if let Some(sink) = self.publication_sink().await {
-                    sink.fail(events::EventDeliveryError::Observation(observation));
+                    sink.fail(events::EventDeliveryError::Execution(observation));
                 }
                 Err(AcpConnectionError::Callback(Box::new(cause)))
             }
@@ -2203,6 +2244,7 @@ fn tool_outcome(status: ToolStatus) -> Option<ToolOutcome> {
         }),
         ToolStatus::Cancelled => Some(ToolOutcome::Cancelled),
         ToolStatus::Interrupted => Some(ToolOutcome::Interrupted),
+        ToolStatus::Unknown => Some(ToolOutcome::Unknown),
     }
 }
 

@@ -557,7 +557,7 @@ impl CopilotSessions {
             }
             SessionCollectionState::Complete(Err(cleanup)) => {
                 Err(ProviderError::PreparationCleanup {
-                    cause: Box::new(ProviderError::Observation(
+                    cause: Box::new(ProviderError::Execution(
                         client.failed_generation().failure(),
                     )),
                     cleanup: Box::new(cleanup.as_ref().clone()),
@@ -1220,8 +1220,8 @@ impl CopilotSessions {
                         forge_provider_api::ProviderOperation::ThreadOpen,
                         forge_provider_api::ProviderFailureKind::Runtime,
                     )),
-                    cleanup: Box::new(ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Disconnected,
+                    cleanup: Box::new(ProviderError::Execution(
+                        forge_provider_api::ExecutionFault::EventStreamClosed,
                     )),
                 }
                 .into());

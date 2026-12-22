@@ -258,7 +258,7 @@ pub fn retain_late_outcome(
         "UPDATE exchange_summary SET tool_success_count = tool_success_count + ?2,
            tool_failure_count = tool_failure_count + ?3, tool_denial_count = tool_denial_count + ?4
          WHERE exchange_id = ?1 AND EXISTS (
-             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7)
          )",
         params![exchange_id, success_delta, failure_delta, denial_delta],
     )?;

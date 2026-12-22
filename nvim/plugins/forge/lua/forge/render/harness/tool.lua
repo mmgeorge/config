@@ -57,7 +57,7 @@ local function tool_duration(tool, now_ms)
   if type(finish) ~= "number" then
     local terminal = { completed = true, complete = true, success = true, succeeded = true,
       failed = true, error = true, denied = true, declined = true, rejected = true,
-      cancelled = true, canceled = true, interrupted = true }
+      cancelled = true, canceled = true, interrupted = true, unknown = true }
     if terminal[status] then return duration.tool(nil) end
     finish = now_ms or os.time() * 1000
   end
@@ -100,14 +100,6 @@ function M.failed(tool)
   if tool.failed == true then return true end
   local status = tostring(tool.status or ""):lower()
   return status == "failed" or status == "error" or status == "denied" or status == "rejected"
-end
-
---- Checks if a tool was stopped before it finished, which is neither a success nor a failure.
----@param tool table Tool descriptor table.
----@return boolean interrupted True if the tool was cancelled or interrupted.
-function M.interrupted(tool)
-  local status = tostring(tool.status or ""):lower()
-  return status == "cancelled" or status == "canceled" or status == "interrupted"
 end
 
 --- Formats a single-line summary heading string for a tool call.
@@ -208,15 +200,23 @@ end
 function M.foldtext_chunks(tool, indent, visible_text, now_ms)
   local prefix = (indent or "") .. "• "
   local bullet_group = M.failed(tool) and "ForgeHarnessToolFailure" or "ForgeHarnessToolSuccess"
-  if tool.status == "denied" or tool.status == "rejected" then bullet_group = "ForgeHarnessToolDenied" end
-  if M.interrupted(tool) then bullet_group = "ForgeHarnessToolInterrupted" end
+  local status = tostring(tool.status or ""):lower()
+  local status_label = ""
+  if status == "denied" or status == "rejected" then
+    bullet_group = "ForgeHarnessToolDenied"
+  elseif status == "cancelled" or status == "canceled" then
+    bullet_group = "ForgeHarnessToolCancelled"
+  elseif status == "interrupted" or status == "unknown" then
+    bullet_group = "ForgeHarnessToolInterrupted"
+    status_label = status == "unknown" and " · Unknown" or " · Interrupted"
+  end
   local kind = tool.kind or "tool_call"
   local duration = tool_duration(tool, now_ms)
   if kind ~= "command" then
     if kind ~= "tool_call" then
       return {
         { (indent or "") .. "•", bullet_group },
-        { (" %s %s"):format(duration, tool.title or "tool"), "Normal" },
+        { (" %s %s%s"):format(duration, tool.title or "tool", status_label), "Normal" },
       }
     end
     local name, arguments = mcp_title_parts(tool.title or "tool")
@@ -230,6 +230,7 @@ function M.foldtext_chunks(tool, indent, visible_text, now_ms)
       chunk_list[#chunk_list + 1] = { arguments, "ForgeHarnessMcpArguments" }
       chunk_list[#chunk_list + 1] = { ")", "Normal" }
     end
+    if status_label ~= "" then chunk_list[#chunk_list + 1] = { status_label, "Normal" } end
     return chunk_list
   end
 
@@ -248,7 +249,7 @@ function M.foldtext_chunks(tool, indent, visible_text, now_ms)
     return chunk_list
   end
 
-    local command = require("forge.render.harness.command").display(tool.title or "command", tool.shell)
+  local command = require("forge.render.harness.command").display(tool.title or "command", tool.shell)
   local chunk_list = {
     { prefix:sub(1, -2), bullet_group },
     { " " .. duration .. " ", "Normal" },
@@ -262,6 +263,7 @@ function M.foldtext_chunks(tool, indent, visible_text, now_ms)
     previous_end = token.last
   end
   if previous_end < #command then chunk_list[#chunk_list + 1] = { command:sub(previous_end + 1), "Normal" } end
+  if status_label ~= "" then chunk_list[#chunk_list + 1] = { status_label, "Normal" } end
   return chunk_list
 end
 

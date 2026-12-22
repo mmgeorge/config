@@ -179,7 +179,8 @@ pub(crate) struct NativeNotice {
 /// Running tool and elapsed execution time.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolProgress {
-    pub tool_use_id: String,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
     pub elapsed_time_seconds: Option<f64>,
 }
@@ -332,9 +333,9 @@ pub(crate) struct ResultFrame {
     pub result: Option<String>,
     #[serde(default, deserialize_with = "super::optional_rows")]
     pub errors: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub stop_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub terminal_reason: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
     pub num_turns: Option<u64>,
@@ -364,16 +365,6 @@ impl ResultFrame {
         use serde::de::Error as _;
 
         let frame: Self = serde_json::from_str(line)?;
-        if !matches!(
-            frame.subtype.as_str(),
-            "success"
-                | "error_during_execution"
-                | "error_max_turns"
-                | "error_max_budget_usd"
-                | "error_max_structured_output_retries"
-        ) {
-            return Err(serde_json::Error::custom("unsupported Claude result subtype"));
-        }
         if frame.uuid.trim().is_empty() {
             return Err(serde_json::Error::custom("Claude result identity is empty"));
         }

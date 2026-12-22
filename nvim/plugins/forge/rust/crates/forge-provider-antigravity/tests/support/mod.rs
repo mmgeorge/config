@@ -502,6 +502,14 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                     };
                     failure(id, code, "Native prompt error λ\nsecond line", true)
                 }
+                "unknown_stop" => terminal(id, "new_stop_reason"),
+                "degraded_observations" => {
+                    outgoing.push(peer::call(None, "session/update", serde_json::json!({
+                        "sessionId": "fixture",
+                        "update": { "sessionUpdate": "subagent_update", "title": "Count pear trees" }
+                    })));
+                    terminal(id, "new_stop_reason")
+                }
                 "cancelled" => terminal(id, "cancelled"),
                 _ => terminal(id, "end_turn"),
             },

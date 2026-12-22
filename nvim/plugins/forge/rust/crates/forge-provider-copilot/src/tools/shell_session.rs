@@ -609,15 +609,15 @@ impl ShellSession {
                     match disposition {
                         LaunchDisposition::NotDispatched | LaunchDisposition::Acknowledged => break,
                         LaunchDisposition::Uncertain => {
-                            failures.push(ProviderError::Observation(
-                                forge_provider_api::ObservationFailure::Disconnected,
+                            failures.push(ProviderError::Execution(
+                                forge_provider_api::ExecutionFault::EventStreamClosed,
                             ));
                             break;
                         }
                         LaunchDisposition::InFlight => {
                             if call.launch.changed().await.is_err() {
-                                failures.push(ProviderError::Observation(
-                                    forge_provider_api::ObservationFailure::Disconnected,
+                                failures.push(ProviderError::Execution(
+                                    forge_provider_api::ExecutionFault::EventStreamClosed,
                                 ));
                                 break;
                             }
@@ -1295,7 +1295,7 @@ async fn open(
                 shell
                     .client
                     .generation
-                    .fail(forge_provider_api::ObservationFailure::Disconnected);
+                    .fail(forge_provider_api::ExecutionFault::EventStreamClosed);
                 break;
             };
             tracing::trace!(
@@ -1310,7 +1310,7 @@ async fn open(
                 shell
                     .client
                     .generation
-                    .fail(forge_provider_api::ObservationFailure::UnexpectedExecution);
+                    .fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
                 break;
             }
             if event.event_type == "session.background_tasks_changed" {
@@ -1321,7 +1321,7 @@ async fn open(
                     shell
                         .client
                         .generation
-                        .fail(forge_provider_api::ObservationFailure::Protocol);
+                        .fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
                     break;
                 }
                 shell

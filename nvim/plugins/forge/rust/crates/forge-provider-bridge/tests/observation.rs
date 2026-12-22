@@ -1,5 +1,5 @@
 use forge_provider_api::{
-    EventSequence, ObservationFailure, ProviderError, ProviderEvent, ProviderSessionId, ThreadEvent,
+    EventSequence, ExecutionFault, ProviderError, ProviderEvent, ProviderSessionId, ThreadEvent,
 };
 use forge_provider_bridge::observation::{ObservationState, WatermarkProgress, binding_metadata};
 use forge_thread_identity::ThreadOwner;
@@ -128,12 +128,12 @@ fn closing_the_stream_preserves_the_published_prefix_only() -> Result<(), TestEr
     assert_eq!(state.watermark_progress(first)?, None);
     assert!(matches!(
         state.watermark_progress(missing),
-        Err(ProviderError::Observation(failure)) if failure == ObservationFailure::Disconnected
+        Err(ProviderError::Execution(failure)) if failure == ExecutionFault::EventStreamClosed
     ));
     for result in [state.consume(missing), state.reject(missing)] {
         assert!(matches!(
             result,
-            Err(ProviderError::Observation(failure)) if failure == ObservationFailure::Protocol
+            Err(ProviderError::Execution(failure)) if failure == ExecutionFault::new(forge_provider_api::ExecutionFaultKind::UnpublishedEvent)
         ));
     }
     assert_eq!(state.watermark_progress(first)?, None);

@@ -71,11 +71,13 @@ pub(super) fn stage(
                     ToolItemEvent::DescriptorUpdated(_)
                     | ToolItemEvent::TitleChanged(_)
                     | ToolItemEvent::Input(_)
-                    | ToolItemEvent::Changes(_),
+                    | ToolItemEvent::Changes(_)
+                    | ToolItemEvent::OutcomeUnconfirmed,
             } => {
                 let (_, tool, execution) = record.tool_history_record(call).expect("admitted tool");
-                let change =
-                    ToolMetadataChange::prepare(tool, execution, event).expect("metadata event");
+                let Some(change) = ToolMetadataChange::prepare(tool, execution, event) else {
+                    crate::error::bail!("tool outcome correction requires a completed tool");
+                };
                 ToolEdit::Metadata(ToolMetadataUpdate {
                     call: call.clone(),
                     change,

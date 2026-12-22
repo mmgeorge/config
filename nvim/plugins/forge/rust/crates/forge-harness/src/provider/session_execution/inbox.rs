@@ -35,7 +35,7 @@ impl SessionObservationInbox {
             return false;
         };
         error.chain().any(|cause| {
-            cause.downcast_ref::<forge_provider_api::lifecycle::ObservationFailure>()
+            cause.downcast_ref::<forge_provider_api::lifecycle::ExecutionFault>()
                 == Some(&failure)
         })
     }
@@ -83,7 +83,7 @@ impl SessionObservationInbox {
     }
 
     /// Retain the first terminal failure until preceding events drain.
-    pub(crate) fn fail(&self, failure: forge_provider_api::lifecycle::ObservationFailure) {
+    pub(crate) fn fail(&self, failure: forge_provider_api::lifecycle::ExecutionFault) {
         self.receipts.fail(failure);
         self.ready.notify_waiters();
     }
@@ -99,8 +99,8 @@ impl SessionObservationInbox {
             OwnerObservation::Event(event) => self.observe_tools(event)?,
             OwnerObservation::HostFileChange { scope, change, .. } => {
                 if scope != &change.scope {
-                    return Err(ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::ownership_conflict(),
+                    return Err(ProviderError::Execution(
+                        forge_provider_api::ExecutionFault::ownership_conflict(),
                     ));
                 }
             }
@@ -116,8 +116,8 @@ impl SessionObservationInbox {
             .is_some_and(|last| last.coalesce_output(&observation))
         {
             if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
-                return Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::Overflow,
+                return Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow,
                 ));
             }
             if let OwnerObservation::Event(HarnessEvent::Native { source, event, .. }) =

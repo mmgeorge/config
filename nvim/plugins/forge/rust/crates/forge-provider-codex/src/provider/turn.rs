@@ -472,7 +472,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+                    forge_provider_api::ExecutionFault::new(forge_provider_api::ExecutionFaultKind::TransportDisconnected),
                 )
                 .await);
             }
@@ -518,7 +518,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::ObservationFailure::Protocol,
+                    forge_provider_api::ExecutionFault::InvalidRequiredEvent,
                 )
                 .await);
             }
@@ -637,7 +637,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                    forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
                 )
                 .await);
             }
@@ -689,14 +689,14 @@ async fn observe_execution(
                         Ok(false) => {}
                         Err(error) => return Err(lose_observation(
                             &session, "Codex child completion reply recovery", &native_address, &descendants, error,
-                            forge_provider_api::ObservationFailure::Protocol,
+                            forge_provider_api::ExecutionFault::InvalidRequiredEvent,
                         ).await),
                     }
                 }
                 if let Err(error) = children.observe(&session, thread_id, &message).await {
                     return Err(lose_observation(
                         &session, "Codex child turn observation", &native_address, &descendants, error,
-                        forge_provider_api::ObservationFailure::Protocol,
+                        forge_provider_api::ExecutionFault::InvalidRequiredEvent,
                     ).await);
                 }
                 if cancelled && method == Some("turn/started")
@@ -720,7 +720,7 @@ async fn observe_execution(
                             &native_address,
                             &descendants,
                             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                            forge_provider_api::lifecycle::ObservationFailure::UnexpectedExecution,
+                            forge_provider_api::lifecycle::ExecutionFault::UnexpectedExecution,
                         )
                         .await);
                     }
@@ -779,7 +779,7 @@ async fn observe_execution(
                 &native_address,
                 &descendants,
                 crate::events::normalization::decode_failure(error),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
             )
             .await);
         }
@@ -795,7 +795,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+                    forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed,
                 )
                 .await);
             }
@@ -827,7 +827,7 @@ async fn observe_execution(
                 crate::events::normalization::protocol_error(
                     "Codex turn/completed lacked terminal evidence",
                 ),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
             )
             .await);
         }
@@ -844,7 +844,8 @@ async fn observe_execution(
             forge_provider_api::turn::TurnOutcome::Failed { error, retry }
         }
         outcome @ (forge_provider_api::turn::TurnOutcome::Completed { .. }
-        | forge_provider_api::turn::TurnOutcome::Interrupted) => outcome,
+        | forge_provider_api::turn::TurnOutcome::Interrupted
+        | forge_provider_api::turn::TurnOutcome::Unknown) => outcome,
     };
     if cancelled
         && matches!(
@@ -896,7 +897,7 @@ async fn lose_observation(
     native_address: &NativeTurnAddress,
     descendants: &crate::events::descendants::DescendantTracker,
     primary: ProviderError,
-    failure_kind: forge_provider_api::lifecycle::ObservationFailure,
+    failure_kind: forge_provider_api::lifecycle::ExecutionFault,
 ) -> ProviderError {
     if session.forced.load(Ordering::Acquire)
         && matches!(
@@ -933,7 +934,7 @@ async fn lose_observation(
     }
     session
         .sink
-        .fail(events::EventDeliveryError::Observation(failure_kind));
+        .fail(events::EventDeliveryError::Execution(failure_kind));
     combine_errors(errors).expect_err("observation loss always preserves a primary failure")
 }
 

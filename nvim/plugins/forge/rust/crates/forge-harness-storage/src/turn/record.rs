@@ -26,6 +26,7 @@ pub enum Lifecycle {
     Failed,
     /// Forge settled the turn after interruption.
     Interrupted,
+    Unknown,
 }
 
 impl StoredState for Lifecycle {
@@ -36,6 +37,7 @@ impl StoredState for Lifecycle {
             Self::Completed => 2,
             Self::Failed => 3,
             Self::Interrupted => 4,
+            Self::Unknown => 5,
         }
     }
 
@@ -46,6 +48,7 @@ impl StoredState for Lifecycle {
             2 => Ok(Self::Completed),
             3 => Ok(Self::Failed),
             4 => Ok(Self::Interrupted),
+            5 => Ok(Self::Unknown),
             code => Err(UnknownStateCode::new("turn lifecycle", code)),
         }
     }
@@ -236,6 +239,7 @@ fn terminal_values(outcome: TurnOutcome) -> Result<(Lifecycle, Option<String>, O
             Some(serde_json::to_string(&(error, retry))?),
         ),
         TurnOutcome::Interrupted => (Lifecycle::Interrupted, None, None),
+        TurnOutcome::Unknown => (Lifecycle::Unknown, None, None),
     })
 }
 
@@ -316,6 +320,7 @@ pub fn retained_finish(
             TurnOutcome::Failed { error, retry }
         }
         Lifecycle::Interrupted => TurnOutcome::Interrupted,
+        Lifecycle::Unknown => TurnOutcome::Unknown,
         Lifecycle::Requested | Lifecycle::Running => crate::bail!("open turn has a terminal time"),
     };
     let cause = match cause.as_deref() {

@@ -120,8 +120,8 @@ impl HarnessEventSink {
             binding_id,
             scope: change.scope.clone(),
             change,
-        }).map_err(|_| super::ProviderError::Observation(
-            forge_provider_api::ObservationFailure::ownership_conflict(),
+        }).map_err(|_| super::ProviderError::Execution(
+            forge_provider_api::ExecutionFault::ownership_conflict(),
         ))
     }
     /// Get the invocation without inventing one for binding metadata.

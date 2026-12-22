@@ -192,7 +192,7 @@ impl TurnResult {
                 error,
                 self.failure_message.clone(),
             )),
-            TurnOutcome::Completed { .. } | TurnOutcome::Interrupted => None,
+            TurnOutcome::Completed { .. } | TurnOutcome::Unknown | TurnOutcome::Interrupted => None,
         }
     }
 

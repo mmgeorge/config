@@ -27,7 +27,8 @@ impl ObservedAgent {
         mut description: AgentDescription,
         started_at_ms: i64,
     ) -> Result<Self, ProviderError> {
-        let conflict = || ProviderError::Observation(forge_provider_api::ObservationFailure::ownership_conflict());
+        let conflict =
+            || ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
         let thread_id = parent.thread_id.child(&id).map_err(|_| conflict())?;
         if thread_id == parent.thread_id {
             return Err(conflict());
@@ -131,9 +132,14 @@ impl ObservedAgent {
     }
 
     /// Publish the collected turn result before the final child lifecycle event.
-    pub async fn collected(mut self, result: TurnResult, collected_at_ms: i64) -> Result<(), ProviderError> {
+    pub async fn collected(
+        mut self,
+        result: TurnResult,
+        collected_at_ms: i64,
+    ) -> Result<(), ProviderError> {
         let outcome = match result.outcome() {
             TurnOutcome::Completed { .. } => AgentOutcome::Completed,
+            TurnOutcome::Unknown => AgentOutcome::Unknown,
             TurnOutcome::Interrupted => AgentOutcome::Interrupted,
             TurnOutcome::Failed { error, .. } => AgentOutcome::Failed(error),
         };

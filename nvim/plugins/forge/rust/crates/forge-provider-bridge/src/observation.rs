@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::ownership::OwnershipRegistry;
 use forge_provider_api::{
-    CapabilityManifest, EventSequence, ObservationFailure, OperationId, ProviderError,
-    ProviderEvent, ProviderSessionId,
+    CapabilityManifest, EventSequence, ExecutionFault, OperationId, ProviderError, ProviderEvent,
+    ProviderSessionId,
 };
 use forge_thread_identity::ThreadOwner;
 
@@ -168,7 +168,7 @@ impl ObservationState {
     /// Apply metadata in stream order and report whether progress changed.
     pub fn consume(&mut self, sequence: EventSequence) -> Result<bool, ProviderError> {
         if sequence > self.published {
-            return Err(ProviderError::Observation(ObservationFailure::Protocol));
+            return Err(ProviderError::Execution(ExecutionFault::new(forge_provider_api::ExecutionFaultKind::UnpublishedEvent)));
         }
         if sequence <= self.consumed {
             return Ok(false);
@@ -203,7 +203,7 @@ impl ObservationState {
     /// Refused events cannot update binding metadata. Wake waiters on new refusals.
     pub fn reject(&mut self, sequence: EventSequence) -> Result<bool, ProviderError> {
         if sequence > self.published {
-            return Err(ProviderError::Observation(ObservationFailure::Protocol));
+            return Err(ProviderError::Execution(ExecutionFault::new(forge_provider_api::ExecutionFaultKind::UnpublishedEvent)));
         }
         if sequence <= self.consumed || sequence <= self.rejected {
             return Ok(false);
@@ -228,7 +228,7 @@ impl ObservationState {
             return Ok(Some(WatermarkProgress::Consumed));
         }
         if self.closed && self.published < required {
-            return Err(ProviderError::Observation(ObservationFailure::Disconnected));
+            return Err(ProviderError::Execution(ExecutionFault::EventStreamClosed));
         }
         if self.rejected >= required {
             return Ok(Some(WatermarkProgress::Abandoned));

@@ -130,7 +130,7 @@ struct NativeTool {
     finished: bool,
     output_sequence: Option<u64>,
     output_chunks: HashMap<u64, String>,
-    final_native: Option<ReplayDigest>,
+    final_native: Option<(ReplayDigest, Option<bool>)>,
     has_changes: bool,
     sandbox_denial: Option<SanitizedMessage>,
 }
@@ -1102,9 +1102,16 @@ impl CopilotEventDecoder {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         let body: Text = fields(&event.data);
-        let id = fields::<Identity>(&event.data)
+        let Some(id) = fields::<Identity>(&event.data)
             .message_id
-            .ok_or_else(|| Self::protocol("Copilot message omitted messageId"))?;
+            .filter(|id| !id.trim().is_empty())
+        else {
+            if event.event_type == "assistant.message_delta" {
+                tracing::warn!("Copilot message fragment omitted its item ID");
+                return Ok(());
+            }
+            return Err(Self::protocol("Copilot message omitted messageId"));
+        };
         let text = if event.event_type == "assistant.message_delta" {
             let Some(text) = body.delta_content else {
                 Self::observation_warning(sink, "Copilot sent a malformed message fragment. Skipped the fragment.").await;
@@ -1220,9 +1227,13 @@ impl CopilotEventDecoder {
         thread: &str,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = fields::<Identity>(&event.data)
+        let Some(id) = fields::<Identity>(&event.data)
             .reasoning_id
-            .ok_or_else(|| Self::protocol("Copilot reasoning omitted reasoningId"))?;
+            .filter(|id| !id.trim().is_empty())
+        else {
+            tracing::warn!("Copilot reasoning omitted its item ID");
+            return Ok(());
+        };
         let complete = event.event_type == "assistant.reasoning";
         let body: Text = fields(&event.data);
         let Some(text) = (if complete { body.content } else { body.delta_content }) else {
@@ -1411,12 +1422,25 @@ impl CopilotEventDecoder {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         let detail: ToolEvent = fields(&event.data);
-        let id = detail
+        let mut changes = crate::events::decode::provider_change_set(fields(&event.data));
+        let Some(id) = detail
             .tool_call_id
             .or(detail.id)
-            .map(str::to_owned)
-            .ok_or_else(|| Self::protocol("Copilot tool event omitted identity"))?;
-        let mut changes = crate::events::decode::provider_change_set(fields(&event.data));
+            .filter(|id| !id.trim().is_empty())
+        else {
+            if changes.is_empty()
+                && matches!(
+                    event.event_type.as_str(),
+                    "tool.shell_output"
+                        | "tool.execution_partial_result"
+                        | "tool.execution_progress"
+                )
+            {
+                tracing::warn!("Copilot tool progress omitted its tool ID");
+                return Ok(());
+            }
+            return Err(Self::protocol("Copilot tool event omitted identity"));
+        };
         let shell_chunk = if event.event_type == "tool.shell_output" {
             let Some(chunk) = detail.sequence.zip(detail.text) else {
                 Self::observation_warning(sink, "Copilot sent an incomplete shell output fragment. Skipped the fragment.").await;
@@ -1434,7 +1458,7 @@ impl CopilotEventDecoder {
             Self::observation_warning(sink, "Copilot sent malformed tool progress. Skipped the observation.").await;
             return Ok(());
         }
-        let key = (thread.into(), id);
+        let key = (thread.into(), id.to_owned());
         if !self.tool.contains_key(&key) {
             self.request_tool(thread, fields(&event.data), sink).await?;
         }
@@ -1497,21 +1521,30 @@ impl CopilotEventDecoder {
             return Ok(());
         }
         let complete = event.event_type == "tool.execution_complete";
-        if complete && let Some(previous) = &tool.final_native {
-            if previous != &ReplayDigest::payload(event) {
-                return Err(Self::protocol(
-                    "tool completion replay conflicts with retained result",
-                ));
+        if complete && let Some((digest, success)) = &mut tool.final_native {
+            if digest != &ReplayDigest::payload(event) {
+                if !changes.is_empty() {
+                    return Err(Self::protocol(
+                        "tool completion replay conflicts with retained effects",
+                    ));
+                }
+                tracing::warn!("Copilot reported conflicting tool completion data");
+                if self.settlement.is_none()
+                    && success.is_some()
+                    && detail.success.is_some()
+                    && *success != detail.success
+                    && tool.sandbox_denial.is_none()
+                {
+                    sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
+                        event: ToolItemEvent::OutcomeUnconfirmed,
+                    }))
+                    .await?;
+                    *success = None;
+                }
             }
             return Ok(());
         }
-        let succeeded = if complete {
-            detail
-                .success
-                .ok_or_else(|| Self::protocol("Copilot tool result omitted success"))?
-        } else {
-            false
-        };
+        let succeeded = complete && detail.success == Some(true);
         let detailed = detail
             .result
             .as_ref()
@@ -1563,7 +1596,8 @@ impl CopilotEventDecoder {
             complete && tool.output_sequence.is_some() && detailed.is_none();
         let denial = tool.sandbox_denial.as_ref().map(SanitizedMessage::as_str)
             .or_else(|| crate::events::decode::denial_reason(&detail));
-        let failure_message = if complete && !succeeded && denial.is_none() {
+        let failed = complete && (detail.success == Some(false) || detail.error.is_some());
+        let failure_message = if failed && !succeeded && denial.is_none() {
             detail
                 .error
                 .as_ref()
@@ -1618,7 +1652,7 @@ impl CopilotEventDecoder {
                     reason: forge_provider_api::diagnostic::SanitizedMessage::new(reason)
                         .expect("static denial is nonempty"),
                 }
-            } else {
+            } else if failed {
                 ToolOutcome::Failed {
                     diagnostic: ToolDiagnostic {
                         kind: crate::error::tool_failure_kind(&detail),
@@ -1630,6 +1664,8 @@ impl CopilotEventDecoder {
                         .expect("static diagnostic is nonempty"),
                     },
                 }
+            } else {
+                ToolOutcome::Unknown
             };
             let activity = tool
                 .address
@@ -1650,7 +1686,7 @@ impl CopilotEventDecoder {
                 sink.send_wait(read).await?;
             }
             tool.finished = true;
-            tool.final_native = Some(ReplayDigest::payload(event));
+            tool.final_native = Some((ReplayDigest::payload(event), detail.success));
         }
         Ok(())
     }
@@ -1695,9 +1731,8 @@ impl CopilotEventDecoder {
             .message
             .has_unfinished_text(self.root_thread.as_deref())
         {
-            return Err(Self::protocol(
-                "Copilot became idle before completing streamed message text",
-            ));
+            Self::observation_warning(sink, "Copilot became idle with incomplete message text. Kept the partial message.").await;
+            self.interrupt_messages(sink).await?;
         }
         let thread = self
             .root_thread
@@ -1819,7 +1854,7 @@ impl CopilotEventDecoder {
                     "Copilot did not establish this completion reason",
                 ));
             }
-            TurnOutcome::Interrupted | TurnOutcome::Failed { .. } => {
+            TurnOutcome::Unknown | TurnOutcome::Interrupted | TurnOutcome::Failed { .. } => {
                 self.finish_failure(outcome, sink).await?
             }
         }

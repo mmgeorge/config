@@ -24,6 +24,98 @@ async fn native_interruption_stops_the_retry_sequence() -> Result<()> {
     retry_until(ExchangeState::Interrupted).await
 }
 
+/// Settle an unknown result and accept the next prompt on the same open binding.
+#[tokio::test]
+async fn unknown_outcome_settles_without_retry_or_reopening() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let attempts = Arc::new(AtomicUsize::default());
+    let invoked = attempts.clone();
+    let opens = Arc::new(AtomicUsize::default());
+    let opened = opens.clone();
+    let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
+        let first = invoked.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            start.observed(1).await?;
+            if first {
+                return Ok(native_result(&request, TurnOutcome::Unknown));
+            }
+            for event in message(
+                &address(&request.scope),
+                "survey",
+                Some(TestMessageContent::Response),
+                "Survey received",
+            ) {
+                sink.send_wait(activity(event)?).await?;
+            }
+            Ok(native_result(
+                &request,
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+            ))
+        }
+    });
+    native.with_session_open(move |_| {
+        opened.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    });
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    test.client
+        .submit(&test.session, "meadow", "Survey the meadow")
+        .await?;
+    let first = crate::settled(&test.store, &test.session, 1)
+        .await?
+        .remove(0);
+    assert_eq!(first.state(), ExchangeState::Unknown);
+    assert!(first.provider_retry.is_none());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    test.client
+        .submit(&test.session, "orchard", "Survey the orchard")
+        .await?;
+    let exchanges = crate::settled(&test.store, &test.session, 2).await?;
+    assert!(
+        exchanges
+            .iter()
+            .any(|entry| entry.state() == ExchangeState::Complete)
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    test.shutdown().await
+}
+
+/// Keep the goal available to the user when its turn has no confirmed result.
+#[tokio::test]
+async fn unknown_outcome_does_not_advance_a_goal() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let attempts = Arc::new(AtomicUsize::default());
+    let invoked = attempts.clone();
+    let native = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
+        invoked.fetch_add(1, Ordering::SeqCst);
+        async move {
+            start.observed(1).await?;
+            Ok(native_result(&request, TurnOutcome::Unknown))
+        }
+    });
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            forge_harness::protocol::SessionCommand::goal("survey", "Survey the orchard"),
+        )
+        .await?;
+    let exchange = crate::settled(&test.store, &test.session, 1)
+        .await?
+        .remove(0);
+    assert_eq!(exchange.state(), ExchangeState::Unknown);
+    let task = test.client.state(&test.session).await?.session.active_task;
+    assert!(task.is_some_and(|task| !task.status().terminal()));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    test.shutdown().await
+}
+
 async fn retry_until(terminal: ExchangeState) -> Result<()> {
     let providers = crate::MockProvider::default();
     let attempts = Arc::new(AtomicUsize::default());

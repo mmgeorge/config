@@ -99,7 +99,7 @@ pub enum HarnessError {
     PermissionPath(#[from] forge_permissions::directory::ResolvePathError),
     PermissionDocument(#[from] forge_permissions::document::PermissionDocumentError),
     NativeMcp(#[from] NativeMcpError),
-    ObservationFailure(#[source] Box<forge_provider_api::lifecycle::ObservationFailure>),
+    ExecutionFault(#[source] Box<forge_provider_api::lifecycle::ExecutionFault>),
     RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
     UnsupportedCapability(#[from] forge_provider_api::capability::UnsupportedCapability),
     RetryableFailure(#[source] Box<forge_provider_api::retry::RetryableFailure>),
@@ -201,7 +201,7 @@ impl std::fmt::Display for HarnessError {
             Self::PermissionPath(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::PermissionDocument(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::NativeMcp(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ObservationFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ExecutionFault(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::UnsupportedCapability(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::RetryableFailure(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -380,9 +380,9 @@ impl From<crate::input::InputRejection> for HarnessError {
     }
 }
 
-impl From<forge_provider_api::lifecycle::ObservationFailure> for HarnessError {
-    fn from(source: forge_provider_api::lifecycle::ObservationFailure) -> Self {
-        Self::ObservationFailure(Box::new(source))
+impl From<forge_provider_api::lifecycle::ExecutionFault> for HarnessError {
+    fn from(source: forge_provider_api::lifecycle::ExecutionFault) -> Self {
+        Self::ExecutionFault(Box::new(source))
     }
 }
 
@@ -607,13 +607,13 @@ impl HarnessError {
                 harness,
                 Some(
                     Self::ProviderError(_)
-                        | Self::ObservationFailure(_)
+                        | Self::ExecutionFault(_)
                         | Self::ForegroundFailureContext(_)
                 )
             ) || cause.is::<ProviderError>()
                 || cause.is::<Box<ProviderError>>()
-                || cause.is::<Box<forge_provider_api::lifecycle::ObservationFailure>>()
-                || cause.is::<forge_provider_api::lifecycle::ObservationFailure>()
+                || cause.is::<Box<forge_provider_api::lifecycle::ExecutionFault>>()
+                || cause.is::<forge_provider_api::lifecycle::ExecutionFault>()
                 || cause.is::<forge_provider_api::events::EventDeliveryError>()
                 || cause.is::<crate::broker::ForegroundFailureContext>()
                 || matches!(

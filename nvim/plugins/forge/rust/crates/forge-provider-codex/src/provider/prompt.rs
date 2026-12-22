@@ -458,7 +458,7 @@ impl CodexProvider {
                             let restore_error = invalidate_background_observer(
                                 &session,
                                 restore_error,
-                                forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                                forge_provider_api::ExecutionFault::CompletionUnconfirmed,
                             )
                             .await;
                             result = Err(combine_primary(error.clone(), restore_error));

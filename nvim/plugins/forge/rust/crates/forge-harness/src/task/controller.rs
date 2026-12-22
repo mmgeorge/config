@@ -2206,8 +2206,7 @@ pub(super) fn validate_execution_update(
 }
 
 /// Report whether an exchange's latest turn completed normally, the only outcome that may advance
-/// planning or check setup. Running, interrupted, failed, limited, and refused turns leave the plan
-/// where it stands, so a user stop never starts the retained planning request on its own.
+/// planning or check setup. Running turns and other outcomes leave the plan where it stands.
 pub(crate) fn latest_turn_completed_normally(exchange: &crate::exchange::Exchange) -> bool {
     exchange.turn.last().is_some_and(turn_completed_normally)
 }
@@ -2227,6 +2226,7 @@ pub(crate) fn turn_completed_normally(response: &crate::turn::Turn) -> bool {
         | TurnState::Finished {
             outcome:
                 TurnOutcome::Interrupted
+                | TurnOutcome::Unknown
                 | TurnOutcome::Failed { .. }
                 | TurnOutcome::Completed {
                     stop_reason:

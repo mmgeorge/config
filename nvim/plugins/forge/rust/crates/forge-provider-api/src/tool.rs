@@ -21,6 +21,8 @@ pub enum TextUpdate {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolOutcome {
+    /// Execution ended without a reliable result.
+    Unknown,
     Succeeded,
     Failed {
         diagnostic: ToolDiagnostic,
@@ -36,6 +38,8 @@ pub enum ToolOutcome {
 #[serde(rename_all = "snake_case")]
 /// Provider-independent tool execution status. Late output does not reopen execution.
 pub enum ToolStatus {
+    /// Execution ended without a reliable result.
+    Unknown,
     Running,
     Succeeded,
     Failed,
@@ -48,6 +52,7 @@ impl ToolStatus {
     /// Decode only the canonical host representation; native aliases belong to adapters.
     pub fn parse(status: &str) -> Result<Self, ParseToolStatusError> {
         match status {
+            "unknown" => Ok(Self::Unknown),
             "running" => Ok(Self::Running),
             "completed" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
@@ -60,6 +65,7 @@ impl ToolStatus {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Unknown => "unknown",
             Self::Running => "running",
             Self::Succeeded => "completed",
             Self::Failed => "failed",
@@ -173,6 +179,8 @@ pub enum ToolInputUpdate {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ToolItemEvent {
+    /// Mark a previously finished tool indeterminate after contradictory terminal evidence.
+    OutcomeUnconfirmed,
     /// Refine the descriptor without admitting another item.
     DescriptorUpdated(ToolDescriptor),
     /// Change the displayed title of the same operation.

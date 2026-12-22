@@ -520,7 +520,7 @@ pub fn counts(
 fn refresh_counts(connection: &Connection, exchange_id: i64) -> Result<()> {
     let settled = connection
         .prepare_cached(
-            "SELECT closed_at_ms IS NOT NULL AND state IN (3, 4, 5) FROM exchange WHERE id = ?1",
+            "SELECT closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7) FROM exchange WHERE id = ?1",
         )?
         .query_row([exchange_id], |row| row.get::<_, bool>(0))?;
     if !settled {

@@ -19,6 +19,7 @@ pub enum ToolState {
     Denied,
     Cancelled,
     Interrupted,
+    Unknown,
 }
 
 /// Read one instant on both clocks a tool timer can use.
@@ -280,6 +281,7 @@ pub enum ToolMetadataChange {
     InputReplaced(ToolOutputText),
     Arguments(Arc<ToolDescriptor>),
     Changes(ProviderChangeSet),
+    Outcome(ToolOutcome),
 }
 
 impl ToolMetadataChange {
@@ -307,6 +309,7 @@ impl ToolMetadataChange {
                 Self::Arguments(Arc::clone(&execution.descriptor))
             }
             ToolItemEvent::Changes(_) => Self::Changes(tool.change.clone()),
+            ToolItemEvent::OutcomeUnconfirmed => Self::Outcome(execution.outcome.clone()?),
             ToolItemEvent::ExecutionStarted
             | ToolItemEvent::Backgrounded
             | ToolItemEvent::Output(_) => return None,
@@ -344,6 +347,7 @@ impl ToolMetadataChange {
             }
             Self::Arguments(descriptor) => execution.descriptor.arguments == descriptor.arguments,
             Self::Changes(changes) => tool.change == *changes,
+            Self::Outcome(outcome) => execution.outcome.as_ref() == Some(outcome),
         }
     }
 
@@ -430,6 +434,7 @@ impl TryFrom<ToolStoreWire> for ToolStore {
                 Some(ToolOutcome::Denied { .. }) => ToolState::Denied,
                 Some(ToolOutcome::Cancelled) => ToolState::Cancelled,
                 Some(ToolOutcome::Interrupted) => ToolState::Interrupted,
+                Some(ToolOutcome::Unknown) => ToolState::Unknown,
             };
             if tool.state != expected
                 || (tool.state == ToolState::Running) != tool.completed_at_ms.is_none()
@@ -571,7 +576,7 @@ impl ToolTurnFinish {
         outcome: super::TurnOutcome,
     ) -> bool {
         tool.state == ToolState::Running
-            && (!matches!(outcome, super::TurnOutcome::Completed { .. })
+            && (!matches!(outcome, super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown)
                 || execution.lifetime != ToolExecutionLifetime::Background)
     }
 
@@ -728,7 +733,8 @@ impl ToolStore {
             ToolItemEvent::DescriptorUpdated(_)
             | ToolItemEvent::TitleChanged(_)
             | ToolItemEvent::Input(_)
-            | ToolItemEvent::Changes(_) => return None,
+            | ToolItemEvent::Changes(_)
+            | ToolItemEvent::OutcomeUnconfirmed => return None,
         };
         Some(ToolEventUndo(previous))
     }
@@ -807,6 +813,7 @@ impl ToolStore {
                 }
             }
             ToolMetadataChange::Changes(_) => tool.change.clone_from(&source.change),
+            ToolMetadataChange::Outcome(_) => revise_outcome(tool, execution, ToolOutcome::Unknown),
         }
     }
 
@@ -837,6 +844,7 @@ impl ToolStore {
                 execution.descriptor.clone_from(descriptor)
             }
             ToolMetadataChange::Changes(changes) => tool.change.clone_from(changes),
+            ToolMetadataChange::Outcome(previous) => revise_outcome(tool, execution, previous.clone()),
         }
     }
 
@@ -1253,6 +1261,15 @@ impl ToolExecution {
                 }
                 ToolItemEvent::Output(TextUpdate::Replace(text)) => tool.output.replace(text),
                 ToolItemEvent::Changes(changes) => tool.change.clone_from(changes),
+                ToolItemEvent::OutcomeUnconfirmed => {
+                    match self.outcome {
+                        Some(ToolOutcome::Succeeded | ToolOutcome::Failed { .. }) => {
+                            revise_outcome(tool, self, ToolOutcome::Unknown);
+                        }
+                        Some(_) => return Ok(false),
+                        None => return Err(protocol()),
+                    }
+                }
             },
             ItemEvent::Completed(completion) => return self.complete(tool, completion, now),
             ItemEvent::Message { .. } => return Err(protocol()),
@@ -1370,7 +1387,9 @@ fn turn_tool_outcome(
     outcome: super::TurnOutcome,
 ) -> Option<ToolOutcome> {
     match outcome {
-        super::TurnOutcome::Completed { .. } if lifetime == ToolExecutionLifetime::Background => {
+        super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown
+            if lifetime == ToolExecutionLifetime::Background =>
+        {
             None
         }
         super::TurnOutcome::Failed { error, .. } => Some(ToolOutcome::Failed {
@@ -1382,9 +1401,8 @@ fn turn_tool_outcome(
                 .expect("static diagnostic is nonempty"),
             },
         }),
-        super::TurnOutcome::Completed { .. } | super::TurnOutcome::Interrupted => {
-            Some(ToolOutcome::Interrupted)
-        }
+        super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown => Some(ToolOutcome::Unknown),
+        super::TurnOutcome::Interrupted => Some(ToolOutcome::Interrupted),
     }
 }
 
@@ -1400,6 +1418,13 @@ fn settlement_time(tool: &ToolCall, now: ToolInstant) -> (Option<i64>, Option<u6
     (Some(wall), active)
 }
 
+fn revise_outcome(tool: &mut ToolCall, execution: &mut ToolExecution, outcome: ToolOutcome) {
+    if let Some(snapshot) = &mut execution.final_snapshot {
+        Arc::make_mut(snapshot).outcome.clone_from(&outcome);
+    }
+    retain_outcome(tool, execution, outcome);
+}
+
 fn retain_outcome(tool: &mut ToolCall, execution: &mut ToolExecution, outcome: ToolOutcome) {
     let (state, status) = match &outcome {
         ToolOutcome::Succeeded => (ToolState::Completed, "completed"),
@@ -1407,6 +1432,7 @@ fn retain_outcome(tool: &mut ToolCall, execution: &mut ToolExecution, outcome: T
         ToolOutcome::Denied { .. } => (ToolState::Denied, "denied"),
         ToolOutcome::Cancelled => (ToolState::Cancelled, "cancelled"),
         ToolOutcome::Interrupted => (ToolState::Interrupted, "interrupted"),
+        ToolOutcome::Unknown => (ToolState::Unknown, "unknown"),
     };
     tool.state = state;
     tool.status = status.into();
@@ -1422,6 +1448,7 @@ fn state_label(state: ToolState) -> &'static str {
         ToolState::Denied => "denied",
         ToolState::Cancelled => "cancelled",
         ToolState::Interrupted => "interrupted",
+        ToolState::Unknown => "unknown",
     }
 }
 /// Classify a contradictory normalized item observation without retaining native payloads.

@@ -168,8 +168,8 @@ impl CodexProvider {
 async fn invalidate_retraction(session: &CodexBinding, error: ProviderError) {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
-    session.sink.fail(events::EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::LifecycleUnavailable.with_cause(
+    session.sink.fail(events::EventDeliveryError::Execution(
+        forge_provider_api::ExecutionFault::CompletionUnconfirmed.with_cause(
             "Codex input retraction could not be confirmed",
             error.clone(),
         ),

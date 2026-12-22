@@ -152,8 +152,8 @@ impl BindingCollection {
             .get(binding)
             .cloned()
             .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 )
             })
     }
@@ -209,9 +209,8 @@ impl BindingCollection {
         &self,
         scope: &forge_provider_api::InvocationScope,
     ) -> Result<ObservedAgentAssociation, ProviderError> {
-        let rejected = || {
-            ProviderError::Observation(forge_provider_api::ObservationFailure::ownership_conflict())
-        };
+        let rejected =
+            || ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
         let turn = scope.turn_id().map_err(|_| rejected())?;
         let registrations = self
             .ownership

@@ -449,7 +449,13 @@ impl UpdateKind {
             Self::Notice => SessionUpdate::Notice(body(parameter).unwrap_or_default()),
             Self::SubagentSpawned => SessionUpdate::Spawned(body(parameter).unwrap_or_default()),
             Self::SubagentStateUpdate => SessionUpdate::ChildState(body(parameter).unwrap_or_default()),
-            Self::SubagentUpdate => SessionUpdate::ChildMetadata(body(parameter)?),
+            Self::SubagentUpdate => match body::<ChildMetadata>(parameter) {
+                Ok(child) => SessionUpdate::ChildMetadata(child),
+                Err(_) => {
+                    tracing::warn!("Antigravity reported child metadata without a usable identity");
+                    SessionUpdate::Ignored
+                }
+            },
             // The host tracks steers itself. A live user chunk cannot identify a submission.
             Self::Plan
             | Self::SessionRewound

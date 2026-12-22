@@ -22,22 +22,22 @@ struct ProtocolViolation {
 pub(crate) fn terminal_outcome(
     turn: &NativeTurn<'_>,
     failure: Option<&Failure<'_>>,
-) -> std::result::Result<forge_provider_api::turn::TurnOutcome, ProviderError> {
+) -> forge_provider_api::turn::TurnOutcome {
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
     match turn.status.text() {
-        Some("completed") => Ok(TurnOutcome::Completed {
+        Some("completed") => TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::Normal,
-        }),
-        Some("interrupted" | "cancelled") => Ok(TurnOutcome::Interrupted),
-        Some("failed") => Ok(TurnOutcome::Failed {
+        },
+        Some("interrupted" | "cancelled") => TurnOutcome::Interrupted,
+        Some("failed") => TurnOutcome::Failed {
             error: ProviderFailure::new(
                 ProviderOperation::TurnStart,
                 failure.map_or(ProviderFailureKind::Unknown, Failure::terminal_kind),
             )
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
-        }),
-        Some(_) | None => Err(protocol_error("turn completed with an unknown status")),
+        },
+        Some(_) | None => TurnOutcome::Unknown,
     }
 }
 
@@ -279,6 +279,7 @@ struct NativeItem {
     kind: NativeItemKind,
     text: String,
     completed: Option<String>,
+    tool_outcome: Option<ToolOutcome>,
     lifetime: NativeItemLifetime,
     descriptor: Option<forge_provider_api::tool::ToolDescriptor>,
     changes: ProviderChangeSet,
@@ -904,11 +905,11 @@ impl CodexNormalization {
         let usage_report = NativeUsageReport::deserialize(&message.params);
         let invalid_usage = usage_report.is_err();
         let usage_report = usage_report.unwrap_or_default();
-        if let Some(usage) = context_usage(&usage_report) {
-            let thread = native_thread
+        if let Some(usage) = context_usage(&usage_report)
+            && let Some(thread) = native_thread
                 .as_ref()
                 .and_then(|thread| self.threads.get(thread))
-                .ok_or_else(|| protocol_error("context usage references an unadmitted thread"))?;
+        {
             events.push(AdapterActivity::Thread {
                 thread_id: thread.clone(),
                 event: ThreadEvent::ContextUsage(usage),
@@ -949,6 +950,13 @@ impl CodexNormalization {
             return Ok(events);
         }
         let Some(address) = self.address(params) else {
+            if method.eq_ignore_ascii_case("item/agentMessage/delta")
+                || method.starts_with("item/reasoning/")
+                || method == "item/mcpToolCall/progress"
+            {
+                tracing::warn!("Codex reported an unattributable display update");
+                return Ok(events);
+            }
             if method == "turn/started" || method == "turn/completed" || method.starts_with("item/")
             {
                 return Err(protocol_error(
@@ -1041,15 +1049,17 @@ impl CodexNormalization {
                     "Codex reported a malformed failure message. Omitted the message.",
                 ));
             }
-            let outcome = terminal_outcome(turn, failure)?;
+            let outcome = terminal_outcome(turn, failure);
             match self.terminal.entry(address.turn_id.clone()) {
                 Entry::Vacant(entry) => {
                     entry.insert((outcome, now_ms()));
                 }
-                Entry::Occupied(entry) if entry.get().0 != outcome => {
-                    return Err(protocol_error("native turn replay conflicts with its previously observed terminal outcome").into());
+                Entry::Occupied(mut entry) if entry.get().0 != outcome => {
+                    entry.get_mut().0 = forge_provider_api::turn::TurnOutcome::Unknown;
+                    tracing::warn!("Codex reported conflicting terminal turn outcomes");
+                    return Ok(events);
                 }
-                Entry::Occupied(_) => {}
+                Entry::Occupied(_) => return Ok(events),
             }
             // Codex 0.164 keeps unified_exec_manager in Session after normal TurnComplete;
             // only its exit watcher emits command completion. A known started process with
@@ -1057,6 +1067,7 @@ impl CodexNormalization {
             if matches!(
                 outcome,
                 forge_provider_api::turn::TurnOutcome::Completed { .. }
+                    | forge_provider_api::turn::TurnOutcome::Unknown
             ) {
                 for ((turn, _, _), item) in &mut self.items {
                     if turn == &address.turn_id
@@ -1103,7 +1114,11 @@ impl CodexNormalization {
                         events.push(finish_tool(
                             &address,
                             item,
-                            ToolOutcome::Interrupted,
+                            if matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted) {
+                                ToolOutcome::Interrupted
+                            } else {
+                                ToolOutcome::Unknown
+                            },
                             None,
                             None,
                         ));
@@ -1483,6 +1498,7 @@ impl CodexNormalization {
                 kind: NativeItemKind::Tool(snapshot.kind),
                 text: String::new(),
                 completed: None,
+                tool_outcome: None,
                 lifetime: NativeItemLifetime::Foreground,
                 descriptor: None,
                 changes: Default::default(),
@@ -1565,6 +1581,7 @@ impl CodexNormalization {
                     },
                 }),
                 Some(ToolStatus::Denied) => Some(declined_outcome),
+                Some(ToolStatus::Unknown) => Some(ToolOutcome::Unknown),
                 Some(ToolStatus::Running) | None => None,
             };
             let completion = outcome
@@ -1586,10 +1603,28 @@ impl CodexNormalization {
                 {
                     return Ok(events);
                 }
+                if let Some((outcome, _)) = completion
+                    && method == "item/completed"
+                    && snapshot.change.is_empty()
+                {
+                    tracing::warn!("Codex reported conflicting tool completion data");
+                    if !self.terminal.contains_key(&address.turn_id)
+                        && item.tool_outcome.as_ref().is_some_and(|previous| {
+                            previous != &outcome
+                                && !matches!(previous, ToolOutcome::Unknown | ToolOutcome::Denied { .. } | ToolOutcome::Cancelled)
+                        })
+                        && !matches!(outcome, ToolOutcome::Denied { .. } | ToolOutcome::Cancelled)
+                    {
+                        item.tool_outcome = Some(ToolOutcome::Unknown);
+                        events.push(item_event(&address, &item.id, ItemEvent::Tool {
+                            event: forge_provider_api::tool::ToolItemEvent::OutcomeUnconfirmed,
+                        }));
+                    }
+                    return Ok(events);
+                }
                 return Err(protocol_error(
-                    "native tool completion conflicts with its previously observed outcome",
-                )
-                .into());
+                    "native tool completion conflicts with its previously observed effects",
+                ).into());
             }
             if let Some(descriptor) = descriptor {
                 item.descriptor = Some(descriptor.clone());
@@ -1649,6 +1684,7 @@ impl CodexNormalization {
             }
             if let Some((outcome, signature)) = completion {
                 let descriptor = item.descriptor.clone();
+                item.tool_outcome = Some(outcome.clone());
                 let event = finish_tool(&address, item, outcome, descriptor, final_output);
                 item.completed = Some(signature);
                 events.push(event);
@@ -1840,6 +1876,7 @@ impl CodexNormalization {
                     kind: incoming,
                     text: String::new(),
                     completed: None,
+                    tool_outcome: None,
                     lifetime: NativeItemLifetime::Foreground,
                     descriptor: None,
                     changes: Default::default(),

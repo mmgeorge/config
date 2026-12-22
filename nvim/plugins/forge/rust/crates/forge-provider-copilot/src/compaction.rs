@@ -114,8 +114,8 @@ impl CompactionMonitor {
                     let event = match subscription.recv().await {
                         Ok(event) => event,
                         Err(_) => {
-                            sink.fail(forge_provider_api::events::EventDeliveryError::Observation(
-                                forge_provider_api::ObservationFailure::Disconnected,
+                            sink.fail(forge_provider_api::events::EventDeliveryError::Execution(
+                                forge_provider_api::ExecutionFault::EventStreamClosed,
                             ));
                             return;
                         }

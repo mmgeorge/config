@@ -86,7 +86,8 @@ impl AgentTotals {
                 crate::ExchangeState::Failed => failed_count += 1,
                 crate::ExchangeState::Cancelled => cancelled_count += 1,
                 crate::ExchangeState::Interrupted => interrupted_count += 1,
-                crate::ExchangeState::Queued
+                crate::ExchangeState::Unknown
+                | crate::ExchangeState::Queued
                 | crate::ExchangeState::Running
                 | crate::ExchangeState::Finalizing => {}
             }

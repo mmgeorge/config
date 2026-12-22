@@ -645,5 +645,5 @@ fn item_kind(event: &forge_provider_api::message::ItemEvent) -> Option<ItemKind>
 /// Reject foreign or stale associations without reassigning their ownership.
 #[track_caller]
 fn conflict() -> EventDeliveryError {
-    EventDeliveryError::Observation(forge_provider_api::ObservationFailure::ownership_conflict())
+    EventDeliveryError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
 }

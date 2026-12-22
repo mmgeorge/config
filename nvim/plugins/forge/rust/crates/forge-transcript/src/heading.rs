@@ -335,6 +335,7 @@ pub fn exchange_lifecycle_label(
         ExchangeState::Failed => Some("Failed"),
         ExchangeState::Cancelled => Some("Cancelled"),
         ExchangeState::Interrupted => Some("Interrupted"),
+        ExchangeState::Unknown => Some("Unknown"),
         ExchangeState::Running | ExchangeState::Complete => None,
     }
 }
@@ -365,5 +366,15 @@ pub fn settled_exchange_heading(
         heading_display,
         None,
     );
-    heading.render(width.into(), id, outcome.is_some())
+    let mut block = heading.render(width.into(), id, outcome.is_some())?;
+    if matches!(state, ExchangeState::Interrupted | ExchangeState::Unknown)
+        && let Some(marker) = block
+            .metadata
+            .layout
+            .as_mut()
+            .and_then(|layout| layout.marker.as_mut())
+    {
+        marker.capture = "ForgeHarnessToolInterrupted".into();
+    }
+    Ok(block)
 }

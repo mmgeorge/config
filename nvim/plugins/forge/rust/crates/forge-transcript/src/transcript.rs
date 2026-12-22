@@ -637,6 +637,11 @@ impl<'profile> TranscriptRenderer<'profile> {
         } = heading;
         id.validate()?;
         target.validate()?;
+        let status = match state {
+            forge_exchange::turn::ToolState::Interrupted => " · Interrupted",
+            forge_exchange::turn::ToolState::Unknown => " · Unknown",
+            _ => "",
+        };
         let mut row = vec![tool_heading(
             self.profile,
             kind,
@@ -644,6 +649,7 @@ impl<'profile> TranscriptRenderer<'profile> {
             elapsed_ms,
             live_clock.is_some(),
             shell,
+            status,
         )?];
         let title_rows = row.len();
         if expanded {
@@ -793,11 +799,18 @@ fn tool_heading(
     elapsed_ms: Option<u64>,
     live_clock: bool,
     shell: Option<&str>,
+    status: &str,
 ) -> Result<String> {
     let profile = if live_clock {
         profile.inset(7.min(profile.columns().saturating_sub(4)))
     } else {
         profile
+    };
+    let status_width = profile.cells(status, 0)?;
+    let (profile, status) = if status_width <= profile.columns().saturating_sub(4) {
+        (profile.inset(status_width), status)
+    } else {
+        (profile, "")
     };
     let normalized = tool_display_title(kind, title, shell);
     let full = if live_clock {
@@ -819,7 +832,7 @@ fn tool_heading(
         }
     };
     if profile.cells(&full, 0)? <= profile.columns() {
-        return Ok(full);
+        return Ok(full + status);
     }
     let mut prefix = String::new();
     let mut closing = Vec::new();
@@ -860,7 +873,7 @@ fn tool_heading(
         }
         best = candidate;
     }
-    Ok(best)
+    Ok(best + status)
 }
 
 fn tool_source_rows(profile: LayoutWidth<'_>, kind: &str, title: &str) -> Result<Vec<String>> {
@@ -899,7 +912,8 @@ fn decorate_tool_heading(
             capture: match state {
                 ToolState::Denied => "ForgeHarnessToolDenied",
                 ToolState::Failed => "ForgeHarnessToolFailure",
-                ToolState::Cancelled | ToolState::Interrupted => "ForgeHarnessToolInterrupted",
+                ToolState::Cancelled => "ForgeHarnessToolCancelled",
+                ToolState::Interrupted | ToolState::Unknown => "ForgeHarnessToolInterrupted",
                 ToolState::Running | ToolState::Completed => "ForgeHarnessToolSuccess",
             }
             .into(),

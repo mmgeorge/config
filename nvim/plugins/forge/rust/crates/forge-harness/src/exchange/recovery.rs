@@ -21,7 +21,9 @@ pub(crate) enum Recovery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestartCause {
     StreamClosed,
-    ObservationLost,
+    Execution(forge_provider_api::ExecutionFaultKind),
+    DeliveryFailed,
+    MissingSettlement,
     DeliveryUncertain,
     MutationUnconfirmed,
     BindingInvalidated,
@@ -62,7 +64,7 @@ impl Recovery {
         // The bridge collects a refused attempt before returning either no-start result.
         match error.outcome() {
             ProviderError::NotConsumed | ProviderError::PreparationFailed(_) => Self::Keep,
-            _ => Self::Replace(RestartCause::ObservationLost),
+            _ => Self::Replace(RestartCause::MissingSettlement),
         }
     }
 
@@ -98,7 +100,7 @@ impl Recovery {
                 Self::Keep => Self::Interrupt,
                 recovery => recovery,
             },
-            HarnessError::ObservationFailure(_) => Self::Replace(RestartCause::ObservationLost),
+            HarnessError::ExecutionFault(fault) => Self::Replace(RestartCause::Execution(fault.kind())),
             HarnessError::Settlement(_) => Self::Replace(RestartCause::MutationUnconfirmed),
             HarnessError::StorageError(_) | HarnessError::CommandJournalError(_) => Self::Block,
             _ if super::failure::storage_failure(error) => Self::Block,
@@ -149,7 +151,8 @@ impl Recovery {
             Error::NotConsumed | Error::Unsupported(_) => Self::Keep,
             Error::PreparationFailed(cause) => Self::provider(cause),
             Error::MutationUnconfirmed => Self::Replace(RestartCause::MutationUnconfirmed),
-            Error::Observation(_) | Error::Delivery(_) => Self::Replace(RestartCause::ObservationLost),
+            Error::Execution(fault) => Self::Replace(RestartCause::Execution(fault.kind())),
+            Error::Delivery(_) => Self::Replace(RestartCause::DeliveryFailed),
             Error::Cleanup(_) => Self::Replace(RestartCause::CollectionFailed),
             Error::Combined { primary, secondary } => {
                 Self::collection_failed(primary, secondary)
@@ -199,7 +202,23 @@ impl RestartCause {
     pub(super) fn code(self) -> &'static str {
         match self {
             Self::StreamClosed => "stream_closed",
-            Self::ObservationLost => "observation_lost",
+            Self::MissingSettlement => "missing_settlement",
+            Self::DeliveryFailed => "event_delivery_failed",
+            Self::Execution(kind) => {
+                use forge_provider_api::ExecutionFaultKind::*;
+                match kind {
+                    CompletionUnconfirmed => "completion_unconfirmed",
+                    ExecutionTaskLost => "execution_task_lost",
+                    TransportDisconnected => "transport_disconnected",
+                    EventStreamClosed => "event_stream_closed",
+                    EventStreamOverflow => "event_stream_overflow",
+                    EventSequenceGap { .. } => "event_sequence_gap",
+                    UnpublishedEvent => "unpublished_event",
+                    InvalidRequiredEvent => "invalid_required_event",
+                    ExecutionOwnershipConflict => "execution_ownership_conflict",
+                    UnexpectedExecution => "unexpected_execution",
+                }
+            }
             Self::DeliveryUncertain => "delivery_uncertain",
             Self::MutationUnconfirmed => "mutation_unconfirmed",
             Self::BindingInvalidated => "binding_invalidated",
@@ -224,7 +243,7 @@ mod tests {
         let read = std::io::Error::from(std::io::ErrorKind::NotFound).into();
         let secondary = &[read];
         assert_eq!(Recovery::Interrupt.settled(None, secondary), Recovery::Keep);
-        let lost = Recovery::Replace(RestartCause::ObservationLost);
+        let lost = Recovery::Replace(RestartCause::MissingSettlement);
         assert_eq!(lost.settled(None, secondary), lost);
         assert_eq!(
             Recovery::BlockHost.settled(Some(&ProviderError::MutationUnconfirmed), secondary),

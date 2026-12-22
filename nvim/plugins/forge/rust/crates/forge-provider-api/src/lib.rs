@@ -72,7 +72,7 @@ pub use input::{
     FileAttachment, MessageInput, PromptInput, QuestionReply, QuestionReplyOption,
     QuestionReplyResponse,
 };
-pub use lifecycle::{CompletionSnapshot, ObservationFailure, ObservationFailureKind, SubmissionId};
+pub use lifecycle::{CompletionSnapshot, ExecutionFault, ExecutionFaultKind, SubmissionId};
 pub use message::*;
 pub use model::*;
 pub use operation_context::*;

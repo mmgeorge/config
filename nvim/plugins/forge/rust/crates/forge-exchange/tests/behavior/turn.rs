@@ -199,6 +199,26 @@ fn tool_end(outcome: ToolOutcome) -> ItemEvent {
     }))
 }
 #[test]
+fn tool_outcome_correction_preserves_completion_time() -> Result<()> {
+    let mut turn = TestTurn::new("local".into(), address(), 10);
+    turn.record_tool("survey", &tool_start(), 11)?;
+    turn.record_tool("survey", &tool_end(ToolOutcome::Succeeded), 12)?;
+    let correction = ItemEvent::Tool {
+        event: forge_provider_api::ToolItemEvent::OutcomeUnconfirmed,
+    };
+    turn.record_tool("survey", &correction, 13)?;
+    turn.finish(TurnOutcome::Unknown, 20)?;
+    assert!(turn.requires_explicit_continuation());
+
+    let exchange = turn.into_exchange();
+    let item = forge_provider_api::ItemId::new("survey")?;
+    let tool = exchange.tool("local", &item).expect("survey");
+    assert_eq!(tool.state(), forge_exchange::turn::ToolState::Unknown);
+    assert_eq!(tool.completed_at_ms, Some(12));
+    Ok(())
+}
+
+#[test]
 fn completed_turn_rejects_late_content_and_freezes_completion() -> Result<()> {
     let mut turn = TestTurn::new("local".into(), address(), 10);
     turn.record_tool("tool", &tool_start(), 11)?;

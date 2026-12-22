@@ -870,6 +870,9 @@ async fn collect(
                                     .failure_error()
                                     .expect("failed turn has an error"));
                             }
+                            api::turn::TurnOutcome::Unknown => {
+                                return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown));
+                            }
                             api::turn::TurnOutcome::Interrupted => {
                                 return Err(ProviderError::Cancelled);
                             }

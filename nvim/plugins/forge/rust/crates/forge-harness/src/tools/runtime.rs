@@ -201,7 +201,7 @@ impl ControlTurnContext {
         use crate::provider::ProviderError;
         use forge_provider_api::turn::{RetryDecision, TurnOutcome};
         match result.outcome() {
-            TurnOutcome::Completed { .. } => {
+            TurnOutcome::Completed { .. } | TurnOutcome::Unknown => {
                 let mut output = effects.unwrap_or_default();
                 output.merge_native(native.clone());
                 output.native.provider_checkpoint_id =

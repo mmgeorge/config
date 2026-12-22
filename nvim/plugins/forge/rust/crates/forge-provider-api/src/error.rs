@@ -389,7 +389,7 @@ impl std::error::Error for CleanupFailure {
 /// Record observation loss together with the result of each required cleanup phase.
 #[derive(Clone, Debug)]
 pub struct ObservationCleanup {
-    observation: crate::lifecycle::ObservationFailure,
+    observation: crate::lifecycle::ExecutionFault,
     origin: Option<Box<ProviderError>>,
     fencing: Vec<CleanupFailure>,
     cancellation: Vec<CleanupFailure>,
@@ -399,7 +399,7 @@ pub struct ObservationCleanup {
 impl ObservationCleanup {
     /// Create a report after fencing, cancellation, and collection complete.
     pub fn new(
-        observation: crate::lifecycle::ObservationFailure,
+        observation: crate::lifecycle::ExecutionFault,
         fencing: Option<CleanupFailure>,
         cancellation: Option<CleanupFailure>,
         collection: Option<CleanupFailure>,
@@ -420,7 +420,7 @@ impl ObservationCleanup {
     }
 
     /// Preserve source observation loss discovered during intentional collection.
-    pub fn with_observation(mut self, observation: crate::lifecycle::ObservationFailure) -> Self {
+    pub fn with_observation(mut self, observation: crate::lifecycle::ExecutionFault) -> Self {
         self.observation = observation;
         self
     }
@@ -430,7 +430,7 @@ impl ObservationCleanup {
         self.origin.as_deref()
     }
     /// Get the normalized observation failure.
-    pub fn observation(&self) -> &crate::lifecycle::ObservationFailure {
+    pub fn observation(&self) -> &crate::lifecycle::ExecutionFault {
         &self.observation
     }
     /// Get every callback-fencing failure in observation order.
@@ -516,7 +516,7 @@ pub enum ProviderError {
     /// An optional operation or mode was rejected before native mutation.
     Unsupported(crate::capability::UnsupportedCapability),
     /// Reliable native observation ended without proving terminal completion.
-    Observation(crate::lifecycle::ObservationFailure),
+    Execution(crate::lifecycle::ExecutionFault),
     /// The selected runtime does not satisfy the adapter version contract.
     RuntimeVersion(crate::version::RuntimeVersionError),
     /// The selected executable could not be launched; native details remain in diagnostic logs.
@@ -645,7 +645,7 @@ impl ProviderError {
             | Self::Failure { .. }
             | Self::Cleanup(_)
             | Self::Unsupported(_)
-            | Self::Observation(_)
+            | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::NotConsumed
@@ -678,7 +678,7 @@ impl ProviderError {
             | Self::Combined { .. }
             | Self::Cleanup(_)
             | Self::Unsupported(_)
-            | Self::Observation(_)
+            | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::PreparationFailed(_)
@@ -723,7 +723,7 @@ impl ProviderError {
             unchanged @ (Self::Contract(_)
             | Self::Cleanup(_)
             | Self::Unsupported(_)
-            | Self::Observation(_)
+            | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::NotConsumed
@@ -747,7 +747,7 @@ impl ProviderError {
             | Self::Failure { .. }
             | Self::Cleanup(_)
             | Self::Unsupported(_)
-            | Self::Observation(_)
+            | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::PreparationCleanup { .. }
@@ -802,7 +802,7 @@ impl std::fmt::Display for ProviderError {
             }
             Self::Cleanup(error) => std::fmt::Display::fmt(error, formatter),
             Self::Unsupported(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Observation(error) => write!(formatter, "provider observation failed: {error}"),
+            Self::Execution(error) => write!(formatter, "provider observation failed: {error}"),
             Self::RuntimeVersion(error) => std::fmt::Display::fmt(error, formatter),
             Self::RuntimeLaunch {
                 provider,
@@ -846,7 +846,7 @@ impl std::error::Error for ProviderError {
             Self::Combined { primary, .. } => Some(primary.as_ref()),
             Self::Cleanup(error) => Some(error.as_ref()),
             Self::Unsupported(error) => Some(error),
-            Self::Observation(error) => Some(error),
+            Self::Execution(error) => Some(error),
             Self::RuntimeVersion(error) => Some(error),
             Self::RuntimeLaunch { failure, .. } => Some(failure),
             Self::PreparationFailed(error) => Some(error.as_ref()),
@@ -882,7 +882,7 @@ impl From<crate::version::RuntimeVersionError> for ProviderError {
 impl From<events::EventDeliveryError> for ProviderError {
     fn from(error: events::EventDeliveryError) -> Self {
         match error {
-            events::EventDeliveryError::Observation(failure) => Self::Observation(failure),
+            events::EventDeliveryError::Execution(failure) => Self::Execution(failure),
             error => Self::Delivery(error),
         }
     }

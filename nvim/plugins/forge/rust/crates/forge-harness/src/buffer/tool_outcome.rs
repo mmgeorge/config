@@ -125,6 +125,7 @@ pub(crate) fn native_outcome_line(outcome: &crate::provider::ToolOutcome) -> Opt
         ToolOutcome::Cancelled | ToolOutcome::Interrupted => {
             Some("Interrupted before it finished.".into())
         }
+        ToolOutcome::Unknown => Some("Unknown outcome.".into()),
         ToolOutcome::Succeeded => None,
     }
 }

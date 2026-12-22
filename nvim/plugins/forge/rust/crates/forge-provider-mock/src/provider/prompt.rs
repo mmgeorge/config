@@ -178,8 +178,8 @@ impl MockProvider {
                         return Err(reject_before_dispatch(&request.receipt, error).await);
                     }
                     request.dispatch.confirm();
-                    let error = ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Disconnected,
+                    let error = ProviderError::Execution(
+                        forge_provider_api::ExecutionFault::EventStreamClosed,
                     );
                     request
                         .receipt
@@ -192,7 +192,7 @@ impl MockProvider {
                 | TestPromptTerminal::Cancelled
                 | TestPromptTerminal::Failed(_)
                 | TestPromptTerminal::FailedWithMessage { .. }
-                | TestPromptTerminal::ObservationLost(_) => {}
+                | TestPromptTerminal::ExecutionFailed(_) => {}
             }
         }
         pending.check_admission(ProviderOperation::TurnStart)?;
@@ -264,8 +264,8 @@ impl MockProvider {
         pending.registered();
         drop(_admission);
         let accepted = acceptance.await.unwrap_or_else(|_| {
-            Err(ProviderError::Observation(
-                forge_provider_api::ObservationFailure::Disconnected,
+            Err(ProviderError::Execution(
+                forge_provider_api::ExecutionFault::EventStreamClosed,
             ))
         });
         for_start.started().await?;

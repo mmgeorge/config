@@ -629,6 +629,7 @@ impl Turn {
             TurnState::Finished {
                 outcome: outcome @ TurnOutcome::Completed { .. },
             } => !outcome.permits_automatic_continuation(),
+            TurnState::Finished { outcome: TurnOutcome::Unknown } => true,
             TurnState::Running
             | TurnState::Finished {
                 outcome: TurnOutcome::Failed { .. } | TurnOutcome::Interrupted,

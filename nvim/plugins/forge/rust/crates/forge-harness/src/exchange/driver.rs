@@ -736,8 +736,8 @@ pub(crate) enum ProviderObservationError {
     #[error("exchange owner closed before provider observation intake")]
     OwnerClosed,
     /// Work remains owned even though this forwarder lost its result notification.
-    #[error("provider observation completion was not observed")]
-    ObservationLost,
+    #[error("exchange owner dropped the provider intake reply")]
+    IntakeReplyDropped(#[source] tokio::sync::oneshot::error::RecvError),
     /// An existing broker reducer could not commit the accepted observation prefix.
     #[error("provider observations could not be committed")]
     Commit(#[source] crate::error::HarnessError),
@@ -1575,7 +1575,7 @@ async fn collect_failed_foreground(
                     return Err(error);
                 }
                 if let Err(error) = release.released().await {
-                    recovery = Recovery::Replace(RestartCause::ObservationLost);
+                    recovery = Recovery::Replace(RestartCause::MissingSettlement);
                     return Err(error);
                 }
                 Ok(())
@@ -1647,8 +1647,8 @@ fn combine_cleanup_errors(
 }
 
 fn stop_scope_unavailable(reason: &'static str) -> crate::provider::ProviderError {
-    crate::provider::ProviderError::Observation(
-        forge_provider_api::ObservationFailure::ownership_conflict().with_cause(
+    crate::provider::ProviderError::Execution(
+        forge_provider_api::ExecutionFault::ownership_conflict().with_cause(
             reason,
             std::io::Error::other(reason),
         ),

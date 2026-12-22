@@ -364,7 +364,8 @@ impl HarnessBroker {
             ExchangeState::Complete
             | ExchangeState::Failed
             | ExchangeState::Cancelled
-            | ExchangeState::Interrupted => {
+            | ExchangeState::Interrupted
+            | ExchangeState::Unknown => {
                 unreachable!("terminal cancellation targets were preserved before transition")
             }
         }

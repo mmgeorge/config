@@ -267,6 +267,7 @@ pub fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
         ToolOutcome::Denied { .. } => activity::ToolOutcome::Denied,
         ToolOutcome::Cancelled => activity::ToolOutcome::Cancelled,
         ToolOutcome::Interrupted => activity::ToolOutcome::Interrupted,
+        ToolOutcome::Unknown => activity::ToolOutcome::Unknown,
     }
 }
 

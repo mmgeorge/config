@@ -3071,14 +3071,20 @@ impl<'profile> TimelineRenderer<'profile> {
             .iter()
             .filter(|call| call.tool.state() == ToolState::Denied)
             .count();
+        let unknown = calls
+            .iter()
+            .filter(|call| call.tool.state() == ToolState::Unknown)
+            .count();
         let unsuccessful = calls
             .iter()
             .filter(|call| {
-                !matches!(call.tool.state(), ToolState::Running | ToolState::Denied)
-                    && (call.tool.failed || call.tool.state() != ToolState::Completed)
+                !matches!(
+                    call.tool.state(),
+                    ToolState::Running | ToolState::Denied | ToolState::Unknown
+                ) && (call.tool.failed || call.tool.state() != ToolState::Completed)
             })
             .count();
-        let label = file_change_group_status(calls.len(), running, denied, unsuccessful);
+        let label = file_change_group_status(calls.len(), running, denied, unsuccessful, unknown);
         self.literal(&identity, &label, None)?;
         let fold = self.begin_section(2);
         let instant = section.tool_clock().instant(self.now_ms);
@@ -3155,6 +3161,7 @@ impl<'profile> TimelineRenderer<'profile> {
             ToolState::Cancelled => "File changes cancelled".into(),
             ToolState::Denied => "File changes denied".into(),
             ToolState::Interrupted => "File changes interrupted".into(),
+            ToolState::Unknown => "File change outcome unknown".into(),
         };
         let details = tool.state() != ToolState::Running && !tool.output.trim().is_empty();
         self.literal(
@@ -3570,6 +3577,7 @@ pub(crate) fn observed_state_label(state: crate::agent::ObservedAgentState) -> &
         ObservedAgentState::Finished(AgentOutcome::Failed(_)) => "failed",
         ObservedAgentState::Finished(AgentOutcome::Interrupted) => "cancelled",
         ObservedAgentState::Finished(AgentOutcome::Closed) => "closed",
+        ObservedAgentState::Finished(AgentOutcome::Unknown) => "unknown",
     }
 }
 
@@ -3595,6 +3603,7 @@ struct ExchangeHeadingFrame<'source> {
     id: &'source str,
     clock: ToolClock,
     finished: bool,
+    yellow_marker: bool,
     finalization_error: Option<&'source str>,
 }
 
@@ -3605,6 +3614,10 @@ impl<'source> ExchangeHeadingFrame<'source> {
             id,
             clock: section.tool_clock(),
             finished: section.is_finished(),
+            yellow_marker: matches!(
+                section.state(),
+                ExchangeState::Interrupted | ExchangeState::Unknown
+            ),
             finalization_error: section
                 .finalization_error()
                 .filter(|_| section.state() != ExchangeState::Failed),
@@ -3722,9 +3735,13 @@ impl ExchangeHeading {
         )?;
         let decoration = std::mem::take(&mut block.metadata.decoration);
         let clocks = std::mem::take(&mut block.metadata.clocks);
+        let marker = block.metadata.layout.and_then(|layout| layout.marker);
         block.metadata = previous.metadata.clone();
         block.metadata.decoration = decoration;
         block.metadata.clocks = clocks;
+        if let Some(layout) = &mut block.metadata.layout {
+            layout.marker = marker;
+        }
         TranscriptRenderer::resolve_marker(&mut block)?;
         Ok(block)
     }
@@ -3746,6 +3763,7 @@ fn file_change_group_status(
     running: usize,
     denied: usize,
     unsuccessful: usize,
+    unknown: usize,
 ) -> String {
     let mut label = file_change_group_label(count);
     if running > 0 {
@@ -3756,6 +3774,9 @@ fn file_change_group_status(
     }
     if unsuccessful > 0 {
         label.push_str(&format!(" · {unsuccessful} unsuccessful"));
+    }
+    if unknown > 0 {
+        label.push_str(&format!(" · {unknown} unknown"));
     }
     label
 }
@@ -3934,6 +3955,15 @@ fn render_exchange_activity_heading(
     let mut block = heading
         .render(width, id, frame.finished)
         .map_err(crate::HarnessError::from)?;
+    if frame.yellow_marker
+        && let Some(marker) = block
+            .metadata
+            .layout
+            .as_mut()
+            .and_then(|layout| layout.marker.as_mut())
+    {
+        marker.capture = "ForgeHarnessToolInterrupted".into();
+    }
     if !clocks.is_empty() {
         let continuation_indent = 2.min(width.columns().saturating_sub(1));
         let rows = block.text.wire_rows();

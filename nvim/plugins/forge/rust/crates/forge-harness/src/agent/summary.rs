@@ -186,13 +186,14 @@ pub(crate) fn heading(children: &[ChildSummary], display: HeadingDisplay) -> Str
 /// Count each child once regardless of how many turns its provider published.
 pub(crate) fn aggregate(children: &[ChildSummary]) -> (AgentTotals, u64, u64, u64) {
     let (mut completed, mut failed, mut interrupted) = (0, 0, 0);
-    let (mut running, mut closed, mut incomplete) = (0, 0, 0);
+    let (mut running, mut closed, mut incomplete, mut unknown) = (0, 0, 0, 0);
     for child in children {
         match child.state {
             ObservedAgentState::Finished(AgentOutcome::Completed) => completed += 1,
             ObservedAgentState::Finished(AgentOutcome::Failed(_)) => failed += 1,
             ObservedAgentState::Finished(AgentOutcome::Interrupted) => interrupted += 1,
             ObservedAgentState::Finished(AgentOutcome::Closed) => closed += 1,
+            ObservedAgentState::Finished(AgentOutcome::Unknown) => unknown += 1,
             ObservedAgentState::Active(_) => running += 1,
             ObservedAgentState::NotObserved => incomplete += 1,
         }
@@ -226,5 +227,5 @@ pub(crate) fn aggregate(children: &[ChildSummary]) -> (AgentTotals, u64, u64, u6
             _ => None,
         },
     };
-    (totals, running, closed, incomplete)
+    (totals, running, closed, incomplete + unknown)
 }

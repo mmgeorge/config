@@ -335,12 +335,29 @@ pub(super) enum Reply {
         uuid: Uuid,
         usage: &'static str,
     },
-    ToolProgress { tool_use_id: &'static str, elapsed_time_seconds: u64 },
-    ToolUseSummary { preceding_tool_use_ids: Vec<&'static str>, summary: &'static str },
+    ToolProgress {
+        tool_use_id: &'static str,
+        elapsed_time_seconds: u64,
+    },
+    #[serde(rename = "tool_progress")]
+    ToolProgressWithoutIdentity {
+        elapsed_time_seconds: u64,
+    },
+    ToolUseSummary {
+        preceding_tool_use_ids: Vec<&'static str>,
+        summary: &'static str,
+    },
     ConversationReset,
-    CompactStart { uuid: Uuid },
-    CompactProgress { uuid: Uuid, compact_metadata: Compaction },
-    CompactEnd { uuid: Uuid },
+    CompactStart {
+        uuid: Uuid,
+    },
+    CompactProgress {
+        uuid: Uuid,
+        compact_metadata: Compaction,
+    },
+    CompactEnd {
+        uuid: Uuid,
+    },
     System {
         uuid: Uuid,
         #[serde(flatten)]

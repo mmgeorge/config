@@ -192,6 +192,7 @@ fn render_tool(
         Some(ToolOutcome::Denied) => ToolState::Denied,
         Some(ToolOutcome::Cancelled) => ToolState::Cancelled,
         Some(ToolOutcome::Interrupted) => ToolState::Interrupted,
+        Some(ToolOutcome::Unknown) => ToolState::Unknown,
     };
     let finished_at_ms = tool
         .duration_ms

@@ -214,7 +214,7 @@ impl ObservationRecovery {
                 match registry.fence(&owner).await {
                     Ok(()) => {}
                     // The driver has joined. Drain its retained observation before replacement.
-                    Err(ProviderError::Observation(failure)) => {
+                    Err(ProviderError::Execution(failure)) => {
                         tracing::warn!(session_id = %owner.session_id(), %failure, "provider observation ended");
                     }
                     Err(error @ ProviderError::Cleanup(_)) => {

@@ -634,8 +634,8 @@ async fn run_prompt_inner(
             TurnOutcome::uncertain_failure(),
             Some((kind, Some(message))),
         ),
-        TestPromptTerminal::ObservationLost(failure) => {
-            return Err(ProviderError::Observation(failure));
+        TestPromptTerminal::ExecutionFailed(failure) => {
+            return Err(ProviderError::Execution(failure));
         }
         TestPromptTerminal::RejectedBeforeDispatch(_)
         | TestPromptTerminal::AcknowledgementDisconnected => {
@@ -736,7 +736,7 @@ async fn retain_terminal(
             message,
         ),
         (outcome, None) => (outcome, None),
-        (TurnOutcome::Completed { .. } | TurnOutcome::Interrupted, Some(_)) => {
+        (TurnOutcome::Completed { .. } | TurnOutcome::Interrupted | TurnOutcome::Unknown, Some(_)) => {
             unreachable!("only a failed prompt supplies a scripted failure")
         }
     };

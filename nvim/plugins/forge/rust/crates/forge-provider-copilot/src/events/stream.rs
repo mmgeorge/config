@@ -1,8 +1,8 @@
 use crate::failure::{Context, Result};
-use forge_provider_api::lifecycle::ObservationFailure;
-use forge_provider_runtime::error::now_ms;
 use copilot_sdk::SessionEvent;
 use copilot_sdk::subscription::RecvErrorKind;
+use forge_provider_api::lifecycle::ExecutionFault;
+use forge_provider_runtime::error::now_ms;
 use std::{sync::Arc, time::Instant};
 
 /// Distinguish pending initialization from its established native outcome.
@@ -110,7 +110,7 @@ impl SessionEventStream {
         let observation_times = ObservationTimes::default();
         let observations = observation_times.clone();
         let task = tokio::spawn(async move {
-            let result: std::result::Result<(), ObservationFailure> = async {
+            let result: std::result::Result<(), ExecutionFault> = async {
                 loop {
                     let event = match subscription.recv().await {
                         Ok(event) => event,
@@ -129,15 +129,15 @@ impl SessionEventStream {
                             }
                             let (failure, diagnostic) = match error.kind() {
                                 RecvErrorKind::Lagged(_) => (
-                                    forge_provider_api::lifecycle::ObservationFailure::Overflow,
+                                    forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow,
                                     "Copilot event subscription overflowed",
                                 ),
                                 RecvErrorKind::Closed => (
-                                    forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+                                    forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed,
                                     "Copilot event subscription closed unexpectedly",
                                 ),
                                 _ => (
-                                    forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                                    forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
                                     "Copilot event subscription failed",
                                 ),
                             };
@@ -162,7 +162,7 @@ impl SessionEventStream {
             .await;
             result.map_err(|failure| {
                 generation.fail(failure.clone());
-                forge_provider_api::ProviderError::Observation(failure).into()
+                forge_provider_api::ProviderError::Execution(failure).into()
             })
         });
         Self {
@@ -214,7 +214,7 @@ impl SessionEventStream {
             Ok(Err(error))
                 if matches!(
                     error.provider(),
-                    Some(forge_provider_api::ProviderError::Observation(_))
+                    Some(forge_provider_api::ProviderError::Execution(_))
                 ) =>
             {
                 Ok(())

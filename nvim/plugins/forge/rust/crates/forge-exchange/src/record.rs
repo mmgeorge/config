@@ -2928,7 +2928,7 @@ impl Exchange {
             let turn = &mut self.turn[index];
             if turn.state() == crate::turn::TurnState::Running {
                 crate::error::ensure!(
-                    outcome != ExchangeOutcome::Complete,
+                    !matches!(outcome, ExchangeOutcome::Complete | ExchangeOutcome::Unknown),
                     "exchange completion requires settled provider turns"
                 );
                 let streaming: Vec<_> = turn.streaming_message_ids().map(str::to_owned).collect();
@@ -2947,7 +2947,7 @@ impl Exchange {
                         ),
                         retry: forge_provider_api::turn::RetryDecision::NotAllowed,
                     },
-                    ExchangeOutcome::Complete => {
+                    ExchangeOutcome::Complete | ExchangeOutcome::Unknown => {
                         unreachable!("running turn rejects normal settlement")
                     }
                 };

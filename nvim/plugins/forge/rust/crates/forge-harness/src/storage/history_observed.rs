@@ -13,6 +13,7 @@ fn offline(state: &str) -> &'static str {
         "failed" => "failed",
         "interrupted" | "cancelled" => "interrupted",
         "closed" => "closed",
+        "unknown" => "unknown",
         _ => "incomplete",
     }
 }
@@ -36,6 +37,10 @@ pub(crate) fn observed_summaries(
             "closed" => ObservedAgentState::Finished(AgentOutcome::Closed),
             "interrupted" => ObservedAgentState::Finished(AgentOutcome::Interrupted),
             "failed" => serde_json::from_str(&row.get::<_, String>(7)?)?,
+            "incomplete" => match row.get::<_, Option<String>>(7)? {
+                Some(state) => serde_json::from_str(&state)?,
+                None => ObservedAgentState::NotObserved,
+            },
             _ => ObservedAgentState::NotObserved,
         };
         let model: Option<String> = row.get(2)?;
@@ -84,7 +89,9 @@ impl super::SqliteStore {
                  SELECT id FROM exchange WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
                  UNION ALL SELECT value FROM json_each(?2)
              )
-             SELECT a.id, a.exchange_id, a.started_at_ms, coalesce(a.nickname, a.definition, a.native_id), a.state
+             SELECT a.id, a.exchange_id, a.started_at_ms, coalesce(a.nickname, a.definition, a.native_id),
+                    CASE WHEN a.state = 'incomplete' AND a.failure_json IS NOT NULL
+                         THEN 'unknown' ELSE a.state END
              FROM visible v JOIN agent a ON a.exchange_id = v.id ORDER BY a.started_at_ms, a.exchange_id, a.id")?;
         let mut rows = statement.query(params![session, serde_json::to_string(&inherited)?])?;
         let mut destinations = Vec::new();
@@ -209,6 +216,7 @@ impl super::SqliteStore {
                 TurnOutcome::Completed { .. } => ExchangeOutcome::Complete,
                 TurnOutcome::Failed { .. } => ExchangeOutcome::Failed,
                 TurnOutcome::Interrupted => ExchangeOutcome::Interrupted,
+                TurnOutcome::Unknown => ExchangeOutcome::Unknown,
             };
             let at = completed.result().completed_at_ms();
             let address = record.turn[0].provider().clone();

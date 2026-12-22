@@ -4,10 +4,10 @@ use super::file_change::SpillDirectory;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use copilot_sdk::Client;
 use forge_provider_api::ProviderError;
 use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
-use forge_provider_api::lifecycle::ObservationFailure;
-use copilot_sdk::Client;
+use forge_provider_api::lifecycle::ExecutionFault;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -19,7 +19,7 @@ pub struct FailedGeneration {
 
 impl FailedGeneration {
     /// Return the first failure shared by every session on this client.
-    pub fn failure(&self) -> ObservationFailure {
+    pub fn failure(&self) -> ExecutionFault {
         self.generation
             .failure()
             .expect("failed generation retains its first failure")
@@ -82,7 +82,7 @@ struct GenerationState {
     client: Client,
     spill_directory: Option<Arc<SpillDirectory>>,
     stopped: AtomicBool,
-    failure: watch::Sender<Option<ObservationFailure>>,
+    failure: watch::Sender<Option<ExecutionFault>>,
     collection: Mutex<Collection>,
 }
 
@@ -120,19 +120,19 @@ impl ClientGeneration {
     }
 
     /// Share the first failure directly with every native intake.
-    pub(crate) fn failures(&self) -> watch::Receiver<Option<ObservationFailure>> {
+    pub(crate) fn failures(&self) -> watch::Receiver<Option<ExecutionFault>> {
         self.0.failure.subscribe()
     }
 
     /// Read sticky transport health before admitting new session work.
-    pub(crate) fn failure(&self) -> Option<ObservationFailure> {
+    pub(crate) fn failure(&self) -> Option<ExecutionFault> {
         self.0.failure.borrow().clone()
     }
 
     /// Reject work on a stopped generation without implicitly replaying it elsewhere.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         match self.failure() {
-            Some(reason) => Err(ProviderError::Observation(reason)),
+            Some(reason) => Err(ProviderError::Execution(reason)),
             None if self.0.stopped.load(Ordering::Acquire) => Err(native_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
                 forge_provider_api::error::ProviderFailureKind::SessionMissing,
@@ -142,7 +142,7 @@ impl ClientGeneration {
     }
 
     /// Fence new requests and publish the first transport failure for owner recovery.
-    pub(crate) fn fail(&self, reason: ObservationFailure) {
+    pub(crate) fn fail(&self, reason: ExecutionFault) {
         self.0.failure.send_if_modified(|current| {
             if current.is_some() {
                 return false;
@@ -205,7 +205,7 @@ impl ClientGeneration {
                 })
             }
             Collection::Complete(Err(error)) => Err(ProviderError::PreparationCleanup {
-                cause: Box::new(ProviderError::Observation(failed.failure())),
+                cause: Box::new(ProviderError::Execution(failed.failure())),
                 cleanup: Box::new(error.as_ref().clone()),
             }),
             Collection::Idle | Collection::Running(_) => {

@@ -112,6 +112,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
         ),
         ("cancelled", super::PromptOutcome::Cancelled),
+        ("unknown_stop", super::PromptOutcome::Unknown),
     ] {
         let fixture = WireFixture::start(mode).await.unwrap();
         fixture.ready().await.unwrap();

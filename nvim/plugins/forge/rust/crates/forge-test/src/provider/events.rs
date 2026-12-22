@@ -143,8 +143,8 @@ pub fn activity(
                 TurnEvent::Status(message) => TurnMetadataEvent::Status(message),
                 TurnEvent::TodosChanged => TurnMetadataEvent::TodosChanged,
                 TurnEvent::Started(_) | TurnEvent::Completed(_) => {
-                    return Err(ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Protocol,
+                    return Err(ProviderError::Execution(
+                        forge_provider_api::ExecutionFault::InvalidRequiredEvent,
                     ));
                 }
             };
@@ -161,8 +161,8 @@ pub fn activity(
             event:
                 ProviderConnectionEvent::CapabilitiesChanged(_)
                 | ProviderConnectionEvent::Unavailable(_),
-        } => Err(ProviderError::Observation(
-            forge_provider_api::ObservationFailure::Protocol,
+        } => Err(ProviderError::Execution(
+            forge_provider_api::ExecutionFault::InvalidRequiredEvent,
         )),
     }
 }

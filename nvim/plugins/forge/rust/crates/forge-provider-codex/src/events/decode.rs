@@ -976,19 +976,13 @@ pub(crate) fn normalize_tool_activity<'native>(
         .as_ref()
         .and_then(Observation::value)
         .copied()
-        .filter(|success| !success)
-        .map(|_| "failed".to_owned())
+        .map(|success| if success { "completed" } else { "failed" }.to_owned())
         .or_else(|| {
             fields
                 .status
                 .or(outer.status)
                 .text()
                 .map(str::to_owned)
-                .or_else(|| {
-                    method_lower
-                        .ends_with("/completed")
-                        .then(|| "completed".to_owned())
-                })
                 .or_else(|| {
                     method_lower
                         .ends_with("/started")
@@ -1000,11 +994,14 @@ pub(crate) fn normalize_tool_activity<'native>(
                         .then(|| "inProgress".to_owned())
                 })
         });
-    let status = status
-        .as_deref()
-        .map(parse_tool_status)
-        .transpose()
-        .map_err(CodexDecodeError::ToolStatus)?;
+    let status = match status.as_deref().map(parse_tool_status) {
+        Some(Ok(status)) => Some(status),
+        None | Some(Err(_)) if method_lower.ends_with("/completed") => {
+            Some(forge_provider_api::ToolStatus::Unknown)
+        }
+        None => None,
+        Some(Err(error)) => return Err(CodexDecodeError::ToolStatus(error)),
+    };
     let arguments_supplied = arguments.is_some()
         || outer.arguments.is_some()
         || fields.command.is_some()

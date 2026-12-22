@@ -182,6 +182,7 @@ pub fn tool_updates(
         },
         ToolStatus::Cancelled => ToolOutcome::Cancelled,
         ToolStatus::Interrupted => ToolOutcome::Interrupted,
+        ToolStatus::Unknown => ToolOutcome::Unknown,
     };
     let completion = ToolCompletion {
         outcome,

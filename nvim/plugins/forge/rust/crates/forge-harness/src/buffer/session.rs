@@ -2619,7 +2619,8 @@ impl SessionPresentation {
                 | ExchangeState::Complete
                 | ExchangeState::Failed
                 | ExchangeState::Cancelled
-                | ExchangeState::Interrupted => 0,
+                | ExchangeState::Interrupted
+                | ExchangeState::Unknown => 0,
             })
     }
 

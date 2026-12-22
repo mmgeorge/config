@@ -307,11 +307,13 @@ impl From<PhaseRecord> for ExchangePhase {
             ExchangeState::Complete
             | ExchangeState::Failed
             | ExchangeState::Cancelled
-            | ExchangeState::Interrupted => {
+            | ExchangeState::Interrupted
+            | ExchangeState::Unknown => {
                 let outcome = match record.state {
                     ExchangeState::Complete => ExchangeOutcome::Complete,
                     ExchangeState::Failed => ExchangeOutcome::Failed,
                     ExchangeState::Cancelled => ExchangeOutcome::Cancelled,
+                    ExchangeState::Unknown => ExchangeOutcome::Unknown,
                     _ => ExchangeOutcome::Interrupted,
                 };
                 Self::Finished(Completion {

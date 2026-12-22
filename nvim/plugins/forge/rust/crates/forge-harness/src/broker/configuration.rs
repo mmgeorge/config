@@ -518,7 +518,7 @@ impl ConfigurationReconcileJob {
             ProviderError::Unsupported(_) => true,
             ProviderError::Contract(_)
             | ProviderError::Cleanup(_)
-            | ProviderError::Observation(_)
+            | ProviderError::Execution(_)
             | ProviderError::RuntimeVersion(_)
             | ProviderError::RuntimeLaunch { .. }
             | ProviderError::PreparationCleanup { .. }

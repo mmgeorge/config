@@ -471,6 +471,41 @@ fn turn_evidence_remains_on_its_admitted_owner() -> Result<()> {
 }
 
 #[test]
+fn unknown_turn_result_remains_terminal_when_reloaded() -> Result<()> {
+    let mut connection = super::database(&[])?;
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('orchard', '/orchard', 'Orchard', 0, 'codex', '{}', 0, 1, 1);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'orchard', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms) VALUES (1, 1, 'codex', 0, 2);",
+    )?;
+    let owner = TurnOwner {
+        session_id: "orchard",
+        exchange_id: "1",
+        turn_id: "1",
+    };
+    let finish = TurnFinish {
+        outcome: TurnOutcome::Unknown,
+        checkpoint_id: None,
+        observed_duration_ms: Some(3),
+        reported_duration_ms: None,
+        cause: None,
+    };
+    record::start(&transaction, owner, 3, Some(&TurnId::new("survey")?), None)?;
+    assert!(record::settle(&transaction, owner, 6, None, &finish)?);
+    transaction.commit()?;
+
+    assert_eq!(
+        record::retained_finish(&connection, owner)?,
+        Some((6, finish))
+    );
+    Ok(())
+}
+
+#[test]
 fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
     let mut connection = super::database(&[])?;
     connection.execute_batch(
@@ -689,7 +724,7 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
     use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
     let mut connection = super::database(&["source"])?;
     let transaction = connection.transaction()?;
-    let tool = completed_patch_tool(&transaction)?;
+    let tool = completed_patch_tool(&transaction, forge_provider_api::ToolOutcome::Succeeded)?;
     let changes = |diff: &str| {
         ProviderChangeSet::from(vec![ProviderFileChange {
             path: "seed.txt".into(),
@@ -730,13 +765,65 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn saved_history_distinguishes_unknown_exchange_and_tool_outcomes() -> Result<()> {
+    use forge_harness_storage::{
+        activity::{self, Activity},
+        exchange::{
+            ExchangeOwner,
+            lifecycle::{self, ExchangeCloseIntent},
+        },
+        exchange_summary::record::CompletedExchangeSummary,
+        projection::exchange::collapsed_exchanges,
+    };
+
+    let mut connection = super::database(&["source"])?;
+    let transaction = connection.transaction()?;
+    completed_patch_tool(&transaction, forge_provider_api::ToolOutcome::Unknown)?;
+    let owner = ExchangeOwner {
+        session_id: "source",
+        exchange_id: "1",
+    };
+    let intent = ExchangeCloseIntent {
+        outcome: ExchangeOutcome::Unknown,
+        occurred_at_ms: 5,
+    };
+    lifecycle::write_close_intent(&transaction, owner, &intent)?;
+    CompletedExchangeSummary::new(1, ExchangeOutcome::Unknown).write_row(&transaction)?;
+    lifecycle::write_close(&transaction, owner, &intent, None)?;
+    transaction.commit()?;
+
+    let exchanges = collapsed_exchanges(&connection, "source", &[], 80)?;
+    let [exchange] = exchanges.as_slice() else {
+        forge_harness_storage::bail!("expected one saved exchange")
+    };
+    assert!(exchange.closed);
+    assert_eq!(exchange.state, ExchangeState::Unknown);
+    assert_eq!(
+        exchange
+            .summary
+            .as_ref()
+            .context("missing saved summary")?
+            .exchange_outcome,
+        ExchangeOutcome::Unknown
+    );
+    let tools = activity::exchange(&connection, exchange.id)?;
+    assert!(tools.iter().any(|row| matches!(
+        &row.activity,
+        Activity::Tool(tool) if tool.item_id == "native-tool"
+            && tool.outcome == Some(activity::ToolOutcome::Unknown)
+    )));
+    Ok(())
+}
+
 fn completed_patch_tool(
     transaction: &Connection,
+    outcome: forge_provider_api::ToolOutcome,
 ) -> Result<forge_harness_storage::tool::ToolOwner<'static>> {
     use forge_harness_storage::tool::{
         ToolDisplay, ToolFinish, ToolOpening, ToolOwner, changes::ChangeFacts,
     };
-    use forge_provider_api::{InspectableArguments, ItemId, ToolDescriptor, ToolOutcome};
+    use forge_provider_api::{InspectableArguments, ItemId, ToolDescriptor};
     transaction.execute_batch(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
          VALUES (1, 'source', 1, 0, 0, '.');
@@ -782,7 +869,7 @@ fn completed_patch_tool(
         transaction,
         3,
         &ToolFinish {
-            outcome: ToolOutcome::Succeeded,
+            outcome,
             observed_duration_ms: None,
             cause: None,
         },

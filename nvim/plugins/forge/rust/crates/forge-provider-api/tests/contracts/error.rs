@@ -81,17 +81,17 @@ fn provider_failure_source_is_typed_and_redacted_from_debug_and_display() {
 fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
     use std::error::Error;
 
-    let failure = forge_provider_api::ObservationFailure::Protocol.with_cause(
+    let failure = forge_provider_api::ExecutionFault::InvalidRequiredEvent.with_cause(
         "native event normalization failed",
         std::io::Error::other("private detail"),
     );
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ObservationFailureKind::Protocol
+        forge_provider_api::ExecutionFaultKind::InvalidRequiredEvent
     );
     assert_eq!(
         failure.to_string(),
-        "provider observation violated its protocol: native event normalization failed"
+        "invalid required provider event: native event normalization failed"
     );
     assert!(!format!("{failure:?}").contains("private detail"));
     assert!(
@@ -103,10 +103,10 @@ fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
     );
     assert_eq!(
         serde_json::to_value(&failure).unwrap(),
-        serde_json::json!({"kind": "protocol"})
+        serde_json::json!({"kind": "invalid_required_event"})
     );
-    let restored: forge_provider_api::ObservationFailure =
-        serde_json::from_value(serde_json::json!({"kind": "protocol"})).unwrap();
+    let restored: forge_provider_api::ExecutionFault =
+        serde_json::from_value(serde_json::json!({"kind": "invalid_required_event"})).unwrap();
     assert_eq!(restored.kind(), failure.kind());
     assert!(restored.causes().next().is_none());
 }
@@ -162,7 +162,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
         );
 
         let report = ObservationCleanup::new(
-            forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+            forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed,
             None,
             None,
             None,
@@ -213,7 +213,7 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
     let retained: ProviderFailure =
         serde_json::from_slice(&serde_json::to_vec(&collection).unwrap()).unwrap();
     let report = ObservationCleanup::new(
-        forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+        forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed,
         None,
         None,
         Some(CleanupFailure::Failed(Box::new(retained.into()))),
@@ -239,26 +239,32 @@ fn observation_notice_preserves_operation_and_safe_reason() {
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
     let error = ProviderError::from_failure(failure, Some("missing result owner".into()))
         .with_source(std::io::Error::other("private transport bytes"));
-    let observation = forge_provider_api::ObservationFailure::Protocol
+    let observation = forge_provider_api::ExecutionFault::InvalidRequiredEvent
         .with_cause("result decoding", error);
     let message = observation.to_string();
     assert!(message.contains("result decoding [TurnStart, Protocol, Observation, Uncertain]"));
     assert!(message.ends_with("missing result owner"));
     assert!(!message.contains("private transport bytes"));
     assert_eq!(observation.diagnostics().collect::<Vec<_>>(), ["result decoding"]);
-    assert_eq!(serde_json::to_value(observation).unwrap(), serde_json::json!({"kind":"protocol"}));
+    assert_eq!(
+        serde_json::to_value(observation).unwrap(),
+        serde_json::json!({"kind":"invalid_required_event"})
+    );
 }
 
 /// Reclassifying a lower-level loss must preserve its reason and original category.
 #[test]
 fn observation_notice_preserves_nested_stage_without_repeating_header() {
-    let inner = forge_provider_api::ObservationFailure::Disconnected
+    let inner = forge_provider_api::ExecutionFault::EventStreamClosed
         .with_cause("stream ended before acknowledgement", std::io::Error::other("private"));
-    let outer = forge_provider_api::ObservationFailure::Protocol
-        .at_provider_stage("fixture event intake", &ProviderError::Observation(inner));
-    assert_eq!(outer.kind(), forge_provider_api::ObservationFailureKind::Disconnected);
+    let outer = forge_provider_api::ExecutionFault::InvalidRequiredEvent
+        .at_provider_stage("fixture event intake", &ProviderError::Execution(inner));
+    assert_eq!(
+        outer.kind(),
+        forge_provider_api::ExecutionFaultKind::EventStreamClosed
+    );
     let text = outer.to_string();
-    assert_eq!(text.matches("provider observation").count(), 1);
+    assert_eq!(text.matches("provider event stream closed").count(), 1);
     assert!(text.contains("stream ended before acknowledgement"));
     assert!(text.contains("fixture event intake"));
     assert!(!text.contains("private"));

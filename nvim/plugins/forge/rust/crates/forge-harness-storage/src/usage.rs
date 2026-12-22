@@ -503,7 +503,7 @@ fn refresh_summary_totals(
         "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
              token_output_count = ?4, response_duration_ms = ?5
          WHERE exchange_id = ?1 AND EXISTS (
-             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7)
          )",
         params![
             exchange_id,
@@ -563,7 +563,7 @@ fn refresh_model_output(connection: &Connection, exchange_id: i64) -> Result<()>
              FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND estimated_model_active_ms > 0
                 AND completion_reason = ?2
          ) WHERE exchange_id = ?1 AND estimated_model_active_ms > 0 AND EXISTS (
-             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7)
          )",
         params![exchange_id, normal],
     )?;

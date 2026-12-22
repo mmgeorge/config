@@ -276,7 +276,7 @@ pub async fn open(
                 let cause = error.into_provider().unwrap_or_else(|error| {
                     generation
                         .failure()
-                        .map(ProviderError::Observation)
+                        .map(ProviderError::Execution)
                         .unwrap_or_else(|| startup_failure(error))
                 });
                 if let Err(cleanup) = events.close().await {

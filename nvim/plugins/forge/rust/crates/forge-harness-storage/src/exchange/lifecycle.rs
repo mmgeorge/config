@@ -88,6 +88,7 @@ pub fn write_close(
         ExchangeOutcome::Failed => "failed",
         ExchangeOutcome::Cancelled => "cancelled",
         ExchangeOutcome::Interrupted => "interrupted",
+        ExchangeOutcome::Unknown => "unknown",
     };
     let updated = connection.execute(
         "UPDATE exchange SET state = ?3, closed_at_ms = ?4, closing_checkpoint_id = ?5,

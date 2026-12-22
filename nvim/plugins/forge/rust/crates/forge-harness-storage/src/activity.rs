@@ -82,6 +82,7 @@ pub enum ToolOutcome {
     Denied,
     Cancelled,
     Interrupted,
+    Unknown,
 }
 
 /// Reference provider-reported changes for one tool.
@@ -166,6 +167,7 @@ stored_state!(ToolOutcome {
     Denied = 2,
     Cancelled = 3,
     Interrupted = 4,
+    Unknown = 5,
 });
 stored_state!(TextKind {
     Commentary = 0,

@@ -240,6 +240,8 @@ pub enum AgentActiveState {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcome {
+    /// Execution ended without a reliable result.
+    Unknown,
     /// Preserve normal native completion.
     Completed,
     /// Preserve the classified native failure.

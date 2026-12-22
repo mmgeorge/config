@@ -47,10 +47,7 @@ async fn goal_continues_after_retry_and_reuses_the_original_item_id() -> Result<
     next.finish(COMPLETED)?;
     let _continuation = turns.recv().await.context("missing next goal turn")?;
     let first = saved_retry(&test, &exchange)?;
-    assert!(matches!(
-        item_state(&first, &original)?,
-        ToolState::Running | ToolState::Interrupted
-    ));
+    assert_eq!(item_state(&first, &original)?, ToolState::Unknown);
     let second = test
         .store
         .load_exchange(&next_exchange)?

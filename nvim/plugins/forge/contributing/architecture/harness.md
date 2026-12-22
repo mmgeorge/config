@@ -87,7 +87,9 @@ A failing check has its own result. If the worker exits unexpectedly, the [check
 
 ## Tool execution deadlines
 
-Provider activity can omit an item's completion even when a later retry succeeds. Harness keeps the two observations separate. An incomplete observation cannot interrupt a turn, fail an exchange or pause a goal. The provider owns its execution limits. The [check supervisor](project-checks.md) captures the configured execution deadline when a check starts. Pending [approval](permissions.md) requests retain their own deadline.
+Provider activity can omit an item's completion even when a later retry succeeds. Harness keeps the two observations separate. When terminal evidence confirms execution ended without a reliable result, Harness can settle the tool or exchange as unknown. The outcome and any available output are saved with the exchange. An unknown turn leaves automatic retries and plan or goal advancement idle. The user can send another prompt once the required input receipts and host effects have settled.
+
+The provider owns its execution limits. The check supervisor captures the configured execution deadline when a check starts. Pending approval requests retain their own deadline. [Checks](project-checks.md) · [Permissions](permissions.md)
 
 When write access changes, Harness closes admission to new callbacks and drains accepted work before replacing the active scope. This barrier uses the original invocation and item identity. A successful retry cannot release another item's access. Historical timeout records remain readable in the timeline.
 

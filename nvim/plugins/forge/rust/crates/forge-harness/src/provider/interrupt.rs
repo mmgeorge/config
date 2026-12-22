@@ -21,7 +21,7 @@ pub(crate) enum NativeInterrupt {
 /// Determine whether a failed interrupt response implicates its address or receipt.
 pub(crate) fn interrupt_ownership_failure(error: &ProviderError) -> bool {
     match error.outcome() {
-        ProviderError::Observation(_) => true,
+        ProviderError::Execution(_) => true,
         ProviderError::Failure { failure, .. } => matches!(
             failure.kind(),
             forge_provider_api::ProviderFailureKind::WrongInvocation

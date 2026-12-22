@@ -213,7 +213,7 @@ pub enum TestPromptTerminal {
         kind: ProviderFailureKind,
         message: String,
     },
-    ObservationLost(crate::lifecycle::ObservationFailure),
+    ExecutionFailed(crate::lifecycle::ExecutionFault),
     RejectedBeforeDispatch(ProviderFailureKind),
     AcknowledgementDisconnected,
 }

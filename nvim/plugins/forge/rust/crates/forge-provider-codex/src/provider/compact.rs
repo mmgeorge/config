@@ -64,8 +64,8 @@ impl CodexProvider {
                     *cause = Some(error.clone());
                 }
             }
-            session.sink.fail(events::EventDeliveryError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable.with_cause(
+            session.sink.fail(events::EventDeliveryError::Execution(
+                forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed.with_cause(
                     "Codex compaction could not be collected",
                     result
                         .as_ref()

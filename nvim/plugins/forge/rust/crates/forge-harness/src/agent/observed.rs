@@ -610,6 +610,7 @@ impl ObservedAgent {
             let outcome = match completed.result().outcome() {
                 TurnOutcome::Completed { .. } => ExchangeOutcome::Complete,
                 TurnOutcome::Interrupted => ExchangeOutcome::Interrupted,
+                TurnOutcome::Unknown => ExchangeOutcome::Unknown,
                 TurnOutcome::Failed { .. } => ExchangeOutcome::Failed,
             };
             exchange.finish(outcome, completed.result().completed_at_ms())?;

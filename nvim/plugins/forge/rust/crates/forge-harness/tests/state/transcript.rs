@@ -223,8 +223,9 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
         (ToolStatus::Succeeded, "ForgeHarnessToolSuccess"),
         (ToolStatus::Failed, "ForgeHarnessToolFailure"),
         (ToolStatus::Denied, "ForgeHarnessToolDenied"),
-        (ToolStatus::Cancelled, "ForgeHarnessToolInterrupted"),
+        (ToolStatus::Cancelled, "ForgeHarnessToolCancelled"),
         (ToolStatus::Interrupted, "ForgeHarnessToolInterrupted"),
+        (ToolStatus::Unknown, "ForgeHarnessToolInterrupted"),
         // The provider reports a call its tool deadline stopped as interrupted; the host's
         // timeout record marks it failed.
         (ToolStatus::Interrupted, "ForgeHarnessToolFailure"),

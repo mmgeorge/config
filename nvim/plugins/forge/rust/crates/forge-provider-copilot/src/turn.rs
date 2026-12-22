@@ -1,6 +1,6 @@
 use crate::failure::Result;
 use copilot_sdk::SessionEvent;
-use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
+use forge_provider_api::{ExecutionFault, ProviderError, ProviderEventSink};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -1202,7 +1202,7 @@ struct PendingSend<'a> {
 impl PendingSend<'_> {
     fn complete(mut self, message_id: String, steer_prompt: Option<String>) -> Result<()> {
         if message_id.is_empty() {
-            let failure = ProviderError::Observation(ObservationFailure::Protocol);
+            let failure = ProviderError::Execution(ExecutionFault::InvalidRequiredEvent);
             self.release(failure.clone());
             return Err(failure.into());
         }
@@ -1250,7 +1250,7 @@ impl PendingSend<'_> {
         let failure = error
             .provider()
             .cloned()
-            .unwrap_or(ProviderError::Observation(ObservationFailure::Protocol));
+            .unwrap_or(ProviderError::Execution(ExecutionFault::InvalidRequiredEvent));
         self.release(failure);
     }
 
@@ -1269,7 +1269,7 @@ impl PendingSend<'_> {
 
 impl Drop for PendingSend<'_> {
     fn drop(&mut self) {
-        self.release(ProviderError::Observation(ObservationFailure::Disconnected));
+        self.release(ProviderError::Execution(ExecutionFault::EventStreamClosed));
     }
 }
 

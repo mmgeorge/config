@@ -136,6 +136,7 @@ stored_state!(ExchangeState {
     Failed = 4,
     Cancelled = 5,
     Interrupted = 6,
+    Unknown = 7,
 });
 
 impl StoredState for ExchangeOutcome {

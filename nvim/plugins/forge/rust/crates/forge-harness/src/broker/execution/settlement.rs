@@ -296,7 +296,10 @@ impl ForegroundFinalization {
             "checkpoint runtime crosses exchange ownership"
         );
 
-        if outcome == crate::exchange::ExchangeOutcome::Complete
+        if matches!(
+            outcome,
+            crate::exchange::ExchangeOutcome::Complete | crate::exchange::ExchangeOutcome::Unknown
+        )
             && self.collection.is_none()
             && running_background_terminal(exchange)
         {
@@ -552,6 +555,35 @@ impl ForegroundFinalization {
         self.phase = FinalizationPhase::Effects;
         Ok(())
     }
+}
+
+fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<SessionEvent>> {
+    let message = if exchange.state() == ExchangeState::Unknown {
+        "The provider finished the turn without a confirmed outcome."
+    } else if exchange
+        .tools()
+        .any(|(_, tool)| tool.state() == crate::turn::ToolState::Unknown)
+    {
+        "The provider finished one or more tools without confirmed outcomes."
+    } else {
+        return Ok(None);
+    };
+    let diagnostic = publication::DiagnosticView {
+        kind: forge_provider_api::ProviderFailureKind::Unknown,
+        message: forge_provider_api::SanitizedMessage::new(message)
+            .expect("static diagnostic is nonempty"),
+        severity: publication::DiagnosticSeverity::Warning,
+        scope: forge_provider_api::EventScope::Binding {
+            thread_id: forge_provider_api::ThreadId::from(crate::provider::ThreadOwner::root(
+                &exchange.session_id,
+            )),
+        },
+        native_scope: forge_provider_api::WarningScope::Provider,
+    };
+    Ok(Some(publication::encode_session_event(
+        &exchange.session_id,
+        &publication::SessionUpdate::Diagnostic { diagnostic },
+    )?))
 }
 
 fn running_background_terminal(exchange: &Exchange) -> bool {
@@ -1387,6 +1419,9 @@ impl HarnessBroker {
                             state: interaction.record().state(),
                         },
                     )?);
+                    if let Some(warning) = unknown_outcome_warning(interaction.record())? {
+                        admission.events.push(warning);
+                    }
                     if let Some(PreparedResponse::Success(_, CommandReply::Prompt(receipt))) =
                         finalization.prepared_response.as_mut()
                     {
@@ -1782,9 +1817,17 @@ impl HarnessBroker {
             }
             return Ok(action);
         }
-        let native_stopped =
-            self.requires_explicit_continuation(transaction.state.interaction.record())?;
-        if !native_stopped
+        let exchange = transaction.state.interaction.record();
+        let native_stopped = self.requires_explicit_continuation(exchange)?;
+        let unknown_outcome = exchange.turn.last().is_some_and(|turn| {
+            matches!(
+                turn.state(),
+                crate::turn::TurnState::Finished {
+                    outcome: crate::turn::TurnOutcome::Unknown,
+                }
+            )
+        });
+        if !native_stopped && !unknown_outcome
             && let Some((request, events)) = transaction
                 .state
                 .interaction
@@ -1805,6 +1848,7 @@ impl HarnessBroker {
         );
         let outcome = match &finalization.outcome {
             Ok(_) if cancelled => crate::exchange::ExchangeOutcome::Cancelled,
+            Ok(_) if unknown_outcome => crate::exchange::ExchangeOutcome::Unknown,
             Ok(_) if native_stopped => crate::exchange::ExchangeOutcome::Interrupted,
             Ok(_) => crate::exchange::ExchangeOutcome::Complete,
             Err(ProviderError::Cancelled) => crate::exchange::ExchangeOutcome::Cancelled,
@@ -1912,6 +1956,8 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         if finalization.mode != PromptMode::Background
             && finalization.collection.is_none()
+            && finalization.closing_outcome
+                != Some(crate::exchange::ExchangeOutcome::Unknown)
             && !matches!(
                 finalization.outcome,
                 Err(ProviderError::Cancelled | ProviderError::Interrupted)

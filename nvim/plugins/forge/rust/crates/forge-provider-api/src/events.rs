@@ -263,6 +263,7 @@ pub fn event_kind(event: &ProviderEvent) -> &'static str {
                 crate::ToolItemEvent::DescriptorUpdated(..) => "item.tool.descriptor_updated",
                 crate::ToolItemEvent::TitleChanged(..) => "item.tool.title_changed",
                 crate::ToolItemEvent::Input(..) => "item.tool.input",
+                crate::ToolItemEvent::OutcomeUnconfirmed => "item.tool.outcome_unconfirmed",
                 crate::ToolItemEvent::ExecutionStarted => "item.tool.execution_started",
                 crate::ToolItemEvent::Backgrounded => "item.tool.backgrounded",
                 crate::ToolItemEvent::Output(..) => "item.tool.output",
@@ -373,7 +374,7 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
 #[derive(Clone)]
 pub enum EventDeliveryError {
     /// Preserve a native observation failure across bounded host delivery.
-    Observation(crate::lifecycle::ObservationFailure),
+    Execution(crate::lifecycle::ExecutionFault),
     Closed,
     OwnershipMismatch {
         expected: Box<EventScope>,
@@ -394,7 +395,7 @@ pub enum EventDeliveryError {
 impl fmt::Debug for EventDeliveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Observation(failure) => {
+            Self::Execution(failure) => {
                 formatter.debug_tuple("Observation").field(failure).finish()
             }
             Self::Closed => formatter.write_str("Closed"),
@@ -445,7 +446,7 @@ impl EventDeliveryError {
 impl fmt::Display for EventDeliveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Observation(failure) => {
+            Self::Execution(failure) => {
                 write!(formatter, "provider observation failed: {failure}")
             }
             Self::Closed => formatter.write_str("provider event delivery closed"),
@@ -474,7 +475,7 @@ impl fmt::Display for EventDeliveryError {
 impl std::error::Error for EventDeliveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Observation(failure) => Some(failure),
+            Self::Execution(failure) => Some(failure),
             Self::Transport(source) => Some(source.as_ref()),
             Self::Closed
             | Self::OwnershipMismatch { .. }
@@ -556,8 +557,8 @@ impl ProviderEventSink {
         let sequence = self
             .watermark()
             .successor()
-            .ok_or(EventDeliveryError::Observation(
-                crate::ObservationFailure::Protocol,
+            .ok_or(EventDeliveryError::Execution(
+                crate::ExecutionFault::InvalidRequiredEvent,
             ))?;
         Ok(BoundProviderEvent {
             binding_id: self.binding_id.clone(),
@@ -642,7 +643,7 @@ impl ProviderEventSink {
     pub async fn unavailable(&self, failure: crate::ProviderFailure, message: Option<&str>) {
         self.fence_unavailable(
             failure,
-            crate::ObservationFailure::LifecycleUnavailable,
+            crate::ExecutionFault::CompletionUnconfirmed,
             message,
             None,
         );
@@ -653,23 +654,14 @@ impl ProviderEventSink {
     pub async fn unavailable_because(
         &self,
         failure: crate::ProviderFailure,
-        observation: crate::ObservationFailure,
+        observation: crate::ExecutionFault,
     ) {
         self.fence_unavailable(failure, observation, None, None);
     }
 
     /// Fence idle native observation loss while preserving its exact first stream cause.
-    pub async fn observation_unavailable(&self, observation: crate::ObservationFailure) {
-        let kind = match observation.kind() {
-            crate::ObservationFailureKind::Disconnected => crate::ProviderFailureKind::Transport,
-            crate::ObservationFailureKind::Overflow => crate::ProviderFailureKind::Runtime,
-            crate::ObservationFailureKind::LifecycleUnavailable
-            | crate::ObservationFailureKind::Protocol
-            | crate::ObservationFailureKind::OwnershipConflict
-            | crate::ObservationFailureKind::UnexpectedExecution => {
-                crate::ProviderFailureKind::Protocol
-            }
-        };
+    pub async fn observation_unavailable(&self, observation: crate::ExecutionFault) {
+        let kind = observation.provider_kind();
         let failure = crate::ProviderFailure::new(crate::ProviderOperation::TurnStart, kind)
             .at_phase(
                 crate::ProviderPhase::Observation,
@@ -682,7 +674,7 @@ impl ProviderEventSink {
     fn fence_unavailable(
         &self,
         failure: crate::ProviderFailure,
-        observation: crate::ObservationFailure,
+        observation: crate::ExecutionFault,
         detail: Option<&str>,
         cause: Option<Box<ProviderError>>,
     ) {
@@ -702,7 +694,7 @@ impl ProviderEventSink {
             },
             DeliveryContention::Report,
         );
-        self.fail(EventDeliveryError::Observation(observation));
+        self.fail(EventDeliveryError::Execution(observation));
     }
 
     /// Publish effective capabilities through the owning connection runtime.
@@ -794,7 +786,7 @@ impl ProviderEventSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match ownership.registered_turns.entry(address.turn_id.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) if entry.get() != address => Err(
-                EventDeliveryError::Observation(crate::ObservationFailure::ownership_conflict()),
+                EventDeliveryError::Execution(crate::ExecutionFault::ownership_conflict()),
             ),
             std::collections::hash_map::Entry::Occupied(_) => Ok(()),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -819,8 +811,8 @@ impl ProviderEventSink {
         } = event
             && compaction.thread_id != thread_id.as_str()
         {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::ownership_conflict(),
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::ownership_conflict(),
             ));
         }
         let (thread, turn) = match event {
@@ -844,8 +836,8 @@ impl ProviderEventSink {
                 .not_started
                 .contains_key(turn)
         }) {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::UnexpectedExecution,
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::UnexpectedExecution,
             ));
         }
         if thread.is_some_and(|thread| thread != self.scope.thread_id())
@@ -855,8 +847,8 @@ impl ProviderEventSink {
                     .is_none_or(|scope| scope.turn_id().as_ref() != Ok(turn))
             })
         {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::ownership_conflict(),
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::ownership_conflict(),
             ));
         }
         Ok(())
@@ -889,8 +881,8 @@ impl ProviderEventSink {
                 .ended_turns
                 .contains(&(thread_id.clone(), turn_id.clone()))
         {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::UnexpectedExecution,
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::UnexpectedExecution,
             ));
         }
         if let ProviderEvent::Item {
@@ -905,9 +897,9 @@ impl ProviderEventSink {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let invalid =
-                || EventDeliveryError::Observation(crate::ObservationFailure::ownership_conflict());
+                || EventDeliveryError::Execution(crate::ExecutionFault::ownership_conflict());
             let retired =
-                || EventDeliveryError::Observation(crate::ObservationFailure::UnexpectedExecution);
+                || EventDeliveryError::Execution(crate::ExecutionFault::UnexpectedExecution);
             let key = (thread_id.clone(), turn_id.clone());
             let turn_completed =
                 ownership.completed_turns.contains(&key) || ownership.ended_turns.contains(&key);
@@ -1010,6 +1002,11 @@ impl ProviderEventSink {
                         return Err(retired());
                     }
                     match event {
+                        crate::ToolItemEvent::OutcomeUnconfirmed => {
+                            if owner.completion.is_none() {
+                                return Err(invalid());
+                            }
+                        }
                         crate::ToolItemEvent::ExecutionStarted => {
                             if owner.completion.is_some() {
                                 return Err(retired());
@@ -1161,7 +1158,7 @@ impl ProviderEventSink {
                 // receiver's `Empty`, which readers treat as an idle stream, so the
                 // producer classifies exhausted capacity as observation overflow.
                 if error.kind() == io::ErrorKind::WouldBlock {
-                    EventDeliveryError::Observation(crate::lifecycle::ObservationFailure::Overflow)
+                    EventDeliveryError::Execution(crate::lifecycle::ExecutionFault::EventStreamOverflow)
                 } else {
                     EventDeliveryError::queue(error)
                 }
@@ -1194,7 +1191,7 @@ impl ProviderEventSink {
             .inspect_err(|error| self.fail(error.clone()))?;
         let _delivery = self.delivery.try_lock().map_err(|_| {
             let error =
-                EventDeliveryError::Observation(crate::lifecycle::ObservationFailure::Overflow);
+                EventDeliveryError::Execution(crate::lifecycle::ExecutionFault::EventStreamOverflow);
             if contention == DeliveryContention::Fence {
                 self.fail(error.clone());
             }
@@ -1313,11 +1310,18 @@ impl EventReceiver {
         &mut self,
         event: BoundProviderEvent,
     ) -> Result<BoundProviderEvent, EventDeliveryError> {
-        if event.binding_id != self.binding_id || self.received.successor() != Some(event.sequence)
-        {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::Protocol,
+        if event.binding_id != self.binding_id {
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::ownership_conflict(),
             ));
+        }
+        if self.received.successor() != Some(event.sequence) {
+            return Err(EventDeliveryError::Execution(crate::ExecutionFault::new(
+                crate::ExecutionFaultKind::EventSequenceGap {
+                    previous: self.received.get(),
+                    received: event.sequence.get(),
+                },
+            )));
         }
         self.received = event.sequence;
         Ok(event)
@@ -1787,8 +1791,8 @@ impl AdapterActivityWriter {
             || address.thread_id != address.scope.thread_id
             || address.scope.turn_id().as_ref() != Ok(&address.turn_id)
         {
-            return Err(EventDeliveryError::Observation(
-                crate::ObservationFailure::ownership_conflict(),
+            return Err(EventDeliveryError::Execution(
+                crate::ExecutionFault::ownership_conflict(),
             ));
         }
         self.sink.register_turn(&address)?;
@@ -1973,8 +1977,8 @@ impl TurnPublisher {
         cause: &ProviderError,
     ) {
         let observation = match cause.primary_cause().outcome() {
-            ProviderError::Observation(observation) => observation.clone(),
-            _ => crate::ObservationFailure::LifecycleUnavailable,
+            ProviderError::Execution(observation) => observation.clone(),
+            _ => crate::ExecutionFault::CompletionUnconfirmed,
         };
         let detail = cause
             .message()

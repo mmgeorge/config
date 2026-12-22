@@ -97,7 +97,7 @@ pub fn operation_failure(
         | ProviderError::Combined { .. }
         | ProviderError::Cleanup(_)
         | ProviderError::Unsupported(_)
-        | ProviderError::Observation(_)
+        | ProviderError::Execution(_)
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::PreparationFailed(_)

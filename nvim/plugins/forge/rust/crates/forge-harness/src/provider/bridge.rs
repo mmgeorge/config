@@ -414,8 +414,8 @@ impl HostEventStream {
             biased;
             event = self.receiver.recv() => event.transpose(),
             _ = self.invalidated.wait_for(|invalidated| *invalidated) => {
-                Err(EventDeliveryError::Observation(
-                    forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                Err(EventDeliveryError::Execution(
+                    forge_provider_api::ExecutionFault::CompletionUnconfirmed,
                 ))
             }
         }
@@ -770,8 +770,8 @@ impl ProviderBridge {
             })
             .await?;
         if self.binding_collection.ambiguous(&initialized.binding.id) {
-            return Err(ProviderError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
+            return Err(ProviderError::Execution(
+                forge_provider_api::ExecutionFault::ownership_conflict(),
             ));
         }
         let moved = request.input.turn().notices().iter().any(|notice| {
@@ -931,8 +931,8 @@ impl ProviderBridge {
             self.binding_collection
                 .register(&binding.id, owner, self.core_events.operations())
         else {
-            let _ = session.sender.send(Err(EventDeliveryError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
+            let _ = session.sender.send(Err(EventDeliveryError::Execution(
+                forge_provider_api::ExecutionFault::ownership_conflict(),
             )));
             return BoundSession {
                 binding,
@@ -1196,8 +1196,8 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ownership()
             .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 )
             })?
             .lock()
@@ -1592,8 +1592,8 @@ impl ProviderBridge {
 
     /// Fence a provider that acknowledges a different normalized input than was admitted.
     async fn invalid_acceptance(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let primary = ProviderError::Observation(
-            forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+        let primary = ProviderError::Execution(
+            forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
         );
         let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
         let span = self.register_binding_operation(&context, binding).await?;
@@ -2366,8 +2366,8 @@ impl ProviderBridge {
                     .map(|_| owner.clone())
             })
             .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 )
             })?;
         self.core_events.operations().register(
@@ -2945,8 +2945,8 @@ impl ProviderBridge {
                     || settlement.thread_id != scope.owner().thread_id()
                     || settlement.turn_id
                         != scope.turn_id().map_err(|error| {
-                            ProviderError::Observation(
-                                forge_provider_api::ObservationFailure::ownership_conflict()
+                            ProviderError::Execution(
+                                forge_provider_api::ExecutionFault::ownership_conflict()
                                     .with_cause(
                                         "interrupt scope has an invalid turn identity",
                                         error,
@@ -2954,8 +2954,8 @@ impl ProviderBridge {
                             )
                         })?
                 {
-                    return Err(ProviderError::Observation(
-                        forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                    return Err(ProviderError::Execution(
+                        forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                     ));
                 }
                 Ok(settlement)
@@ -3050,8 +3050,8 @@ impl ProviderBridge {
                 {
                         Ok(Some(settlement.watermark))
                 }
-                Ok(_) => Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                Ok(_) => Err(ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                 )),
                 Err(ProviderError::Failure { failure, .. })
                     if failure.operation() == ProviderOperation::TurnInterrupt
@@ -3305,8 +3305,8 @@ impl ProviderBridge {
         if let Some(native) = session.initialized.get() {
             let ambiguous = self.binding_collection.ambiguous(&native.binding.id);
             if ambiguous && !self.binding_collection.collected() {
-                return Err(ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                return Err(ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 ));
             }
             if self.binding_collection.collected() || self.instance.terminated() {
@@ -3521,8 +3521,8 @@ impl ProviderBridge {
             })
             .cloned()
             .ok_or_else(|| {
-                ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+                ProviderError::Execution(
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
                 )
             })
     }
@@ -3559,9 +3559,8 @@ impl ProviderBridge {
         ),
         ProviderError,
     > {
-        let rejected = || {
-            ProviderError::Observation(forge_provider_api::ObservationFailure::ownership_conflict())
-        };
+        let rejected =
+            || ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
         let host = self
             .sessions
             .lock()
@@ -3683,8 +3682,8 @@ impl ProviderBridge {
                 .observe_binding(ProviderOperation::ThreadFork, &owner)
                 .await?;
             if self.binding_collection.ambiguous(&binding) {
-                return Err(ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                return Err(ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 ));
             }
             return Ok(ForkSource::Binding(binding));
@@ -4142,8 +4141,8 @@ async fn relay_events(
             }
             Ok(Some(_)) => {
                 let failure =
-                    forge_provider_api::lifecycle::ObservationFailure::ownership_conflict();
-                let error = EventDeliveryError::Observation(failure);
+                    forge_provider_api::lifecycle::ExecutionFault::ownership_conflict();
+                let error = EventDeliveryError::Execution(failure);
                 let _ = sender.send(Err(error.clone()));
                 return retire_failed_observer(
                     &binding,
@@ -4260,8 +4259,8 @@ async fn wait_for_watermark(
 ) -> Result<(), ProviderError> {
     match wait_for_consumption(host, watermark).await? {
         WatermarkProgress::Consumed => Ok(()),
-        WatermarkProgress::Abandoned => Err(ProviderError::Observation(
-            forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+        WatermarkProgress::Abandoned => Err(ProviderError::Execution(
+            forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed,
         )),
     }
 }

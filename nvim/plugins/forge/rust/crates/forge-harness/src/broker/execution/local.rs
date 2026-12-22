@@ -74,7 +74,7 @@ impl HarnessBroker {
                         if matches!(
                             error.kind(),
                             crate::error::HarnessError::ProviderError(provider_error)
-                                if matches!(provider_error.as_ref(), ProviderError::Observation(_))
+                                if matches!(provider_error.as_ref(), ProviderError::Execution(_))
                         ) =>
                     {
                         forwarded.push(self.event(

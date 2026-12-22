@@ -796,8 +796,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         let second_owner = second.owner()?;
         assert!(matches!(
             provider.thread_open(second).await,
-            Err(ProviderError::Observation(failure))
-                if failure == forge_provider_api::ObservationFailure::OwnershipConflict
+            Err(ProviderError::Execution(failure))
+                if failure == forge_provider_api::ExecutionFault::ExecutionOwnershipConflict
         ));
         assert!(Arc::ptr_eq(
             &original,
@@ -859,8 +859,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
         assert!(matches!(
             observer.await?,
-            Err(ProviderError::Observation(failure))
-                if failure == forge_provider_api::ObservationFailure::LifecycleUnavailable
+            Err(ProviderError::Execution(failure))
+                if failure == forge_provider_api::ExecutionFault::CompletionUnconfirmed
         ));
         native.shutdown_failed.store(false, Ordering::Release);
         *stage.lock().unwrap() = "second shutdown";

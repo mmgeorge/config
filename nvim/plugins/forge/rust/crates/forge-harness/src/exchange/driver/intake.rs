@@ -736,8 +736,8 @@ impl ExchangeDriver {
                     .map_err(ProviderObservationError::Commit);
                 if let Err(ProviderObservationError::Commit(error)) = &observed
                     && error.chain().any(|cause| {
-                        cause.downcast_ref::<forge_provider_api::ObservationFailure>()
-                            == Some(&forge_provider_api::ObservationFailure::OwnershipConflict)
+                        cause.downcast_ref::<forge_provider_api::ExecutionFault>()
+                            == Some(&forge_provider_api::ExecutionFault::ExecutionOwnershipConflict)
                     })
                 {}
                 let _ = reply.send(observed);

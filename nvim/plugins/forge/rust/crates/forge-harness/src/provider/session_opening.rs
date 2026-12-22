@@ -223,8 +223,8 @@ impl SessionOpening {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
-            let conflict = ProviderError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
+            let conflict = ProviderError::Execution(
+                forge_provider_api::ExecutionFault::ownership_conflict(),
             );
             return Err(conflict);
         }
@@ -232,8 +232,8 @@ impl SessionOpening {
             Some(history) if opened.binding.provider_session_id.as_ref() == Some(history) => core
                 .operations()
                 .bind_fork_open(operation.id(), &opened.binding),
-            Some(_) => Err(ProviderError::Observation(
-                forge_provider_api::ObservationFailure::ownership_conflict(),
+            Some(_) => Err(ProviderError::Execution(
+                forge_provider_api::ExecutionFault::ownership_conflict(),
             )),
             None => core
                 .operations()
@@ -307,8 +307,8 @@ impl SessionOpening {
                         .take();
                     return Ok(());
                 }
-                return Err(ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::ownership_conflict(),
+                return Err(ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::ownership_conflict(),
                 ));
             }
             let closing = provider.thread_close(context.clone(), &binding);

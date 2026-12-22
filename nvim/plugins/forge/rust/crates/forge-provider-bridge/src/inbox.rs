@@ -1,6 +1,6 @@
 //! Track native availability and session loss in accepted inbox order.
 use forge_provider_api::{
-    BindingId, EventSequence, ProviderError, ProviderEvent, lifecycle::ObservationFailure,
+    BindingId, EventSequence, ProviderError, ProviderEvent, lifecycle::ExecutionFault,
 };
 use std::sync::{
     Mutex,
@@ -20,7 +20,7 @@ pub enum ObservationEnd {
         reason: OwnerCloseReason,
     },
     Lost {
-        failure: forge_provider_api::lifecycle::ObservationFailure,
+        failure: forge_provider_api::lifecycle::ExecutionFault,
     },
 }
 
@@ -42,7 +42,7 @@ pub enum NativeAvailabilityReceipt {
 #[derive(Default)]
 pub struct InboxReceipts {
     failure_reported: AtomicBool,
-    failure: Mutex<Option<forge_provider_api::lifecycle::ObservationFailure>>,
+    failure: Mutex<Option<forge_provider_api::lifecycle::ExecutionFault>>,
     collected: Mutex<Option<OwnerCloseReason>>,
     retired_binding: Mutex<Option<forge_provider_api::BindingId>>,
     availability: Mutex<Option<NativeAvailabilityReceipt>>,
@@ -84,8 +84,8 @@ impl InboxReceipts {
             .as_ref()
             .is_some_and(|previous| previous != &binding)
         {
-            return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
+            return Err(ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
             ));
         }
         *self
@@ -106,7 +106,7 @@ impl InboxReceipts {
     }
 
     /// Record only the first observation failure.
-    pub fn fail(&self, failure: ObservationFailure) {
+    pub fn fail(&self, failure: ExecutionFault) {
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -114,7 +114,7 @@ impl InboxReceipts {
     }
 
     /// Get the first failure for a watchdog's cleanup report.
-    pub fn failure(&self) -> Option<ObservationFailure> {
+    pub fn failure(&self) -> Option<ExecutionFault> {
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -125,7 +125,7 @@ impl InboxReceipts {
     pub fn report_failure(&self) -> Result<(), ProviderError> {
         if let Some(failure) = self.failure.lock().map_err(|_| inbox_poisoned())?.clone() {
             self.failure_reported.store(true, Ordering::Release);
-            return Err(ProviderError::Observation(failure));
+            return Err(ProviderError::Execution(failure));
         }
         Ok(())
     }

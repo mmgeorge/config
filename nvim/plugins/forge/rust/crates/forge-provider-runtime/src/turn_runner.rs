@@ -75,6 +75,7 @@ impl RetainedTurn {
                 target: "forge::record",
                 event_name = "adapter.turn.native_result",
                 outcome = match result.as_ref().map(TurnResult::outcome) {
+                    Ok(forge_provider_api::turn::TurnOutcome::Unknown) => "unknown",
                     Ok(forge_provider_api::turn::TurnOutcome::Interrupted) => "interrupted",
                     Ok(forge_provider_api::turn::TurnOutcome::Completed { .. }) => "completed",
                     Ok(forge_provider_api::turn::TurnOutcome::Failed { .. }) => "failed",
@@ -223,7 +224,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         }
         ProviderError::Delivery(_)
         | ProviderError::Contract(_)
-        | ProviderError::Observation(_)
+        | ProviderError::Execution(_)
         | ProviderError::Cleanup(_) => true,
         ProviderError::Combined { primary, secondary } => {
             invalidates_binding(primary) || secondary.iter().any(invalidates_binding)
@@ -254,9 +255,12 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
         | ProviderError::PreparationCleanup { .. } => {
             unreachable!("primary cause unwraps preparation and combined errors")
         }
+        ProviderError::Execution(fault) => {
+            ProviderFailure::new(ProviderOperation::TurnStart, fault.provider_kind())
+                .at_phase(phase, FailureDisposition::Invalidated)
+        }
         ProviderError::Delivery(_)
         | ProviderError::Contract(_)
-        | ProviderError::Observation(_)
         | ProviderError::Cleanup(_) => {
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                 .at_phase(phase, FailureDisposition::Invalidated)

@@ -29,6 +29,19 @@ T["a second saved session view has resolvable transcript and composer URIs"] = f
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(composer)), composer)
 end
 
+T["folded tools distinguish unknown and interrupted results with a shared dot"] = function()
+  local tool = require("forge.render.harness.tool")
+  for status, label in pairs({ unknown = "Unknown", interrupted = "Interrupted" }) do
+    local row = { status = status, title = "Tide chart", kind = "tool_call", started_at_ms = 100 }
+    local chunks = tool.foldtext_chunks(row, nil, nil, 2000)
+    eq(chunks[1], { "•", "ForgeHarnessToolInterrupted" })
+    eq(chunks[#chunks][1], " · " .. label)
+    eq(tool.foldtext_chunks(row, nil, nil, 9000), chunks)
+  end
+  local cancelled = tool.foldtext_chunks({ status = "cancelled", title = "Wind chart" })
+  eq(cancelled[1], { "•", "ForgeHarnessToolCancelled" })
+end
+
 T["an expanded tool output has a resolvable buffer URI"] = function()
   local host = mock_client.new()
   local document = require("forge.rpc").active.document

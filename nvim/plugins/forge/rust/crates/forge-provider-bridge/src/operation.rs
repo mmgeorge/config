@@ -206,13 +206,13 @@ impl OperationControl {
 /// Reject operation identity reassignment before dispatch.
 #[track_caller]
 fn operation_ownership_failure() -> ProviderError {
-    ProviderError::Observation(forge_provider_api::ObservationFailure::ownership_conflict())
+    ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
 }
 /// Reject an unregistered, foreign, or retired-generation operation warning.
 #[track_caller]
 fn operation_warning_conflict() -> forge_provider_api::events::EventDeliveryError {
-    forge_provider_api::events::EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::ownership_conflict(),
+    forge_provider_api::events::EventDeliveryError::Execution(
+        forge_provider_api::ExecutionFault::ownership_conflict(),
     )
 }
 

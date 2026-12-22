@@ -400,8 +400,8 @@ impl CopilotProvider {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(error) => {
-                let failure = ProviderError::Observation(
-                    forge_provider_api::ObservationFailure::Disconnected,
+                let failure = ProviderError::Execution(
+                    forge_provider_api::ExecutionFault::EventStreamClosed,
                 )
                 .with_source(error);
                 return Err(match retained.join().await {

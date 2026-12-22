@@ -8,6 +8,66 @@ use crate::{completed_turn_events, support, test_peer};
 use test_peer::{Empty, Outbound, Request, notification};
 
 #[tokio::test(start_paused = true)]
+async fn conflicting_tool_reports_correct_the_result_without_a_second_completion() {
+    use forge_provider_api::ToolItemEvent;
+
+    let events = run_turn(|session| {
+        let start = native::ToolExecutionStartData {
+            tool_call_id: "inspect-soil".into(),
+            tool_name: "sample".into(),
+            ..Default::default()
+        };
+        let result =
+            |success: bool| serde_json::json!({ "toolCallId": "inspect-soil", "success": success });
+        vec![
+            notification(
+                session,
+                "begin",
+                Some("native-start"),
+                "tool.execution_start",
+                start,
+            ),
+            notification(
+                session,
+                "end",
+                Some("begin"),
+                "tool.execution_complete",
+                result(true),
+            ),
+            notification(
+                session,
+                "revision",
+                Some("end"),
+                "tool.execution_complete",
+                result(false),
+            ),
+        ]
+    })
+    .await;
+    let results = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Item {
+                event:
+                    event @ (ItemEvent::Completed(ItemCompletion::ToolCall(_))
+                    | ItemEvent::Tool {
+                        event: ToolItemEvent::OutcomeUnconfirmed,
+                    }),
+                ..
+            } => Some(event),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(results.as_slice(), [
+        ItemEvent::Completed(ItemCompletion::ToolCall(result)),
+        ItemEvent::Tool { event: ToolItemEvent::OutcomeUnconfirmed }
+    ] if result.outcome == ToolOutcome::Succeeded),
+        "{results:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn empty_model_does_not_discard_turn_end() {
     let mut turn_count = 0;
     let (provider, mut opened, _root, _peer) = support::open(
@@ -18,7 +78,14 @@ async fn empty_model_does_not_discard_turn_end() {
                 return support::session_reply(request);
             }
             turn_count += 1;
-            turn_with_empty_model(request, turn_count)
+            let mut frames = turn_with_empty_model(request, turn_count);
+            if turn_count == 1 {
+                frames.insert(3, notification(
+                    request.session_id(), "unattributed-reasoning", Some("start-1"),
+                    "assistant.reasoning_delta", serde_json::json!({ "deltaContent": "Inspect the print" }),
+                ));
+            }
+            frames
         },
     )
     .await;
@@ -89,6 +156,41 @@ async fn intent_retry_and_hosted_tool_progress_reach_the_active_turn() {
         Some("Web search: searching..."),
         None,
     ]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_completion_without_success_retains_an_unknown_result() {
+    let events = run_turn(|session| {
+        let start = native::ToolExecutionStartData {
+            tool_call_id: "sample-clay".into(),
+            tool_name: "probe_clay".into(),
+            ..Default::default()
+        };
+        vec![
+            notification(
+                session,
+                "tool-start",
+                Some("native-start"),
+                "tool.execution_start",
+                start,
+            ),
+            notification(
+                session,
+                "tool-end",
+                Some("tool-start"),
+                "tool.execution_complete",
+                serde_json::json!({ "toolCallId": "sample-clay" }),
+            ),
+        ]
+    })
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::Item {
+            event: ItemEvent::Completed(ItemCompletion::ToolCall(result)),
+            ..
+        } if result.outcome == ToolOutcome::Unknown
+    )));
 }
 
 #[tokio::test(start_paused = true)]

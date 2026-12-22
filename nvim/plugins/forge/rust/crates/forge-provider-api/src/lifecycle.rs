@@ -167,29 +167,34 @@ impl From<CompletionSnapshot> for ProviderCompletion {
 /// Classify why reliable execution observation ended without proving native completion.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum ObservationFailureKind {
+pub enum ExecutionFaultKind {
     /// The native operation has no supported correlated terminal signal.
-    LifecycleUnavailable,
+    CompletionUnconfirmed,
     /// A bounded transport could not retain all required observations.
-    Overflow,
+    EventStreamOverflow,
     /// The native stream ended outside intentional session teardown.
-    Disconnected,
+    EventStreamClosed,
+    /// The native connection failed during an active operation.
+    TransportDisconnected,
+    /// The receiver skipped or repeated a stream position.
+    EventSequenceGap { previous: u64, received: u64 },
+    /// Consumption reached beyond the published stream.
+    UnpublishedEvent,
+    /// The task driving native work ended without returning its result.
+    ExecutionTaskLost,
     /// Required native data violated the adapter's protocol.
-    Protocol,
+    InvalidRequiredEvent,
     /// Foreground work conflicts with another admitted exchange on the same owner.
-    OwnershipConflict,
+    ExecutionOwnershipConflict,
     /// New execution arrived after the invocation's foreground receiver was released.
     UnexpectedExecution,
 }
 
-/// Explain observation loss while optionally retaining its original typed cause.
-///
-/// Causes remain in memory and are excluded from serialization. The serialized `kind` field
-/// remains unchanged, so wire consumers continue to receive the existing classification.
-/// Equality compares only that classification because native causes are not wire identity.
+/// Identify the execution contract that failed and retain its original typed causes.
+/// Serialization and equality use only the fault kind. Native causes stay private.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ObservationFailure {
-    kind: ObservationFailureKind,
+pub struct ExecutionFault {
+    kind: ExecutionFaultKind,
     #[serde(skip)]
     causes: Vec<ObservationCause>,
 }
@@ -200,12 +205,30 @@ struct ObservationCause {
     source: Arc<dyn std::error::Error + Send + Sync>,
 }
 
-impl ObservationFailure {
+impl ExecutionFault {
     /// Create a classified observation failure without an attached source.
-    pub const fn new(kind: ObservationFailureKind) -> Self {
+    pub const fn new(kind: ExecutionFaultKind) -> Self {
         Self {
             kind,
             causes: Vec::new(),
+        }
+    }
+
+    /// Classify the failed operation independently of its attached diagnostics.
+    pub fn provider_kind(&self) -> crate::ProviderFailureKind {
+        use crate::ProviderFailureKind as Kind;
+        match self.kind {
+            ExecutionFaultKind::TransportDisconnected
+            | ExecutionFaultKind::EventStreamClosed
+            | ExecutionFaultKind::EventStreamOverflow => Kind::Transport,
+            ExecutionFaultKind::ExecutionTaskLost | ExecutionFaultKind::CompletionUnconfirmed => {
+                Kind::Runtime
+            }
+            ExecutionFaultKind::EventSequenceGap { .. }
+            | ExecutionFaultKind::InvalidRequiredEvent
+            | ExecutionFaultKind::UnpublishedEvent => Kind::Protocol,
+            ExecutionFaultKind::ExecutionOwnershipConflict => Kind::ResourceConflict,
+            ExecutionFaultKind::UnexpectedExecution => Kind::WrongInvocation,
         }
     }
 
@@ -226,14 +249,14 @@ impl ObservationFailure {
     /// Keep the underlying observation's kind and avoid rendering its heading twice.
     pub fn at_provider_stage(self, stage: &'static str, error: &crate::ProviderError) -> Self {
         let classified = match error.primary_cause() {
-            crate::ProviderError::Observation(cause) => cause.clone(),
+            crate::ProviderError::Execution(cause) => cause.clone(),
             _ => self,
         };
         classified.with_cause(stage, error.clone())
     }
 
     /// Get the observation classification independently of any attached cause.
-    pub const fn kind(&self) -> ObservationFailureKind {
+    pub const fn kind(&self) -> ExecutionFaultKind {
         self.kind
     }
 
@@ -254,30 +277,31 @@ impl ObservationFailure {
     pub fn ownership_conflict() -> Self {
         let site = std::panic::Location::caller();
         RAISED_CONFLICT_SITE.set(Some(site));
-        Self::new(ObservationFailureKind::OwnershipConflict)
+        Self::new(ExecutionFaultKind::ExecutionOwnershipConflict)
     }
 }
 
 #[allow(non_upper_case_globals)]
-impl ObservationFailure {
+impl ExecutionFault {
     /// Classify unavailable native lifecycle observation.
-    pub const LifecycleUnavailable: Self = Self::new(ObservationFailureKind::LifecycleUnavailable);
+    pub const CompletionUnconfirmed: Self = Self::new(ExecutionFaultKind::CompletionUnconfirmed);
     /// Classify bounded observation overflow.
-    pub const Overflow: Self = Self::new(ObservationFailureKind::Overflow);
+    pub const EventStreamOverflow: Self = Self::new(ExecutionFaultKind::EventStreamOverflow);
     /// Classify an unexpected native stream close.
-    pub const Disconnected: Self = Self::new(ObservationFailureKind::Disconnected);
+    pub const EventStreamClosed: Self = Self::new(ExecutionFaultKind::EventStreamClosed);
     /// Classify malformed native protocol evidence.
-    pub const Protocol: Self = Self::new(ObservationFailureKind::Protocol);
+    pub const InvalidRequiredEvent: Self = Self::new(ExecutionFaultKind::InvalidRequiredEvent);
     /// Classify conflicting execution ownership.
-    pub const OwnershipConflict: Self = Self::new(ObservationFailureKind::OwnershipConflict);
+    pub const ExecutionOwnershipConflict: Self =
+        Self::new(ExecutionFaultKind::ExecutionOwnershipConflict);
     /// Classify execution after its input was settled.
-    pub const UnexpectedExecution: Self = Self::new(ObservationFailureKind::UnexpectedExecution);
+    pub const UnexpectedExecution: Self = Self::new(ExecutionFaultKind::UnexpectedExecution);
 }
 
-impl fmt::Debug for ObservationFailure {
+impl fmt::Debug for ExecutionFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ObservationFailure")
+            .debug_struct("ExecutionFault")
             .field("kind", &self.kind)
             .field(
                 "diagnostics",
@@ -291,13 +315,13 @@ impl fmt::Debug for ObservationFailure {
     }
 }
 
-impl PartialEq for ObservationFailure {
+impl PartialEq for ExecutionFault {
     fn eq(&self, other: &Self) -> bool {
         self.kind == other.kind
     }
 }
 
-impl Eq for ObservationFailure {}
+impl Eq for ExecutionFault {}
 
 thread_local! {
     /// Retain the most recent conflict site until its receiving owner observes the failure.
@@ -312,26 +336,31 @@ pub fn take_ownership_conflict_site() -> Option<String> {
     RAISED_CONFLICT_SITE.take().map(ToString::to_string)
 }
 
-impl fmt::Display for ObservationFailure {
+impl fmt::Display for ExecutionFault {
     /// Describe the loss without treating it as native terminal evidence.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            ObservationFailureKind::LifecycleUnavailable => {
+            ExecutionFaultKind::EventSequenceGap { previous, received } =>
+                write!(formatter, "provider event {received} does not follow {previous}"),
+            ExecutionFaultKind::TransportDisconnected => formatter.write_str("provider transport disconnected"),
+            ExecutionFaultKind::UnpublishedEvent => formatter.write_str("event position exceeds the published stream"),
+            ExecutionFaultKind::ExecutionTaskLost => formatter.write_str("execution task ended without a result"),
+            ExecutionFaultKind::CompletionUnconfirmed => {
                 formatter.write_str("native lifecycle observation is unavailable")
             }
-            ObservationFailureKind::Overflow => {
-                formatter.write_str("provider observation queue overflowed")
+            ExecutionFaultKind::EventStreamOverflow => {
+                formatter.write_str("provider event queue overflowed")
             }
-            ObservationFailureKind::Disconnected => {
-                formatter.write_str("provider observation disconnected")
+            ExecutionFaultKind::EventStreamClosed => {
+                formatter.write_str("provider event stream closed")
             }
-            ObservationFailureKind::Protocol => {
-                formatter.write_str("provider observation violated its protocol")
+            ExecutionFaultKind::InvalidRequiredEvent => {
+                formatter.write_str("invalid required provider event")
             }
-            ObservationFailureKind::OwnershipConflict => {
+            ExecutionFaultKind::ExecutionOwnershipConflict => {
                 formatter.write_str("provider execution conflicts with the admitted owner")
             }
-            ObservationFailureKind::UnexpectedExecution => {
+            ExecutionFaultKind::UnexpectedExecution => {
                 formatter.write_str("provider started new execution after its input was settled")
             }
         }?;
@@ -340,7 +369,7 @@ impl fmt::Display for ObservationFailure {
             // Only normalized provider explanations are safe to forward to the editor.
             // Native error displays can contain request payloads or credentials.
             if let Some(error) = cause.source.downcast_ref::<crate::ProviderError>() {
-                if matches!(error.primary_cause(), crate::ProviderError::Observation(_)) {
+                if matches!(error.primary_cause(), crate::ProviderError::Execution(_)) {
                     continue;
                 }
                 if let crate::ProviderError::Failure { failure, .. } = error {
@@ -367,7 +396,7 @@ impl fmt::Display for ObservationFailure {
     }
 }
 
-impl std::error::Error for ObservationFailure {
+impl std::error::Error for ExecutionFault {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.causes
             .first()

@@ -30,7 +30,7 @@ The report lists multiplexing and live fork adoption as separate capabilities. A
 
 ## Transport ownership
 
-When an adapter loses observation, it attaches the failing operation or event stage and retains the typed source. The [observation formatter](../../rust/crates/forge-provider-api/src/lifecycle.rs) carries normalized provider explanations into the session notification. Recovery uses the structured classification.
+When a transport or a required event fails, the adapter retains the concrete cause and the stage where it failed. The session notification uses a sanitized explanation. Harness uses the structured failure to decide whether execution can continue. [Execution failures](../../rust/crates/forge-provider-api/src/lifecycle.rs)
 
 At Trace level, Harness records requested setting names before execution, pairs provider requests and responses by operation ID, and identifies incoming events by binding and sequence. Session log inspection includes the same diagnostic text as the writer, which redacts recognized credentials. The bridge records display errors and selected event fields because native messages and tool output can include large or private bodies.
 
@@ -48,14 +48,14 @@ Adapters filter routine messages before Harness receives a diagnostic. The [Code
 
 Adapters translate native notices into diagnostics that carry a severity, a failure category when available, and the scope that reported them. Harness forwards them to Neovim as notifications. For known unsupported interactive callbacks, the adapter returns a native rejection and publishes an error diagnostic while keeping the binding available. The diagnostic carries no authority over turn settlement.
 
-Adapters can drop an optional observation when they can still route the event and retain the evidence required for settlement. Each transport makes that distinction at its decoder.
+Adapters skip optional data they cannot interpret or attribute before publishing ordered events. The stream continues to carry valid updates and the evidence Harness needs to settle the turn.
 
-- Codex warns on malformed text or reasoning deltas and keeps reading. A conflicting usage replay leaves the accepted counters and accounting position intact. [Codex normalizer](../../rust/crates/forge-provider-codex/src/events/normalization.rs)
-- Copilot can skip a blank model or unusable usage report. The decoder still checks the active turn identity when processing a turn-end event. [Copilot decoder](../../rust/crates/forge-provider-copilot/src/events/decoder.rs)
-- Claude Code treats optional model, timing and usage data independently of its terminal result. The result decoder requires a known subtype, a result identity and an explicit error flag. [Claude Code wire decoder](../../rust/crates/forge-provider-claude/src/transport/wire/stdout.rs)
-- Antigravity decodes the ACP stop reason independently of optional usage. An invalid measurement can be omitted while the stop outcome remains available. [Antigravity prompt response](../../rust/crates/forge-provider-antigravity/src/transport/response.rs)
+- Codex skips unattributed text, reasoning and progress updates. A conflicting usage replay leaves the accepted counters and accounting position intact. [Codex normalizer](../../rust/crates/forge-provider-codex/src/events/normalization.rs)
+- Copilot logs missing or conflicting diagnostic IDs and keeps reading the subscription. The decoder checks active turn identity when processing a turn-end event. [Copilot intake](../../rust/crates/forge-provider-copilot/src/events/intake.rs)
+- Claude Code skips progress with no usable tool ID. A terminal result carries its own identity and error flag. An unrecognized result subtype can leave the outcome unknown. [Claude Code wire decoder](../../rust/crates/forge-provider-claude/src/transport/wire/stdout.rs)
+- Antigravity skips malformed child display metadata and decodes the ACP prompt result independently of optional usage. [Antigravity updates](../../rust/crates/forge-provider-antigravity/src/events/mod.rs) · [Antigravity prompt response](../../rust/crates/forge-provider-antigravity/src/transport/response.rs)
 
-A missing envelope, callback identity or terminal result can leave execution ownership or settlement unprovable. The owner applies the recovery policy in those cases.
+An adapter can report an unknown outcome once it has evidence that the addressed execution ended. A missing terminal event leaves the end itself unconfirmed. The owner applies the recovery policy when a concrete failure prevents it from establishing completion, ownership or safe control of the invocation.
 
 Adapters report temporary waits as turn metadata and attach streamed input, progress, and denial details to the tool items they describe. Harness displays waits in the working status and keeps tool details with their transcript entries. [Timeline and status presentation](timeline.md) describes both lifetimes.
 
