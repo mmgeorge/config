@@ -34,12 +34,12 @@ def 'main github' [] {
   setup-github --interactive
 }
 
-# Install Kanata independently or validate a keyboard profile without changing startup.
+# Install Kanata with automatic startup and a Windows Start menu shortcut, or validate profiles.
 def 'main kanata' [
   --executable: path  # Use an existing Kanata executable.
   --config: path      # Load only this profile instead of layer.kbd and default.kbd.
   --check             # Validate without installing or registering startup.
-  --dry-run           # Show planned Windows installation, sign-in task and optional desktop shortcut.
+  --dry-run           # Preview Windows installation, the tray-ready task and shortcuts.
   --desktop           # Also create a Windows desktop shortcut.
 ] {
   setup-kanata --paths {executable: $executable, config: $config} --check=$check --dry-run=$dry_run --desktop=$desktop

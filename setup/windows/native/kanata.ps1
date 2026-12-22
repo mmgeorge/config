@@ -3,7 +3,7 @@ param(
     [ValidateSet('locations', 'create', 'dry-run')]
     [string] $Action,
     [Parameter(Position = 1)]
-    [ValidateSet('Task', 'Desktop')]
+    [ValidateSet('Task', 'StartMenu', 'Desktop')]
     [string] $Target,
     [Parameter(Position = 2)]
     [string] $ExecutablePath,
@@ -24,7 +24,7 @@ if ($Action -eq 'locations') {
 }
 
 if (-not $Target -or -not $ExecutablePath -or -not $ConfigPath) {
-    throw 'Expected create <Task|Desktop> <executable> <config>...'
+    throw 'Expected create <Task|StartMenu|Desktop> <executable> <config>...'
 }
 if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
     throw 'Kanata executable is missing'
@@ -39,6 +39,10 @@ $ConfigPath = @($ConfigPath | ForEach-Object {
 $ConfigArgument = ($ConfigPath | ForEach-Object { '--cfg "' + $_ + '"' }) -join ' '
 $WorkingDirectory = Split-Path -LiteralPath $ConfigPath[0]
 $Shell = New-Object -ComObject WScript.Shell
+$channel = 'Microsoft-Windows-Shell-Core/Operational'
+$TraySubscription = "<QueryList><Query Id='0' Path='$channel'><Select Path='$channel'>" +
+    "*[System[EventID=62171 and Security[@UserID='$($Identity.User.Value)']] and " +
+    "EventData[Data[@Name='TaskName']='NotifyTrayStartIsReady']]</Select></Query></QueryList>"
 
 function Set-KanataTask {
     $legacyPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'Kanata.lnk'
@@ -69,7 +73,11 @@ function Set-KanataTask {
 
 function Register-KanataTask {
     $launch = New-ScheduledTaskAction -Execute $ExecutablePath -Argument $ConfigArgument -WorkingDirectory $WorkingDirectory
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $Identity.Name
+    $class = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger
+    $trigger = New-CimInstance -CimClass $class -ClientOnly -Property @{
+        Enabled = $true
+        Subscription = $TraySubscription
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $Identity.User.Value -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 4
@@ -89,8 +97,8 @@ function Test-KanataTask($Task) {
     $definition = [xml](Export-ScheduledTask -TaskName $TaskName -TaskPath '\')
     return $launch.Execute -ieq $ExecutablePath -and $launch.Arguments -ceq $ConfigArgument -and
         $launch.WorkingDirectory -ieq $WorkingDirectory -and
-        $trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $trigger.Enabled -and
-        $trigger.UserId -eq $Identity.Name -and -not $trigger.Delay -and
+        $trigger.CimClass.CimClassName -eq 'MSFT_TaskEventTrigger' -and $trigger.Enabled -and
+        $trigger.Subscription -ceq $TraySubscription -and -not $trigger.Delay -and
         $definition.Task.Principals.Principal.UserId -eq $Identity.User.Value -and
         $Task.Principal.LogonType -eq 'Interactive' -and $Task.Principal.RunLevel -eq 'Limited' -and
         $settings.Enabled -and -not $settings.DisallowStartIfOnBatteries -and -not $settings.StopIfGoingOnBatteries -and
@@ -103,28 +111,28 @@ if ($Target -eq 'Task') {
     exit 0
 }
 
-$ShortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Kanata.lnk'
+$folder = if ($Target -eq 'StartMenu') { 'Programs' } else { 'Desktop' }
+$ShortcutPath = Join-Path ([Environment]::GetFolderPath($folder)) 'Kanata.lnk'
 $Shortcut = $Shell.CreateShortcut($ShortcutPath)
 if ((Test-Path -LiteralPath $ShortcutPath) -and
     $Shortcut.TargetPath -ieq $ExecutablePath -and
     $Shortcut.Arguments -ceq $ConfigArgument -and
+    $Shortcut.IconLocation -ieq "$ExecutablePath,0" -and
     $Shortcut.WorkingDirectory -ieq $WorkingDirectory) {
-    Write-Output 'Kanata Desktop: configured (skip)'
-    exit 0
-}
-if ($Action -eq 'dry-run') {
+    Write-Output "Kanata ${Target}: configured (skip)"
+} elseif ($Action -eq 'dry-run') {
     $Status = if (Test-Path -LiteralPath $ShortcutPath) { 'different (update)' } else { 'missing (create)' }
-    Write-Output "Kanata Desktop: $Status"
-    exit 0
+    Write-Output "Kanata ${Target}: $Status"
+} else {
+    $Shortcut.TargetPath = $ExecutablePath
+    $Shortcut.Arguments = $ConfigArgument
+    $Shortcut.WorkingDirectory = $WorkingDirectory
+    $Shortcut.IconLocation = "$ExecutablePath,0"
+    $Shortcut.Description = 'Run Kanata with the selected keyboard profiles'
+    $Shortcut.Save()
+    $SavedShortcut = $Shell.CreateShortcut($ShortcutPath)
+    if ($SavedShortcut.TargetPath -ine $ExecutablePath -or $SavedShortcut.Arguments -cne $ConfigArgument) {
+        throw "$Target shortcut verification failed"
+    }
+    Write-Output "Created and verified: $ShortcutPath"
 }
-$Shortcut.TargetPath = $ExecutablePath
-$Shortcut.Arguments = $ConfigArgument
-$Shortcut.WorkingDirectory = $WorkingDirectory
-$Shortcut.IconLocation = "$ExecutablePath,0"
-$Shortcut.Description = 'Run Kanata with the selected keyboard profile'
-$Shortcut.Save()
-$SavedShortcut = $Shell.CreateShortcut($ShortcutPath)
-if ($SavedShortcut.TargetPath -ine $ExecutablePath -or $SavedShortcut.Arguments -cne $Shortcut.Arguments) {
-    throw 'Desktop shortcut verification failed'
-}
-Write-Output "Created and verified: $ShortcutPath"

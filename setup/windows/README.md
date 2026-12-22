@@ -15,7 +15,7 @@ nu --no-config-file setup.nu --dry-run
 
 A dry run uses setup's detection checks and prints one status per item, such as
 `Rust: installed (skip)` or `Zotero: missing (install)`. It compares PowerToys
-settings against the snapshot and checks the Kanata sign-in task and old Startup shortcut. Checks
+settings against the snapshot and checks the Kanata task, Start menu shortcut, and old Startup shortcut. Checks
 that require a missing Kanata installation are reported as unchecked.
 Detection errors stop the dry run instead of being reported as missing packages.
 
@@ -137,7 +137,8 @@ nu --no-config-file setup.nu github
 ```
 
 [Kanata setup](../../kanata/README.md#windows) registers a per-user Task Scheduler
-task with no sign-in delay and removes the old Startup shortcut after verification.
+task that launches when Explorer reports the tray ready at sign-in. Setup removes
+the old Startup shortcut after verification and adds **Kanata** to Start.
 Validate the selected keyboard profile separately without changing startup:
 
 ```nu

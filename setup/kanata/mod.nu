@@ -95,7 +95,7 @@ export def setup-kanata [
         return
     }
     let action = if $dry_run { 'dry-run' } else { 'create' }
-    let targets = if $desktop { ['Task' 'Desktop'] } else { ['Task'] }
+    let targets = if $desktop { ['Task' 'StartMenu' 'Desktop'] } else { ['Task' 'StartMenu'] }
     for target in $targets {
         let creation = (^pwsh -NoProfile -NonInteractive -File $adapter $action $target $executable_path ...$config_path_list | complete)
         if $creation.exit_code != 0 {
@@ -103,5 +103,5 @@ export def setup-kanata [
         }
         print ($creation.stdout | str trim)
     }
-    if not $dry_run { print 'Kanata will launch at your next Windows sign-in.' }
+    if not $dry_run { print 'Kanata starts when the tray is ready at sign-in. Launch it manually from Start.' }
 }
