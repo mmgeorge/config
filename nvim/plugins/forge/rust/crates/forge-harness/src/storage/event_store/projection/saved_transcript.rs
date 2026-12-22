@@ -204,6 +204,11 @@ impl SqliteStore {
             folds.insert(FoldId(format!("{exchange}:results:checks")));
             folds.extend(fold.cloned());
         }
+        let report = report_owner(&block_id);
+        if let Some(notice) = report {
+            folds.insert(FoldId(notice.to_owned()));
+            folds.extend(fold.cloned());
+        }
         let Some(mut entry) = self.saved_target_entry(view, owner, &block_id, &folds)? else {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         };
@@ -236,7 +241,7 @@ impl SqliteStore {
         if current != version {
             return Ok(SavedTranscriptDetail::Changed { block_id });
         }
-        if check_detail || thought_child {
+        if check_detail || thought_child || report.is_some() {
             // Reopen the requested row's ancestors while leaving sibling sections folded.
             let mut parent = selected
                 .metadata
@@ -472,6 +477,15 @@ fn check_member(exchange: &str, block: &BlockId) -> bool {
         || block.0.starts_with("display:history:")
 }
 
+/// Nested report sections use the immutable version of their owning notice.
+fn report_owner(block: &BlockId) -> Option<&str> {
+    block
+        .0
+        .split_once(":report:")
+        .map(|(owner, _)| owner)
+        .filter(|owner| owner.starts_with("notice:"))
+}
+
 fn entry_targets(
     connection: &Connection,
     session_id: &str,
@@ -523,10 +537,10 @@ fn entry_targets(
                 },
             });
         } else if let Some(fold) = block.metadata.fold.first() {
-            // All nested results share their owning check artifacts' version.
+            // Nested results share their owning artifact's version.
             let version = match (&owner, expanded) {
                 (EntryOwner::Exchange(exchange), Some((_, version)))
-                    if check_member(exchange, &block.id) =>
+                    if check_member(exchange, &block.id) || report_owner(&block.id).is_some() =>
                 {
                     version.to_owned()
                 }
@@ -562,7 +576,7 @@ fn section_version(
 ) -> Result<Option<String>> {
     let blocks = &entry.entry.block;
     let block = &blocks[index];
-    let key = block.id.0.as_str();
+    let key = report_owner(&block.id).unwrap_or(&block.id.0);
     if block.metadata.fold.is_empty() {
         return Ok(None);
     }

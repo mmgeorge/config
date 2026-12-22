@@ -214,8 +214,8 @@ impl PlanExecutionRecord {
          or suggested commands as additional completion requirements. Fix required check \
          failures and report what you ran or did not run. Once the accepted work and its \
          required verification are ready, write implementation.md and call plan_complete with no arguments. \
-         Fix unintended differences. Explain intentional deviations by calling plan_complete again \
-         with the returned IDs grouped by reason. You may edit the report before retrying. \
+         Use the report to describe what changed and any important implementation decisions. \
+         Harness records deviations from the accepted plan in the completion report. \
          Report any blocker the tool returns. If the contract should change, edit the supplied \
          plan directory and call plan_submit with a reason. The current revision still applies \
          until the amendment is accepted."

@@ -2198,8 +2198,8 @@ pub(super) fn validate_execution_update(
     );
     if next.state == PlanExecutionState::Complete {
         ensure!(
-            next.progress.conforms() && next.pending_revision_reason.is_none(),
-            "completion requires a conforming workspace and decided contract"
+            next.pending_revision_reason.is_none(),
+            "completion requires a decided amendment"
         );
     }
     Ok(())

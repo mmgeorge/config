@@ -3240,12 +3240,14 @@ produces under automatic acceptance, goes straight from `plan · draft` to
 `exec · implement`. Resuming Check runs Harness checks locally rather than
 starting a model response. Plan acceptance keeps the same task identity as it
 starts Implement. The implementer runs relevant checks, writes `implementation.md`
-and calls `plan_complete`. Forge asks the implementer to fix or explain any
-deviations. Explanations leave the accepted plan unchanged.
+and calls `plan_complete` once. Forge records differences from the accepted
+plan automatically. These differences do not block completion.
 
-Open **Execution report** in the timeline to read the summary and check results.
-The **Plan deviations** section in PlanReview shows only differences from the
-accepted plan. Walkthrough threads explain each affected file. Use `S` and `U`
+Expand **Execution report** in the timeline to see **Implementation** and
+**Verification**. When files differ from the plan, expand **Plan deviations**
+and then a file to see what changed.
+
+Open the report in PlanReview to compare the saved declarations. Use `S` and `U`
 to move files between Viewed and Unviewed, `A` to ask a question and `C` to
 leave feedback. The report tracks viewed files separately from the plan.
 

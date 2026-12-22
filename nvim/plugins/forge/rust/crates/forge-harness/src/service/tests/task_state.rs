@@ -472,7 +472,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         assert_eq!(report.file.len(), reference.files);
         let summary = reference.summary();
         assert!(
-            rows.iter().any(|row| row.contains(&summary)),
+            rows.iter().any(|row| row.contains(summary)),
             "the completed task published no implementation report row: {rows:#?}"
         );
         {
@@ -492,7 +492,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 .transcript
                 .block
                 .iter()
-                .find(|block| block.text.rows().any(|row| row.contains(&summary)))
+                .find(|block| block.text.rows().any(|row| row.contains(summary)))
                 .context(
                     "the saved implementation report is absent from reopened indexed history",
                 )?;
@@ -514,18 +514,30 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                     .any(|row| row.contains(&revision_provenance)),
                 "the unopened report should keep its body deferred"
             );
+            let mut request = crate::buffer::NodeRequest {
+                document: document.clone(),
+                view,
+                sequence: 1,
+                node: node.id.0.clone(),
+                generation: node.generation,
+                action: crate::buffer::NodeAction::SetExpansion { expanded: true },
+                rows: 64,
+                width,
+            };
             reopened.dispatch(PresentationRequest::Node {
-                request: crate::buffer::NodeRequest {
-                    document: document.clone(),
-                    view,
-                    sequence: 1,
-                    node: node.id.0.clone(),
-                    generation: node.generation,
-                    action: crate::buffer::NodeAction::SetExpansion { expanded: true },
-                    rows: 64,
-                    width,
-                },
+                request: request.clone(),
             })?;
+            let expanded = reopened.snapshot(&document)?;
+            let implementation = expanded
+                .block
+                .iter()
+                .find(|block| block.text.rows().any(|row| row.ends_with("Implementation")))
+                .and_then(|block| block.metadata.node.as_ref())
+                .context("missing saved Implementation fold")?;
+            request.sequence += 1;
+            request.node = implementation.id.0.clone();
+            request.generation = implementation.generation;
+            reopened.dispatch(PresentationRequest::Node { request })?;
             let details = reopened
                 .snapshot(&document)?
                 .block

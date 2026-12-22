@@ -30,4 +30,6 @@ An amendment proposes a replacement contract. The current revision remains bindi
 
 For completion, Harness compares supported declarations and configuration with the accepted design. The execution checkpoint also exposes changes outside the plan. Without that checkpoint, the report identifies the limit on coverage. An unavailable required comparison or an undecided amendment blocks completion.
 
-A source comparison can establish structural conformance. Behavioral evidence comes from [project checks](project-checks.md) and manual verification. Differences require correction or an explanation tied to the current comparison. At settlement Harness rechecks the revision and observed files before committing the [execution report](plan-review.md#execution-reports) and closing the task together.
+One comparison supplies the file summaries and the declaration pairs for the [execution report](plan-review.md#execution-reports). Differences are review information. They require no second submission and leave the accepted design intact. At exchange close Harness rechecks the revision and observed files so the report describes the implementation that actually settled. It commits the report and closes the task together.
+
+[Project checks](project-checks.md) and manual verification provide separate evidence about behavior.

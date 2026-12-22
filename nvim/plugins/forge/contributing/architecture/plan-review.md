@@ -30,6 +30,8 @@ When acceptance requires additional choices, the session retains the decision un
 
 ## Execution reports
 
-The same viewer can open a committed report with implementation notes, recorded checks and deviations from the accepted design. The comparison shows affected files and their explanations, including deletions and changes outside the plan when a checkpoint is available.
+The transcript groups implementation notes, recorded checks and plan deviations into separate folds. Each affected file has a fold directly under **Plan deviations**. Saved history loads the report when a reader expands it and uses the same section layout as the live transcript.
+
+PlanReview uses the declaration pairs saved at completion, so later edits cannot change the comparison. The report includes deletions and, when a checkpoint is available, changes outside the plan. Earlier reports retain their recorded explanations.
 
 The report has its own identity, annotations and viewed markers. Readers can navigate and discuss it without changing the accepted design or the verification choices behind the result.

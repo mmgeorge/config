@@ -1,7 +1,7 @@
 use forge_buffer::width::WidthProfile;
 use forge_harness::error::Result;
 use forge_plan::implementation_report::{
-    Deviation, ExecutionReview, Explanation, ImplementationReport,
+    Deviation, ExecutionReview, ImplementationFile, ImplementationReport, ImplementationReportRef,
 };
 use forge_plan_review::{design_review::render, review_annotation::relocate_annotations};
 
@@ -16,14 +16,11 @@ fn report() -> ImplementationReport {
     }
 }
 
-/// Cover grouped reasons, stale or duplicate IDs and conforming sibling declarations.
 #[test]
-fn execution_report_requires_current_explanations_and_projects_only_deviations() -> Result<()> {
+fn execution_report_projects_only_deviations() -> Result<()> {
     let mut report = report();
     let review = report.review.as_mut().unwrap();
-    assert!(review.validate().is_err());
     review.markdown = "## Implementation\n\nUpdated the cache.".into();
-    review.validate()?;
     for (id, path, before, after) in [
         (
             "changed",
@@ -47,27 +44,9 @@ fn execution_report_requires_current_explanations_and_projects_only_deviations()
             implemented: after.map(str::to_owned),
         });
     }
-    assert!(review.validate().is_err());
-    review.explanations.push(Explanation {
-        ids: vec![
-            "changed".into(),
-            "new".into(),
-            "removed".into(),
-            "config".into(),
-        ],
-        reason: " ".into(),
-    });
-    assert!(review.validate().is_err());
-    review.explanations[0].reason = "Cache sizes need wider counters.".into();
-    review.explanations[0].ids.push("new".into());
-    assert!(review.validate().is_err());
-    *review.explanations[0].ids.last_mut().unwrap() = "stale".into();
-    assert!(review.validate().is_err());
-    review.explanations[0].ids.pop();
-    review.validate()?;
     let document = report.review_document("execution-report-1")?;
     let design = document.design.as_ref().unwrap();
-    assert_eq!(design.document.walkthrough.len(), 4);
+    assert!(design.document.walkthrough.is_empty());
     assert!(!design.baseline["src/cache.rs"].text.contains("same"));
     assert!(!design.proposed_source["src/cache.rs"].contains("same"));
     assert!(design.proposed_source["src/cache.rs"].contains("u64"));
@@ -77,7 +56,91 @@ fn execution_report_requires_current_explanations_and_projects_only_deviations()
     let rendered = render(&document)?;
     assert!(rendered.markdown.contains("Plan deviations"));
     assert!(rendered.markdown.contains("config.json"));
+    // Saved reports with explanations still attach them to the original files.
+    report.review.as_mut().unwrap().explanations.push(
+        forge_plan::implementation_report::Explanation {
+            ids: vec!["changed".into()],
+            reason: "Cache sizes need wider counters.".into(),
+        },
+    );
+    let saved = report.review_document("execution-report-1")?;
+    let notes = saved.design.unwrap().document.walkthrough;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].path, "src/cache.rs");
+    assert_eq!(notes[0].comment, "Cache sizes need wider counters.");
     Ok(())
+}
+
+#[test]
+fn execution_report_nests_file_folds_directly_under_deviations() -> Result<()> {
+    let mut report = report();
+    let review = report.review.as_mut().unwrap();
+    review.markdown = "Updated parcel estimates.".into();
+    review.checks = vec!["Parcel verification passed.".into()];
+    report.file = ["estimate.rs", "distance.rs"]
+        .map(|path| ImplementationFile {
+            path: format!("src/{path}"),
+            internal: Vec::new(),
+            contract: vec!["Updated the return type.".into()],
+        })
+        .into();
+    let projected = project_report(report)?;
+    let row = |suffix| {
+        projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == format!("parcel:implementation-report{suffix}"))
+            .unwrap()
+    };
+    assert!(!row("").metadata.fold[0].closed);
+    let indent = |suffix| row(suffix).metadata.layout.as_ref().unwrap().indent;
+    for heading in [":implementation", ":verification", ":deviations"] {
+        assert!(row(heading).metadata.fold[0].closed);
+        assert_eq!(indent(heading), indent(":implementation"));
+    }
+    let deviations = row(":deviations");
+    assert_eq!(deviations.text.row(0), Some("Plan deviations · 2 files"));
+    assert_eq!(
+        deviations.metadata.fold[0].end.block,
+        row(":file:1:details").id
+    );
+    assert_eq!(row(":file:0").text.row(0), Some("src/estimate.rs"));
+    for heading in [":file:0", ":file:1"] {
+        assert!(row(heading).metadata.fold[0].closed);
+        assert_eq!(indent(heading), indent(":deviations") + 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn execution_report_omits_the_deviations_fold_without_changed_files() -> Result<()> {
+    let mut report = report();
+    report.review.as_mut().unwrap().markdown = "Recorded parcel estimates.".into();
+    let projected = project_report(report)?;
+    assert!(
+        projected
+            .entry
+            .block
+            .iter()
+            .all(|block| block.id.0 != "parcel:implementation-report:deviations")
+    );
+    Ok(())
+}
+
+fn project_report(report: ImplementationReport) -> Result<super::ProjectedEntry> {
+    let mut exchange = forge_exchange::test_support::running_exchange("parcel");
+    exchange.append_content_node(forge_exchange::ExchangeNode::ImplementationReport {
+        id: "parcel:implementation-report".into(),
+        reference: ImplementationReportRef {
+            object_id: "saved-report".into(),
+            files: report.file.len(),
+            helpers: 0,
+            incomplete: false,
+        },
+        report: Some(std::sync::Arc::new(report)),
+    });
+    super::project_exchange_at(&exchange, 0)
 }
 
 #[test]

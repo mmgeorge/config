@@ -21,7 +21,6 @@ pub(crate) fn scan_progress(
 pub enum ExecutionOperation {
     Complete {
         markdown: String,
-        explanations: Vec<super::implementation_report::Explanation>,
     },
     Submit {
         baseline: Box<PlanDocument>,

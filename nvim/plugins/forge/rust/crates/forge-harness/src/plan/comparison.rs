@@ -17,12 +17,12 @@ use std::path::Path;
 pub(crate) struct ExecutionComparison {
     pub progress: SemanticProgress,
     pub digests: BTreeMap<String, String>,
-    pub(super) differences: Vec<FileDifference>,
-    pub(super) workspace_wide: bool,
+    pub differences: Vec<FileDifference>,
+    pub workspace_wide: bool,
 }
 
-/// Preserve both sides for review and deviation identity.
-pub(super) struct FileDifference {
+/// Preserve both sides of each file for review.
+pub(crate) struct FileDifference {
     pub file: ImplementationFile,
     pub accepted: Option<String>,
     pub implemented: Option<String>,
@@ -311,59 +311,4 @@ fn projection(path: &str, source: &str) -> Result<String> {
         return Ok(super::design_artifact::lf_line_endings(source));
     }
     Ok((*super::analysis::overview(path, source)?).clone())
-}
-
-/// A failed stamp check disables retry reuse without affecting the comparison.
-#[derive(Default)]
-pub(crate) struct Observations {
-    files: BTreeMap<String, Option<crate::storage::objects::FileStamp>>,
-    unstable: bool,
-}
-
-impl Observations {
-    /// Remember a file version only if it was stable across the read.
-    pub(crate) fn read(&mut self, workspace: &Path, path: &str) -> Result<Option<String>> {
-        super::design::validate_relative_path(path)?;
-        let before = stamp(workspace, path);
-        let source = super::workspace_source(workspace, path)?;
-        match before {
-            Ok(before)
-                if before.is_some() == source.is_some()
-                    && stamp(workspace, path).is_ok_and(|after| after == before) =>
-            {
-                self.files.insert(path.into(), before);
-            }
-            _ => self.unstable = true,
-        }
-        Ok(source)
-    }
-
-    /// Verify every observed version, including paths that did not exist.
-    pub(crate) fn current(&self, workspace: &Path) -> bool {
-        !self.unstable
-            && self.files.iter().all(|(path, expected)| {
-                stamp(workspace, path).is_ok_and(|current| current == *expected)
-            })
-    }
-}
-
-/// Distinguish a missing candidate from a failed or unsafe observation.
-fn stamp(workspace: &Path, path: &str) -> Result<Option<crate::storage::objects::FileStamp>> {
-    let target = workspace.join(path);
-    match std::fs::symlink_metadata(&target) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(metadata) => {
-            crate::error::ensure!(
-                metadata.is_file()
-                    && target
-                        .canonicalize()?
-                        .starts_with(workspace.canonicalize()?),
-                "invalid comparison source"
-            );
-            crate::storage::objects::source_stamp(&target)
-                .map(Some)
-                .map_err(crate::HarnessError::from)
-        }
-    }
 }

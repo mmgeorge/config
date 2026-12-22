@@ -20,20 +20,10 @@ pub struct Status {
     pub plan_id: String,
 }
 
+/// Request completion using the report in the active execution directory.
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct Complete {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub explanations: Vec<Explanation>,
-}
-
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct Explanation {
-    #[schemars(length(min = 1))]
-    pub ids: Vec<String>,
-    pub reason: String,
-}
+pub struct Complete {}
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -98,7 +88,7 @@ fn capture() -> ControlToolDefinition {
 fn complete() -> ControlToolDefinition {
     ControlToolDefinition {
         name: COMPLETE,
-        description: "Submit the required implementation.md execution report. Call with no arguments first. If Harness returns plan deviations, fix them or retry with explanations grouping the current IDs by reason. End the turn after success.",
+        description: "Submit the required implementation.md execution report. Call with no arguments. Harness records differences from the accepted plan in the report. End the turn after success.",
         input_schema: input_schema::<Complete>(),
     }
 }

@@ -129,7 +129,7 @@ struct ExpandedSections {
     checks: Option<ProjectedEntry>,
     agents: Option<ProjectedEntry>,
     questions: Option<Vec<ProjectedEntry>>,
-    notice_patches: HashMap<i64, Vec<ProjectedEntry>>,
+    notice_details: HashMap<i64, Vec<ProjectedEntry>>,
 }
 
 /// A history read snapshot and the object store for versions it retains.
@@ -601,15 +601,33 @@ fn render_expanded_sections(
         exchange_id: &key,
     };
     for notice in &exchange.notices {
-        if folds.contains(&FoldId(format!("notice:{}", notice.id)))
-            && let NoticeKind::Plan {
+        let id = format!("notice:{}", notice.id);
+        if !folds.contains(&FoldId(id.clone())) {
+            continue;
+        }
+        let details = match notice.kind {
+            NoticeKind::ImplementationReport(artifact_id) => {
+                let report =
+                    super::super::exchange::report::read_saved(connection, objects, artifact_id)?;
+                vec![projection::project(
+                    ProjectionSource::RetainedReport {
+                        exchange_id: &key,
+                        identity: &id,
+                        report: &report,
+                    },
+                    width,
+                    0,
+                    false,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut DisplayRegistry::for_history(exchange.opened_at_ms),
+                )?]
+            }
+            NoticeKind::Plan {
                 review: Some(artifact_id),
                 ..
-            } = notice.kind
-        {
-            let review = notice::read_plan_review(connection, objects, artifact_id)?;
-            sections.notice_patches.insert(
-                notice.id,
+            } => {
+                let review = notice::read_plan_review(connection, objects, artifact_id)?;
                 render_plan_patches(
                     width,
                     viewing_session_id,
@@ -617,9 +635,11 @@ fn render_expanded_sections(
                     notice.id,
                     artifact_id,
                     review.artifact,
-                )?,
-            );
-        }
+                )?
+            }
+            _ => continue,
+        };
+        sections.notice_details.insert(notice.id, details);
     }
     let agent_summary_open = folds.contains(&FoldId(format!("{key}:agents")));
     let thought_open = folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought();
@@ -1087,16 +1107,6 @@ pub(super) fn body_page(
         let Some(notice) = notice else {
             return Ok(None);
         };
-        if let NoticeKind::ImplementationReport(artifact_id) = notice.kind {
-            let report =
-                super::super::exchange::report::read_saved(connection, objects, artifact_id)?;
-            let markdown = super::implementation_report_markdown(&report);
-            return Ok(Some(super::windowed_document_body(
-                markdown.into_bytes(),
-                offset,
-                limit,
-            )));
-        }
         if let NoticeKind::Plan {
             review: Some(artifact_id),
             ..
@@ -1421,7 +1431,7 @@ fn render_exchange_with_sections(
         )?);
     }
     let response = exchange.response_body()?;
-    let mut notice_patches = sections.notice_patches;
+    let mut notice_details = sections.notice_details;
     let (before_response, after_response) = exchange
         .notices
         .iter()
@@ -1449,7 +1459,7 @@ fn render_exchange_with_sections(
             viewing_session_id,
             &id,
             notice,
-            notice_patches.remove(&notice.id),
+            notice_details.remove(&notice.id),
         )?]);
     }
     if let Some((response, _)) = response {
@@ -1464,7 +1474,7 @@ fn render_exchange_with_sections(
             viewing_session_id,
             &id,
             notice,
-            notice_patches.remove(&notice.id),
+            notice_details.remove(&notice.id),
         )?]);
     }
     entry.order = Some(exchange.display_order());
@@ -1513,12 +1523,22 @@ fn render_expanded_notice(
     session_id: &str,
     exchange_id: &str,
     notice: &Notice,
-    patches: Option<Vec<ProjectedEntry>>,
+    details: Option<Vec<ProjectedEntry>>,
 ) -> Result<ProjectedEntry> {
     let mut entry = render_notice(width, renderer, session_id, Some(exchange_id), notice)?;
-    if let Some(patches) = patches.filter(|patches| !patches.is_empty()) {
-        entry.retain_rows(patches);
-        ProjectedEntry::retained_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
+    if let Some(details) = details.filter(|rows| !rows.is_empty()) {
+        entry.retain_rows(details);
+    } else if matches!(notice.kind, NoticeKind::ImplementationReport(_)) {
+        let heading = &entry.entry.block[0].id;
+        let placeholder = deferred_block(heading, exchange_id);
+        entry.entry.block.push(placeholder);
+    } else {
+        return Ok(entry);
+    }
+    ProjectedEntry::retained_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
+    if matches!(notice.kind, NoticeKind::ImplementationReport(_)) {
+        TranscriptRenderer::fold_marker(&mut entry.entry.block[0]);
+        TranscriptRenderer::resolve_marker(&mut entry.entry.block[0])?;
     }
     Ok(entry)
 }
@@ -1760,11 +1780,10 @@ pub(in crate::storage::event_store) fn render_notice(
     if notice.body.is_some()
         || matches!(
             notice.kind,
-            NoticeKind::ImplementationReport(_)
-                | NoticeKind::Plan {
-                    review: Some(_),
-                    ..
-                }
+            NoticeKind::Plan {
+                review: Some(_),
+                ..
+            }
         )
     {
         retain_indexed_summary(&mut entry, &id.0)?;

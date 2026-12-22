@@ -171,7 +171,6 @@ impl HarnessBroker {
             self.clock.now_ms(),
         )?;
         session.active_task = self.task_controller.current()?;
-        self.comparison_retry = None;
         self.session = session;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;

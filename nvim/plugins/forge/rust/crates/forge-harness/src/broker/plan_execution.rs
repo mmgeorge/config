@@ -3,9 +3,9 @@ use crate::checkpoint::GitCheckpoint;
 use crate::error::{Context, Result};
 use crate::exchange::{Exchange, ExchangeNode};
 use crate::goal::GoalState;
-use crate::plan::comparison::{ExecutionComparison, Observations};
+use crate::plan::comparison::ExecutionComparison;
 use crate::plan::execution::SemanticProgress;
-use crate::plan::implementation_report::ReportStore;
+use crate::plan::implementation_report::{ImplementationReport, ReportStore};
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState, WorkspaceDesign};
 use crate::timeline::stream::TimelinePatch;
 use forge_plan::verification::ExecutionStatus;
@@ -17,11 +17,6 @@ pub enum ExecutionControlReply {
     Requested {
         result: &'static str,
         revision: u32,
-    },
-    Explain {
-        status: &'static str,
-        reason: String,
-        deviations: Vec<Deviation>,
     },
     Committed {
         #[serde(flatten)]
@@ -48,14 +43,12 @@ impl ExecutionControlReply {
             _ => None,
         }
     }
-    pub fn explanations_required(&self) -> bool {
-        matches!(self, Self::Explain { .. })
-    }
-    pub fn revision(&self) -> Option<u32> {
+
+    /// Get the revision acknowledged by this operation.
+    pub fn revision(&self) -> u32 {
         match self {
-            Self::Requested { revision, .. } => Some(*revision),
-            Self::Committed { status, .. } | Self::Replay(status) => Some(status.revision),
-            Self::Explain { .. } => None,
+            Self::Requested { revision, .. } => *revision,
+            Self::Committed { status, .. } | Self::Replay(status) => status.revision,
         }
     }
 }
@@ -71,14 +64,6 @@ pub enum ControlOutcome {
         approval_comments: Vec<String>,
         document: Box<crate::plan::PlanDocument>,
     },
-}
-
-#[derive(Serialize)]
-pub struct Deviation {
-    id: String,
-    path: String,
-    changes: Vec<String>,
-    internal: Vec<String>,
 }
 
 use std::{
@@ -135,11 +120,11 @@ pub(crate) struct ExecutionControlJob {
 /// Completed control evidence awaiting revision-checked broker application.
 pub(crate) struct ExecutionControlEvidence {
     job: ExecutionControlJob,
-    comparison: Option<Arc<ComparisonRetry>>,
+    comparison: Option<CompletionEvidence>,
     baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
 }
 
-/// A proposed transition held while its implementation report is captured.
+/// A proposed amendment or completion bound to the current execution.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct ExecutionControlProposal {
     request_id: String,
@@ -155,7 +140,6 @@ pub(super) struct ExecutionControlProposal {
     plan: crate::plan::PlanRecord,
     nodes: Vec<ExchangeNode>,
     title: String,
-    phase_completion: bool,
     #[serde(default)]
     files: CompletionFiles,
     #[serde(skip)]
@@ -163,11 +147,10 @@ pub(super) struct ExecutionControlProposal {
     now_ms: i64,
 }
 
-/// The synchronous phase either completes or yields an owned report capture.
+/// Hold completion until exchange close or publish an amendment immediately.
 pub(crate) enum ExecutionControlStage {
     Complete(Box<CommittedExecutionControl>),
     Pending(Box<PendingExecutionPhase>),
-    Report(Box<ExecutionControlReportJob>),
 }
 
 /// Retain the durable result and its compatible append for independent publication.
@@ -188,7 +171,7 @@ pub(super) struct ExecutionReviewProjection {
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PendingExecutionPhase {
     proposal: Box<ExecutionControlProposal>,
-    report: Option<ImplementationReportResult>,
+    report: ImplementationReportResult,
 }
 
 /// Reject a completion whose captured inputs no longer describe the workspace.
@@ -313,32 +296,6 @@ impl PlanCompletionWorkspace {
     }
 }
 
-/// Capture the report independently while retaining its uncommitted proposal.
-pub(crate) struct ExecutionControlReportJob {
-    proposal: Box<ExecutionControlProposal>,
-    report: ImplementationReportJob,
-}
-
-/// Keep an explanation request editable until every current deviation is covered.
-pub(super) enum ReportDecision {
-    Explain(ExecutionControlReply),
-    Ready(Box<PendingExecutionPhase>),
-}
-
-pub(crate) struct ExecutionControlReport {
-    proposal: Box<ExecutionControlProposal>,
-    report: ImplementationReportResult,
-}
-
-impl ExecutionControlReportJob {
-    pub(super) async fn run(self) -> Result<ExecutionControlReport> {
-        Ok(ExecutionControlReport {
-            proposal: self.proposal,
-            report: self.report.run().await?,
-        })
-    }
-}
-
 impl ExecutionControlJob {
     /// Collect phase evidence without holding a broker guard.
     pub(super) async fn run(mut self) -> Result<ExecutionControlEvidence> {
@@ -451,59 +408,26 @@ impl WorkspaceCaptureJob {
 pub(super) struct ExecutionConformanceJob {
     analysis: Arc<crate::plan::analysis::PlanAnalysisCache>,
     design: crate::plan::DeclarationDesign,
-    identity: ComparisonIdentity,
-    previous: Option<Arc<ComparisonRetry>>,
     initial: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     workspace: PathBuf,
     data_root: PathBuf,
     objects: crate::storage::objects::ObjectStore,
 }
 
-#[derive(PartialEq)]
-struct ComparisonIdentity {
-    execution: String,
-    revision: u32,
-    accepted_digest: String,
-    checkpoint: Option<String>,
-}
-
-pub(super) struct ComparisonRetry {
-    identity: ComparisonIdentity,
+struct CompletionEvidence {
     files: CompletionFiles,
-    sources: Observations,
     comparison: ExecutionComparison,
-}
-
-/// Only the verified differences survive a retry. Each request supplies fresh review content.
-pub(super) struct ImplementationReportJob {
-    verified: Arc<ComparisonRetry>,
-    report: crate::plan::implementation_report::ImplementationReport,
 }
 
 /// Retain a captured report and the source digests needed at commit.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct ImplementationReportResult {
-    report: crate::plan::implementation_report::ImplementationReport,
-    digests: std::collections::BTreeMap<String, String>,
+    report: ImplementationReport,
+    digests: BTreeMap<String, String>,
 }
 
 /// Recheck every compared source and export dependency once at the commit boundary.
-fn verify_sources(
-    workspace: &Path,
-    progress: &SemanticProgress,
-    report: Option<&ImplementationReportResult>,
-) -> Result<()> {
-    let mut expected = progress.source_digest.iter().collect::<BTreeMap<_, _>>();
-    if let Some(report) = report {
-        for (path, digest) in &report.digests {
-            if let Some(previous) = expected.insert(path, digest) {
-                crate::error::ensure!(
-                    previous == digest,
-                    "{path}: implementation report differs from verification source; retry phase completion"
-                );
-            }
-        }
-    }
+fn verify_sources(workspace: &Path, expected: &BTreeMap<String, String>) -> Result<()> {
     for (path, digest) in expected {
         let source = crate::plan::workspace_source(workspace, path)?;
         if crate::plan::comparison::digest(source.as_deref()) != *digest {
@@ -518,26 +442,11 @@ fn verify_sources(
     Ok(())
 }
 
-impl ImplementationReportJob {
-    async fn run(self) -> Result<ImplementationReportResult> {
-        tokio::task::spawn_blocking(move || {
-            let comparison = &self.verified.comparison;
-            Ok(ImplementationReportResult {
-                report: self.report.project(comparison)?,
-                digests: comparison.digests.clone(),
-            })
-        })
-        .await?
-    }
-}
-
 impl ExecutionConformanceJob {
-    async fn run(self) -> Result<Arc<ComparisonRetry>> {
+    async fn run(self) -> Result<CompletionEvidence> {
         let Self {
             analysis,
             design,
-            identity,
-            previous,
             initial,
             workspace,
             data_root,
@@ -546,28 +455,15 @@ impl ExecutionConformanceJob {
         tokio::task::spawn_blocking(move || {
             analysis.run(|| {
                 let files = CompletionFiles::read(initial.as_deref(), &workspace, &data_root)?;
-                if let Some(previous) = previous
-                    && previous.identity == identity
-                    && previous.files == files
-                    && previous.sources.current(&workspace)
-                {
-                    return Ok(previous);
-                }
-                let sources = std::cell::RefCell::new(Observations::default());
                 let comparison = ExecutionComparison::collect(
                     &design,
                     initial.as_deref(),
                     &objects,
                     &workspace,
                     files.0.keys().cloned().collect(),
-                    |path| sources.borrow_mut().read(&workspace, path),
+                    |path| crate::plan::workspace_source(&workspace, path),
                 )?;
-                Ok(Arc::new(ComparisonRetry {
-                    identity,
-                    files,
-                    sources: sources.into_inner(),
-                    comparison,
-                }))
+                Ok(CompletionEvidence { files, comparison })
             })
         })
         .await?
@@ -689,19 +585,11 @@ impl HarnessBroker {
         &self,
         execution: &PlanExecutionRecord,
         design: crate::plan::DeclarationDesign,
-        accepted_digest: String,
     ) -> Result<ExecutionConformanceJob> {
         let initial = self.execution_baseline(execution)?.cloned();
         Ok(ExecutionConformanceJob {
             analysis: self.plan_file.analysis.clone(),
             design,
-            identity: ComparisonIdentity {
-                execution: execution.id.clone(),
-                revision: execution.revision,
-                accepted_digest,
-                checkpoint: initial.as_ref().map(|record| record.id.clone()),
-            },
-            previous: self.comparison_retry.clone(),
             initial,
             workspace: PathBuf::from(&self.session.workspace),
             data_root: self.data_root.clone(),
@@ -841,15 +729,7 @@ impl HarnessBroker {
             let design = document
                 .design
                 .context("execution requires a semantic design")?;
-            Some(
-                self.prepare_execution_conformance(
-                    &execution,
-                    design,
-                    plan.accepted_digest
-                        .clone()
-                        .context("missing accepted digest")?,
-                )?,
-            )
+            Some(self.prepare_execution_conformance(&execution, design)?)
         } else {
             None
         };
@@ -901,32 +781,7 @@ impl HarnessBroker {
                     .await?;
                 self.commit_execution_control(
                     *pending.proposal,
-                    pending.report,
-                    current_interaction,
-                    Some(&workspace),
-                )
-                .map(|committed| committed.value)
-            }
-            ExecutionControlStage::Report(job) => {
-                let captured = job.run().await?;
-                let pending = match self.defer_execution_control_report(captured)? {
-                    ReportDecision::Explain(response) => return Ok(response),
-                    ReportDecision::Ready(pending) => pending,
-                };
-                if pending.proposal.phase_completion {
-                    self.store.record_terminal_request(
-                        &self.session.id,
-                        &pending.proposal.request_id,
-                        &pending.proposal,
-                    )?;
-                }
-                let workspace = self
-                    .prepare_plan_completion_workspace(&pending)?
-                    .run()
-                    .await?;
-                self.commit_execution_control(
-                    *pending.proposal,
-                    pending.report,
+                    Some(pending.report),
                     current_interaction,
                     Some(&workspace),
                 )
@@ -991,9 +846,7 @@ impl HarnessBroker {
         );
         let now_ms = self.clock.now_ms();
         let title;
-        let phase_completion = matches!(operation.as_ref(), ExecutionOperation::Complete { .. });
         let mut report = None;
-        self.comparison_retry = None;
         let mut files = CompletionFiles::default();
         match *operation {
             ExecutionOperation::Submit {
@@ -1071,17 +924,15 @@ impl HarnessBroker {
                 title = "Plan revision awaiting review";
                 execution.generation += 1;
             }
-            ExecutionOperation::Complete {
-                markdown,
-                explanations,
-            } => {
+            ExecutionOperation::Complete { markdown } => {
                 crate::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
-                let verified = comparison.context("missing completion evidence")?;
-                let progress = verified.comparison.progress.clone();
-                files = verified.files.clone();
+                let evidence = comparison.context("missing completion evidence")?;
+                files = evidence.files;
+                let comparison = evidence.comparison;
+                let progress = comparison.progress;
                 if !progress.unverified.is_empty() {
                     let detail = progress.unverified.join("\n");
-                    execution.findings = progress.findings();
+                    execution.findings = progress.unverified.clone();
                     execution.progress = progress;
                     self.task_controller.apply(
                         &mut self.store,
@@ -1091,21 +942,15 @@ impl HarnessBroker {
                     )?;
                     crate::error::bail!("Comparison unavailable. {detail}");
                 }
-                let mut job = ImplementationReportJob {
-                    verified: verified.clone(),
-                    report: crate::plan::implementation_report::ImplementationReport::new(
+                report = Some(ImplementationReportResult {
+                    report: ImplementationReport::new(
                         &execution,
+                        markdown,
+                        comparison.differences,
+                        comparison.workspace_wide,
                     ),
-                };
-                self.comparison_retry = Some(verified);
-                let review = job
-                    .report
-                    .review
-                    .as_mut()
-                    .context("missing execution report")?;
-                review.markdown = markdown;
-                review.explanations = explanations;
-                report = Some(job);
+                    digests: comparison.digests,
+                });
                 execution.progress = progress;
                 execution.findings.clear();
                 execution.completed_at_ms = Some(now_ms);
@@ -1127,86 +972,19 @@ impl HarnessBroker {
             plan,
             nodes,
             title: title.into(),
-            phase_completion,
             files,
             baseline,
             now_ms,
         };
-        match report {
-            Some(report) => Ok(ExecutionControlStage::Report(Box::new(
-                ExecutionControlReportJob {
-                    proposal: Box::new(proposal),
-                    report,
-                },
-            ))),
-            None if phase_completion => Ok(ExecutionControlStage::Pending(Box::new(
-                PendingExecutionPhase {
-                    proposal: Box::new(proposal),
-                    report: None,
-                },
-            ))),
-            None => Ok(ExecutionControlStage::Complete(Box::new(
-                self.commit_execution_control(proposal, None, current_interaction, None)?,
-            ))),
+        if let Some(report) = report {
+            return Ok(ExecutionControlStage::Pending(Box::new(PendingExecutionPhase {
+                proposal: Box::new(proposal),
+                report,
+            })));
         }
-    }
-
-    /// Retain a report-backed phase request without publishing its proposed outcome.
-    pub(super) fn defer_execution_control_report(
-        &mut self,
-        captured: ExecutionControlReport,
-    ) -> Result<ReportDecision> {
-        let ExecutionControlReport { proposal, report } = captured;
-        let review = report
-            .report
-            .review
-            .as_ref()
-            .context("missing execution report")?;
-        let progress = &proposal.execution.progress;
-        for (path, digest) in &progress.source_digest {
-            crate::error::ensure!(
-                report.digests.get(path) == Some(digest),
-                "{path}: source changed while comparing the report. Retry plan_complete"
-            );
-        }
-        crate::error::ensure!(
-            progress.conforms() || !review.deviations.is_empty(),
-            "Comparison unavailable. {}",
-            progress.findings().join("\n")
-        );
-        if let Err(reason) = review.validate() {
-            let mut execution = self.current_execution()?.context("execution is missing")?;
-            let differences = review
-                .deviations
-                .iter()
-                .zip(&report.report.file)
-                .map(|(change, file)| Deviation {
-                    id: change.id.to_string(),
-                    path: change.path.to_string(),
-                    changes: file.contract.clone(),
-                    internal: file.internal.clone(),
-                })
-                .collect::<Vec<_>>();
-            let detail = ExecutionControlReply::Explain {
-                status: "explanations_required",
-                reason: reason.to_string(),
-                deviations: differences,
-            };
-            execution.findings = vec![serde_json::to_string(&detail)?];
-            execution.progress = progress.clone();
-            self.task_controller.apply(
-                &mut self.store,
-                &proposal.permit,
-                crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
-                proposal.now_ms,
-            )?;
-            return Ok(ReportDecision::Explain(detail));
-        }
-        self.comparison_retry = None;
-        Ok(ReportDecision::Ready(Box::new(PendingExecutionPhase {
-            proposal,
-            report: Some(report),
-        })))
+        Ok(ExecutionControlStage::Complete(Box::new(
+            self.commit_execution_control(proposal, None, current_interaction, None)?,
+        )))
     }
 
     /// Check the requested result and prepare its report without changing task state.
@@ -1253,19 +1031,11 @@ impl HarnessBroker {
         {
             return Err(invalid().into());
         }
-        verify_sources(
-            workspace,
-            &proposal.execution.progress,
-            pending.report.as_ref(),
-        )?;
+        let ImplementationReportResult { report, digests } = &pending.report;
+        verify_sources(workspace, digests)?;
         let mut execution = proposal.execution.clone();
-        let report = pending
-            .report
-            .clone()
-            .map(|report| {
-                self.prepare_implementation_report_node(&mut execution, &interaction.id, report)
-            })
-            .transpose()?;
+        let report =
+            self.prepare_implementation_report_node(&mut execution, &interaction.id, report.clone())?;
         Ok((
             crate::task::PreparedPhaseClose {
                 permit: proposal.permit.clone(),
@@ -1273,7 +1043,7 @@ impl HarnessBroker {
                 request_id: proposal.request_id.clone(),
                 execution,
                 title: plan.title.clone(),
-                report,
+                report: Some(report),
             },
             reservation,
         ))
@@ -1333,25 +1103,11 @@ impl HarnessBroker {
         pending.proposal.now_ms = self.clock.now_ms();
         let result = self.commit_execution_control(
             *pending.proposal,
-            pending.report,
+            Some(pending.report),
             interaction,
             Some(reservation),
         )?;
         Ok(result.value)
-    }
-
-    /// Commit a completed report only if the captured control authority is still current.
-    pub(crate) fn commit_execution_control_report(
-        &mut self,
-        captured: ExecutionControlReport,
-        current_interaction: &mut Exchange,
-    ) -> Result<CommittedExecutionControl> {
-        self.commit_execution_control(
-            *captured.proposal,
-            Some(captured.report),
-            current_interaction,
-            None,
-        )
     }
 
     fn commit_execution_control(
@@ -1373,11 +1129,11 @@ impl HarnessBroker {
             plan,
             nodes,
             title,
-            phase_completion,
             files: _,
             baseline: _,
             now_ms,
         } = proposal;
+        let phase_completion = report.is_some();
         let (current, current_plan) = self.execution_control_authority(&execution_id, &permit)?;
         crate::error::ensure!(
             exchange.still_current(current_interaction)
@@ -1401,7 +1157,7 @@ impl HarnessBroker {
                     .is_some_and(|active| active.id == execution_id),
             "execution authority changed during control validation"
         );
-        if phase_completion {
+        let report = if let Some(ImplementationReportResult { report, digests }) = report {
             reservation.context("phase completion requires reserved workspace access")?;
             let document = self.plan_file.read_submitted_document(
                 &self.session.id,
@@ -1414,46 +1170,31 @@ impl HarnessBroker {
                         == Some(forge_plan::digest_serialized(&document)?.as_str()),
                 "accepted plan revision changed during control validation"
             );
-            verify_sources(
-                Path::new(&self.session.workspace),
-                &execution.progress,
-                report.as_ref(),
-            )?;
-        }
+            verify_sources(Path::new(&self.session.workspace), &digests)?;
+            Some(self.prepare_implementation_report_node(
+                &mut execution,
+                &current_interaction.id,
+                report,
+            )?)
+        } else {
+            None
+        };
         // Apply only this control's additions to the latest exchange; stream events
         // observed while evidence was collected remain owned by the foreground.
         let source_start = current_interaction.source_node_count();
-        let report = report
-            .map(|report| {
-                self.prepare_implementation_report_node(
-                    &mut execution,
-                    &current_interaction.id,
-                    report,
-                )
-            })
-            .transpose()?;
         let proposal_scope = &exchange.scope;
-        let has_report = report.is_some();
         let execution =
             current_interaction.commit_execution_content(nodes, report, |exchange| {
                 let kind = if phase_completion {
-                    let report = if has_report {
-                        Some(
-                            exchange
-                                .source_node_count()
-                                .checked_sub(1)
-                                .and_then(|position| exchange.source_node(position))
-                                .filter(|node| {
-                                    matches!(node, ExchangeNode::ImplementationReport { .. })
-                                })
-                                .context("phase settlement has no staged implementation report")?,
-                        )
-                    } else {
-                        None
-                    };
+                    let report = exchange
+                        .source_node_count()
+                        .checked_sub(1)
+                        .and_then(|position| exchange.source_node(position))
+                        .filter(|node| matches!(node, ExchangeNode::ImplementationReport { .. }))
+                        .context("phase settlement has no staged implementation report")?;
                     crate::task::ExecutionSettlementKind::PhaseFinished {
                         turn_id: proposal_scope.turn_id.as_str(),
-                        report,
+                        report: Some(report),
                     }
                 } else {
                     let Some(ExchangeNode::ArtifactChange { change }) =
@@ -1588,9 +1329,8 @@ impl HarnessBroker {
         &self,
         execution: &mut PlanExecutionRecord,
         exchange_id: &str,
-        captured: ImplementationReportResult,
+        mut report: ImplementationReport,
     ) -> Result<ExchangeNode> {
-        let mut report = captured.report;
         crate::error::ensure!(
             execution.state != PlanExecutionState::Complete
                 || !self.turn_cancellation.is_requested(),

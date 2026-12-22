@@ -35,18 +35,6 @@ pub(super) async fn execute(
     .map_err(crate::error::HarnessError::from)
     .context("implementation.md must be UTF-8")?;
     crate::tools::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
-    let input: forge_tools::plan::Complete =
-        crate::tools::invocation::decode_arguments(&invocation)?;
-    let explanations = input
-        .explanations
-        .into_iter()
-        .map(
-            |explanation| crate::plan::implementation_report::Explanation {
-                ids: explanation.ids,
-                reason: explanation.reason,
-            },
-        )
-        .collect();
     let scope = runtime
         .context
         .question_invocation
@@ -55,21 +43,13 @@ pub(super) async fn execute(
     let response = execution
         .send(
             scope,
-            crate::plan::execution::ExecutionOperation::Complete {
-                markdown,
-                explanations,
-            },
+            crate::plan::execution::ExecutionOperation::Complete { markdown },
         )
         .await?;
-    if response.explanations_required() {
-        return crate::tools::ControlToolResult::structured(response);
-    }
     runtime.terminal = true;
     let message = format!(
         "Execution report received for revision {}. End this turn so Harness can finalize.",
-        response
-            .revision()
-            .context("missing plan execution revision")?
+        response.revision()
     );
     runtime.completion = Some((invocation, message.clone()));
     Ok(crate::tools::ControlToolResult {

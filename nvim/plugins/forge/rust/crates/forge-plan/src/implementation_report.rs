@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result};
 use forge_syntax::syntax::{DeclarationContract, DeclarationOverview};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,13 +15,13 @@ pub struct ImplementationReportRef {
 }
 
 impl ImplementationReportRef {
-    pub fn summary(&self) -> String {
-        format!(
-            "Execution report{} · Plan deviations · {} files · {} internal additions",
-            if self.incomplete { " (incomplete)" } else { "" },
-            self.files,
-            self.helpers
-        )
+    /// Get the transcript heading even when report details are unavailable.
+    pub fn summary(&self) -> &'static str {
+        if self.incomplete {
+            "Execution report (incomplete)"
+        } else {
+            "Execution report"
+        }
     }
 }
 
@@ -38,7 +38,7 @@ pub struct ImplementationReport {
     pub review: Option<ExecutionReview>,
 }
 
-/// Collect a reason once for one or more current differences.
+/// Retain the grouped reasons recorded by earlier reports.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Explanation {
@@ -52,12 +52,15 @@ pub struct ExecutionReview {
     pub markdown: String,
     pub checks: Vec<String>,
     pub deviations: Vec<Deviation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explanations: Vec<Explanation>,
 }
 
-/// Bind a file's reason to its exact accepted and implemented declarations.
+/// Preserve the declaration pair for a changed file.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Deviation {
+    /// Identifier used by saved reports with grouped explanations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     pub path: String,
     pub accepted: Option<String>,
@@ -142,46 +145,37 @@ impl Deviation {
 }
 
 impl ExecutionReview {
-    /// Require exact, nonoverlapping coverage of the current comparison.
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.markdown.trim().is_empty(),
-            "implementation.md is empty"
-        );
-        let mut remaining = self
-            .deviations
-            .iter()
-            .map(|item| &item.id)
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            remaining.len() == self.deviations.len(),
-            "duplicate deviation identity"
-        );
-        for group in &self.explanations {
-            ensure!(
-                !group.ids.is_empty() && !group.reason.trim().is_empty(),
-                "Each explanation needs IDs and a nonblank reason"
-            );
-            for id in &group.ids {
-                ensure!(
-                    remaining.remove(id),
-                    "Stale, unknown or repeated deviation ID {id}"
-                );
-            }
+    /// Look up explanations by file when reopening a report that recorded them.
+    pub fn reasons(&self) -> BTreeMap<&str, &str> {
+        if self.explanations.is_empty() {
+            return BTreeMap::new();
         }
-        ensure!(remaining.is_empty(), "Unexplained plan deviations");
-        Ok(())
+        let reasons = self
+            .explanations
+            .iter()
+            .flat_map(|group| group.ids.iter().map(|id| (id, group.reason.as_str())))
+            .collect::<BTreeMap<_, _>>();
+        self.deviations
+            .iter()
+            .filter_map(|change| Some((change.path.as_str(), *reasons.get(&change.id)?)))
+            .collect()
     }
 
     /// Compose the editable narrative with verification recorded by Harness.
     pub fn narrative(&self) -> String {
-        let checks = if self.checks.is_empty() {
-            "No automated checks recorded for this task.".to_owned()
-        } else {
-            self.checks.join("\n")
-        };
         let markdown = super::design_artifact::lf_line_endings(self.markdown.trim());
-        format!("{markdown}\n\n## Automated verification\n\n{checks}\n")
+        format!(
+            "{markdown}\n\n## Automated verification\n\n{}\n",
+            self.verification()
+        )
+    }
+
+    /// Describe the checks captured at completion.
+    pub fn verification(&self) -> String {
+        if self.checks.is_empty() {
+            return "No automated checks recorded for this task.".to_owned();
+        }
+        self.checks.join("\n")
     }
 }
 
@@ -204,13 +198,8 @@ impl ImplementationReport {
             self.accepted_revision
         );
         if let Some(review) = &self.review {
-            review.validate()?;
             overview.push_str(&review.narrative());
-            let reasons = review
-                .explanations
-                .iter()
-                .flat_map(|group| group.ids.iter().map(|id| (id, &group.reason)))
-                .collect::<BTreeMap<_, _>>();
+            let reasons = review.reasons();
             for change in &review.deviations {
                 let (before, after) = change.review_sides()?;
                 if let Some(before) = before {
@@ -226,12 +215,14 @@ impl ImplementationReport {
                 if let Some(after) = after {
                     proposed.insert(change.path.clone(), after);
                 }
-                walkthrough.push(super::DesignWalkthroughComment {
-                    path: change.path.clone(),
-                    symbol: change.path.clone(),
-                    title: Some("Plan deviation".into()),
-                    comment: super::design_artifact::lf_line_endings(reasons[&change.id]),
-                });
+                if let Some(reason) = reasons.get(change.path.as_str()) {
+                    walkthrough.push(super::DesignWalkthroughComment {
+                        path: change.path.clone(),
+                        symbol: change.path.clone(),
+                        title: Some("Plan deviation".into()),
+                        comment: super::design_artifact::lf_line_endings(reason),
+                    });
+                }
             }
         } else {
             overview.push_str("This saved report contains only the recorded findings.\n");

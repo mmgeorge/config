@@ -1,9 +1,10 @@
 #[cfg(test)]
 use super::DeclarationDesign;
 use super::PlanExecutionRecord;
+use super::comparison::FileDifference;
 #[cfg(test)]
 use crate::checkpoint::CheckpointRecord;
-use crate::error::{Context, Result};
+use crate::error::Result;
 use crate::storage::objects::ObjectStore;
 pub use forge_plan::implementation_report::*;
 #[cfg(test)]
@@ -21,49 +22,42 @@ pub(crate) fn review_action(exchange_id: &str) -> crate::buffer::projection::Tra
 
 /// Bind frozen report data to the active execution and its object store.
 pub(crate) trait ReportStore: Sized {
-    fn new(execution: &PlanExecutionRecord) -> Self;
-    fn project(self, comparison: &super::comparison::ExecutionComparison) -> Result<Self>;
+    fn new(
+        execution: &PlanExecutionRecord,
+        markdown: String,
+        differences: Vec<FileDifference>,
+        workspace_wide: bool,
+    ) -> Self;
     fn save(&self, objects: &ObjectStore, incomplete: bool) -> Result<ImplementationReportRef>;
     fn load(objects: &ObjectStore, reference: &ImplementationReportRef) -> Result<Self>;
 }
 
 impl ReportStore for ImplementationReport {
-    fn new(execution: &PlanExecutionRecord) -> Self {
+    fn new(
+        execution: &PlanExecutionRecord,
+        markdown: String,
+        differences: Vec<FileDifference>,
+        workspace_wide: bool,
+    ) -> Self {
+        let (file, deviations) = report_files(differences);
+        let mut unavailable = Vec::new();
+        if !workspace_wide {
+            unavailable.push(
+                "Workspace-wide comparison unavailable without an execution baseline.".into(),
+            );
+        }
         Self {
             original_revision: execution.original_revision,
             accepted_revision: execution.revision,
             revisions: execution.revision_history.clone(),
-            file: Vec::new(),
-            unavailable: Vec::new(),
-            review: Some(ExecutionReview::default()),
+            file,
+            unavailable,
+            review: Some(ExecutionReview {
+                markdown,
+                deviations,
+                ..ExecutionReview::default()
+            }),
         }
-    }
-
-    /// Bind fresh report text and explanations to the verified declaration pairs.
-    fn project(mut self, comparison: &super::comparison::ExecutionComparison) -> Result<Self> {
-        if !comparison.workspace_wide {
-            self.unavailable.push(
-                "Workspace-wide comparison unavailable without an execution baseline.".into(),
-            );
-        }
-        let review = self.review.as_mut().context("missing execution report")?;
-        for difference in &comparison.differences {
-            let path = &difference.file.path;
-            let fingerprint = forge_plan::digest_serialized(&(
-                self.accepted_revision,
-                path,
-                &difference.accepted,
-                &difference.implemented,
-            ))?;
-            review.deviations.push(Deviation {
-                id: fingerprint[..16].to_owned(),
-                path: path.clone(),
-                accepted: difference.accepted.clone(),
-                implemented: difference.implemented.clone(),
-            });
-            self.file.push(difference.file.clone());
-        }
-        Ok(self)
     }
 
     /// Publish immutable report bytes before their reference joins the execution transaction.
@@ -81,20 +75,24 @@ impl ReportStore for ImplementationReport {
     }
 }
 
+fn report_files(differences: Vec<FileDifference>) -> (Vec<ImplementationFile>, Vec<Deviation>) {
+    differences
+        .into_iter()
+        .map(|difference| {
+            let deviation = Deviation {
+                id: String::new(),
+                path: difference.file.path.clone(),
+                accepted: difference.accepted,
+                implemented: difference.implemented,
+            };
+            (difference.file, deviation)
+        })
+        .unzip()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn report() -> ImplementationReport {
-        ImplementationReport {
-            original_revision: 1,
-            accepted_revision: 2,
-            review: Some(ExecutionReview::default()),
-            revisions: Vec::new(),
-            file: Vec::new(),
-            unavailable: Vec::new(),
-        }
-    }
 
     #[test]
     fn checkpoint_comparison_includes_deletions_and_new_files_without_attributing_existing_edits() {
@@ -156,14 +154,13 @@ mod tests {
             },
         )
         .unwrap();
-        let report = report().project(&comparison).unwrap();
-        assert!(!report.file.iter().any(|file| file.path == "existing.rs"));
+        let (files, _) = report_files(comparison.differences);
+        assert!(!files.iter().any(|file| file.path == "existing.rs"));
         assert!(
-            report
-                .file
+            files
                 .iter()
                 .any(|file| file.path == "added.rs" && file.internal.len() == 1)
         );
-        assert!(report.file.iter().any(|file| file.path == "removed.rs"));
+        assert!(files.iter().any(|file| file.path == "removed.rs"));
     }
 }

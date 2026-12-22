@@ -13,7 +13,7 @@ pub(in crate::tools) async fn execute(
     }
 }
 
-/// Record plan completion fields for provider-neutral replay.
+/// Record plan submissions and status queries for provider-neutral replay.
 pub(in crate::tools) fn record(
     invocation: &crate::tools::ControlToolInvocation,
     output: &mut crate::provider::ProviderCompletion,

@@ -469,7 +469,8 @@ impl OpenSession {
                 || node
                     .strip_prefix(owner)
                     .is_some_and(|suffix| suffix.starts_with(":question-set:"))
-                || (owner.parse::<i64>().is_ok() && node.starts_with("notice:"))
+                || (owner.parse::<i64>().is_ok()
+                    && node.strip_prefix("notice:").is_some_and(|id| !id.contains(':')))
                 || node.ends_with(":request")))
         {
             return Ok(false);

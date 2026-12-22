@@ -25,6 +25,7 @@ use super::transcript::TranscriptRenderer;
 mod activity;
 mod checks;
 mod compaction;
+mod implementation_report;
 use forge_transcript::agent::observed_heading_text;
 use forge_transcript::event::session_event_text;
 pub(crate) use forge_transcript::event::turn_stop_notice;
@@ -809,6 +810,12 @@ pub enum ProjectionSource<'source> {
         question: &'source crate::plan::PlanQuestionSet,
         answer: Option<&'source str>,
     },
+    /// The body of an expanded execution report in indexed history.
+    RetainedReport {
+        identity: &'source str,
+        exchange_id: &'source str,
+        report: &'source crate::plan::implementation_report::ImplementationReport,
+    },
     RetainedPlanSubmission {
         exchange_id: &'source str,
         resolution: Option<&'source crate::exchange::PlanCommentResolution>,
@@ -852,7 +859,8 @@ impl<'source> ProjectionSource<'source> {
             Self::Exchange(exchange) => exchange.id.clone(),
             Self::ObservedAgent(agent) => agent.storage_id(),
             Self::Comparison { id, .. } => (*id).to_owned(),
-            Self::RetainedQuestion { identity, .. } => identity.to_owned(),
+            Self::RetainedQuestion { identity, .. }
+            | Self::RetainedReport { identity, .. } => identity.to_owned(),
             Self::RetainedPlanSubmission { event, .. } => event.id.clone(),
             Self::RetainedRead { id, .. } => id.to_owned(),
             Self::RetainedCheckGroup { identity, .. } => identity.to_owned(),
@@ -866,6 +874,7 @@ impl<'source> ProjectionSource<'source> {
             Self::Exchange(exchange) => return Some(exchange),
             Self::ObservedAgent(_)
             | Self::RetainedQuestion { .. }
+            | Self::RetainedReport { .. }
             | Self::RetainedPlanSubmission { .. }
             | Self::RetainedRead { .. }
             | Self::RetainedCheckGroup { .. }
@@ -1126,6 +1135,10 @@ pub(super) fn project_with_options(
             answer,
             ..
         } => projection.question(identity, question, answer)?,
+        ProjectionSource::RetainedReport { identity, report, .. } => {
+            projection.report_body(&format!("{identity}:report"), report)?;
+            projection.offset_layout(0, 2);
+        }
         ProjectionSource::RetainedPlanSubmission {
             resolution,
             artifact,
@@ -1223,6 +1236,7 @@ pub(super) fn project_with_options(
     });
     let exchange_id = match entry {
         ProjectionSource::RetainedQuestion { exchange_id, .. }
+        | ProjectionSource::RetainedReport { exchange_id, .. }
         | ProjectionSource::RetainedPlanSubmission { exchange_id, .. }
         | ProjectionSource::RetainedRead { exchange_id, .. }
         | ProjectionSource::RetainedCheckGroup { exchange_id, .. } => Some(exchange_id),
@@ -2606,72 +2620,7 @@ impl<'profile> TimelineRenderer<'profile> {
                     id,
                     reference,
                     report,
-                } => {
-                    let action = id
-                        .strip_suffix(":implementation-report")
-                        .map(crate::plan::implementation_report::review_action);
-                    self.literal(id, &format!("▸ {}", reference.summary()), action)?;
-                    let section = self.begin_section(2);
-                    if let Some(report) = report {
-                        if let Some(review) = &report.review {
-                            self.markdown(
-                                &format!("{id}:report"),
-                                &review.narrative(),
-                                MarkdownRole::Detail,
-                            )?;
-                        }
-                        self.markdown(
-                            &format!("{id}:revisions"),
-                            &format!(
-                                "Original revision {} · accepted revision {}\n{}",
-                                report.original_revision,
-                                report.accepted_revision,
-                                report
-                                    .revisions
-                                    .iter()
-                                    .map(|revision| format!(
-                                        "- Revision {} ({}): {}",
-                                        revision.revision, revision.approval, revision.reason
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            ),
-                            MarkdownRole::Detail,
-                        )?;
-                        for (index, file) in report.file.iter().enumerate() {
-                            let file_id = format!("{id}:file:{index}");
-                            self.literal(&file_id, &format!("▸ {}", file.path), None)?;
-                            let file_section = self.begin_section(2);
-                            let mut lines = Vec::new();
-                            for detail in &file.contract {
-                                lines.push(format!("- Contract: {detail}"));
-                            }
-                            for helper in &file.internal {
-                                lines.push(format!("- Internal addition: `{helper}`"));
-                            }
-                            self.markdown(
-                                &format!("{file_id}:details"),
-                                &lines.join("\n"),
-                                MarkdownRole::Detail,
-                            )?;
-                            self.finish_section(file_section, &file_id, true);
-                        }
-                        for (index, unavailable) in report.unavailable.iter().enumerate() {
-                            self.markdown(
-                                &format!("{id}:unavailable:{index}"),
-                                &format!("Unavailable: {unavailable}"),
-                                MarkdownRole::Detail,
-                            )?;
-                        }
-                    } else {
-                        self.markdown(
-                            &format!("{id}:unavailable"),
-                            "Report content is unavailable. The saved summary is retained.",
-                            MarkdownRole::Detail,
-                        )?;
-                    }
-                    self.finish_section(section, id, true);
-                }
+                } => self.implementation_report(id, reference, report.as_deref())?,
                 ExchangeNode::VerificationResult { id, result } => {
                     self.verification_result(&section.id(), id, result)?;
                 }

@@ -1880,22 +1880,16 @@ mod tests {
                 &task.permit(),
                 ExecutionOperation::Complete {
                     markdown: "Implementation is ready".into(),
-                    explanations: Vec::new(),
                 },
                 &fixture.exchange,
                 &address.scope,
             )?
             .run()
             .await?;
-        let crate::broker::plan_execution::ExecutionControlStage::Report(job) =
+        let crate::broker::plan_execution::ExecutionControlStage::Pending(pending) =
             broker.apply_execution_control(evidence, &mut fixture.exchange)?
         else {
             crate::error::bail!("matched completion must capture a report");
-        };
-        let crate::broker::plan_execution::ReportDecision::Ready(pending) =
-            broker.defer_execution_control_report(job.run().await?)?
-        else {
-            crate::error::bail!("matched completion requires no explanations");
         };
         assert!(matches!(
             pending.acknowledgement(),

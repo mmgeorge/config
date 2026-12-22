@@ -780,39 +780,5 @@ fn retain_indexed_summary(entry: &mut ProjectedEntry, identity: &str) -> Result<
     Ok(())
 }
 
-fn implementation_report_markdown(
-    report: &crate::plan::implementation_report::ImplementationReport,
-) -> String {
-    use std::fmt::Write as _;
-
-    let mut text = format!(
-        "Original revision {} · accepted revision {}\n",
-        report.original_revision, report.accepted_revision,
-    );
-    if let Some(review) = &report.review {
-        let _ = writeln!(text, "\n{}", review.narrative());
-    }
-    for revision in &report.revisions {
-        let _ = writeln!(
-            text,
-            "- Revision {} ({}): {}",
-            revision.revision, revision.approval, revision.reason
-        );
-    }
-    for file in &report.file {
-        let _ = writeln!(text, "\n### {}", file.path);
-        for detail in &file.contract {
-            let _ = writeln!(text, "- Contract: {detail}");
-        }
-        for helper in &file.internal {
-            let _ = writeln!(text, "- Internal addition: `{helper}`");
-        }
-    }
-    for unavailable in &report.unavailable {
-        let _ = writeln!(text, "\nUnavailable: {unavailable}");
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests;

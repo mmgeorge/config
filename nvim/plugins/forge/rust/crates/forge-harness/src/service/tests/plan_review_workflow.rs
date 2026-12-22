@@ -9,7 +9,7 @@ use super::output::Output;
 use crate::error::{Context, Result};
 use crate::storage::SqliteStore;
 use forge_protocol::message::{Message, Request, Response};
-use forge_tools::plan::{Complete, Explanation};
+use forge_tools::plan::Complete;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,33 +36,6 @@ impl ReviewFixture {
         let directory = files.report_directory(&self.session_id, &execution.record.id);
         std::fs::write(directory.join("implementation.md"), text)?;
         Ok(())
-    }
-
-    /// Prepare the mock's reply for the declaration added to the accepted callable.
-    fn helper_explanation(&self, plan_id: &str, revision: u32) -> Result<Complete> {
-        let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
-        let plan = files.read_submitted_document(&self.session_id, plan_id, 1)?;
-        let path = "src/change.rs";
-        let accepted = plan
-            .design
-            .as_ref()
-            .unwrap()
-            .parsed()?
-            .proposed
-            .get(path)
-            .unwrap();
-        let actual = forge_syntax::syntax::DeclarationOverview::extract(
-            path,
-            "pub fn requested_change() {}\nfn private_helper() {}\n",
-        )
-        .unwrap();
-        let id = forge_plan::digest_serialized(&(revision, path, accepted, actual))?;
-        Ok(Complete {
-            explanations: vec![Explanation {
-                ids: vec![id[..16].into()],
-                reason: "Factor out the private helper.".into(),
-            }],
-        })
     }
 
     /// Reopen the frozen comparison through the same document and viewed actions as PlanReview.
@@ -123,25 +96,11 @@ impl ReviewFixture {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(
-                rows.contains("Plan deviations") && rows.contains("private_helper"),
+                rows.contains("Plan deviations") && rows.contains("seasonal_total"),
                 "{rows}"
             );
             assert!(!rows.contains("later_edit"));
             assert!(!rows.contains("requested_change"), "{rows}");
-            assert!(
-                opened
-                    .source_edit
-                    .upsert
-                    .iter()
-                    .filter_map(|row| row.walkthrough_note.as_ref())
-                    .any(|note| note.body.contains("Factor out the private helper."))
-            );
-            assert!(
-                snapshot
-                    .block
-                    .iter()
-                    .any(|block| block.id.0 == "plan:walkthrough:1")
-            );
             let index = snapshot
                 .block
                 .iter()
@@ -180,36 +139,16 @@ impl ReviewFixture {
             }
             let heading = &snapshot.block[index];
             let target = &heading.metadata.target[0];
-            let document_input = |sequence, action: &str| forge_buffer::input::DocumentInput {
+            let input = forge_buffer::input::DocumentInput {
                 document: DocumentId(name.into()),
                 view: ViewId("report".into()),
                 revision: snapshot.revision,
-                sequence: forge_buffer::identity::InputSequence(sequence),
+                sequence: forge_buffer::identity::InputSequence(1),
                 action: action.into(),
                 block: heading.id.clone(),
                 position: target.range.start,
                 target: Some(target.id.clone()),
             };
-            let walk = document_input(1, "walkthrough_next");
-            let jumped = self
-                .service
-                .document(
-                    Some(self.session_id.clone()),
-                    PresentationRequest::PlanAction {
-                        input: walk,
-                        selected_blocks: None,
-                    },
-                    &self.sink,
-                )
-                .await?;
-            let crate::service::DocumentReply::Walkthrough(walk) = jumped else {
-                crate::error::bail!("missing walkthrough response")
-            };
-            assert_eq!(
-                walk.jump().context("missing walkthrough jump")?.block.0,
-                "plan:walkthrough:1"
-            );
-            let input = document_input(2, action);
             self.service
                 .document(
                     Some(self.session_id.clone()),
@@ -221,6 +160,36 @@ impl ReviewFixture {
                 )
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Follow the saved transcript's fold targets after the workspace changes.
+    fn saved_report_deviation(&self) -> Result<()> {
+        let store = self.store()?;
+        let width = forge_buffer::width::WidthProfile::default();
+        let display = forge_transcript::heading::HeadingDisplay::default();
+        let (snapshot, mut targets, _) =
+            store.saved_transcript(&self.session_id, &width, display, None)?;
+        let mut blocks = snapshot.block;
+        for label in ["Execution report", "Plan deviations", "src/change.rs"] {
+            let heading = blocks
+                .iter()
+                .find(|block| block.text.rows().any(|row| row.contains(label)))
+                .with_context(|| format!("missing saved {label} heading"))?;
+            let selected = targets
+                .into_iter()
+                .find(|target| target.block_id == heading.id)
+                .with_context(|| format!("missing saved {label} target"))?;
+            let crate::storage::SavedTranscriptDetail::Ok { block, target, .. } =
+                store.saved_transcript_detail(&self.session_id, &width, display, selected)?
+            else {
+                crate::error::bail!("could not open saved {label} fold");
+            };
+            blocks = block;
+            targets = target;
+        }
+        let mut rows = blocks.iter().flat_map(|block| block.text.rows());
+        assert!(rows.any(|row| row.contains("seasonal_total")));
         Ok(())
     }
 
@@ -501,7 +470,7 @@ fn provider_error(frame: &Message) -> Option<super::output::Diagnostic> {
     }
 }
 
-/// Keep a repaired plan active until exchange close commits its report and completion.
+/// Commit a plan and its reported deviations together when the exchange closes.
 #[tokio::test]
 async fn implementation_completion_commits_with_exchange_close() -> Result<()> {
     implementation_completion_case(false).await
@@ -573,8 +542,6 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let explained = fixture.helper_explanation(&plan.id, 2)?;
-    let complete = |arguments| TestPromptStep::tool("plan_complete", arguments);
     control
         .dispatch(
             &fixture.session_id,
@@ -582,19 +549,10 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
                 script: TestPromptScript {
                     acceptance: Default::default(),
                     steps: vec![
-                        complete(Complete {
-                            explanations: Vec::new(),
-                        })?,
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("write-report")?,
                         },
-                        complete(Complete {
-                            explanations: Vec::new(),
-                        })?,
-                        TestPromptStep::Barrier {
-                            id: TestHoldId::new("after-mismatch")?,
-                        },
-                        complete(explained)?,
+                        TestPromptStep::tool("plan_complete", Complete {})?,
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("before-settlement")?,
                         },
@@ -613,44 +571,6 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
             },
         )
         .await?;
-    fixture.write_report("Initial report")?;
-    control
-        .dispatch(
-            &fixture.session_id,
-            MockResponseCommand::Release {
-                id: "write-report".into(),
-            },
-        )
-        .await?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        control.dispatch(
-            &fixture.session_id,
-            MockResponseCommand::Wait {
-                id: "after-mismatch".into(),
-            },
-        ),
-    )
-    .await??;
-    let task = fixture.task()?;
-    let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-        crate::error::bail!("expected Implement after review");
-    };
-    assert!(
-        execution
-            .record
-            .findings
-            .iter()
-            .any(|finding| finding.contains("src/change.rs")),
-        "findings: {:?}, latest tools: {:#?}",
-        execution.record.findings,
-        fixture
-            .store()?
-            .latest_exchange(&fixture.session_id)?
-            .iter()
-            .flat_map(|exchange| exchange.tools().map(|(_, tool)| tool))
-            .collect::<Vec<_>>(),
-    );
     let accepted = fixture
         .store()?
         .load_plan(&plan.id)?
@@ -667,13 +587,13 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     std::fs::create_dir_all(source.parent().context("source path has no parent")?)?;
     std::fs::write(
         &source,
-        "pub fn requested_change() {}\nfn private_helper() {}\n",
+        "pub fn requested_change() {}\npub fn seasonal_total() {}\n",
     )?;
     control
         .dispatch(
             &fixture.session_id,
             MockResponseCommand::Release {
-                id: "after-mismatch".into(),
+                id: "write-report".into(),
             },
         )
         .await?;
@@ -766,6 +686,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     assert_eq!(review.deviations.len(), 1);
     assert_eq!(review.deviations[0].path, "src/change.rs");
     std::fs::write(&source, "pub fn later_edit() {}\n")?;
+    fixture.saved_report_deviation()?;
     fixture.review_report(&exchange.id).await?;
     let closed = fixture
         .store()?

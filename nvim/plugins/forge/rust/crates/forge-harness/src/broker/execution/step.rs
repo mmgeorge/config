@@ -370,11 +370,6 @@ impl HarnessBroker {
                 submission,
                 result,
             } => self.apply_foreground_control_evidence(transaction, response, submission, *result),
-            ForegroundSignal::ExecutionControlReport {
-                response,
-                submission,
-                result,
-            } => self.apply_foreground_control_report(transaction, response, submission, *result),
             // A scan is ordinary work that collection's closed effect gate keeps staged. Finalization
             // would then wait on a result that only arrives once the collecting command times out.
             ForegroundSignal::PlanScan if transaction.plan_scan_hold().is_some() => {

@@ -1,11 +1,10 @@
 //! Exclusive ownership of the foreground record through settlement.
 
 use crate::broker::{
-    AppliedProviderEvent, AppliedQuestionEffect, CommittedExecutionControl,
-    CommittedPlanSubmission, ExchangeRuntime, ExecutionControlEvidence, ExecutionControlReport,
-    ExecutionControlStage, FinalCheckpointCommit, FinalCheckpointResult, ForegroundAction,
-    ForegroundAdmission, ForegroundFinalization, HarnessBroker, PlanQuestionResult,
-    PlanSubmissionResult, StagedHostCompletion,
+    AppliedProviderEvent, AppliedQuestionEffect, CommittedPlanSubmission, ExchangeRuntime,
+    ExecutionControlEvidence, ExecutionControlStage, FinalCheckpointCommit, FinalCheckpointResult,
+    ForegroundAction, ForegroundAdmission, ForegroundFinalization, HarnessBroker,
+    PlanQuestionResult, PlanSubmissionResult, StagedHostCompletion,
 };
 use crate::error::Result;
 use crate::exchange::{
@@ -321,13 +320,5 @@ impl ActiveExchange {
         evidence: ExecutionControlEvidence,
     ) -> Result<ExecutionControlStage> {
         broker.apply_execution_control(evidence, &mut self.record)
-    }
-
-    pub(crate) fn commit_execution_control_report(
-        &mut self,
-        broker: &mut HarnessBroker,
-        captured: ExecutionControlReport,
-    ) -> Result<CommittedExecutionControl> {
-        broker.commit_execution_control_report(captured, &mut self.record)
     }
 }

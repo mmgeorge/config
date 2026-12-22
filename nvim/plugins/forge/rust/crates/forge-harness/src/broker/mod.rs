@@ -35,10 +35,7 @@ pub(crate) use execution::{
     TurnTransaction,
 };
 pub(crate) use interaction::{AppliedQuestionEffect, StagedHostCompletion};
-pub(crate) use plan_execution::{
-    CommittedExecutionControl, ExecutionControlEvidence, ExecutionControlReport,
-    ExecutionControlStage,
-};
+pub(crate) use plan_execution::{ExecutionControlEvidence, ExecutionControlStage};
 mod fork;
 mod interaction;
 mod live_goal_effect;
@@ -681,11 +678,6 @@ pub(crate) enum ForegroundSignal {
         submission: bool,
         result: Box<Result<plan_execution::ExecutionControlEvidence>>,
     },
-    ExecutionControlReport {
-        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
-        submission: bool,
-        result: Box<Result<plan_execution::ExecutionControlReport>>,
-    },
     PlanScan,
     PlanScanned(Box<plan_execution::ExecutionScanResult>),
     FinalCheckpoint(Result<checkpoint_settlement::FinalCheckpointResult>),
@@ -802,7 +794,6 @@ impl ForegroundSignal {
             Self::UserInput(..) => "UserInput",
             Self::ExecutionControl(..) => "ExecutionControl",
             Self::ExecutionControlEvidence { .. } => "ExecutionControlEvidence",
-            Self::ExecutionControlReport { .. } => "ExecutionControlReport",
             Self::PlanScan => "PlanScan",
             Self::TodosRead => "TodosRead",
             Self::PlanScanned(..) => "PlanScanned",
@@ -971,11 +962,6 @@ pub(crate) enum ForegroundJob {
         response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
     },
-    ExecutionControlReport {
-        job: Box<plan_execution::ExecutionControlReportJob>,
-        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
-        submission: bool,
-    },
     AutomaticCheckRefresh(Box<check_admission::AutomaticCheckRefresh>),
     AutomaticCheckRun(Box<check_admission::AutomaticCheckRun>),
     FinalCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
@@ -1039,7 +1025,6 @@ impl ForegroundJob {
             | Self::PlanTerminalPublication { .. }
             | Self::PlanScan(_)
             | Self::ExecutionControl { .. }
-            | Self::ExecutionControlReport { .. }
             | Self::UserSteering { .. } => ForegroundEffectDisposition::Invocation,
             Self::Compaction(_) | Self::AutomaticCheckRefresh(_) | Self::AutomaticCheckRun(_) => {
                 ForegroundEffectDisposition::Retire
@@ -1284,15 +1269,6 @@ impl ForegroundJob {
                 response,
                 submission,
             } => Ok(ForegroundSignal::ExecutionControlEvidence {
-                response,
-                submission,
-                result: Box::new(job.run().await),
-            }),
-            Self::ExecutionControlReport {
-                job,
-                response,
-                submission,
-            } => Ok(ForegroundSignal::ExecutionControlReport {
                 response,
                 submission,
                 result: Box::new(job.run().await),
@@ -2454,7 +2430,6 @@ pub struct HarnessBroker {
     store: SqliteStore,
     pub(crate) submission_store: Arc<crate::provider::submission::SubmissionStore>,
     plan_file: Arc<PlanFileStore>,
-    comparison_retry: Option<Arc<plan_execution::ComparisonRetry>>,
     check_runner: Arc<crate::checks::CheckSupervisor>,
     check_setup: bool,
     /// The session is a chat forked to another provider, so its turns ask storage whether the
@@ -3386,7 +3361,6 @@ impl HarnessBroker {
             diff: Arc::clone(&runtime.diff),
             store,
             plan_file,
-            comparison_retry: None,
             check_runner,
             check_setup: false,
             retracted_exchange_id: None,
@@ -4361,7 +4335,6 @@ impl HarnessBroker {
 
     async fn pause_task(&mut self, clear: bool) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         let (_, events) = self.retry_finalization().await?;
-        self.comparison_retry = None;
         let current = self.task_controller.current()?;
         if let Some(task) = current {
             self.task_controller.change(
@@ -4492,7 +4465,6 @@ impl HarnessBroker {
             self.retain_resolved_model(snapshot.resolved_model)?;
         }
         self.session.active_task = current;
-        self.comparison_retry = None;
         // A native usage sample predates the cut and cannot authorize maintenance.
         self.context_usage_fresh = false;
         Ok(())
@@ -5890,7 +5862,7 @@ impl HarnessBroker {
         }
     }
 
-    /// Apply evidence under the broker guard and stage a report capture if required.
+    /// Stage completion for exchange close or deliver the amendment result.
     pub(crate) fn apply_foreground_control_evidence(
         &mut self,
         transaction: &mut ForegroundTransaction,
@@ -5905,13 +5877,6 @@ impl HarnessBroker {
                 .apply_execution_control(self, evidence)
         });
         match stage {
-            Ok(plan_execution::ExecutionControlStage::Report(job)) => Ok(ForegroundAction::Effect(
-                ForegroundJob::ExecutionControlReport {
-                    job,
-                    response,
-                    submission,
-                },
-            )),
             Ok(plan_execution::ExecutionControlStage::Pending(pending)) => {
                 let result = (|| -> Result<ExecutionControlReply> {
                     crate::error::ensure!(
@@ -5958,62 +5923,6 @@ impl HarnessBroker {
                 transaction.state.interaction.record(),
                 Err(error),
             ),
-        }
-    }
-
-    /// Commit report evidence and deliver the control result or open revision review.
-    pub(crate) fn apply_foreground_control_report(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
-        submission: bool,
-        result: Result<plan_execution::ExecutionControlReport>,
-    ) -> Result<ForegroundAction> {
-        match result {
-            Ok(report) if !submission => {
-                let result = (|| -> Result<ExecutionControlReply> {
-                    crate::error::ensure!(
-                        transaction.pending_execution_phase.is_none(),
-                        "a phase request is already pending"
-                    );
-                    let pending = match self.defer_execution_control_report(report)? {
-                        plan_execution::ReportDecision::Explain(detail) => return Ok(detail),
-                        plan_execution::ReportDecision::Ready(pending) => pending,
-                    };
-                    let acknowledgement = pending.acknowledgement();
-                    let authority = transaction
-                        .task_authority
-                        .clone()
-                        .context("phase invocation authority is missing")?;
-                    authority.seal_mutations(|| {
-                        self.store.record_task_terminal_request(
-                            &self.session.id,
-                            pending.request_id(),
-                            Some(pending.task_id()),
-                            &pending,
-                            None,
-                        )?;
-                        transaction.pending_execution_phase = Some(pending);
-                        Ok(())
-                    })?;
-                    Ok(acknowledgement)
-                })();
-                let _ = response.send(result);
-                Ok(ForegroundAction::Wait)
-            }
-            result => {
-                let result = result.and_then(|report| {
-                    transaction
-                        .state
-                        .interaction
-                        .commit_execution_control_report(self, report)
-                });
-                self.finish_foreground_control(
-                    response,
-                    transaction.state.interaction.record(),
-                    result,
-                )
-            }
         }
     }
 
@@ -8241,7 +8150,6 @@ impl HarnessBroker {
                 self.clock.now_ms(),
             )?;
             session.active_task = None;
-            self.comparison_retry = None;
         }
         self.apply_rewound_conversation(&mut session, native.as_ref())?;
         self.store.record_rollback(&session, exchange_ids)?;

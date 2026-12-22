@@ -63,6 +63,26 @@ fn decoding_reports_the_invalid_array_index() {
     assert!(error.to_string().ends_with("at JSON path [1]"));
 }
 
+#[test]
+fn plan_completion_accepts_no_arguments() {
+    use forge_tools::plan::{COMPLETE, Complete};
+
+    ToolRequest::from(tool_call(COMPLETE, Complete {}))
+        .validate()
+        .unwrap();
+
+    #[derive(Serialize)]
+    struct RetiredArguments {
+        explanations: [(); 0],
+    }
+    let call = tool_call(COMPLETE, RetiredArguments { explanations: [] });
+    let error = ToolRequest::from(call).validate().unwrap_err();
+    let ArgumentError::Invalid(error) = error else {
+        panic!("expected schema diagnostics");
+    };
+    assert_eq!(error.violation[0].path, "<arguments>");
+}
+
 /// Verify that every definition has one name and that read-only children see only their scoped tools.
 #[test]
 fn child_catalog_excludes_mutations_and_parent_controls() {
