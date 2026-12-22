@@ -208,6 +208,30 @@ fn compact_context_preserves_changed_spans_across_insertions_and_deletions() {
 }
 
 #[test]
+fn grouped_review_preserves_display_only_edit_identity() {
+    let old = (0..36).map(|i| format!("item {i}\n")).collect::<String>();
+    let new = old.replace("item 6\n", "first\n")
+        .replace("item 9\n", "")
+        .replace("item 28\n", "last\nitem 28\n");
+    let source = |text: String| SourceVersion::new(text.into_bytes(), Representation::DisplayOnly).unwrap();
+    let handle = retain(DocumentPair::Both(source(old), source(new)).exact());
+    let file = DisplayCursor::new(handle.clone(), 3);
+    assert!(file.group(1).is_none());
+    let mut cursor = DisplayCursor::grouped_review(handle, 3, |_, _| None, |_, _| true);
+    assert!(cursor.group(2).is_none());
+    let first = cursor.group(0).unwrap();
+    let last = cursor.group(1).unwrap();
+    let group = file.group(0).unwrap();
+    assert_eq!(first.counts.0 + last.counts.0, group.counts.0);
+    assert_eq!(first.counts.1 + last.counts.1, group.counts.1);
+    assert!(first.raw_ids.iter().chain(&last.raw_ids).eq(&group.raw_ids));
+    let rows = drain(&mut cursor.clone(), ChunkLimits { rows: 1, ..Default::default() });
+    assert_eq!(rows, drain(&mut cursor, Default::default()));
+    let old_lines = rows.iter().filter_map(|row| row.old_coordinate().map(|c| c.line)).collect::<Vec<_>>();
+    assert_eq!(old_lines, (3..13).chain(25..31).collect::<Vec<_>>());
+}
+
+#[test]
 fn paged_unicode_rows_share_the_original_bytes() {
     let diff = diff("茶\r\n😄a\n", "茶\r\n😁a\n");
     let rows = drain(

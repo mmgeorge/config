@@ -1,16 +1,14 @@
 use forge_diff_view::cursor::{DisplayCursor};
-use forge_diff::source::DocumentPair;
 use crate::error::Result;
 use forge_diff::DisplayHunk;
 use forge_diff::{ChunkLimits, DisplayRow, DisplayState, RowKind};
-use forge_syntax::source::{
-    Representation, SourceCoordinate, SourceSide, SourceVersion,
-};
+use forge_syntax::source::{SourceCoordinate, SourceSide};
 use forge_syntax::syntax::{DeclarationFilter, HunkContext, SyntaxPoint, SyntaxRange};
 
 use super::calls::CallPresentation;
 use super::render::FileVisibility;
 
+#[derive(Clone)]
 pub(super) struct ReviewSides {
     pub before: Option<std::sync::Arc<CallPresentation>>,
     pub after: Option<std::sync::Arc<CallPresentation>>,
@@ -63,8 +61,6 @@ pub(super) struct FileDiff {
     /// Shared diff groups including structural context.
     pub hunk: Vec<ReviewHunk>,
     pub gaps: std::collections::HashMap<(usize, usize), ReviewGap>,
-    /// Matched callable ownership used by review-only modification styling.
-    pub alignment: forge_diff::DeclarationAlignment,
 }
 
 impl FileDiff {
@@ -76,7 +72,7 @@ impl FileDiff {
         rows: &[usize],
     ) {
         if !rows.is_empty() {
-            self.include_context(side, source, None, rows, true);
+            self.include_context(side, source, None, rows, true, 3);
         }
     }
 
@@ -121,86 +117,45 @@ impl FileDiff {
         Ok(FileVisibility::Modes(modes))
     }
 
-    /// Compares declarations with regular diff context and bounded reference excerpts.
+    /// Read the captured comparison with saved or interactive context.
     pub fn new(
         path: &str,
         destination: &str,
-        before: Option<&CallPresentation>,
-        after: Option<&CallPresentation>,
+        comparison: &super::review_input::FileComparison,
+        filter: Option<DeclarationFilter>,
         walkthrough: &[(SourceSide, usize)],
         revealed: &[(SourceSide, u32)],
     ) -> Result<Self> {
-        let old = before
-            .map(|source| source.declaration.text.as_str())
-            .unwrap_or_default();
-        let new = after
-            .map(|source| source.declaration.text.as_str())
-            .unwrap_or_default();
-        let source = DocumentPair::Both(
-            SourceVersion::new(old.as_bytes().to_vec(), Representation::DisplayOnly)?,
-            SourceVersion::new(new.as_bytes().to_vec(), Representation::DisplayOnly)?,
-        );
-        let alignment = super::review_alignment::compare(path, destination, before, after)?;
-        let handle = forge_diff::engine::DiffEngine::analyze_inline(
-            forge_diff::comparison::Input::Anchored(source.as_ref(), &alignment.anchors),
-            &forge_syntax::workers::WorkBudget::new(source.old().bytes().len() + source.new_side().bytes().len(), None),
-        ).map_err(|error| crate::error::PlanReviewError::Callback(Box::new(error)))?
-            .handle(forge_diff::source::PairId(0)).expect("anchored input contains one pair");
+        let before = comparison.sides.before.as_deref();
+        let after = comparison.sides.after.as_deref();
+        let handle = comparison.handle.clone();
         let mut result = Self {
             changes: forge_diff_view::presentation::file_review::RawChangeIndex::new(&handle),
             old_path: before.map(|_| path.into()),
             new_path: after.map(|_| destination.into()),
             hunk: Vec::new(),
             gaps: Default::default(),
-            alignment,
         };
         let old_context = before
-            .map(|source| DeclarationContext::new(path, source))
+            .map(|source| DeclarationContext::new(path, source, filter))
             .transpose()?;
         let new_context = after
-            .map(|source| DeclarationContext::new(destination, source))
+            .map(|source| DeclarationContext::new(destination, source, filter))
             .transpose()?;
-        let mut cursor = DisplayCursor::new(handle, 3).with_context(|side, row| match side {
-            SourceSide::Old => old_context.as_ref()?.at(row),
-            SourceSide::New => new_context.as_ref()?.at(row),
-        });
-        while let Some(group) = cursor.group(result.hunk.len()) {
-            result.hunk.push(ReviewHunk {
-                group: group.clone(),
-                row: Vec::new(),
-                contextual: false,
-            });
-        }
-        loop {
-            let chunk = cursor.next_rows(ChunkLimits::default());
-            for row in chunk.rows {
-                result.hunk[row.group_index].row.push(row);
-            }
-            if chunk.state == DisplayState::Complete {
-                break;
-            }
-        }
-        for (index, hunk) in result.hunk.iter().enumerate() {
-            for (position, rows) in hunk.row.windows(3).enumerate() {
-                if rows[1].is_gap()
-                    && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
-                {
-                    result
-                        .gaps
-                        .insert((index, position + 1), ReviewGap::Pair(interval));
-                }
-            }
-            if let Some(next) = result.hunk.get(index + 1)
-                && let (Some(upper), Some(lower)) = (hunk.row.last(), next.row.first())
-                && let Some(interval) = cursor.gap_between(upper, lower)
-                && let Some(context) = &new_context
-                && context.contains(interval.new_lines())
-            {
-                result
-                    .gaps
-                    .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
-            }
-        }
+        let context = |side| match side {
+            SourceSide::Old => old_context.as_ref(),
+            SourceSide::New => new_context.as_ref(),
+        };
+        let cursor = if filter.is_some() {
+            DisplayCursor::grouped_review(
+                handle, 3,
+                |side, row| context(side)?.inspection_at(row),
+                |side, row| context(side).is_some_and(|c| c.visible(row)),
+            )
+        } else {
+            DisplayCursor::new(handle, 3).with_context(|side, row| context(side)?.at(row))
+        };
+        result.read_groups(cursor, new_context.as_ref());
         for (side, source, context) in [
             (SourceSide::Old, before, old_context.as_ref()),
             (SourceSide::New, after, new_context.as_ref()),
@@ -221,10 +176,62 @@ impl FileDiff {
                 if requested.is_empty() {
                     continue;
                 }
-                result.include_context(side, source, context, &requested, contextual);
+                result.include_context(side, source, context, &requested, contextual, 3);
             }
         }
         Ok(result)
+    }
+
+    /// Keep only the exact commented rows when their ordinary context is folded away.
+    pub(super) fn pin(&mut self, sides: &ReviewSides, positions: &[(SourceSide, u32)]) {
+        for (side, source) in [(SourceSide::New, &sides.after), (SourceSide::Old, &sides.before)] {
+            let Some(source) = source else { continue };
+            let rows = positions.iter().filter_map(|&(s, line)| (s == side).then_some(line as usize))
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                self.include_context(side, source, None, &rows, true, 0);
+            }
+        }
+    }
+
+    fn read_groups(&mut self, mut cursor: DisplayCursor, new_context: Option<&DeclarationContext<'_>>) {
+        while let Some(group) = cursor.group(self.hunk.len()) {
+            self.hunk.push(ReviewHunk {
+                group: group.clone(),
+                row: Vec::new(),
+                contextual: false,
+            });
+        }
+        loop {
+            let chunk = cursor.next_rows(ChunkLimits::default());
+            for row in chunk.rows {
+                self.hunk[row.group_index].row.push(row);
+            }
+            if chunk.state == DisplayState::Complete {
+                break;
+            }
+        }
+        for (index, hunk) in self.hunk.iter().enumerate() {
+            for (position, rows) in hunk.row.windows(3).enumerate() {
+                if rows[1].is_gap()
+                    && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
+                {
+                    self
+                        .gaps
+                        .insert((index, position + 1), ReviewGap::Pair(interval));
+                }
+            }
+            if let Some(next) = self.hunk.get(index + 1)
+                && let (Some(upper), Some(lower)) = (hunk.row.last(), next.row.first())
+                && let Some(interval) = cursor.gap_between(upper, lower)
+                && let Some(context) = new_context
+                && context.contains(interval.new_lines())
+            {
+                self
+                    .gaps
+                    .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
+            }
+        }
     }
 
     /// Add saved walkthrough context and transient reference excerpts without moving change hunks.
@@ -232,9 +239,10 @@ impl FileDiff {
         &mut self,
         side: SourceSide,
         source: &CallPresentation,
-        context: Option<&DeclarationContext>,
+        context: Option<&DeclarationContext<'_>>,
         requested: &[usize],
         contextual: bool,
+        radius: usize,
     ) {
         let lines = source.declaration.text.lines().collect::<Vec<_>>();
         let mut selected = std::collections::BTreeSet::new();
@@ -257,7 +265,7 @@ impl FileDiff {
             if row >= lines.len() || (!contextual && displayed.contains(&row)) {
                 continue;
             }
-            selected.extend(row.saturating_sub(3)..(row + 4).min(lines.len()));
+            selected.extend(row.saturating_sub(radius)..(row + radius + 1).min(lines.len()));
             if let Some(context) = context.and_then(|context| context.at(row)) {
                 selected.extend(context.before);
                 selected.extend(context.after);
@@ -533,13 +541,15 @@ pub(super) struct ReviewHunk {
     pub row: Vec<DisplayRow>,
 }
 
-struct DeclarationContext {
+struct DeclarationContext<'a> {
+    visible: Option<&'a [bool]>,
+    signatures: Vec<(usize, usize, usize)>,
     scope: Vec<(usize, usize, usize)>,
     offset: Vec<usize>,
 }
 
-impl DeclarationContext {
-    fn new(path: &str, source: &CallPresentation) -> Result<Self> {
+impl<'a> DeclarationContext<'a> {
+    fn new(path: &str, source: &'a CallPresentation, filter: Option<DeclarationFilter>) -> Result<Self> {
         let mut scope = Vec::new();
         for fold in source.folds(path)? {
             if let (Some(&start), Some(&end), Some(&heading)) = (
@@ -565,13 +575,62 @@ impl DeclarationContext {
         if *offset.last().unwrap() != source.declaration.text.len() {
             offset.push(source.declaration.text.len());
         }
-        Ok(Self { scope, offset })
+        let mut signatures = Vec::new();
+        let visible = if let Some(filter) = filter {
+            for callable in source.callables(path)? {
+                let heading = source.declaration_row[&(callable.heading_line as usize - 1)];
+                let signature = source.declaration_row[&(callable.end_line as usize - 1)];
+                let end = source.body.get(&signature).map_or(signature, |body| body.end);
+                signatures.push((heading, signature, end));
+            }
+            Some(super::calls::visibility(path, source, filter)?.rows.as_slice())
+        } else {
+            None
+        };
+        Ok(Self { scope, offset, visible, signatures })
+    }
+
+    fn visible(&self, row: usize) -> bool {
+        self.visible.is_none_or(|visible| visible[row])
+    }
+
+    fn inspection_at(&self, row: usize) -> Option<HunkContext> {
+        let Some(&(heading, signature, end)) = self.signatures.iter()
+            .find(|&&(start, _, end)| start <= row && row <= end)
+        else {
+            return self.at(row);
+        };
+        let mut context = self.at(signature).unwrap_or_else(|| HunkContext {
+            label: String::new(),
+            scope: self.range(heading, end),
+            ancestor: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+        });
+        context.before.extend(heading..row);
+        context.after.extend(row + 1..=end);
+        Some(context)
     }
 
     fn contains(&self, range: std::ops::Range<usize>) -> bool {
         self.scope
             .iter()
             .any(|&(_, end, heading)| heading < range.start && range.end <= end)
+    }
+
+    fn range(&self, start: usize, end: usize) -> SyntaxRange {
+        SyntaxRange {
+            start_byte: self.offset[start],
+            end_byte: self.offset[end + 1],
+            start: SyntaxPoint {
+                row: start,
+                column: 0,
+            },
+            end: SyntaxPoint {
+                row: end + 1,
+                column: 0,
+            },
+        }
     }
 
     fn at(&self, row: usize) -> Option<HunkContext> {
@@ -583,18 +642,7 @@ impl DeclarationContext {
             .take(3)
             .collect::<Vec<_>>();
         let &(start, end, _) = selected.first()?;
-        let range = |start, end| SyntaxRange {
-            start_byte: self.offset[start],
-            end_byte: self.offset[end + 1],
-            start: SyntaxPoint {
-                row: start,
-                column: 0,
-            },
-            end: SyntaxPoint {
-                row: end + 1,
-                column: 0,
-            },
-        };
+        let range = |start, end| self.range(start, end);
         Some(HunkContext {
             label: String::new(),
             scope: range(start, end),

@@ -387,7 +387,7 @@ end
 
 ---Prepare only the structural row markers needed by non-buffer fragments and filters.
 ---@param entry ForgeDecoratedEntry
-function M.prepare_fragment(entry)
+function M.prepare_structure(entry)
   entry.hunk_gap = nil
   for _, gap in ipairs(entry.metadata.gaps or {}) do
     entry.hunk_gap = entry.hunk_gap or {}
@@ -410,42 +410,14 @@ function M.prepare_fragment(entry)
   end
 end
 
+---Prepare the layout and visible decoration indexes for a fixed source entry.
 ---@param entry ForgeDecoratedEntry
 ---@param read_row? fun(row: integer): string
-function M.prepare(entry, read_row)
-  local overlays = entry.metadata.source_overlay
-  if overlays and #overlays > 0 then
-    local by_row = {}
-    for _, overlay in ipairs(overlays) do
-      local row = overlay.range.start.row
-      by_row[row] = by_row[row] or {}
-      by_row[row][#by_row[row] + 1] = overlay
-    end
-    entry.source_overlay_row = by_row
-  else
-    entry.source_overlay_row = EMPTY_OVERLAY
-  end
+function M.prepare_display(entry, read_row)
+  if entry.source_overlay_row then return end
   require("forge.content_layout").prepare(entry, read_row)
   local background = {}
-  entry.hunk_gap = nil
-  for _, gap in ipairs(entry.metadata.gaps or {}) do
-    entry.hunk_gap = entry.hunk_gap or {}
-    entry.hunk_gap[gap.row] = true
-  end
-  local capture_table = entry.metadata.capture_table
-  for _, span in ipairs(entry.metadata.visible_decoration or {}) do
-    local row, _, _, _, capture = span_fields(span, capture_table)
-    if capture == "ForgeHunkBoundary" then
-      entry.hunk_gap = entry.hunk_gap or {}
-      entry.hunk_gap[row] = true
-    end
-  end
-  entry.hunk_header = nil
   for _, span in ipairs(entry.metadata.decoration or {}) do
-    if span.capture == "ForgeHunkHeader" then
-      entry.hunk_header = entry.hunk_header or {}
-      entry.hunk_header[span.range.start.row] = true
-    end
     if M.full_width(span.capture) then background[#background + 1] = span end
   end
   if #background == 0 then
@@ -458,6 +430,18 @@ function M.prepare(entry, read_row)
   end
   entry.visible_decoration = sort_and_build(entry.metadata.visible_decoration)
   entry.source_highlight = sort_and_build(entry.metadata.source_highlight)
+  local overlays = entry.metadata.source_overlay
+  if not overlays or #overlays == 0 then
+    entry.source_overlay_row = EMPTY_OVERLAY
+    return
+  end
+  local by_row = {}
+  for _, overlay in ipairs(overlays) do
+    local row = overlay.range.start.row
+    by_row[row] = by_row[row] or {}
+    by_row[row][#by_row[row] + 1] = overlay
+  end
+  entry.source_overlay_row = by_row
 end
 
 function M.attach(session)

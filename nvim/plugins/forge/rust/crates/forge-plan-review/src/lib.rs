@@ -13,6 +13,7 @@ mod review_diff;
 pub mod review_document;
 mod review_file_layout;
 pub mod review_files;
+mod review_input;
 mod review_projection;
 pub mod review_source;
 mod review_symbols;

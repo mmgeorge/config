@@ -287,8 +287,8 @@ function M.attach(state, delivery, recovery)
   local previous_hidden, placements, collapsed
   local function update_visibility()
     placements = nil
-    local rendered, mapping = projection.render(node_owner)
-    node_owner.mapping = mapping
+    local rendered = require("forge.buffer").prepare_source_view(replica)
+    local mapping = node_owner.mapping
     local projected = {}
     for _, block in ipairs(rendered.block) do projected[block.id] = block end
     previous_hidden, collapsed = {}, {}
@@ -612,7 +612,7 @@ function M.attach(state, delivery, recovery)
   state.discussion_projection()
   replica.local_projection = true
   replica.projection_owns_row_marks = true
-  source_mapping.attach(replica, local_state, display)
+  source_mapping.attach(replica, local_state, function() return display end)
   state.update_comment_source = function(fragment, anchors, incoming)
     snapshot_update = incoming ~= nil
     source_update = function(previous)

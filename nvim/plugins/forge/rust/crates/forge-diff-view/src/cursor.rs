@@ -138,26 +138,7 @@ impl ContextPlanner {
         let accepts = |side, row| self.admit.as_ref().is_none_or(|accept| accept(side, row));
         if self.compact {
             let mut plan = ContextPlan::default();
-            for hunk in &diff.hunks()[group.raw_range.clone()] {
-                for (side, lines) in [
-                    (SourceSide::Old, &hunk.old_lines),
-                    (SourceSide::New, &hunk.new_lines),
-                ] {
-                    // Only the edges of a contiguous changed run can reach unchanged context.
-                    for row in lines.clone().take(radius).chain(lines.clone().rev().take(radius)) {
-                        if accepts(side, row) {
-                            for neighbor in row.saturating_sub(radius)..=row.saturating_add(radius) {
-                                if let Some(pair) = unchanged_coordinates(diff, side, neighbor)
-                                    && group.old_lines.contains(&pair.0)
-                                    && group.new_lines.contains(&pair.1)
-                                {
-                                    plan.selected.insert(pair);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            plan.include_neighbors(diff, group, radius, accepts);
             plan
         } else {
             ContextPlan::collect(diff, group, &|side, row| {
@@ -191,6 +172,36 @@ impl ContextPlanner {
 }
 
 impl ContextPlan {
+    fn include_neighbors(
+        &mut self,
+        diff: &RawDiff,
+        group: &DisplayHunk,
+        radius: usize,
+        accepts: impl Fn(SourceSide, usize) -> bool,
+    ) {
+        for hunk in &diff.hunks()[group.raw_range.clone()] {
+            for (side, lines) in [
+                (SourceSide::Old, &hunk.old_lines),
+                (SourceSide::New, &hunk.new_lines),
+            ] {
+                // Only the edges of a contiguous changed run can reach unchanged context.
+                for row in lines.clone().take(radius).chain(lines.clone().rev().take(radius)) {
+                    if accepts(side, row) {
+                        for neighbor in row.saturating_sub(radius)..=row.saturating_add(radius) {
+                            if let Some(pair) = unchanged_coordinates(diff, side, neighbor)
+                                && group.old_lines.contains(&pair.0)
+                                && group.new_lines.contains(&pair.1)
+                            {
+                                self.selected.insert(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
     fn collect(
         diff: &RawDiff,
         group: &DisplayHunk,
@@ -703,6 +714,28 @@ impl DisplayCursor {
             first.raw_range.end = raw_end;
             first.raw_ids = diff.hunks().iter().map(|hunk| hunk.id).collect();
         }
+        Self::from_groups(diff, context, group)
+    }
+
+    /// Group read-only inputs by edit distance, with local lines and enclosing scopes.
+    pub fn grouped_review(
+        diff: AnalysisHandle,
+        context: usize,
+        context_at: impl Fn(SourceSide, usize) -> Option<HunkContext>,
+        accepts: impl Fn(SourceSide, usize) -> bool,
+    ) -> Self {
+        let groups = group_hunks(&diff, context);
+        Self::from_groups(diff, context, groups).with_context_plan(|diff, group| {
+            let mut plan = ContextPlan::collect(diff, group, &|side, row| {
+                let scope = accepts(side, row).then(|| context_at(side, row)).flatten();
+                (scope, 0..0)
+            });
+            plan.include_neighbors(diff, group, context, &accepts);
+            plan
+        })
+    }
+
+    fn from_groups(diff: AnalysisHandle, context: usize, group: Vec<DisplayHunk>) -> Self {
         Self {
             diff,
             group: Arc::new(group),

@@ -12,6 +12,14 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function review_client()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:respond(rpc.harper_settings, {})
+  host:respond(rpc.editor_preferences, {})
+  return host
+end
+
 T["reopening a PR shows Overview and preserves the review summary"] = function()
   vim.o.columns = 100
   local repository_cache = require("github.repo_cache")
@@ -26,7 +34,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   local hold_review, publish_review
   local metadata = { target = {}, decoration = {}, gutter = {}, fold = {}, editable_region = {} }
   local github = require("forge.rpc").github
-  local host = mock_client.new()
+  local host = review_client()
   host:respond(github.actor_get, { login = "fixture" })
   host:respond(github.issue_document, { content_id = "pr-9", projects = {} })
   host:respond(github.review_document_open, { document = document, field = {} })
@@ -126,7 +134,7 @@ local function open_review(presentation, configure, repository, directory)
   local initial = presentation()
   local rpc = require("forge.rpc")
   local github = rpc.github
-  local host = mock_client.new()
+  local host = review_client()
   host:respond(github.actor_get, { login = "viewer" })
   host:respond(github.issue_document, { content_id = "pr-7", projects = {} })
   host:respond(github.review_document_open, {
@@ -996,7 +1004,7 @@ end
 
 T["a replaced host cannot publish a pending PR open"] = function()
   local github = require("forge.rpc").github
-  local host = mock_client.new()
+  local host = review_client()
   host:defer(github.review_document_open)
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local origin = vim.api.nvim_get_current_buf()
@@ -1123,13 +1131,14 @@ T["a file expansion preserves text and cursor changes made while the diff loads"
   eq(vim.bo[buf].modified, true)
 end
 
---- Attaches a Review document with one published thread on the diff row, without a host.
-local function review_fixture(draft)
+--- Attach a Review document with one published thread on the diff row.
+local function review_fixture(draft, folded)
+  local host = review_client()
   stub(require("forge.text.service"), "initialize", function() end)
   stub(require("forge.markdown_preview"), "request", function() end)
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
-  local host = mock_client.new()
+  host:defer(require("forge.rpc").markdown_preview)
   host:defer(require("forge.rpc").github.review_document_batch_draft_apply)
   local function metadata()
     return { target = {}, decoration = {}, visible_decoration = {}, gutter = {}, fold = {}, editable_region = {} }
@@ -1140,11 +1149,16 @@ local function review_fixture(draft)
     { id = "title", text = { "Original" }, metadata = metadata() },
     { id = "diff:assets", text = { "+ pub mod assets;" }, metadata = code },
   } }
+  if folded then
+    snapshot.block[1].metadata.fold = { { id = "title", closed = true, start = { row = 0, column = 0 },
+      ["end"] = { block = "diff:assets", position = { row = 1, column = 0 } } } }
+  end
   local replica = forge_buffer.open(snapshot.document, { editable = {} })
   assert(forge_buffer.apply_snapshot(replica, snapshot).kind == "Applied")
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(window, replica.buffer)
   local anchor = { revision = string.rep("a", 40), path = "src/assets.rs", side = "right", first_line = 44, last_line = 44 }
+  if folded then draft.comment = { { comment = 12, anchor = anchor, text = "Check the label" } } end
   local state = { active = true, shown = true, explicit_repository = true, document = snapshot.document, mode = "batched",
     window = window, replica = replica, view = { id = "local-view" }, draft = draft, notices = {} }
   state.notice = function(message) state.notices[#state.notices + 1] = message end
@@ -1154,7 +1168,34 @@ local function review_fixture(draft)
     pcall(comments.detach, state)
     pcall(forge_buffer.close, replica)
   end)
-  return state, host, anchor
+  return state, host, anchor, snapshot
+end
+
+T["review patches prepare newly visible rows before drafts"] = function()
+  local comments = require("forge.review_comments")
+  local forge_buffer = require("forge.buffer")
+  local state, _, anchor, snapshot = review_fixture({ revision = "r1", summary = "", comment = {} }, true)
+  local replica, id = state.replica, "diff:assets"
+  local metadata = snapshot.block[2].metadata
+  metadata.gutter = { { placement = "inline", priority = 100, position = { row = 0, column = 0 },
+    chunk = { { text = "8\t", capture = "ForgeAddLineNr" } } } }
+  metadata.visible_decoration = { { priority = 100, capture = "@property.json",
+    range = { start = { row = 0, column = 1 }, ["end"] = { row = 0, column = 6 } } } }
+  local line = "\tlabel"
+  eq(comments.apply_patch(state, { document = replica.document, base = 0, next = 1,
+    base_rows = 2, next_rows = 2, base_blocks = 2, next_blocks = 2,
+    text_edit = { { start_row = 1, removed_rows = 1, text = { line } } },
+    block_edit = {}, metadata_edit = { { block = id, row_count = 1, metadata = metadata } }, removed_block = {},
+  }, { ["inline:assets"] = anchor }).kind, "Applied")
+  eq(replica.block[id].row_layout, nil)
+  assert(forge_buffer.set_expansion(replica, "title", true))
+  local row = assert(buffer.find_row(replica.buffer, "label"))
+  assert(assert(buffer.find_row(replica.buffer, "Check the label")) > row)
+  eq(replica.locate(row - 1, 1).position.column, 1)
+  snapshot.block[2].text, snapshot.revision = { "\ttitle" }, 2
+  eq(comments.apply_snapshot(state, { snapshot = snapshot, comment = {}, inline_anchor = { ["inline:assets"] = anchor } }).kind, "Applied")
+  eq(#replica.block[id].row_layout[0].insertion, 1)
+  assert(replica.block[id].visible_decoration)
 end
 
 local function open_agent_discussion(second)
@@ -1220,16 +1261,21 @@ T["review_comments"] = function()
   local operation = require("forge.rpc").github.review_document_batch_draft_apply
   local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
   host:defer(require("forge.rpc").github.review_document_render)
+  local function review_request_count()
+    return #vim.tbl_filter(function(request)
+      return vim.startswith(request.spec.method, "github.")
+    end, host.requests)
+  end
   vim.api.nvim_win_set_cursor(state.window, { 2, 0 })
   assert(review.add_comment(state), "C must open the shared composer")
   local composer = vim.api.nvim_get_current_buf()
   assert(vim.bo[composer].filetype == "ForgeReviewCommentInput")
-  assert(#host.requests == 0, "opening the composer must not contact the host")
+  assert(review_request_count() == 0, "opening the composer must not send a GitHub request")
   vim.cmd("stopinsert")
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Draft finding" })
   keymap.invoke("<CR>", { buffer = composer })
   local request = host:take(operation)
-  eq(#host.requests, 1)
+  eq(review_request_count(), 1)
   local params = request.spec.params
   MiniTest.expect.equality(params.revision, "r1")
   MiniTest.expect.equality(params.draft.operation, "upsert")

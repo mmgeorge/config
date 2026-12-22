@@ -164,7 +164,7 @@ end
 ---@return integer
 function M.leading_width(entry, row)
   local width = 0
-  local layout = entry.row_layout and entry.row_layout[row]
+  local layout = entry.row_layout[row]
   for _, insertion in ipairs(layout and layout.insertion or {}) do
     if insertion.position.column == 0 and not insertion.overlay then width = width + insertion.width end
   end
@@ -197,7 +197,6 @@ end
 ---@param materialized? boolean Leading presentation columns already exist as display whitespace.
 ---@return integer[]
 function M.install(buffer, namespace, start_row, entry, physical_row, materialized)
-  if not entry.row_layout then M.prepare(entry) end
   local marks = {}
   for row, row_layout in pairs(entry.row_layout) do
     local target_row = physical_row and physical_row(start_row + row) or nil

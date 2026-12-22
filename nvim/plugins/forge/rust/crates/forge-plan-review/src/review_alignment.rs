@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use super::calls::CallPresentation;
 use super::review_diff::FileDiff;
+use super::review_input::FileComparison;
 
 /// Adapt captured callable details to the shared source-independent comparison.
 pub(super) fn compare(
@@ -57,14 +58,16 @@ fn scopes<'source>(
 /// Pair signature replacements that have one source row on each side of the same raw edit.
 /// Callable boundaries and retained parameter names distinguish replacements from deletions.
 pub(super) fn signature_replacements<'diff>(
-    before: Option<&CallPresentation>,
-    after: Option<&CallPresentation>,
+    comparison: &FileComparison,
     diff: &'diff FileDiff,
 ) -> Result<HashMap<(SourceSide, usize), &'diff DisplayRow>> {
     let mut pairs = HashMap::new();
-    let (Some(before), Some(after), Some(old_path), Some(new_path)) =
-        (before, after, &diff.old_path, &diff.new_path)
-    else {
+    let (Some(before), Some(after), Some(old_path), Some(new_path)) = (
+        comparison.sides.before.as_deref(),
+        comparison.sides.after.as_deref(),
+        &diff.old_path,
+        &diff.new_path,
+    ) else {
         return Ok(pairs);
     };
 
@@ -91,7 +94,7 @@ pub(super) fn signature_replacements<'diff>(
     let mut candidates = Vec::new();
     for proposed in after.callables(new_path)? {
         let heading = after.declaration_row[&(proposed.line as usize - 1)];
-        let Some(baseline) = diff
+        let Some(baseline) = comparison
             .alignment
             .baseline_signature(heading)
             .and_then(|line| old_callable.get(&line))
@@ -112,7 +115,9 @@ pub(super) fn signature_replacements<'diff>(
             let old = before.declaration_row[&(old as usize - 1)];
             let new = after.declaration_row[&(new as usize - 1)];
             // A removed body needs its own visible final signature to anchor its fold.
-            if before.body.get(&old).is_some_and(|body| old + 2 < body.end) {
+            if before.body.get(&old).is_some_and(|body| old + 2 < body.end)
+                && comparison.body((SourceSide::Old, old)).is_none()
+            {
                 continue;
             }
             let (Some(removed), Some(added)) = (old_rows.get(&old), new_rows.get(&new)) else {

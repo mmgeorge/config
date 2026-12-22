@@ -205,7 +205,41 @@ impl PlanReviewSource {
         &self,
     ) -> Result<forge_diff_view::presentation::file_review::ReviewProgress> {
         let path = self.viewed_path()?;
-        self.storage.progress(&path)
+        let mut progress = self.storage.progress(&path)?;
+        self.translate_progress(&mut progress, false)?;
+        Ok(progress)
+    }
+
+    /// Persist viewed lines at authored positions, including reconstructed removals.
+    pub(super) fn save_viewed_files(&self, progress: &forge_diff_view::presentation::file_review::ReviewProgress) -> Result<()> {
+        let mut saved = progress.clone();
+        self.translate_progress(&mut saved, true)?;
+        self.storage.save_progress(&self.viewed_path()?, &saved)
+    }
+
+    fn translate_progress(
+        &self,
+        progress: &mut forge_diff_view::presentation::file_review::ReviewProgress,
+        saving: bool,
+    ) -> Result<()> {
+        let (Some(files), Some(design)) = (&self.files, &self.document.design) else {
+            return Ok(());
+        };
+        for file in &files.files {
+            if !progress.partial(&file.id) {
+                continue;
+            }
+            let comparison = files.comparison(design, file)?;
+            if saving {
+                progress.remap_lines(&file.id, |line| Some(comparison.saved_change(line)));
+            } else {
+                progress.remap_lines(&file.id, |line| comparison.current_change(line));
+                let total = comparison.handle.hunks().iter()
+                    .map(|edit| edit.old_lines.len() + edit.new_lines.len()).sum();
+                progress.normalize(&file.id, total);
+            }
+        }
+        Ok(())
     }
 
     pub fn into_data(self) -> ReviewSourceData {

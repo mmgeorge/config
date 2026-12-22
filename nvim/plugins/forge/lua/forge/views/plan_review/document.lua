@@ -389,9 +389,14 @@ function M.attach(options, callback)
     node_owner.source = source_document
     owner.replica.projection = node_owner
     local function project_source(skip_render)
-      local _, mapping = node_projection.render(node_owner)
-      node_owner.mapping = mapping
-      for _, row in ipairs(source) do row.hidden = not node_projection.contains(node_owner, row.block, row.position.row) end
+      buffer.prepare_source_view(owner.replica)
+      local layout = require("forge.content_layout")
+      for _, row in ipairs(source) do
+        row.hidden = not node_projection.contains(node_owner, row.block, row.position.row)
+        if not row.hidden then
+          row.display_indent = layout.leading_width(owner.replica.block[row.block], row.position.row)
+        end
+      end
       if not skip_render and owner.comment_state then comments.update(options.buffer, {}) end
       return true
     end
@@ -401,8 +406,6 @@ function M.attach(options, callback)
     local source_lines = {}
     local source_message = {}
     local function layout_row(row)
-      local node = source_document.sequence.node[row.block]
-      row.display_indent = node and require("forge.content_layout").leading_width(node.entry, row.position.row) or 0
       local anchored = (row.source_line or 0) > 0
       local note = row.walkthrough_note
       row.annotation_anchor = anchored and (note ~= nil or row.target ~= nil and row.target ~= vim.NIL)
@@ -483,7 +486,7 @@ function M.attach(options, callback)
       guard_source = true,
     }, mark_phase)
     if mark_phase then mark_phase("source_paint_ms") end
-    require("forge.draft_source").attach(owner.replica, owner.comment_state, source)
+    require("forge.draft_source").attach(owner.replica, owner.comment_state, function() return source end)
     local scope = { kind = "plan_review", session_id = options.session_id, plan = options.plan.id,
       revision = opened.saved_source_digest or owner.saved_source_digest }
     local placements = require("forge.shared.thread_view").placements()
@@ -521,7 +524,6 @@ function M.attach(options, callback)
       end
       project_source(true)
       cards.reposition()
-      require("forge.draft_source").attach(replica, owner.comment_state, source)
       comments.update(options.buffer, {})
       buffer.commit_source_patch(replica, fragment, prepared)
       view.restore(replica, retained)

@@ -13,7 +13,9 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function plan_client()
   local host = mock_client.new({ wrap_callback = encode_delivery })
-  host:respond(require("forge.rpc").review_thread_list, {})
+  local rpc = require("forge.rpc")
+  host:respond(rpc.review_thread_list, {})
+  host:respond(rpc.harper_settings, {})
   host:handle("markdown.preview", function(request)
     local params = request.spec.params
     request:reply({ generation = params.generation,
@@ -556,6 +558,7 @@ T["card navigation and native visual selection exclude the frame"] = function()
   vim.o.columns, vim.o.lines = 72, 28
   vim.api.nvim__inspect_cell(1, 0, 0)
   local host = mock_client.new()
+  host:respond(require("forge.rpc").harper_settings, {})
   host:handle("text.initialize", function(request)
     request:reply({ profile = request.spec.params.profile, profile_revision = 1 })
   end)
@@ -1062,6 +1065,131 @@ T["acceptance questions wait for the Harness tab"] = function()
   wait_until(function() return picker.is_open("plan_question") end, "Tool approval picker did not open after acceptance")
   MiniTest.expect.equality(vim.api.nvim_get_current_tabpage(), review.return_tab)
   MiniTest.expect.equality(vim.api.nvim_tabpage_is_valid(review.tab), false)
+end
+
+local function deferred_catalog()
+  local host = plan_client()
+  local native = buffer.scratch(nil, { name = temp.file("catalog-review.md") })
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, native)
+  local file, code = "plan:design:file:catalog", "catalog:statement"
+  local next_file, next_code = "plan:design:file:index", "index:statement"
+  local function heading(id, title, last, closed)
+    return { id = id, text = { title }, metadata = { fold = {
+      { id = id, start = { row = 0, column = 0 }, ["end"] = { block = last, position = { row = 1, column = 0 } },
+        closed = closed },
+    } } }
+  end
+  local open
+  host:handle(require("forge.rpc").active.document, function(request)
+    local params = request.spec.params
+    if params.operation == "plan_open" then
+      open = request
+    elseif params.operation == "plan_body" then
+      local first = params.file == file
+      assert(first or params.file == next_file)
+      local active_file, active_code = first and file or next_file, first and code or next_code
+      local deferred = active_file .. ":hunk:deferred"
+      local index = first and 1 or 3
+      local line = first and ("    café " .. string.rep("title ", 18) .. "index") or "    barcode"
+      local function span(capture, priority, first, last)
+        return { capture = capture, priority = priority,
+          range = { start = { row = 0, column = first }, ["end"] = { row = 0, column = last } } }
+      end
+      local metadata = { target = { { id = active_code .. ":target",
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } },
+        gutter = { { placement = "inline", priority = 100, position = { row = 0, column = 0 },
+          chunk = {
+            { text = "  7 ", capture = "ForgeAddLineNr" },
+            { text = "+", capture = "ForgeAddLineNr" },
+            { text = " ", capture = "ForgeAddLineNr" },
+          } } },
+        decoration = { { capture = "ForgeAddBg", priority = 100,
+          range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } },
+        visible_decoration = {
+          span("@property.json", 100, 4, 4 + #"café"),
+          span("ForgeInlineAddBg", 200, 4, 4 + #"café"),
+        } }
+      request:reply({ patch = { document = params.document, base = first and 1 or 2, next = first and 2 or 3,
+        base_rows = 4, next_rows = 4, base_blocks = 4, next_blocks = 4,
+        text_edit = { { start_row = index, removed_rows = 1, text = { line } } },
+        block_edit = { { start_block = index, removed_blocks = 1, inserted = { active_code } } },
+        metadata_edit = { { block = active_file, row_count = 1,
+          metadata = heading(active_file, "", active_code, false).metadata },
+          { block = active_code, row_count = 1, metadata = metadata } }, removed_block = { deferred },
+      }, source_edit = { upsert = { { id = active_code .. ":0", source_line = first and 7 or 14 } },
+        remove = { deferred .. ":0" } } })
+    else
+      assert(params.operation == "plan_view" or params.operation == "plan_close", params.operation)
+      request:reply({})
+    end
+  end)
+  local owner = require("forge.views.plan_review.document").attach({
+    session_id = "catalog", buffer = native, window = window, notice = error,
+    plan = { id = "catalog", review_digest = "catalog" },
+  }, function(value, problem) assert(value, problem) end)
+  MiniTest.finally(function() pcall(owner.close) end)
+  local blocks, rows = {}, {}
+  for index, id in ipairs({ file, next_file }) do
+    local deferred = id .. ":hunk:deferred"
+    local title = index == 1 and "Modified catalog.rs" or "Modified index.rs"
+    blocks[#blocks + 1] = heading(id, title, deferred, true)
+    blocks[#blocks + 1] = { id = deferred, text = { "" }, metadata = {} }
+    rows[#rows + 1] = { block = id, text = title, position = { row = 0, column = 0 }, source_line = index == 1 and 1 or 8 }
+    rows[#rows + 1] = { block = deferred, text = "", position = { row = 0, column = 0 }, source_line = 0 }
+  end
+  open:reply({ version = 1, annotation = {}, saved_source_digest = "catalog", source_row = rows,
+    snapshot = { document = owner.document, revision = 1, block = blocks },
+  })
+  assert(owner.ready)
+  assert(owner.replica.block[file] ~= owner.replica.projection.source.block[file])
+  assert(owner.replica.node_action(file, true))
+  return owner, file, code, next_file
+end
+
+T["deferred diff rows are complete before the first resize"] = function()
+  vim.o.columns, vim.o.lines = 55, 24
+  local owner = deferred_catalog()
+  vim.api.nvim_set_hl(0, "@property.json", { fg = 0xFFAA88 })
+  vim.api.nvim_set_hl(0, "ForgeInlineAddBg", { bg = 0x005800 })
+  local function colors()
+    vim.cmd("redraw!")
+    local row = assert(buffer.find_row(owner.replica.buffer, "café"))
+    local raw = buffer.line(owner.replica.buffer, row)
+    local column = assert(raw:find("café", 1, true))
+    MiniTest.expect.equality(column, 11)
+    local point = vim.fn.screenpos(owner.view.window, row, column)
+    local cell = vim.api.nvim__inspect_cell(1, point.row - 1, point.col - 1)
+    assert(vim.api.nvim_win_text_height(owner.view.window, { start_row = row - 1, end_row = row - 1 }).all > 1)
+    MiniTest.expect.equality(vim.fn.screenstring(point.row + 1, point.col - 6), "+")
+    return { cell[1], cell[2].foreground, cell[2].background }
+  end
+  local expected = { "c", 0xFFAA88, 0x005800 }
+  MiniTest.expect.equality(colors(), expected)
+  vim.o.columns = 69
+  MiniTest.expect.equality(colors(), expected)
+end
+
+T["a second body delivery preserves source coordinates"] = function()
+  local owner, file, code, next_file = deferred_catalog()
+  local replica = owner.replica
+  local buffer_module = require("forge.buffer")
+  local first_row = assert(buffer.find_row(replica.buffer, "café"))
+  vim.api.nvim_win_set_cursor(owner.view.window, { first_row, 10 })
+  owner.action("comment", function() end)
+  finish_input({ "Check this title" })
+  assert(buffer_module.set_expansion(replica, file, false))
+  assert(buffer_module.set_expansion(replica, file, true))
+  assert(replica.node_action(next_file, true))
+  assert(buffer.find_row(replica.buffer, "barcode"))
+  local row = assert(buffer.find_row(replica.buffer, "café"))
+  vim.api.nvim_win_set_cursor(owner.view.window, { row, 10 })
+  keymap.feed("V")
+  local selected = require("forge.document_commands").selection_lines(replica)
+  keymap.feed("<Esc>", "nx")
+  MiniTest.expect.equality(selected, replica.block[code].text)
+  local drafts = require("forge.draft_comments").capture(replica.buffer)
+  MiniTest.expect.equality({ drafts[1].source.start_line, drafts[1].source.body }, { 7, "Check this title" })
 end
 
 return T

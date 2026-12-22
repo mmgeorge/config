@@ -439,7 +439,7 @@ function M.attach(replica)
         sync_editability = function()
           if replica.issues_editor then replica.issues_editor.sync() else vim.bo[buf].modifiable = false end
         end })
-      require("forge.draft_source").attach(replica, state, source)
+      require("forge.draft_source").attach(replica, state, function() return source end)
     end
     replica.render_folded, replica.source_projected, replica.projection_owns_row_marks = render_folded, true, true
     local snapshot = { document = replica.document, revision = replica.revision, block = require("forge.node_projection").committed_blocks(replica) }

@@ -40,6 +40,7 @@ struct DesignReviewRows {
     hidden: HashSet<BlockId>,
     contextual: HashSet<BlockId>,
     skipped: HashMap<BlockId, i64>,
+    saved_line: HashMap<BlockId, u32>,
     walkthrough: WalkthroughPlacement,
 }
 
@@ -239,6 +240,7 @@ pub(super) fn project(
         mut hidden,
         contextual,
         skipped,
+        saved_line,
         mut walkthrough,
     } = rows(
         document,
@@ -305,6 +307,9 @@ pub(super) fn project(
             omitted += 1;
         }
         let line = index as u32 + 1;
+        let address = saved_line.get(&row.id).copied().unwrap_or(if context { 0 } else {
+            u32::try_from(i64::from(line - omitted) + deferred_rows)?
+        });
         let first = navigation
             .anchor
             .partition_point(|anchor| anchor.line < line);
@@ -375,11 +380,7 @@ pub(super) fn project(
                     },
                 });
                 let mut entry = entry.clone();
-                entry.line = if context {
-                    0
-                } else {
-                    (i64::from(entry.line - omitted) + deferred_rows).try_into()?
-                };
+                entry.line = address;
                 target.insert(id, entry);
             }
             let id = TargetId(format!("plan:declaration:{}", row.id.0));
@@ -394,11 +395,7 @@ pub(super) fn project(
                 },
             });
             let mut anchor = anchor.clone();
-            anchor.line = if context {
-                0
-            } else {
-                (i64::from(anchor.line - omitted) + deferred_rows).try_into()?
-            };
+            anchor.line = address;
             super::review_symbols::decorate(
                 &mut row,
                 &anchor,
@@ -450,7 +447,7 @@ pub(super) fn project(
             block.push(note);
         }
         for annotation in annotation.iter().filter(|annotation| {
-            i64::from(annotation.source.end_line) == index as i64 + 1 + deferred_rows
+            address != 0 && annotation.source.end_line == address
         }) {
             let comment = super::review_projection::annotation_block(
                 annotation,
@@ -740,6 +737,7 @@ fn rows(
         file_visibility: Default::default(),
     };
     let mut skipped = HashMap::new();
+    let mut saved_line = HashMap::new();
     let mut walkthrough = WalkthroughPlacement::default();
     let mut hidden = HashSet::new();
     let mut contextual_path = HashSet::new();
@@ -758,6 +756,7 @@ fn rows(
             hidden,
             contextual: contextual_block,
             skipped,
+            saved_line,
             walkthrough,
         });
     }
@@ -872,7 +871,15 @@ fn rows(
             fold(&mut block, start, &heading.id, FILE_FOLD)?;
             continue;
         }
-        let sides = super::review_diff::ReviewSides::new(design, &path, &destination)?;
+        let loaded = files.and_then(|files| files.for_path(&destination).map(|file| (files, file)));
+        let authored;
+        let comparison = if let Some((files, file)) = loaded {
+            files.comparison(design, file)?
+        } else {
+            authored = super::review_input::FileComparison::authored(design, &path, &destination)?;
+            &authored
+        };
+        let sides = comparison.sides.clone();
         let (walkthrough_side, walkthrough_source) = sides
             .after
             .as_deref()
@@ -906,12 +913,14 @@ fn rows(
                     None
                 }
             })
+            .filter_map(|(side, row)| comparison.position((side, row as usize)))
+            .map(|(side, row)| (side, row as u32))
             .collect::<Vec<_>>();
         let mut diff = super::review_diff::FileDiff::new(
             &path,
             &destination,
-            sides.before.as_deref(),
-            sides.after.as_deref(),
+            comparison,
+            loaded.map(|_| filter),
             &walkthrough_context,
             &reference_context,
         )?;
@@ -947,13 +956,12 @@ fn rows(
         } else {
             Default::default()
         };
+        if let Some((files, heading)) = loaded {
+            diff.pin(&sides, &files.pinned_positions(heading, comparison));
+        }
         let super::review_diff::ReviewSides { before, after } = sides;
         let signature_replacements = if inspection {
-            super::review_alignment::signature_replacements(
-                before.as_deref(),
-                after.as_deref(),
-                &diff,
-            )?
+            super::review_alignment::signature_replacements(comparison, &diff)?
         } else {
             HashMap::new()
         };
@@ -1137,21 +1145,59 @@ fn rows(
                     .get(line)
                     .copied()
                     .filter(|original| source.declaration_row.get(original) == Some(&line));
+                let origin = comparison.origin((coordinate.side, line));
+                let (authored, authored_path, authored_side) = match origin.row.0 {
+                    SourceSide::Old => (comparison.authored.before.as_deref(), file.old_path.as_ref(), "baseline"),
+                    SourceSide::New => (comparison.authored.after.as_deref(), file.new_path.as_ref(), "proposed"),
+                };
+                let authored = authored.context("missing authored presentation")?;
+                let authored_path = authored_path.context("missing authored path")?;
+                let behavior = authored.behavior_row.get(&origin.row.1);
+                if let Some((files, _)) = loaded
+                    && (behavior.is_some() || !row.text.trim().is_empty())
+                {
+                    let address = source_address(authored, origin.row.0, authored_path, origin.row.1)
+                        .and_then(|key| files.saved.get(&key).copied());
+                    if let Some(address) = address && (syntax_row.is_some() || behavior.is_some()) {
+                        saved_line.insert(id.clone(), address);
+                    }
+                    if syntax_row.is_some() && row.kind() == RowKind::Context
+                        && let Some(old) = row.old_coordinate()
+                        && let Some(old_path) = &file.old_path
+                        && let Some(before) = &comparison.authored.before
+                    {
+                        let original = comparison.origin((SourceSide::Old, old.line));
+                        if let Some(position) = before.declaration.source[original.row.1] {
+                            let text = inspection_row(row, source, line);
+                            let anchor = declaration_anchor(block.len() as u32 + 1, old_path, "baseline", position, &text.text);
+                            if let Some(&saved) = files.saved.get(&anchor.json_path)
+                                && Some(saved) != address
+                            {
+                                let prior = BlockId(format!("{}:baseline", id.0));
+                                saved_line.insert(prior.clone(), saved);
+                                let mut placeholder = presenter.row(prior, &text, &hunk.group, RowChange::Context)?;
+                                conceal_line(&mut placeholder.metadata);
+                                block.push(placeholder);
+                                navigation.anchor.push(anchor);
+                            }
+                        }
+                    }
+                }
                 if inspection && syntax_row.is_some() {
                     declaration_rows.push(block.len());
                 }
-                let behavior = source.behavior_row.get(&line);
-                let change_line = behavior
+                let change_line = source.behavior_row.get(&line)
                     .filter(|_| inspection)
                     .and_then(|behavior| behavior.change_line(&row.text))
                     .map(classify_algorithm_diff_line);
-                let prefix_width = change_line.map_or(0, |line| line.prefix_width);
+                let prefix_width = change_line.map_or(origin.prefix, |line| line.prefix_width);
                 let mut display = if inspection {
                     inspection_row(row, source, line)
                 } else {
                     std::borrow::Cow::Borrowed(row)
                 };
-                if let Some(behavior) = behavior.filter(|_| prefix_width > 0) {
+                if let Some(behavior) = behavior.filter(|_| change_line.is_some() && prefix_width > 0) {
+                    display.to_mut().comparison = Default::default();
                     let (prefix, rest) = display.text.split_at(behavior.column);
                     display.to_mut().text = [prefix, &rest[prefix_width..]].concat().into();
                 }
@@ -1177,6 +1223,11 @@ fn rows(
                             .context("signature pair lacks coordinates")?,
                     );
                     Some(change)
+                } else if inspection && behavior.is_some_and(|body| body.category == "Change")
+                    && change_line.is_none()
+                {
+                    // Keep both sides of a replacement visible with the engine's token spans.
+                    Some(RowChange::from(row.kind()))
                 } else if let Some(change_line) = change_line {
                     Some(match (row.kind(), change_line.kind) {
                         (RowKind::Removed, _) | (_, AlgorithmDiffLineKind::Removed) => {
@@ -1224,15 +1275,7 @@ fn rows(
                                     .is_some_and(|visible| visible.rows[proposed.line])
                             }))
                 {
-                    metadata.conceal.push(forge_buffer::block::Conceal {
-                        range: TextRange {
-                            start: TextPosition { row: 0, column: 0 },
-                            end: TextPosition { row: 1, column: 0 },
-                        },
-                        replacement: String::new(),
-                        line: true,
-                        priority: 100,
-                    });
+                    conceal_line(metadata);
                 }
                 let row_text = display.text.as_str();
                 metadata.change_scope = scope(diff.changes.row(row));
@@ -1262,7 +1305,7 @@ fn rows(
                 }
                 if let Some(behavior) = behavior.filter(|behavior| behavior.offset > 0)
                     && let Some(handle) = syntax
-                        .get(&(source_path.clone(), side.into()))
+                        .get(&(authored_path.clone(), authored_side.into()))
                         .and_then(|syntax| syntax.algorithm.as_ref())
                 {
                     let algorithm_start = metadata.visible_decoration.len();
@@ -1270,7 +1313,7 @@ fn rows(
                         metadata,
                         handle,
                         forge_syntax::syntax::SyntaxPoint {
-                            row: line,
+                            row: origin.row.1,
                             // Syntax uses a space-masked prefix in the authored byte positions.
                             column: prefix_width,
                         },
@@ -1287,10 +1330,9 @@ fn rows(
                                     || decoration.capture != "@error.algorithm")
                     });
                 }
-                if let Some(change_line) = change_line
-                    && let Some(behavior) = behavior
-                    && let Some(column) = change_line.elision_column
-                    && let Some(elision) = row_text.get(behavior.column + column - prefix_width..)
+                if let Some(behavior) = behavior
+                    && behavior.category == "Change"
+                    && let Some(elision) = row_text.get(behavior.column..).map(str::trim_start)
                     && elision.starts_with("...")
                 {
                     metadata.visible_decoration.push(Decoration {
@@ -1335,7 +1377,7 @@ fn rows(
                 }
                 display_row.insert((source_path.clone(), side.into(), line), block.len());
                 block.push(projected);
-                if row.kind() == RowKind::Context
+                if (!inspection || syntax_row.is_some()) && row.kind() == RowKind::Context
                     && row
                         .old_coordinate()
                         .map(|coordinate| coordinate.line)
@@ -1369,7 +1411,7 @@ fn rows(
                     .and_then(|file| file.declaration.source.get(line))
                     .copied()
                     .flatten();
-                if let Some(position) = position {
+                if let Some(position) = position && (!inspection || syntax_row.is_some()) {
                     navigation.anchor.push(declaration_anchor(
                         block.len() as u32,
                         source_path,
@@ -1379,6 +1421,8 @@ fn rows(
                     ));
                 }
                 if let Some(behavior) = behavior {
+                    let side = authored_side;
+                    let source_path = authored_path;
                     let (owner, offset, category) =
                         (&behavior.owner, behavior.offset, behavior.category);
                     navigation.anchor.push(PlanNavigationAnchor {
@@ -1446,6 +1490,10 @@ fn rows(
         if hide_file {
             hidden.extend(block[start..].iter().map(|row| row.id.clone()));
         }
+        if let Some((_, heading)) = loaded && block.len() > start + 1 {
+            contextual_block.extend(block[start + 1..].iter().map(|row| row.id.clone()));
+            skipped.insert(block.last().unwrap().id.clone(), i64::from(heading.rows) - 1);
+        }
         if contextual_path.contains(path) {
             contextual_block.extend(block[start..].iter().map(|row| row.id.clone()));
         }
@@ -1458,6 +1506,7 @@ fn rows(
             hidden,
             contextual: contextual_block,
             skipped,
+            saved_line,
             walkthrough,
         });
     }
@@ -1648,20 +1697,31 @@ fn rows(
         hidden,
         contextual: contextual_block,
         skipped,
+        saved_line,
         walkthrough,
     })
 }
 
-/// Compare declaration text and omit token emphasis from synthetic behavior rows.
+fn conceal_line(metadata: &mut BlockMetadata) {
+    metadata.conceal.push(forge_buffer::block::Conceal {
+        range: TextRange {
+            start: TextPosition { row: 0, column: 0 },
+            end: TextPosition { row: 1, column: 0 },
+        },
+        replacement: String::new(),
+        line: true,
+        priority: 100,
+    });
+}
+
+/// Restore the original signature while retaining engine emphasis for body rows.
 fn inspection_row<'row>(
     row: &'row DisplayRow,
     source: &super::calls::CallPresentation,
     line: usize,
 ) -> std::borrow::Cow<'row, DisplayRow> {
     let body = source.body.get(&line);
-    if body.is_none()
-        && (row.comparison.spans.is_empty() || !source.behavior_row.contains_key(&line))
-    {
+    if body.is_none() {
         return std::borrow::Cow::Borrowed(row);
     }
     std::borrow::Cow::Owned(DisplayRow {
@@ -2883,6 +2943,21 @@ fn filtered_blocks(
     Ok(output)
 }
 
+pub(super) fn source_address(
+    source: &super::calls::CallPresentation,
+    side: SourceSide,
+    path: &str,
+    line: usize,
+) -> Option<String> {
+    let side = if side == SourceSide::New { "proposed" } else { "baseline" };
+    if let Some(body) = source.behavior_row.get(&line) {
+        return Some(format!("/design/{side}_calls/{}/{}/behavior/{}",
+            pointer(path), pointer(&body.owner), body.offset));
+    }
+    let position = source.declaration.source.get(line).copied().flatten()?;
+    Some(declaration_anchor(0, path, side, position, "").json_path)
+}
+
 fn declaration_anchor(
     display_line: u32,
     path: &str,
@@ -3069,7 +3144,6 @@ mod tests {
                 excerpt(*signature.start()..*signature.end() + 1, 0),
                 excerpt(heading..heading + 1, 1),
             ],
-            alignment: Default::default(),
         };
         let positions =
             super::walkthrough_positions(&mut diff, SourceSide::New, &source, locations);

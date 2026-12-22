@@ -165,6 +165,16 @@ impl ReviewProgress {
         Ok(())
     }
 
+    /// Translate partial selections, dropping retired lines and keeping the file default.
+    pub fn remap_lines(&mut self, file: &str, map: impl Fn(ChangeLine) -> Option<ChangeLine>) {
+        if let Some(lines) = self.exceptions.get_mut(file) {
+            *lines = lines.iter().copied().filter_map(map).collect();
+            if lines.is_empty() {
+                self.exceptions.remove(file);
+            }
+        }
+    }
+
     /// Create whole-file membership without materializing file bodies.
     pub fn from_files(whole: BTreeSet<String>) -> Self {
         Self {

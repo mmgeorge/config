@@ -578,10 +578,9 @@ function M.preflight(session, patch, options)
         local boundary_check = not session.fragment and not block_text and validate_boundary or nil
         validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row, text = block_text }, read_row, region,
           boundary_check)
-        if session.fragment then
-          decorations.prepare_fragment(entry)
-        else
-          decorations.prepare(entry, function(row) return read_row(start_row + row) end)
+        decorations.prepare_structure(entry)
+        if not session.fragment then
+          decorations.prepare_display(entry, function(row) return read_row(start_row + row) end)
         end
         for _, editable_region in ipairs(entry.metadata.editable_region) do
           assert(not session.region_owner[editable_region.id] or released_region[editable_region.id], "duplicate editable region")
@@ -604,6 +603,7 @@ function M.preflight(session, patch, options)
 end
 
 local function install_layout(session, id, entry, row, locate)
+  if locate and session.project_source and not session.projection.mapping[id] then return {} end
   local marks = require("forge.content_layout").install(session.buffer, session.namespace,
     row, entry, locate, session.materialized_prefix)
   if session.timestamps then session.timestamps[id] = nil end
@@ -1057,7 +1057,8 @@ function M.prepare_projected_snapshot(session, snapshot)
       local entry = block[id]
       entries[#entries + 1] = { id = id, entry = entry }
       changed[id], position[id] = true, entry.start_row
-      decorations.prepare(entry, function(row) return text[entry.start_row + row + 1] end)
+      decorations.prepare_structure(entry)
+      decorations.prepare_display(entry, function(row) return text[entry.start_row + row + 1] end)
       for _, editable_region in ipairs(entry.metadata.editable_region) do region_owner[editable_region.id] = id end
       cooperative.checkpoint()
     end
@@ -1392,7 +1393,7 @@ function M.fragment(snapshot, editable_source, previous)
     local entry = previous and previous.block[block.id]
     if not entry or entry.text ~= block.text or entry.metadata ~= block.metadata then
       entry = { row_count = #rows(block.text), text = block.text, metadata = block.metadata }
-      decorations.prepare_fragment(entry)
+      decorations.prepare_structure(entry)
     end
     fragment.block[block.id] = entry
     order[#order + 1], entries[#entries + 1] = block.id, { id = block.id, entry = entry }
@@ -1410,6 +1411,20 @@ function M.fragment(snapshot, editable_source, previous)
   node_contract.update(fragment, { block = fragment.block, changed = changed, retired = {} }, true)
   nodes.update(fragment, { block = fragment.block, changed = changed, retired = {} }, true)
   return fragment
+end
+
+---Prepare the visible review entries before any projected rows are measured or drawn.
+---@param session table
+---@return table snapshot
+function M.prepare_source_view(session)
+  local owner = session.projection
+  local snapshot, mapping = require("forge.node_projection").render(owner)
+  for _, block in ipairs(snapshot.block) do
+    local entry = session.block[block.id]
+    decorations.prepare_display(entry)
+  end
+  owner.mapping = mapping
+  return snapshot
 end
 
 local function publish_projection(session)

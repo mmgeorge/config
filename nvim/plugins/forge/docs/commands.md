@@ -3328,8 +3328,10 @@ Comments and questions stay on their original lines. Reopening the same revision
 files, including after restarting Neovim or opening that revision from history. A new
 revision starts unviewed. If you last marked files with a version of Forge that tracked
 only whole files, those marks do not carry over. Your revision and comments are unchanged.
-When a plan adds a behavior block to an existing function with the same signature, one
-`~` signature row shows both line numbers. Expand the function to read the behavior.
+PlanReview shows up to three nearby lines on each side of a change and the enclosing
+function and class headers. Use the gap controls to reveal more context. Even in All,
+distant edits stay separate. An unchanged signature appears once with both line
+numbers and no change marker.
 A file heading such as `Modified src/app.rs +1 ~2 -5` counts added, modified, and
 removed declarations across the whole file. A signature change and a planned behavior
 change on the same declaration count once. Imports and comments contribute zero.
@@ -3348,8 +3350,10 @@ reports every violation in one response, each with the callable, the behavior bl
 rejected text. Drafts can remain incomplete while edited. If a captured repository file changed, the planning agent receives the refreshed baseline diff and can revise or resubmit the same draft. Forge reports body-only edits even when the declarations are identical. The next successful submission creates the review revision.
 
 If project checks or their helpers change during submission, Forge keeps the draft editable and asks the planning agent to resubmit it with the current checks.
-Modified functions use `Change` for elided pseudocode diffs. The review colors rows marked
-`-` as removed, rows marked `+` as added, and shared lines as context. A leading `...`
+For a matched function with a new `Change` block, Forge compares the old pseudocode
+(`-` and shared lines) with the new pseudocode (`+` and shared lines). It highlights
+changed words and shows shared lines once. A literal `...` marks an authored omission
+and cannot expand like a gap between declarations. A leading `...`
 marks earlier omitted statements. A hunk at the start of the function begins directly
 with its first row.
 Separate old and new signatures have separate folds. When a comparison shares one

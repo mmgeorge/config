@@ -215,6 +215,7 @@ end
 T["document_host_generation"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
+  host:respond(rpc.editor_preferences, {})
   local notices = notify.capture()
   host:handle(rpc.repository_status_document, function(request)
     local params = request.spec.params
@@ -374,7 +375,7 @@ local function gap_document(keys)
 end
 
 T["gap keys prefer opposite edges and preserve other open bindings"] = function()
-  local _, _, requests, ordinary = gap_document()
+  local _, _, requests, ordinary = gap_document({ open = { "<CR>", ".", "o" } })
   for index, expected in ipairs({ { "up", "up" }, { "down", "up" }, { "down", "down" } }) do
     vim.api.nvim_win_set_cursor(0, { index * 2 + 1, 0 })
     for key, binding in ipairs({ "<CR>", "<Tab>" }) do
@@ -1127,6 +1128,29 @@ T["live_clocks_tick_locally_on_visible_rows_without_mutating_text"] = function()
   eq(settled.kind, "Applied")
   eq(clock_texts(), {})
   eq(tick, nil)
+end
+
+T["folded source entries prepare only on reveal"] = function()
+  local forge_buffer = require("forge.buffer")
+  local projection = require("forge.node_projection")
+  local session = forge_buffer.open("catalog-fold")
+  MiniTest.finally(function() pcall(forge_buffer.close, session) end)
+  local source = forge_buffer.fragment({ document = session.document, revision = 1, block = {
+    { id = "catalog", text = { "Catalog" }, metadata = { fold = { {
+      id = "catalog", closed = true, start = { row = 0, column = 0 },
+      ["end"] = { block = "catalog:code", position = { row = 1, column = 0 } },
+    } } } },
+    { id = "catalog:code", text = { "  price" }, metadata = {} },
+  } }, true)
+  session.block, session.sequence = source.block, source.sequence
+  session.projection = projection.new(source)
+  session.project_source = function() forge_buffer.prepare_source_view(session) return true end
+  session.project_source()
+  local heading = assert(session.block.catalog.row_layout)
+  eq(session.block["catalog:code"].row_layout, nil)
+  assert(forge_buffer.set_expansion(session, "catalog", true))
+  assert(session.block["catalog:code"].row_layout)
+  assert(rawequal(session.block.catalog.row_layout, heading))
 end
 
 return T

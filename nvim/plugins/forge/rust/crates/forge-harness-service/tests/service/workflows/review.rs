@@ -10,9 +10,16 @@ use forge_harness::{
     buffer::session::PresentationRequest,
     plan::{PlanFileStore, PlanRecord, PlanState},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
+use forge_harness::plan::{PlanAnnotationInput, ReviewAnnotation};
 use forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody};
+
+const ROUTE_SIGNATURE: &str = "pub fn choose_route(destination: usize);";
+const REMOVED_ROUTE: &str = "    record(destination)";
+const ADDED_ROUTE: &str = "    verify(destination)";
+const SHARED_ROUTE: &str = "    return destination";
 
 fn save_revision(
     root: &tempfile::TempDir,
@@ -74,7 +81,7 @@ fn open(
             .unwrap()
             .proposed_source
             .keys()
-            .map(|path| format!("plan:design:file:{}", forge_plan::digest(path.as_bytes())))
+            .map(|path| file_id(path))
             .collect(),
         focused_annotation: None,
         saved_source_digest: None,
@@ -121,6 +128,67 @@ impl Review {
         Ok(result.snapshot)
     }
 
+    async fn working(
+        &self,
+        name: &str,
+        deferred: bool,
+    ) -> Result<forge_harness::service::OpenedReview> {
+        let mut request = open(name, &self.digest, &self.plan);
+        if let PresentationRequest::PlanOpen { revision, expanded_files, .. } = &mut request {
+            *revision = None;
+            if deferred {
+                expanded_files.clear();
+            } else if let Some(design) = &self.plan.design {
+                for (before, after) in &design.moved {
+                    expanded_files.remove(&file_id(after));
+                    expanded_files.insert(file_id(before));
+                }
+            }
+        }
+        self.request(request)
+            .await?
+            .into_opened()
+            .context("missing working review")
+    }
+
+    async fn save_comments(
+        &self,
+        opened: &forge_harness::service::OpenedReview,
+        ranges: &[(u32, u32)],
+    ) -> Result<()> {
+        let annotation = ranges.iter().enumerate().map(|(index, &(start_line, end_line))| {
+            ReviewAnnotation {
+                id: format!("review-note-{index}"),
+                parent_id: None,
+                source: PlanAnnotationInput {
+                    start_line,
+                    end_line,
+                    body: "Check this selection.".into(),
+                    attachments: Vec::new(),
+                    thread_context: None,
+                    diff: None,
+                },
+                attachments: Vec::new(),
+                anchor: None,
+            }
+        }).collect();
+        let client = &self.test.client;
+        client.service.document(
+            Some(self.test.session.clone()),
+            PresentationRequest::PlanSaveAnnotations {
+                document: opened.snapshot.document.clone(),
+                saved_source_digest: opened.saved_source_digest().into(),
+                annotation,
+            },
+            &client.sink,
+        ).await?;
+        Ok(())
+    }
+
+    fn files(&self) -> Result<PlanFileStore> {
+        PlanFileStore::new(self.test.state.path().join("data"), self.test.state.path())
+    }
+
     async fn mark(
         &self,
         snapshot: &BufferSnapshot,
@@ -141,6 +209,10 @@ impl Review {
         .await?;
         Ok(())
     }
+}
+
+fn file_id(path: &str) -> String {
+    format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()))
 }
 
 fn action_input(snapshot: &BufferSnapshot, action: &str, block: &BufferBlock) -> DocumentInput {
@@ -343,7 +415,7 @@ async fn behavior_review() -> Result<(Review, BufferSnapshot)> {
         path.into(),
         DeclarationFile::new(path, old.into(), forge_plan::digest(old.as_bytes()), &[])?,
     );
-    let change = "- plugin ← Plugin::default()";
+    let change = "- plugin ← select(\"café\", Plugin::default())";
     design.parsed_insert(
         path,
         new.into(),
@@ -351,7 +423,7 @@ async fn behavior_review() -> Result<(Review, BufferSnapshot)> {
             (
                 "app",
                 FunctionBehavior::Change(format!(
-                    "...\n{change}\n+ plugin ← Plugin::configured()\n  open(plugin)\n... # handle result\n+ if plugin.ready\n    ... # existing request handling"
+                    "...\n{change}\n+ plugin ← select(\"café\", Plugin::configured())\n  open(plugin)\n... # handle result\n+ if plugin.ready\n    ... # existing request handling"
                 )),
             ),
             (
@@ -510,8 +582,10 @@ async fn change_navigation_jumps_to_the_revised_parameter() -> Result<()> {
 #[tokio::test]
 async fn changes_keep_diff_markers_and_algorithm_highlighting() -> Result<()> {
     let (review, snapshot) = behavior_review().await?;
-    let removed = visible(&snapshot, "    plugin ← Plugin::default()").unwrap();
-    let added = visible(&snapshot, "    plugin ← Plugin::configured()").unwrap();
+    let removed = visible(&snapshot, "    plugin ← select(\"café\", Plugin::default())")
+        .context("missing removed selection")?;
+    let added = visible(&snapshot, "    plugin ← select(\"café\", Plugin::configured())")
+        .context("missing added selection")?;
     let context = visible(&snapshot, "    open(plugin)").unwrap();
     for (row, sign, number, background) in [
         (removed, "- ", "ForgeDeleteLineNr", "ForgeDeleteBg"),
@@ -525,6 +599,17 @@ async fn changes_keep_diff_markers_and_algorithm_highlighting() -> Result<()> {
                 .iter()
                 .any(|span| span.capture == background)
         );
+    }
+    for (row, capture, token) in [
+        (removed, "ForgeInlineDeleteBg", "default"),
+        (added, "ForgeInlineAddBg", "configured"),
+    ] {
+        let text = row.text.row(0).unwrap();
+        let actual: Vec<_> = row.metadata.visible_decoration.iter()
+            .filter(|span| span.capture == capture)
+            .map(|span| &text[span.range.start.column..span.range.end.column])
+            .collect();
+        assert_eq!(actual, [token]);
     }
     assert!(marker(context, "ForgeContextBg"));
     let text = added.text.row(0).unwrap();
@@ -581,8 +666,8 @@ fn expanded_bodies() -> &'static [(&'static str, &'static [&'static str])] {
             "pub fn app() -> App;",
             &[
                 "    ...",
-                "    plugin ← Plugin::default()",
-                "    plugin ← Plugin::configured()",
+                "    plugin ← select(\"café\", Plugin::default())",
+                "    plugin ← select(\"café\", Plugin::configured())",
                 "    open(plugin)",
                 "    ... # handle result",
                 "    if plugin.ready",
@@ -664,4 +749,279 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         sequence = input.sequence;
     }
     review.test.shutdown().await
+}
+
+#[derive(Deserialize)]
+struct DeliveredRows {
+    source_edit: SourceRows,
+}
+
+#[derive(Deserialize)]
+struct SourceRows {
+    upsert: Vec<SourceAddress>,
+    remove: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SourceAddress {
+    id: String,
+    source_line: u32,
+}
+
+fn source_rows(delivery: &impl Serialize) -> Result<SourceRows> {
+    let rows: DeliveredRows = serde_json::from_slice(&serde_json::to_vec(delivery)?)?;
+    Ok(rows.source_edit)
+}
+
+impl SourceRows {
+    fn apply(self, rows: &mut BTreeMap<String, u32>) {
+        for id in self.remove {
+            rows.remove(&id);
+        }
+        rows.extend(self.upsert.into_iter().map(|row| (row.id, row.source_line)));
+    }
+}
+
+fn saved_line(rows: &[SourceAddress], block: &BufferBlock) -> Result<u32> {
+    let id = format!("{}:0", block.id.0);
+    Ok(rows.iter().find(|row| row.id == id).context("missing source address")?.source_line)
+}
+
+async fn route_review(destination: &str, change: &str) -> Result<Review> {
+    let test = Test::new().await?;
+    let baseline = "route.rs";
+    let text = format!("{ROUTE_SIGNATURE}\n");
+    std::fs::write(test.state.path().join(baseline), &text)?;
+    let mut design = DeclarationDesign::default();
+    capture_file(&mut design, baseline, &text)?;
+    if destination != baseline {
+        design.moved.insert(baseline.into(), destination.into());
+    }
+    describe_route_design(&mut design);
+    design.parsed_insert(destination, text, vec![FunctionBody {
+        owner: "choose_route".into(),
+        behavior: Some(FunctionBehavior::Change(change.into())),
+    }])?;
+    Review::save(test, design)
+}
+
+fn capture_file(design: &mut DeclarationDesign, path: &str, source: &str) -> Result<()> {
+    design.baseline.insert(path.into(), DeclarationFile::new(
+        path,
+        source.into(),
+        forge_plan::digest(source.as_bytes()),
+        &[],
+    )?);
+    Ok(())
+}
+
+fn describe_route_design(design: &mut DeclarationDesign) {
+    design.document.objective = "Update route selection.".into();
+    design.document.background = "Routes use destination identifiers.".into();
+    design.document.requirements = vec!["Preserve the route signature.".into()];
+    design.document.design = "Revise the behavior around returning the route.".into();
+}
+
+#[tokio::test]
+async fn removed_change_references_use_the_authored_callable() -> Result<()> {
+    let review = route_review("route.rs", "- record(destination)\n  return destination").await?;
+    let opened = review.working("route-references", false).await?;
+    let mut fold = action_input(&opened.snapshot, "toggle_declaration",
+        visible(&opened.snapshot, ROUTE_SIGNATURE).context("missing route signature")?);
+    toggle(&review, &mut fold).await?;
+    toggle(&review, &mut fold).await?;
+    let reflow = review.request(PresentationRequest::PlanView {
+        document: opened.snapshot.document.clone(),
+        view: ViewId("plan".into()),
+        width: Some(WidthProfile { columns: 42, ..Default::default() }),
+    }).await?;
+    let removed = visible(&opened.snapshot, REMOVED_ROUTE).context("missing removed behavior")?;
+    let mut input = action_input(&opened.snapshot, "jump_entity", removed);
+    input.revision = reflow.patch().map_or(fold.revision, |patch| patch.next);
+    input.sequence = fold.sequence;
+    input.position.column = REMOVED_ROUTE.find("destination").unwrap();
+    let jump = review.request(PresentationRequest::PlanAction { input, selected_blocks: None }).await?;
+    let target = visible(&opened.snapshot, ROUTE_SIGNATURE).unwrap();
+    assert_eq!(jump.jump().context("missing removed reference jump")?.block, target.id);
+    review.test.shutdown().await
+}
+
+#[tokio::test]
+async fn removed_pseudocode_keeps_its_proposed_feedback_target() -> Result<()> {
+    use forge_harness::protocol::plan::RequestPlanChanges;
+
+    let mut review = route_review("journey.rs", "- record(destination)\n  return destination").await?;
+    let opened = review.working("route-feedback", false).await?;
+    let removed = visible(&opened.snapshot, REMOVED_ROUTE).context("missing removed body row")?;
+    let line = saved_line(&source_rows(&opened)?.upsert, removed)?;
+    assert!(line > 0);
+    review.save_comments(&opened, &[(line, line)]).await?;
+
+    let reopened = review.working("route-feedback-reopened", false).await?;
+    let [annotation] = reopened.annotation.as_slice() else {
+        panic!("expected one saved note");
+    };
+    assert_eq!(annotation.source.start_line, line);
+    assert!(matches!(annotation.anchor.as_ref().map(|anchor| &anchor.start),
+        Some(forge_plan::PlanReviewTarget::Behavior { path, side, owner, offset })
+            if path == "journey.rs" && side == "proposed" && owner == "choose_route" && *offset == 1));
+    let removed = visible(&reopened.snapshot, REMOVED_ROUTE).context("missing reopened body row")?;
+    let input = action_input(&reopened.snapshot, "review", removed);
+    let hold = review.test.client.hold(&review.test.session).await?;
+    let request = RequestPlanChanges {
+        operation_id: "route-feedback".into(),
+        review: input,
+        draft_source_digest: reopened.saved_source_digest().into(),
+        draft_annotation: reopened.annotation,
+    };
+    review.test.client.rpc(Some(&review.test.session), request).await?;
+    let prompt = review.test.client.wait(&review.test.session, &hold).await?;
+    assert!(prompt.contains("Check this selection."));
+    assert!(prompt.contains("- record(destination)"));
+    assert!(prompt.contains("journey.rs"));
+    review.test.shutdown().await
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedProgress {
+    whole: Vec<String>,
+    exceptions: BTreeMap<String, Vec<forge_buffer::change::ChangeLine>>,
+}
+
+#[tokio::test]
+async fn split_behavior_progress_round_trips_by_authored_row() -> Result<()> {
+    use forge_buffer::change::{ChangeLine, ChangeTarget};
+
+    let review = route_review("route.rs", "- record(destination)\n+ verify(destination)\n  return destination").await?;
+    let opened = review.working("route-progress", false).await?;
+    let removed = visible(&opened.snapshot, REMOVED_ROUTE).context("missing removed row")?;
+    let added = visible(&opened.snapshot, ADDED_ROUTE).context("missing added row")?;
+    let file = headings(&opened.snapshot).into_iter().next().context("missing route file")?;
+    review.mark(&opened.snapshot, "viewed", &[removed]).await?;
+
+    let path = review.files()?.working_path(&review.test.session, "review")
+        .with_file_name(format!("review-viewed-v2-{}.json", opened.saved_source_digest()));
+    let mut persisted: SavedProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
+    // The authored proposal has a signature, behavior heading, then both signs and a shared row.
+    assert_eq!(persisted.exceptions[&file.id.0], [ChangeLine::After(2)]);
+    persisted.exceptions.get_mut(&file.id.0).unwrap().extend([
+        ChangeLine::After(2),
+        ChangeLine::After(4),
+    ]);
+    std::fs::write(&path, serde_json::to_vec(&persisted)?)?;
+
+    let reopened = review.working("route-progress-reopened", false).await?.snapshot;
+    let boundary = reopened.block.iter().position(|block| block.id.0 == "plan:section:changes:viewed")
+        .context("missing viewed section")?;
+    let position = |id: &BlockId| {
+        reopened.block.iter().position(|block| &block.id == id).unwrap()
+    };
+    assert!(position(&removed.id) > boundary);
+    assert!(position(&added.id) < boundary);
+    assert!(visible(&reopened, SHARED_ROUTE).unwrap().metadata.change_scope.as_ref()
+        .is_some_and(|scope| matches!(scope.target, ChangeTarget::Context)));
+    let remaining = &reopened.block[position(&added.id)];
+    review.mark(&reopened, "viewed", &[remaining]).await?;
+    let completed: SavedProgress = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(completed.whole, [file.id.0.clone()]);
+    assert!(completed.exceptions.is_empty());
+    review.test.shutdown().await
+}
+
+#[tokio::test]
+async fn compact_file_bodies_keep_saved_feedback_positions() -> Result<()> {
+    let review = catalog_review().await?;
+    let path = review.files()?.working_path(&review.test.session, "review");
+    let markdown = std::fs::read_to_string(path)?;
+    let line_of = |declaration| -> Result<u32> {
+        let index = markdown.lines().position(|line| line.contains(declaration))
+            .context("missing saved declaration")?;
+        Ok(u32::try_from(index + 1)?)
+    };
+    let first = line_of("pub fn entry_06();")?;
+    let last = line_of("pub fn entry_07();")?;
+    let later = line_of("pub fn count() -> usize;")?;
+    let collapsed = review.working("catalog-collapsed", true).await?;
+    review.save_comments(&collapsed, &[(first, last), (later, later)]).await?;
+    let opened = review.working("catalog-opened", true).await?;
+    let mut addresses = BTreeMap::new();
+    source_rows(&opened)?.apply(&mut addresses);
+    let second = opened.snapshot.block.iter()
+        .find(|block| block.id.0 == file_id("ledger.rs"))
+        .context("missing later file")?;
+    let toggle = review.request(PresentationRequest::PlanAction {
+        input: action_input(&opened.snapshot, "toggle_tests", second),
+        selected_blocks: None,
+    }).await?;
+    let shown = forge_buffer::patch::apply_snapshot_reference(&opened.snapshot,
+        toggle.patch().context("missing tests update")?)?;
+    let tests = shown.block.iter().find(|block| block.id.0 == "plan:section:tests")
+        .context("missing tests section")?;
+    source_rows(&toggle)?.apply(&mut addresses);
+    let id = |block: &BufferBlock| format!("{}:0", block.id.0);
+    let stable = [addresses[&id(second)], addresses[&id(tests)]];
+    assert!(stable[0] > last && stable[1] > stable[0]);
+
+    let file = opened.snapshot.block.iter()
+        .find(|block| block.id.0 == file_id("catalog.rs"))
+        .context("missing catalog file")?;
+    let body = review.request(PresentationRequest::PlanBody {
+        document: opened.snapshot.document.clone(),
+        saved_source_digest: opened.saved_source_digest().into(),
+        file: file.id.0.clone(),
+    }).await?;
+    let snapshot = forge_buffer::patch::apply_snapshot_reference(&shown,
+        body.patch().context("missing deferred catalog body")?)?;
+    let row = visible(&snapshot, "pub fn entry_06();").context("missing pinned declaration")?;
+    let positions = source_rows(&body)?;
+    let end = visible(&snapshot, "pub fn entry_07();").context("missing end of pinned span")?;
+    assert_eq!(saved_line(&positions.upsert, row)?, first);
+    assert_eq!(saved_line(&positions.upsert, end)?, last);
+    let annotations = body.annotation().context("missing annotations")?;
+    assert_eq!((annotations[0].source.start_line, annotations[0].source.end_line), (first, last));
+    assert_eq!(annotations[1].source.end_line, later);
+    assert!(positions.upsert.iter().any(|source|
+        source.source_line == 0 && source.id.starts_with(&file.id.0)));
+    positions.apply(&mut addresses);
+
+    let reflow = review.request(PresentationRequest::PlanView {
+        document: opened.snapshot.document.clone(),
+        view: ViewId("plan".into()),
+        width: Some(WidthProfile { columns: 46, ..Default::default() }),
+    }).await?;
+    source_rows(&reflow)?.apply(&mut addresses);
+    for (block, expected) in [(row, first), (end, last), (second, stable[0]), (tests, stable[1])] {
+        assert_eq!(addresses[&id(block)], expected, "{}", block.id.0);
+    }
+    review.test.shutdown().await
+}
+
+async fn catalog_review() -> Result<Review> {
+    use forge_plan::{PlanTestChange, PlanTestFile, test_selection::PlanTestCase};
+
+    let catalog = (0..14).map(|index| format!("pub fn entry_{index:02}();\n")).collect::<String>();
+    let proposal = catalog.replace("entry_00();", "entry_00() -> usize;")
+        .replace("entry_13();", "entry_13() -> usize;");
+    let mut design = DeclarationDesign::default();
+    capture_file(&mut design, "catalog.rs", &catalog)?;
+    capture_file(&mut design, "ledger.rs", "pub fn count();\n")?;
+    design.parsed_insert("catalog.rs", proposal, Vec::new())?;
+    design.parsed_insert("ledger.rs", "pub fn count() -> usize;\n".into(), Vec::new())?;
+    design.document.objective = "Report catalog entries.".into();
+    design.document.background = "The catalog and ledger expose separate operations.".into();
+    design.document.requirements = vec!["Preserve declaration feedback.".into()];
+    design.document.design = "Expose counts at both catalog boundaries and in the ledger.".into();
+    design.document.tests.push(PlanTestFile {
+        file: "catalog_test.rs".into(),
+        cases: vec![PlanTestCase {
+            name: "displays_entries".into(),
+            target: None,
+            change: PlanTestChange::New,
+            description: "Display all entries in catalog order.".into(),
+        }],
+    });
+    let test = Test::new().await?;
+    std::fs::write(test.state.path().join("catalog.rs"), catalog)?;
+    std::fs::write(test.state.path().join("ledger.rs"), "pub fn count();\n")?;
+    Review::save(test, design)
 }

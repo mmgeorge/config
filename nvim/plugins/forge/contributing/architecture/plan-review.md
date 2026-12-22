@@ -8,6 +8,14 @@ Harness supplies a working plan, a frozen revision or a completed report. `forge
 
 Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. A newer navigation action can supersede a pending cursor jump without discarding a valid document update.
 
+## File comparisons
+
+PlanReview prepares one comparison per loaded file in a revision. For a matched callable with no captured body, it splits an authored `Change` into old and new pseudocode. Each side keeps its own signature and shares context with the other side. Shared lines and elisions anchor the comparison so identical statements in separate excerpts cannot pair. The [diff engine](diff-presentation.md) computes line and token changes across the resulting files.
+
+The review groups nearby edits and retains enclosing declarations and complete behavior blocks. Expanding a gap or changing the width reuses the same comparison. A new revision keeps the list of open files and builds fresh comparisons.
+
+Diff actions use raw changes. Comments, syntax and navigation use the original authored positions, so even a removal can point into the proposed behavior. The saved navigation index supplies stable line numbers for loaded files. Saving comments replaces the ranges to keep visible on the next layout. Partial viewed selections translate to authored positions on disk and back to current raw edits when reopened.
+
 ## Navigation
 
 Walkthroughs connect design notes to declarations. The review resolves proposed symbols from the saved design, including files that do not yet exist. A request for a definition in real project source can use an existing [language server](lsp.md). The editor verifies the captured source digest before and after the lookup so a later edit cannot redirect the reviewer.

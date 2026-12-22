@@ -9,14 +9,15 @@ local M = {}
 
 ---@param replica table
 ---@param comments ForgeDraftCommentState
----@param source ForgeDraftSourceIdentity[]
-function M.attach(replica, comments, source)
+---@param current_source fun(): ForgeDraftSourceIdentity[]
+function M.attach(replica, comments, current_source)
   local tick, generation
   local by_row, by_canonical, position = {}, {}, {}
   local last_canonical = 0
   replica.prepare_source = function()
     local current_tick = vim.api.nvim_buf_get_changedtick(comments.buf)
     if tick == current_tick and generation == comments.generation then return end
+    local source = current_source()
     last_canonical = replica.row_count - 1
     for index, original in ipairs(source) do
       last_canonical = math.max(last_canonical, original.canonical_row or index - 1)

@@ -329,15 +329,15 @@ T["initial_status_prepares_folds_before_atomic_publication"] = function()
     value.file[i] = fixture.file("source-" .. i, i)
     value.section[1].file[i] = i
   end
-  local original, queued, yielded, done = decorations.prepare, false, false, nil
-  decorations.prepare = function(...)
+  local original, queued, yielded, done = decorations.prepare_display, false, false, nil
+  decorations.prepare_display = function(...)
     if not queued then
       queued = true
       vim.schedule(function() yielded = replica.inventory == nil and replica.revision == nil end)
     end
     return original(...)
   end
-  MiniTest.finally(function() decorations.prepare = original end)
+  MiniTest.finally(function() decorations.prepare_display = original end)
   render.apply_snapshot(replica, value, function(result) done = result.kind end)
   wait_until(function() return done end, "initial publication did not complete", 5000)
   MiniTest.expect.equality(done, "Applied")

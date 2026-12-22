@@ -8,6 +8,8 @@ Forge displays host documents in ordinary Neovim buffers. The Rust host knows wh
 
 Lua keeps a local replica with the applied revision, Neovim change counter and block metadata. The same publication path supports [diffs](diff-presentation.md), [transcripts](timeline.md) and review documents. Each view manages its own focus, windows and navigation.
 
+Fragments index fold boundaries before visibility is known. After resolving folds, editable reviews prepare layout and highlight indexes on the visible entries in the active replica. A snapshot can replace these entries independently of the fragment cache. PlanReview reserves whitespace for gutter overlays before placing drafts. GitHub review uses inline gutters. Both map drafts against the current source rows after body updates.
+
 ## Atomic publication
 
 A snapshot establishes a base. A patch describes changes relative to that base. To bound retained patch history without serializing each patch to JSON, `OpenPresentation::retain_patch` estimates wire size in O(1) per edit via `estimate_patch_bytes`, summing inserted text lengths and fixed per-edit overheads before evicting older patches or falling back to a snapshot.
