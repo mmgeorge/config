@@ -140,18 +140,11 @@ impl ClaudeProvider {
             None
         };
         let cleanup = self.cleanup.scope();
-        let profile = crate::profile::create(
-            &self.runtime_root,
-            &cleanup,
-            &request.target.configuration.resources,
-            ProviderOperation::ThreadFork,
-        )?;
         let options = ConversationOptions {
             process_owner: None,
             workspace: request.target.workspace.clone(),
             system_instructions: request.target.system_instructions.clone(),
             mcp_servers: mcp,
-            mcp_directory: profile.as_ref().map(|profile| profile.path().to_owned()),
             resources: crate::process::ResourceSettings::new(
                 &request.target.configuration.resources,
             ),

@@ -418,32 +418,121 @@ async fn resource_overrides_apply_to_the_process_and_clear_on_reconfigure() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// MCP credentials reach the CLI through the session's private profile, never its command line.
+/// Keep managed MCP credentials off the command line and update the live session.
 #[tokio::test]
-async fn mcp_credentials_stay_off_the_command_line() {
+async fn managed_mcp_changes_preserve_the_process_and_host_server() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| Box::new(|_| None));
-    let (provider, _opened) = open_mcp(
+    let (provider, opened) = open_mcp(
         launcher.clone(),
         directory.path(),
-        Some("Bearer secret-token"),
+        Some("Bearer synthetic-token"),
     )
     .await;
-
-    let launch = launcher.record.lock().unwrap().launches[0].clone();
+    provider
+        .thread_configure(
+            operation_context(),
+            &opened.binding.id,
+            session_request(directory.path()).configuration,
+        )
+        .await
+        .unwrap();
+    let updates: Vec<_> = launcher
+        .frames("control_request")
+        .into_iter()
+        .filter(|frame| frame.request.subtype == "mcp_set_servers")
+        .collect();
+    let launches = launcher.record.lock().unwrap().launches.clone();
+    assert_eq!(launches.len(), 1);
     assert!(
-        launch
+        launches[0]
             .iter()
-            .all(|argument| !argument.contains("secret-token"))
+            .all(|argument| !argument.contains("synthetic-token"))
     );
-    let config = launch[launch
-        .iter()
-        .position(|argument| argument == "--mcp-config")
-        .unwrap()
-        + 1]
-    .clone();
-    let written = std::fs::read_to_string(config).unwrap();
-    assert!(written.contains("secret-token"));
+    assert_eq!(updates.len(), 2);
+    let servers = &updates[0].request.servers;
+    assert_eq!(
+        servers["sample"].headers["Authorization"],
+        "Bearer synthetic-token"
+    );
+    assert!(servers.contains_key("forge-harness-control"));
+    assert_eq!(
+        updates[1]
+            .request
+            .servers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["forge-harness-control"]
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Reject an incomplete dynamic update and fence the affected binding.
+#[tokio::test]
+async fn unconfirmed_managed_mcp_update_invalidates_the_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        Box::new(|frame| {
+            (frame.request.subtype == "mcp_set_servers" && frame.request.servers.len() == 1).then(
+                || {
+                    vec![success(
+                        frame.request_id.clone(),
+                        ControlResult::ServersUpdated {
+                            added: Vec::new(),
+                            removed: Vec::new(),
+                            errors: Default::default(),
+                        },
+                    )]
+                },
+            )
+        })
+    });
+    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
+    let defaults = session_request(directory.path()).configuration;
+    let rejected = provider
+        .thread_configure(operation_context(), &opened.binding.id, defaults.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected,
+        ProviderError::Failure { failure, .. }
+            if failure.disposition() == forge_provider_api::FailureDisposition::Invalidated
+    ));
+    assert!(
+        provider
+            .thread_configure(operation_context(), &opened.binding.id, defaults)
+            .await
+            .is_err()
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Preserve the conversation while a configured server reports a connection failure.
+#[tokio::test]
+async fn managed_mcp_connection_failure_keeps_the_binding_available() {
+    use forge_provider_api::catalog::{McpQuery, McpStatus, QueryContext};
+
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        Box::new(|frame| {
+            let response = match frame.request.subtype.as_str() {
+                "mcp_set_servers" => ControlResult::ServersUpdated {
+                    added: vec!["sample".into()],
+                    removed: Vec::new(),
+                    errors: [("sample".into(), "Connection closed".into())].into(),
+                },
+                "mcp_status" => ControlResult::servers("failed"),
+                _ => return None,
+            };
+            Some(vec![success(frame.request_id.clone(), response)])
+        })
+    });
+    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
+    let query = McpQuery::Observed(QueryContext::Binding(opened.binding.id));
+    let status = provider.mcp_list(operation_context(), query).await.unwrap();
+    let sample = status.iter().find(|row| row.name == "sample").unwrap();
+    assert_eq!(sample.status, McpStatus::Failed);
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -919,17 +1008,8 @@ async fn a_resource_change_before_the_first_turn_keeps_the_binding() {
 
     configuration
         .resources
-        .mcp
-        .push(forge_provider_api::McpLaunch {
-            name: "remote".into(),
-            transport: forge_provider_api::McpTransport::Http {
-                url: "https://mcp.example.invalid".into(),
-                headers: Default::default(),
-            },
-            timeout: None,
-            working_directory: None,
-            tools: None,
-        });
+        .skill_overrides
+        .insert("orchard-review".into(), false);
 
     provider
         .thread_configure(operation_context(), &opened.binding.id, configuration)

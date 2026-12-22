@@ -2456,6 +2456,8 @@ pub struct HarnessBroker {
     reported_skill_overrides: HashSet<String>,
     resource_selection: configuration::ResourceSelection,
     new_session_model_verified: bool,
+    /// Each configuration snapshot holds a receiver until its authority expires.
+    configuration_readers: tokio::sync::watch::Sender<()>,
     presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     prompt_admission: Option<(Option<forge_buffer::identity::DocumentId>, u64)>,
     pub(crate) input_submission: Option<Arc<crate::provider::submission::Submission>>,
@@ -3373,6 +3375,7 @@ impl HarnessBroker {
             reported_skill_overrides: HashSet::new(),
             resource_selection: configuration::ResourceSelection::from(&shared.desired),
             new_session_model_verified,
+            configuration_readers: tokio::sync::watch::channel(()).0,
             presentation,
             prompt_admission: None,
             input_submission: None,

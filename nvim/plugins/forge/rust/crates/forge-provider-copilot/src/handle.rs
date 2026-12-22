@@ -31,7 +31,7 @@ pub struct CopilotSession {
     pub(crate) generation: super::client_generation::ClientGeneration,
     pub(crate) instructions:
         Arc<std::sync::Mutex<forge_provider_runtime::instructions::InstructionTracker>>,
-    pub(super) disabled_instruction_sources: BTreeSet<String>,
+    pub(super) disabled_instruction_sources: std::sync::Mutex<BTreeSet<String>>,
 }
 
 /// Distinguish a removed input from an ordinary stop that kept the original history.

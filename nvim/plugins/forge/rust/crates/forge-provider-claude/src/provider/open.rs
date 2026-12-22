@@ -213,12 +213,6 @@ impl ClaudeProvider {
             thread_id: request.thread_id.clone(),
         };
         let (sink, stream) = events::channel(binding_id.clone(), scope);
-        let profile = crate::profile::create(
-            &self.runtime_root,
-            &cleanup,
-            &request.configuration.resources,
-            ProviderOperation::ThreadOpen,
-        )?;
         let process_owner = request
             .resource_lease
             .as_ref()
@@ -235,7 +229,6 @@ impl ClaudeProvider {
             workspace: request.workspace.clone(),
             system_instructions: request.system_instructions.clone(),
             mcp_servers,
-            mcp_directory: profile.as_ref().map(|profile| profile.path().to_owned()),
             resources: crate::process::ResourceSettings::new(&selection),
             model: requested_model.model.clone(),
             effort: effort_level(&requested_model.reasoning),
@@ -285,7 +278,6 @@ impl ClaudeProvider {
             state,
             sink,
             cleanup: cleanup.clone(),
-            profile: Mutex::new(profile),
             selection: Mutex::new(selection),
             native_model: Mutex::new(requested_model.clone()),
             operation: Mutex::new(()),

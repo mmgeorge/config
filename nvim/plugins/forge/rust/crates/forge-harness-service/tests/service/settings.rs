@@ -446,7 +446,7 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         .rpc(session, GetSettings::default())
         .await?
         .settings()?;
-    client
+    let receipt = client
         .rpc(
             session,
             UpdateSettings::portable(
@@ -459,6 +459,10 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
             ),
         )
         .await?;
+    assert!(matches!(
+        receipt.state,
+        forge_harness::protocol::settings::SettingsState::Completed
+    ));
     let toggle = PermissionCommand::new(PermissionChange::ToggleYolo);
     for _ in 0..2 {
         let changed = client.rpc(session, toggle.clone()).await?;

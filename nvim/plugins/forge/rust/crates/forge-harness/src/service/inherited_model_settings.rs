@@ -44,11 +44,7 @@ impl SessionController {
                 Ok(catalog) => catalog,
                 Err(_) => return,
             };
-            let applied = controller
-                .broker
-                .lock()
-                .await
-                .apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref());
+            let applied = HarnessBroker::apply_startup_catalog(&controller.broker, catalog).await;
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,

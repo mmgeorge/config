@@ -162,8 +162,8 @@ async fn native_mcp_server_reports_tools_without_a_host_launch() {
 #[tokio::test]
 async fn session_overrides_target_only_named_native_resources() {
     use copilot_sdk::rpc::{
-        McpConfiguredServer, McpConfiguredServerList, McpDisableRequest, SessionSkillsListResult,
-        Skill, SkillsEnableRequest,
+        McpConfiguredServer, McpConfiguredServerList, McpDisableRequest, McpEnableRequest,
+        SessionSkillsListResult, Skill, SkillsEnableRequest,
     };
     let mut enabled_skill = false;
     let mut enabled_server = true;
@@ -205,6 +205,11 @@ async fn session_overrides_target_only_named_native_resources() {
                 enabled_server = false;
                 test_peer::response(request, test_peer::Empty {})
             }
+            "session.mcp.enable" => {
+                assert_eq!(request.params::<McpEnableRequest>().server_name, "tides");
+                enabled_server = true;
+                test_peer::response(request, test_peer::Empty {})
+            }
             _ => return crate::support::session_reply(request),
         }]
     });
@@ -228,15 +233,39 @@ async fn session_overrides_target_only_named_native_resources() {
         .attach_streams(Some(&request.thread_id), reader, writer, root.path().to_owned(), None)
         .await
         .unwrap();
+    let mut configured = request.configuration.clone();
     let opened = provider.thread_open(context("open"), request).await.unwrap();
-    let binding = QueryContext::Binding(opened.binding.id);
+    let binding = QueryContext::Binding(opened.binding.id.clone());
     let skills = provider.skill_list(context("skills"), binding.clone()).await.unwrap();
     assert_eq!(skills.len(), 2);
     assert!(skills.iter().all(|skill| skill.enabled));
     assert!(!skills.iter().any(|skill| skill.name == "drift"));
-    let servers = provider.mcp_list(context("servers"), McpQuery::Observed(binding)).await.unwrap();
+    let servers = provider
+        .mcp_list(context("servers"), McpQuery::Observed(binding.clone()))
+        .await
+        .unwrap();
     assert_eq!(servers[0].status, McpStatus::Disabled);
     assert!(servers[1].enabled);
+
+    configured
+        .resources
+        .mcp_overrides
+        .insert("tides".into(), true);
+    provider
+        .thread_configure(context("enable-tides"), &opened.binding.id, configured)
+        .await
+        .unwrap();
+    let servers = provider
+        .mcp_list(context("after"), McpQuery::Observed(binding))
+        .await
+        .unwrap();
+    assert!(servers.iter().all(|server| server.enabled));
+    let requests = peer.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method == "session.resume")
+    );
     provider.shutdown(context("shutdown")).await.unwrap();
     peer.collected().await;
 }

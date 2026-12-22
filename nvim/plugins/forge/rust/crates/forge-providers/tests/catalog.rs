@@ -51,22 +51,14 @@ fn providers_advertise_which_settings_replace_the_native_session() {
     {
         let expected = match entry.id.as_str() {
             "codex" => vec![
-                ModelSelection,
-                EffortSelection,
-                FastMode,
-                UltrafastMode,
-                OsSandbox,
+                #[cfg(windows)]
+                IsolationMode,
                 NativeAgentSuppression,
                 SkillMutation,
                 McpMutation,
-                FilesystemAccess,
+                McpDefinition,
             ],
-            "copilot" => vec![
-                NativeAgentSuppression,
-                SkillMutation,
-                McpMutation,
-                FilesystemAccess,
-            ],
+            "copilot" => vec![McpDefinition],
             "claude" => vec![NativeAgentSuppression, SkillMutation, McpMutation],
             "antigravity" => vec![NativeAgentSuppression],
             other => panic!("missing restart contract for {other}"),

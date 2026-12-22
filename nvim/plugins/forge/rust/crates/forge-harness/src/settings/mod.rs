@@ -20,7 +20,7 @@ pub use resolution::WriteRestriction;
 pub(crate) use resolution::{
     SessionOrigin, SessionOverrides, SessionPermissions, resolved_defaults,
 };
-pub(crate) use resources::{SessionResources, select_skills};
+pub(crate) use resources::{SessionResources, mcp_changes, select_skills};
 pub use store::{
     ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,
     ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,

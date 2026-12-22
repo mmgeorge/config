@@ -12,7 +12,7 @@ use crate::transport::requests;
 use crate::transport::rpc::{NativeRpc, RpcHandle};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
-use forge_provider_api::session::{BindingId, ModelSelection, PromptRequest, SessionBinding};
+use forge_provider_api::session::{BindingId, PromptRequest, SessionBinding};
 use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
@@ -162,7 +162,6 @@ pub(super) struct CodexBinding {
     pub(super) opened_by: forge_provider_api::OperationId,
     pub(super) owner: forge_provider_api::ThreadId,
     pub(super) workspace: String,
-    pub(super) model: Mutex<ModelSelection>,
     pub(super) native_confirmation: Mutex<Option<forge_provider_api::ResolvedModel>>,
     pub(super) native_model_provider: Mutex<Option<String>>,
     pub(super) runtime: Mutex<Arc<CodexRuntime>>,
@@ -175,8 +174,6 @@ pub(super) struct CodexBinding {
     pub(super) resources: Mutex<CodexResources>,
     pub(super) _lease: Option<Arc<dyn forge_provider_api::session::ResourceLease>>,
     pub(super) system_instructions: String,
-    pub(super) access: Mutex<forge_provider_api::access::AccessPolicy>,
-    pub(super) approval: Mutex<forge_provider_api::approval::ApprovalMode>,
     pub(super) approval_context: crate::tools::approval::ApprovalContext,
     pub(super) active: Mutex<Option<ActiveExecution>>,
     pub(super) admitting: Mutex<Option<Arc<AdmittingInput>>>,

@@ -245,6 +245,12 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             Provider,
             "Use the operating system to restrict provider processes.",
         ),
+        CapabilityId::IsolationMode => provider_row(
+            "Security",
+            "Isolation mode",
+            Provider,
+            "Choose how the operating system enforces the sandbox.",
+        ),
         CapabilityId::BackgroundTerminals => provider_row(
             "Execution",
             "Background jobs",
@@ -286,6 +292,12 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             "Server selection",
             Provider,
             "Choose which MCP servers the session uses.",
+        ),
+        CapabilityId::McpDefinition => provider_row(
+            "MCP",
+            "Server definitions",
+            Provider,
+            "Change server launches managed by Forge.",
         ),
         CapabilityId::McpRuntimeStatus => provider_row(
             "MCP",

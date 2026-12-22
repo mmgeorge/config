@@ -27,8 +27,8 @@ const DELEGATION_TOOLS: &[&str] = &[
 ];
 
 /// Use identical exclusions for fresh and resumed sessions.
-fn excluded_tools(options: &SessionOptions) -> Vec<String> {
-    let delegation = if options.resources.native_agents && !options.isolated_text {
+pub(crate) fn excluded_tools(native_agents: bool) -> Vec<String> {
+    let delegation = if native_agents {
         &[][..]
     } else {
         DELEGATION_TOOLS
@@ -37,7 +37,9 @@ fn excluded_tools(options: &SessionOptions) -> Vec<String> {
 }
 
 /// Collect only explicit exclusions. Native policy still controls inherited defaults.
-fn excluded(overrides: &std::collections::BTreeMap<String, bool>) -> Option<Vec<String>> {
+pub(crate) fn excluded(
+    overrides: &std::collections::BTreeMap<String, bool>,
+) -> Option<Vec<String>> {
     let names = overrides
         .iter()
         .filter(|(_, enabled)| !**enabled)
@@ -105,7 +107,7 @@ pub async fn open(
             .native_callbacks
             .clone()
             .unwrap_or_else(|| Arc::new(crate::provider::callbacks::NoopNativeCallbacks));
-        let exclusions = excluded_tools(&options);
+        let exclusions = excluded_tools(options.resources.native_agents && !options.isolated_text);
         let mut tool_list = crate::tools::control::tool_list(options.tools, callbacks.clone());
         if !options.isolated_text
             && let Some(shell) = callbacks.shell()
@@ -287,7 +289,7 @@ pub async fn open(
                 return Err(cause.into());
             }
         };
-        let mut session = super::handle::CopilotSession {
+        let session = super::handle::CopilotSession {
             agent_settings: Default::default(),
             inner: Arc::new(session),
             events: crate::events::intake::SessionIntake::new(events, generation.clone()),
@@ -307,7 +309,7 @@ pub async fn open(
             .await
         };
         match exclusions {
-            Ok(ids) => session.disabled_instruction_sources = ids,
+            Ok(ids) => *session.disabled_instruction_sources.lock().unwrap() = ids,
             Err(error) => {
                 let cause = workspace_config_failure(error);
                 return match session.disconnect().await {
@@ -704,7 +706,7 @@ include = ["../../shared/.github/instructions"]
                 })
                 .await;
                 let session = session.unwrap();
-                assert!(!session.disabled_instruction_sources.contains("scoped"));
+                assert!(!session.disabled_instruction_sources.lock().unwrap().contains("scoped"));
                 session.disconnect().await.unwrap();
                 client.stop().await.unwrap();
                 let requests = peer.collected().await;

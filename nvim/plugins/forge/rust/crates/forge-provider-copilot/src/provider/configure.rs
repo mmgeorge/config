@@ -1,7 +1,7 @@
 //! Apply model and resource changes to an idle binding.
 
-use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
+use super::{BindingState, CopilotProvider};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
 use forge_provider_api::control::ProviderTools;
 use forge_provider_api::generation::ReasoningSelection;
@@ -61,98 +61,33 @@ impl CopilotProvider {
                 ProviderFailureKind::Policy,
             ));
         }
-        let session = state.session.read().await.clone();
-        // Per-turn role preferences can also change independently of session resources.
-        let agents_changed = super::profile::delegation_enabled(&next_request)
-            && next_request.configuration.resources.agent_overrides
-                != configuration.resources.agent_overrides;
-        next_request
-            .configuration
-            .resources
-            .agent_overrides
-            .clone_from(&configuration.resources.agent_overrides);
-        if next_request.configuration == configuration {
-            if agents_changed {
-                crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
-                session
-                    .apply_agents(
-                        &configuration.resources.agent_overrides,
-                        ProviderOperation::ThreadConfigure,
-                    )
-                    .await?;
-            }
-            state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-            *state.request.lock().await = next_request;
-            return Ok(ConfiguredSession {
-                configuration,
-                capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                    self.descriptor(),
-                ),
-                watermark: state.sink.watermark(),
-            });
-        }
-        if configuration.access == next_request.configuration.access
-            && configuration.resources == next_request.configuration.resources
-        {
-            // Model selection changes neither native resource ownership nor the
-            // permission scope of independently running helper terminals.
-            let client = state.runtime.client(&next_request.workspace).await?;
-            let models = self.model_catalog.get_or_load(client.models()).await?;
-            let (model, reasoning) = resolve_model_selection(
-                &configuration.model,
-                &models,
-                &self.descriptor().capability,
-            )?;
-            state.turn.reset().map_err(|_| {
+        self.descriptor()
+            .capability
+            .validate_access(&configuration.access)
+            .map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
+                    ProviderFailureKind::Rejected,
                 )
             })?;
-            crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
-            let applied = async {
-                session
-                    .set_model_confirmed(
-                        model.as_deref().unwrap_or("auto"),
-                        reasoning,
-                        configuration.model.context_window.as_deref(),
-                    )
-                    .await?;
-                if agents_changed {
-                    session.apply_agents(
-                        &configuration.resources.agent_overrides,
-                        ProviderOperation::ThreadConfigure,
-                    ).await?;
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(cause) = applied {
-                let primary =
-                    state.invalidate_configuration(crate::error::trace_failure_kind(&cause));
-                return Err(crate::error::configuration_failure(primary, cause));
-            }
-            next_request.configuration = configuration.clone();
-            *state.request.lock().await = next_request;
-            state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-            let capabilities = forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                self.descriptor(),
-            );
-            if let Err(error) = state.sink.capabilities_changed(capabilities.clone()).await {
-                return Err(ProviderError::Combined {
-                    primary: Box::new(
-                        state.invalidate_configuration(ProviderFailureKind::Transport),
-                    ),
-                    secondary: vec![ProviderError::from(error)],
-                });
-            }
-            state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-            return Ok(ConfiguredSession {
-                configuration,
-                capabilities,
-                watermark: state.sink.watermark(),
-            });
+        let session = state.session.read().await.clone();
+        if !requires_session_refresh(&next_request.configuration, &configuration) {
+            return self
+                .configure_live(&state, &session, next_request, configuration)
+                .await;
         }
+        self.refresh_session(&state, &session, next_request, configuration)
+            .await
+    }
+
+    /// Resume the SDK session with the updated MCP launch definitions.
+    async fn refresh_session(
+        &self,
+        state: &BindingState,
+        session: &crate::handle::CopilotSession,
+        mut next_request: forge_provider_api::SessionRequest,
+        configuration: SessionConfiguration,
+    ) -> Result<ConfiguredSession, ProviderError> {
         let terminals = session.terminal_snapshot().await.map_err(|cause| {
             crate::error::configuration_failure(
                 ProviderError::from(
@@ -217,15 +152,6 @@ impl CopilotProvider {
             };
         }
         next_request.configuration = configuration.clone();
-        self.descriptor()
-            .capability
-            .validate_access(&next_request.configuration.access)
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
-                )
-            })?;
 
         let lease = next_request.resource_lease.clone();
         let client_runtime = state.runtime.clone();
@@ -377,6 +303,214 @@ impl CopilotProvider {
             watermark: state.sink.watermark(),
         })
     }
+
+    /// Apply changes to an idle binding while keeping its native session and terminal registry.
+    async fn configure_live(
+        &self,
+        state: &BindingState,
+        session: &crate::handle::CopilotSession,
+        mut request: forge_provider_api::SessionRequest,
+        configuration: SessionConfiguration,
+    ) -> Result<ConfiguredSession, ProviderError> {
+        let previous = &request.configuration;
+        let model = if previous.model != configuration.model {
+            let client = state.runtime.client(&request.workspace).await?;
+            let models = self.model_catalog.get_or_load(client.models()).await?;
+            let model = resolve_model_selection(
+                &configuration.model,
+                &models,
+                &self.descriptor().capability,
+            )?;
+            state.turn.reset().map_err(|_| {
+                failure(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::Protocol,
+                )
+            })?;
+            Some(model)
+        } else {
+            None
+        };
+        let prior_delegation = super::profile::delegation_enabled(&request);
+        let previous = std::mem::replace(&mut request.configuration, configuration.clone());
+        let delegation = super::profile::delegation_enabled(&request);
+        let applied = async {
+            if let Some((model, reasoning)) = model {
+                crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+                session
+                    .set_model_confirmed(
+                        model.as_deref().unwrap_or("auto"),
+                        reasoning,
+                        configuration.model.context_window.as_deref(),
+                    )
+                    .await?;
+            }
+            apply_live_resources(
+                session,
+                state,
+                &request,
+                &previous,
+                prior_delegation,
+                delegation,
+            )
+            .await
+        }
+        .await;
+        if let Err(cause) = applied {
+            if crate::operation::current().is_some_and(|operation| !operation.dispatched()) {
+                return Err(cause);
+            }
+            let primary = state.invalidate_configuration(crate::error::trace_failure_kind(&cause));
+            return Err(crate::error::configuration_failure(primary, cause));
+        }
+        let capabilities = self.configuration_capabilities();
+        if (previous.model != configuration.model || previous.resources != configuration.resources)
+            && let Err(error) = state.sink.capabilities_changed(capabilities.clone()).await
+        {
+            return Err(ProviderError::Combined {
+                primary: Box::new(state.invalidate_configuration(ProviderFailureKind::Transport)),
+                secondary: vec![ProviderError::from(error)],
+            });
+        }
+        state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
+        *state.request.lock().await = request;
+        Ok(ConfiguredSession {
+            configuration,
+            capabilities,
+            watermark: state.sink.watermark(),
+        })
+    }
+
+    fn configuration_capabilities(&self) -> forge_provider_api::capability::CapabilityManifest {
+        forge_provider_api::capability::CapabilityManifest::from_descriptor(self.descriptor())
+    }
+}
+
+fn requires_session_refresh(before: &SessionConfiguration, after: &SessionConfiguration) -> bool {
+    let before = &before.resources;
+    let after = &after.resources;
+    // Resume re-applies inherited defaults after a saved override is removed.
+    before.mcp != after.mcp
+        || before
+            .mcp_overrides
+            .keys()
+            .any(|name| !after.mcp_overrides.contains_key(name))
+        || before.mcp.iter().any(|server| {
+            (before.mcp_overrides.get(&server.name) == Some(&false))
+                != (after.mcp_overrides.get(&server.name) == Some(&false))
+        })
+}
+
+async fn apply_live_resources(
+    session: &crate::handle::CopilotSession,
+    state: &BindingState,
+    request: &forge_provider_api::SessionRequest,
+    previous: &SessionConfiguration,
+    prior_delegation: bool,
+    delegation: bool,
+) -> Result<(), ProviderError> {
+    let before = &previous.resources;
+    let after = &request.configuration.resources;
+    if prior_delegation != delegation || before.skill_overrides != after.skill_overrides {
+        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        let tools =
+            (prior_delegation != delegation).then(|| crate::session::excluded_tools(delegation));
+        let skills =
+            (before.skill_overrides != after.skill_overrides).then_some(&after.skill_overrides);
+        update_options(session, tools, skills).await?;
+    }
+    if delegation && (!prior_delegation || before.agent_overrides != after.agent_overrides) {
+        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        session
+            .apply_agents(&after.agent_overrides, ProviderOperation::ThreadConfigure)
+            .await?;
+    } else if prior_delegation && !delegation {
+        session
+            .apply_agents(&Default::default(), ProviderOperation::ThreadConfigure)
+            .await?;
+    }
+    if before.mcp_overrides != after.mcp_overrides {
+        let overrides = after
+            .mcp_overrides
+            .iter()
+            .filter(|(name, enabled)| {
+                before.mcp_overrides.get(*name) != Some(*enabled)
+                    && !after.mcp.iter().any(|server| &server.name == *name)
+            })
+            .map(|(name, enabled)| (name.clone(), *enabled))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if !overrides.is_empty() {
+            crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+            crate::mcp::apply_overrides(session, &overrides, false)
+                .await
+                .map_err(resource_error)?;
+            state.callbacks.register_mcp_tools(session).await;
+        }
+    }
+    if before.copilot_instruction_exclusions != after.copilot_instruction_exclusions {
+        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        session
+            .change_instruction_exclusions(
+                request.workspace.as_ref(),
+                &after.copilot_instruction_exclusions,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn update_options(
+    session: &crate::handle::CopilotSession,
+    exclude_tools: Option<Vec<String>>,
+    skills: Option<&std::collections::BTreeMap<String, bool>>,
+) -> Result<(), ProviderError> {
+    use copilot_sdk::rpc::{
+        SessionUpdateOptionsParams, SessionUpdateSkillOptions, SessionUpdateToolOptions,
+    };
+    let patch = SessionUpdateOptionsParams {
+        tools: exclude_tools.map(|excluded_tools| SessionUpdateToolOptions {
+            excluded_tools: Some(excluded_tools),
+            ..Default::default()
+        }),
+        skills: skills.map(|skills| SessionUpdateSkillOptions {
+            disabled_skills: Some(crate::session::excluded(skills).unwrap_or_default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let rpc = session.inner.rpc();
+    let confirmed = crate::operation::wait(rpc.options().update(patch))
+        .await?
+        .map_err(|cause| {
+            crate::error::sdk_failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Transport,
+                cause,
+            )
+        })?;
+    if !confirmed.success {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderFailureKind::Rejected,
+        ));
+    }
+    if let Some(skills) = skills {
+        session
+            .reconcile_skills(skills)
+            .await
+            .map_err(|error| error.for_operation(ProviderOperation::ThreadConfigure))?;
+    }
+    Ok(())
+}
+
+fn resource_error(error: crate::CopilotError) -> ProviderError {
+    error.into_provider().unwrap_or_else(|cause| {
+        crate::error::contextual_failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderFailureKind::Runtime,
+            cause,
+        )
+    })
 }
 
 pub(super) fn resolve_model_selection(

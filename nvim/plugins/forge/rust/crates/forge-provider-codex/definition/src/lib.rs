@@ -8,8 +8,8 @@ use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
     capability::{
-        CapabilityApplication::ReopenSession, CapabilityId, CapabilityRestriction,
-        FeatureLimitation, Support,
+        CapabilityApplication::{Idle, ReopenSession},
+        CapabilityId, CapabilityRestriction, FeatureLimitation, Support,
     },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
@@ -249,17 +249,19 @@ fn capability() -> ProviderCapability {
             } else {
                 Vec::new()
             },
-            // Configure releases the native writer and starts or resumes a thread on the same server.
+            // Update turn defaults on the live thread. Replace the writer for launch-time resources.
             applications: vec![
-                (CapabilityId::ModelSelection, ReopenSession),
-                (CapabilityId::EffortSelection, ReopenSession),
-                (CapabilityId::FastMode, ReopenSession),
-                (CapabilityId::UltrafastMode, ReopenSession),
-                (CapabilityId::FilesystemAccess, ReopenSession),
-                (CapabilityId::OsSandbox, ReopenSession),
+                (CapabilityId::ModelSelection, Idle),
+                (CapabilityId::EffortSelection, Idle),
+                (CapabilityId::FastMode, Idle),
+                (CapabilityId::UltrafastMode, Idle),
+                (CapabilityId::FilesystemAccess, Idle),
+                (CapabilityId::OsSandbox, Idle),
+                (CapabilityId::IsolationMode, ReopenSession),
                 (CapabilityId::NativeAgentSuppression, ReopenSession),
                 (CapabilityId::SkillMutation, ReopenSession),
                 (CapabilityId::McpMutation, ReopenSession),
+                (CapabilityId::McpDefinition, ReopenSession),
             ],
             limitations: vec![FeatureLimitation {
                 id: CapabilityId::FilesystemAccess,

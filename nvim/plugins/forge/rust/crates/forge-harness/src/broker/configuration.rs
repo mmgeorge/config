@@ -51,18 +51,21 @@ impl From<&crate::settings::PortableSettings> for ResourceSelection {
 impl ResourceSelection {
     fn changes(
         &self,
+        provider: &str,
         desired: &crate::settings::PortableSettings,
         fields: &[String],
     ) -> Vec<CapabilityId> {
-        let mut changed = Vec::new();
+        let mut changed = crate::settings::mcp_changes(
+            provider,
+            &self.mcp,
+            &desired.mcp,
+            fields.iter().any(|field| field == "mcp_definition"),
+        );
         if self.native_agents != desired.subagent_tools.unwrap_or(true) {
             changed.push(CapabilityId::NativeAgentSuppression);
         }
         if self.skill != desired.skill || fields.iter().any(|field| field == "skill_definition") {
             changed.push(CapabilityId::SkillMutation);
-        }
-        if self.mcp != desired.mcp || fields.iter().any(|field| field == "mcp_definition") {
-            changed.push(CapabilityId::McpMutation);
         }
         changed
     }
@@ -242,6 +245,7 @@ impl Drop for ConfigurationWriteGuard {
 }
 
 pub(super) struct ConfigurationAuthority {
+    _model_guard: tokio::sync::watch::Receiver<()>,
     session: crate::session::HarnessSession,
     pub(super) task: Option<crate::task::Task>,
     provider: Arc<Provider>,
@@ -455,7 +459,10 @@ fn access_changes(
     after: &crate::session::AccessPolicy,
     changed: &mut Vec<CapabilityId>,
 ) {
-    if before.sandbox != after.sandbox || before.isolation_mode != after.isolation_mode {
+    if before.isolation_mode != after.isolation_mode {
+        changed.push(CapabilityId::IsolationMode);
+    }
+    if before.sandbox != after.sandbox {
         changed.push(CapabilityId::OsSandbox);
     }
     if before.read_access != after.read_access
@@ -672,6 +679,27 @@ impl HarnessBroker {
             request: self.provider_catalog_request()?,
             inherited: InheritedModelSettings::of(&self.session),
         })
+    }
+
+    /// Let an in-flight edit finish before correcting its model. Recheck under the
+    /// broker lock because another edit can start while the catalog task wakes.
+    pub(crate) async fn apply_startup_catalog(
+        broker: &tokio::sync::Mutex<Self>,
+        catalog: ModelCatalogResult,
+    ) -> Result<Option<SessionEvent>> {
+        loop {
+            let readers = {
+                let mut broker = broker.lock().await;
+                if broker.configuration_readers.is_closed() {
+                    return broker.apply_inherited_model_settings(
+                        &catalog.inherited,
+                        catalog.models.as_deref(),
+                    );
+                }
+                broker.configuration_readers.clone()
+            };
+            readers.closed().await;
+        }
     }
 
     /// Correct inherited tuning that `models` does not offer, unless a configuration has replaced
@@ -996,6 +1024,7 @@ impl HarnessBroker {
         let desired = self.configuration_defaults(&mut params)?;
         let changed_resources = desired.as_ref().map_or_else(Vec::new, |settings| {
             self.resource_selection.changes(
+                &self.session.provider,
                 settings,
                 params.setting_fields.as_deref().unwrap_or_default(),
             )
@@ -1738,6 +1767,7 @@ impl HarnessBroker {
 
     pub(super) fn capture_configuration_authority(&self) -> Result<Box<ConfigurationAuthority>> {
         Ok(Box::new(ConfigurationAuthority {
+            _model_guard: self.configuration_readers.subscribe(),
             session: self.session.clone(),
             task: self.task_controller.current()?,
             provider: Arc::clone(&self.provider),
@@ -2206,6 +2236,34 @@ mod owned_tests {
     }
 
     #[tokio::test]
+    async fn startup_model_correction_waits_for_an_unrelated_session_edit() -> Result<()> {
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
+        broker.new_session_model_verified = false;
+        broker.session.model = "retired".into();
+        let catalog = ModelCatalogResult {
+            inherited: InheritedModelSettings::of(&broker.session),
+            models: Some(effort_catalog()),
+        };
+        let preparation = broker.prepare_configuration(SettingsFields {
+            show_sticky_prompt: Some(false),
+            ..Default::default()
+        })?;
+        let candidate = broker.build_configuration_candidate(preparation, &[])?;
+        let broker = tokio::sync::Mutex::new(broker);
+        let mut correction = std::pin::pin!(HarnessBroker::apply_startup_catalog(&broker, catalog));
+        assert!(futures_util::poll!(correction.as_mut()).is_pending());
+        broker
+            .lock()
+            .await
+            .commit_configuration_candidate(candidate)?;
+        assert!(correction.await?.is_some());
+        assert_eq!(broker.lock().await.session.model, "mock-model");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn configuration_collects_only_for_changed_restart_settings() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
@@ -2214,7 +2272,7 @@ mod owned_tests {
         descriptor.capability.catalog.mcp = true;
         descriptor.capability.catalog.skill = true;
         descriptor.capability.integration.applications = vec![(
-            CapabilityId::McpMutation,
+            CapabilityId::McpDefinition,
             CapabilityApplication::RestartProcess,
         )];
         let manifest = forge_provider_api::CapabilityManifest::from_descriptor(descriptor);
@@ -2224,7 +2282,7 @@ mod owned_tests {
             configuration_effect(
                 &broker.session,
                 &broker.session,
-                resources.changes(&defaults, fields),
+                resources.changes(&broker.session.provider, &defaults, fields),
                 &manifest,
             )
         };
@@ -2238,6 +2296,28 @@ mod owned_tests {
             ConfigurationEffect::Native(CapabilityApplication::RestartProcess)
         );
         Ok(())
+    }
+
+    #[test]
+    fn mixed_server_edits_plan_native_overrides_and_launches_independently() {
+        let defaults = crate::settings::PortableSettings::default();
+        let mut desired = defaults.clone();
+        let native = "native:sample:orchard".to_owned();
+        desired.mcp.insert(native.clone(), false);
+        let resources = ResourceSelection::from(&defaults);
+        assert_eq!(
+            resources.changes("sample", &desired, &[]),
+            [CapabilityId::McpMutation]
+        );
+        let selected = ResourceSelection::from(&desired);
+        desired.mcp.insert("greenhouse".to_owned(), true);
+        assert_eq!(
+            selected.changes("sample", &desired, &[]),
+            [CapabilityId::McpDefinition]
+        );
+        let mixed = [CapabilityId::McpMutation, CapabilityId::McpDefinition];
+        assert_eq!(resources.changes("sample", &desired, &[]), mixed);
+        assert_eq!(selected.changes("sample", &defaults, &[]), mixed);
     }
 
     /// Persist ordered identity before inbox delivery.

@@ -74,7 +74,27 @@ impl<'a> CodexSecurity<'a> {
 
     /// Replace sticky runtime roots on every turn, including return to ordinary work.
     pub(super) fn turn(&self, workspace: &str, isolated: bool, background: bool) -> TurnSecurity {
-        let sandbox_policy = if isolated || background || self.read_only() {
+        TurnSecurity {
+            runtime_workspace_roots: self
+                .access
+                .effective_write_roots
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| vec![workspace.to_owned()]),
+            approval_policy: if isolated { "never" } else { "untrusted" },
+            approvals_reviewer: "user",
+            sandbox_policy: self.sandbox_policy(workspace, isolated, background),
+        }
+    }
+
+    /// Build the native policy shared by thread updates and turn starts.
+    pub(super) fn sandbox_policy(
+        &self,
+        workspace: &str,
+        isolated: bool,
+        background: bool,
+    ) -> SandboxPolicy {
+        if isolated || background || self.read_only() {
             SandboxPolicy::ReadOnly {
                 network_access: !(isolated || background),
             }
@@ -87,17 +107,6 @@ impl<'a> CodexSecurity<'a> {
             }
         } else {
             SandboxPolicy::DangerFullAccess
-        };
-        TurnSecurity {
-            runtime_workspace_roots: self
-                .access
-                .effective_write_roots
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| vec![workspace.to_owned()]),
-            approval_policy: if isolated { "never" } else { "untrusted" },
-            approvals_reviewer: "user",
-            sandbox_policy,
         }
     }
 
@@ -145,13 +154,13 @@ pub(super) struct TurnSecurity {
     sandbox_policy: SandboxPolicy,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-enum SandboxPolicy {
+pub(super) enum SandboxPolicy {
     ReadOnly {
         network_access: bool,
     },

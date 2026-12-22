@@ -169,6 +169,24 @@ struct ThreadConfig<'a> {
 /// A turn with complete per-invocation overrides.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateThreadSettings<'a> {
+    pub thread_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<crate::security::SandboxPolicy>,
+}
+
+/// Acknowledge a settings update after the app-server applies it.
+#[derive(serde::Deserialize)]
+pub(crate) struct UpdatedThreadSettings {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct StartTurn<'a> {
     thread_id: &'a str,
     input: Vec<Input>,

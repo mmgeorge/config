@@ -214,6 +214,10 @@ fn capability() -> ProviderCapability {
                     id: CapabilityId::McpMutation,
                     support: Support::Unsupported,
                 },
+                FeatureLimitation {
+                    id: CapabilityId::McpDefinition,
+                    support: Support::Unsupported,
+                },
             ],
             ..Default::default()
         },

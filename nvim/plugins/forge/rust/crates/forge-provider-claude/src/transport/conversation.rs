@@ -13,14 +13,12 @@ use super::wire::content::InputBlock;
 use super::wire::control::ControlReply;
 use super::wire::control::{
     FlagSettings, Hook, Hooks, InboundControlRequest, Initialize, InitializeResponse,
-    OutboundControl,
+    McpSetServersResponse, OutboundControl,
 };
 use super::wire::stdin::UserInput;
 use super::wire::stdout::{RateLimit, ResultFrame, StdoutFrame, SystemFrame, Window};
 use super::{ClaudeTransport, FrameHandler, TransportFailure};
-use crate::process::{
-    ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, McpServer, SessionStart,
-};
+use crate::process::{ClaudeCommand, ClaudeLauncher, LaunchSpec, McpServer, SessionStart};
 use crate::session::ClaudeSessionState;
 use async_trait::async_trait;
 use forge_provider_api::context::{
@@ -184,7 +182,6 @@ pub(crate) struct ConversationOptions {
     pub workspace: String,
     pub system_instructions: String,
     pub mcp_servers: BTreeMap<String, McpServer>,
-    pub mcp_directory: Option<std::path::PathBuf>,
     pub resources: crate::process::ResourceSettings,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -719,15 +716,18 @@ impl ClaudeConversation {
     /// Replace the launch-time resources and restart the idle process on the same session.
     pub(crate) async fn reconfigure(
         &self,
+        model: &str,
+        effort: Option<String>,
         mcp_servers: BTreeMap<String, McpServer>,
-        mcp_directory: Option<std::path::PathBuf>,
         resources: crate::process::ResourceSettings,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<(), ProviderError> {
         {
             let mut options = self.options.write().await;
+            options.model = Some(model.to_owned());
+            options.effort = effort;
+            options.planning = false;
             options.mcp_servers = mcp_servers;
-            options.mcp_directory = mcp_directory;
             options.resources = resources;
         }
         self.restart(
@@ -739,6 +739,24 @@ impl ClaudeConversation {
             cleanup,
         )
         .await
+    }
+
+    /// Apply managed servers on the current process and carry them into subsequent launches.
+    pub(crate) async fn configure_mcp(
+        &self,
+        servers: BTreeMap<String, McpServer>,
+    ) -> Result<(), ProviderError> {
+        let transport = self.live.read().await.transport.clone();
+        let previous = self.options.read().await.mcp_servers.clone();
+        set_mcp_servers(
+            &transport,
+            ProviderOperation::ThreadConfigure,
+            &previous,
+            &servers,
+        )
+        .await?;
+        self.options.write().await.mcp_servers = servers;
+        Ok(())
     }
 
     /// Close the idle process and resume the session in a new one.
@@ -878,7 +896,13 @@ async fn launch(
             ProviderFailureKind::BindingClosed,
         ));
     }
-    let spec = launch_spec(options, start)?;
+    let spec = LaunchSpec {
+        start,
+        model: options.model.clone().filter(|model| model != "default"),
+        effort: options.effort.clone(),
+        planning: options.planning,
+        resources: options.resources.clone(),
+    };
     let io = launcher.launch(ClaudeCommand {
         process_owner: options.process_owner.as_deref(),
         workspace: &options.workspace,
@@ -945,6 +969,23 @@ async fn launch(
         .validate(initialized.claude_code_version.as_deref())
     {
         let cause = ProviderError::from(error);
+        return Err(match transport.shutdown().await {
+            Ok(()) => cause,
+            Err(cleanup) => ProviderError::Combined {
+                primary: Box::new(cause),
+                secondary: vec![cleanup],
+            },
+        });
+    }
+    if !options.mcp_servers.is_empty()
+        && let Err(cause) = set_mcp_servers(
+            &transport,
+            ProviderOperation::ThreadOpen,
+            &BTreeMap::new(),
+            &options.mcp_servers,
+        )
+        .await
+    {
         return Err(match transport.shutdown().await {
             Ok(()) => cause,
             Err(cleanup) => ProviderError::Combined {
@@ -1391,56 +1432,35 @@ pub(crate) async fn wait_command(
         .map_err(|error| failure(operation, ProviderFailureKind::Transport).with_source(error))
 }
 
-fn launch_spec(
-    options: &ConversationOptions,
-    start: SessionStart,
-) -> Result<LaunchSpec, ProviderError> {
-    let mut servers = options.mcp_servers.clone();
-    if !matches!(start, SessionStart::Ephemeral | SessionStart::AgentCatalog) {
-        servers.insert(
-            crate::tools::targets::HOST_TOOL_SERVER.to_owned(),
-            McpServer::Sdk {
-                name: crate::tools::targets::HOST_TOOL_SERVER,
-            },
-        );
+async fn set_mcp_servers(
+    transport: &ClaudeTransport,
+    operation: ProviderOperation,
+    previous: &BTreeMap<String, McpServer>,
+    desired: &BTreeMap<String, McpServer>,
+) -> Result<(), ProviderError> {
+    let mut servers = desired.clone();
+    let host = crate::tools::targets::HOST_TOOL_SERVER;
+    servers.insert(host.to_owned(), McpServer::Sdk { name: host });
+    let response: McpSetServersResponse = transport
+        .request(OutboundControl::McpSetServers { servers })
+        .await
+        .map_err(|error| match error {
+            // The CLI can include the submitted server configuration in a diagnostic.
+            TransportFailure::Rejected { .. } => failure(operation, ProviderFailureKind::Rejected),
+            error => transport_error(operation, error),
+        })?
+        .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+    // A configured server can still be connecting or report an error in the MCP inventory.
+    let missing_addition = desired
+        .iter()
+        .any(|(name, server)| previous.get(name) != Some(server) && !response.added.contains(name));
+    let missing_removal = previous
+        .keys()
+        .any(|name| !desired.contains_key(name) && !response.removed.contains(name));
+    if missing_addition || missing_removal {
+        return Err(failure(operation, ProviderFailureKind::Protocol));
     }
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Config {
-        mcp_servers: BTreeMap<String, McpServer>,
-    }
-    let config = serde_json::to_string(&Config {
-        mcp_servers: servers,
-    })
-    .map_err(|error| {
-        failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error)
-    })?;
-    // Selected servers can carry credentials; only the built-in host server may stay inline.
-    let mcp_config = match &options.mcp_directory {
-        Some(profile) => {
-            let path = profile.join("forge-mcp-config.json");
-            std::fs::write(&path, config).map_err(|error| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
-                    .with_source(error)
-            })?;
-            McpConfig::File(path)
-        }
-        None if options.mcp_servers.is_empty() => McpConfig::Inline(config),
-        None => {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
-            ));
-        }
-    };
-    Ok(LaunchSpec {
-        start,
-        model: options.model.clone().filter(|model| model != "default"),
-        effort: options.effort.clone(),
-        planning: options.planning,
-        mcp_config,
-        resources: options.resources.clone(),
-    })
+    Ok(())
 }
 
 fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize {
@@ -1515,7 +1535,6 @@ pub(crate) async fn workspace_catalog(
         workspace: workspace.to_owned(),
         system_instructions: String::new(),
         mcp_servers: BTreeMap::new(),
-        mcp_directory: None,
         resources: Default::default(),
         model: None,
         effort: None,

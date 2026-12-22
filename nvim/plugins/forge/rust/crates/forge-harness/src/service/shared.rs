@@ -790,7 +790,7 @@ async fn settings(
                         crate::settings::ImportedResource::Skill { .. } => {
                             CapabilityId::SkillMutation
                         }
-                        crate::settings::ImportedResource::Mcp { .. } => CapabilityId::McpMutation,
+                        crate::settings::ImportedResource::Mcp { .. } => CapabilityId::McpDefinition,
                     })
                     .collect(),
                 || {
@@ -886,15 +886,13 @@ async fn settings(
                 Edit::Portable(desired) => *desired,
                 Edit::Import(_) => unreachable!("import handled separately"),
             };
+            let mut changes = crate::settings::mcp_changes(provider, &previous.mcp, &desired.mcp, false);
+            if previous.skill != desired.skill {
+                changes.push(CapabilityId::SkillMutation);
+            }
             commit_resource_settings(
                 controller.as_deref(),
-                [
-                    (previous.skill != desired.skill).then_some(CapabilityId::SkillMutation),
-                    (previous.mcp != desired.mcp).then_some(CapabilityId::McpMutation),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
+                changes,
                 || {
                     settings.update_operation(
                         revision,

@@ -1608,8 +1608,11 @@ and a change made with the effort keys or a picker during a turn, which restarts
 turn on the new settings, until that restart applies it. A change made while the turn's
 prompt is still being sent waits until the provider has started the turn, then restarts it
 the same way. Running checks continue across a model change. The provider controls
-how the restart affects its native children. Claude restarts to load skill or MCP
-changes. An idle or paused change shows
+how the restart affects its native children. Restarting a turn usually keeps the
+same CLI and conversation. Claude relaunches for skill changes, native MCP
+preferences and subagent tools. Forge-managed MCP servers update in place on
+Claude. See [when provider settings apply](../contributing/architecture/provider-configuration.md#configuration-timing)
+for the full comparison. An idle or paused change shows
 its value at once and no marker, though the host takes a second or two to check it
 against the provider's model list before it applies. The marker disappears when all
 selected values are applied, and a rejected change leaves the field with the applied

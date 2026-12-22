@@ -49,9 +49,9 @@ pub(crate) enum SessionStart {
 }
 
 /// Describe a Claude server without exposing credentials in debug output.
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub(super) enum McpServer {
+pub(crate) enum McpServer {
     Stdio {
         command: String,
         args: Vec<String>,
@@ -68,6 +68,12 @@ pub(super) enum McpServer {
     Sdk {
         name: &'static str,
     },
+}
+
+impl std::fmt::Debug for McpServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("McpServer").finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize)]
@@ -146,20 +152,7 @@ pub(crate) struct LaunchSpec {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub planning: bool,
-    pub mcp_config: McpConfig,
     pub resources: ResourceSettings,
-}
-
-/// Where the CLI reads its MCP server configuration.
-///
-/// Server entries can carry credentials such as bearer headers, and any local process can read
-/// another process's command line, so a session's configuration lives in its private profile.
-#[derive(Clone, Debug)]
-pub(crate) enum McpConfig {
-    /// A configuration that holds no credentials, passed as JSON text.
-    Inline(String),
-    /// A configuration file inside the session's private profile directory.
-    File(PathBuf),
 }
 
 /// Native tools whose effects bypass Harness ownership of agents, goals, schedules, shells,
@@ -221,11 +214,6 @@ impl LaunchSpec {
                 })
                 .expect("Claude launch settings serialize")
             ),
-            "--mcp-config".to_owned(),
-            match &self.mcp_config {
-                McpConfig::Inline(config) => config.clone(),
-                McpConfig::File(path) => path.display().to_string(),
-            },
             format!("--disallowedTools={}", disallowed.join(",")),
             format!(
                 "--permission-mode={}",
@@ -277,6 +265,7 @@ impl LaunchSpec {
                     arguments.push("--safe-mode".to_owned());
                 }
                 arguments.push("--strict-mcp-config".to_owned());
+                arguments.push("--mcp-config={\"mcpServers\":{}}".to_owned());
                 arguments.push("--no-session-persistence".to_owned());
                 arguments.push("--tools=".to_owned());
                 arguments.push("--permission-prompts=none".to_owned());

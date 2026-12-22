@@ -5,18 +5,20 @@ use super::background::{start_background_reader, stop_background_reader};
 use super::close::release_native_thread_writer;
 use super::history::NativeHistory;
 use super::open::initialize_connection;
-use super::session::{CodexBinding, ThreadReply, native_model_confirmation};
+use super::session::{CodexBinding, ThreadReply, native_model_confirmation, resolve_native_model};
 use super::terminal::terminal_inventory;
 use super::turn::collect_retired;
 use crate::error::{combine_primary, connection_failure, failure};
 use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
-use crate::transport::requests::{History, Model, OpenThread};
+use crate::transport::requests::{
+    History, Model, OpenThread, UpdateThreadSettings, UpdatedThreadSettings,
+};
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::generation::ReasoningSelection;
-use forge_provider_api::session::{BindingId, ModelSelection};
+use forge_provider_api::session::{BindingId, ModelSelection, SessionConfiguration};
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::sync::Arc;
@@ -46,42 +48,52 @@ impl CodexProvider {
                 ProviderFailureKind::ExecutionActive,
             ));
         }
-        let history = session.history.lock_unpoisoned().clone();
-        let mut selection = configuration.resources.clone();
-        selection.native_agents &= session.interactive;
-        let mut next_resources = CodexResources::new(selection);
-        // Validate read-only native defaults and surviving resources while the existing reader remains authoritative.
-        let current_rpc = session.rpc.lock().await;
-        let prepared = async {
-            let thread = session.history_id();
-            if session
-                .normalization
-                .lock()
-                .await
-                .has_pending_background_tools()
-                || !terminal_inventory(&session, thread.as_str())
-                    .await?
-                    .is_empty()
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::ResourceConflict,
-                ));
-            }
-            resolve_model(
-                &current_rpc,
-                &configuration.model,
-                ProviderOperation::ThreadConfigure,
-            )
-            .await
+        let current = session.configuration.lock().await.clone();
+        let mut previous_resources = current.resources.clone();
+        let mut resources = configuration.resources.clone();
+        previous_resources.native_agents &= session.interactive;
+        resources.native_agents &= session.interactive;
+        let needs_thread_settings = previous_resources != resources
+            || current.access.isolation_mode != configuration.access.isolation_mode;
+        let model_changed = current.model != configuration.model;
+        let rpc = session.rpc.lock().await;
+        let model = if model_changed || needs_thread_settings {
+            Some(configuration_model(&rpc, &configuration.model).await?)
+        } else {
+            None
+        };
+        if needs_thread_settings
+            || needs_model_reopen(&rpc, &current, resources.native_agents, model.as_ref()).await?
+        {
+            return self
+                .reopen_configured_thread(
+                    &session,
+                    &configuration,
+                    &security,
+                    CodexResources::new(resources),
+                    model.expect("thread replacement resolves its model"),
+                )
+                .await;
         }
-        .await;
-        let model_parameters = prepared.map_err(configuration_preflight_error)?;
+        update_thread_settings(&session, &rpc, &configuration, &current, model.as_ref()).await
+    }
+
+    async fn reopen_configured_thread(
+        &self,
+        session: &Arc<CodexBinding>,
+        configuration: &SessionConfiguration,
+        security: &CodexSecurity<'_>,
+        mut next_resources: CodexResources,
+        model_parameters: Model,
+    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+        let current_rpc = session.rpc.lock().await;
+        require_collected_background(session).await?;
+        let history = session.history.lock_unpoisoned().clone();
         crate::operation::mark_changed();
         crate::operation::check()?;
-        if let Err(error) = stop_background_reader(&session).await {
+        if let Err(error) = stop_background_reader(session).await {
             return Err(invalidate_configuration(
-                &session,
+                session,
                 error,
                 forge_provider_api::ProviderPhase::Collection,
             ));
@@ -93,12 +105,12 @@ impl CodexProvider {
             .mcp_aliases()
             .into_keys()
             .collect::<Vec<_>>();
-        let next_runtime = session.runtime.lock().await.clone();
-        let connection = match next_runtime.connect().await {
+        let runtime = session.runtime.lock().await.clone();
+        let connection = match runtime.connect().await {
             Ok(connection) => connection,
             Err(error) => {
                 return Err(invalidate_configuration(
-                    &session,
+                    session,
                     connection_failure(ProviderOperation::ThreadConfigure, error),
                     forge_provider_api::ProviderPhase::Preparation,
                 ));
@@ -114,9 +126,6 @@ impl CodexProvider {
                 .await?;
             config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
             let thread_id = session.history_id();
-            let model = configuration.model.clone();
-            let access = configuration.access.clone();
-            let approval = configuration.approval;
             let resume =
                 matches!(&history, NativeHistory::Established(_)).then_some(thread_id.as_str());
             let parameters = OpenThread::new(
@@ -124,7 +133,7 @@ impl CodexProvider {
                 History::open(resume, &session.native_tools, false),
                 &session.system_instructions,
                 &model_parameters,
-                &security,
+                security,
                 &config,
                 false,
             );
@@ -176,9 +185,6 @@ impl CodexProvider {
             }
             let model_provider = applied.model_provider.clone();
             Ok::<_, ProviderError>((
-                model,
-                access,
-                approval,
                 next_id,
                 native_model_confirmation(&applied)?,
                 model_provider,
@@ -186,12 +192,12 @@ impl CodexProvider {
             ))
         }
         .await;
-        let (model, access, approval, next_history, native_confirmation, model_provider, native_agents) =
+        let (next_history, native_confirmation, model_provider, native_agents) =
             match resumed {
                 Ok(settings) => settings,
                 Err(error) => {
                     let primary = invalidate_configuration(
-                        &session,
+                        session,
                         error,
                         forge_provider_api::ProviderPhase::Preparation,
                     );
@@ -208,7 +214,6 @@ impl CodexProvider {
             .lock()
             .await
             .retain(|rpc| !Arc::ptr_eq(rpc, &next_rpc));
-        *session.runtime.lock().await = next_runtime.clone();
         {
             let mut context = session.mcp_context.lock().await;
             context.set_bindings(next_resources.mcp_aliases());
@@ -217,19 +222,15 @@ impl CodexProvider {
         *session.resources.lock().await = next_resources;
         *session.child_threads.lock().await = Default::default();
         session.native_agents.store(native_agents, Ordering::Release);
-        *session.model.lock().await = model;
         *session.native_confirmation.lock().await = native_confirmation;
         *session.native_model_provider.lock().await = model_provider;
-        *session.access.lock().await = access;
-        *session.approval.lock().await = approval;
-        *session.configuration.lock().await = configuration.clone();
         if matches!(&history, NativeHistory::Virgin(_)) {
             *session.history.lock_unpoisoned() = NativeHistory::Virgin(next_history.clone());
         }
         session.retired_rpcs.lock().await.push(old_rpc);
-        if let Err(error) = collect_retired(&session).await {
+        if let Err(error) = collect_retired(session).await {
             return Err(invalidate_configuration(
-                &session,
+                session,
                 error,
                 forge_provider_api::ProviderPhase::Collection,
             ));
@@ -245,16 +246,16 @@ impl CodexProvider {
                 .await
         {
             return Err(invalidate_configuration(
-                &session,
+                session,
                 error.into(),
                 forge_provider_api::ProviderPhase::Observation,
             ));
         }
-        match start_background_reader(&session).await {
+        match start_background_reader(session).await {
             Ok(Some(start)) => {
                 if start.send(()).is_err() {
                     return Err(invalidate_configuration(
-                        &session,
+                        session,
                         failure(
                             ProviderOperation::ThreadConfigure,
                             ProviderFailureKind::Runtime,
@@ -266,18 +267,121 @@ impl CodexProvider {
             Ok(None) => {}
             Err(error) => {
                 return Err(invalidate_configuration(
-                    &session,
+                    session,
                     error,
                     forge_provider_api::ProviderPhase::Collection,
                 ));
             }
         }
-        Ok(forge_provider_api::ConfiguredSession {
-            configuration,
-            capabilities: session.capabilities.clone(),
-            watermark: session.sink.watermark(),
-        })
+        Ok(commit_configuration(session, configuration).await)
     }
+}
+
+/// Preserve the existing writer, reader, and history while updating turn defaults.
+async fn update_thread_settings(
+    session: &CodexBinding,
+    rpc: &NativeRpc,
+    configuration: &SessionConfiguration,
+    previous: &SessionConfiguration,
+    model: Option<&Model>,
+) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+    let sandbox = |access| {
+        CodexSecurity::new(access)
+            .map(|security| security.sandbox_policy(&session.workspace, false, session.background))
+    };
+    let policy = sandbox(&configuration.access)?;
+    let sandbox_policy = (policy != sandbox(&previous.access)?).then_some(policy);
+    if sandbox_policy.is_some() {
+        require_collected_background(session).await?;
+    }
+    if model.is_none() && sandbox_policy.is_none() {
+        crate::operation::check()?;
+        return Ok(commit_configuration(session, configuration).await);
+    }
+    let operation = ProviderOperation::ThreadConfigure;
+    let confirmation = resolve_native_model(model.map(|model| model.model.as_str()), operation)?;
+    let history = session.history_id();
+    let request = UpdateThreadSettings {
+        thread_id: history.as_str(),
+        model: model.map(|model| model.model.as_str()),
+        effort: model.and_then(|model| model.reasoning.as_deref()),
+        service_tier: model.map(|model| model.service_tier),
+        sandbox_policy,
+    };
+    rpc.request_typed::<UpdatedThreadSettings>("thread/settings/update", request, operation)
+        .await
+        .map_err(|error| live_configuration_error(session, error))?;
+    if confirmation.is_some() {
+        *session.native_confirmation.lock().await = confirmation;
+    }
+    Ok(commit_configuration(session, configuration).await)
+}
+
+async fn needs_model_reopen(
+    rpc: &NativeRpc,
+    current: &SessionConfiguration,
+    delegation: bool,
+    desired: Option<&Model>,
+) -> Result<bool, ProviderError> {
+    let Some(desired) = desired.filter(|model| delegation || model.reasoning.is_none()) else {
+        return Ok(false);
+    };
+    let previous = configuration_model(rpc, &current.model).await?;
+    // Thread updates cannot install role files or clear a sticky effort with null.
+    Ok((delegation && previous.supports_v2 != desired.supports_v2)
+        || (previous.reasoning.is_some() && desired.reasoning.is_none()))
+}
+
+async fn configuration_model(
+    rpc: &NativeRpc,
+    selection: &ModelSelection,
+) -> Result<Model, ProviderError> {
+    resolve_model(rpc, selection, ProviderOperation::ThreadConfigure)
+        .await
+        .map_err(configuration_preflight_error)
+}
+
+async fn require_collected_background(session: &CodexBinding) -> Result<(), ProviderError> {
+    let thread = session.history_id();
+    let pending = session
+        .normalization
+        .lock()
+        .await
+        .has_pending_background_tools();
+    if pending
+        || !terminal_inventory(session, thread.as_str())
+            .await
+            .map_err(configuration_preflight_error)?
+            .is_empty()
+    {
+        return Err(configuration_preflight_error(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderFailureKind::ResourceConflict,
+        )));
+    }
+    Ok(())
+}
+
+async fn commit_configuration(
+    session: &CodexBinding,
+    configuration: &SessionConfiguration,
+) -> forge_provider_api::ConfiguredSession {
+    *session.configuration.lock().await = configuration.clone();
+    forge_provider_api::ConfiguredSession {
+        configuration: configuration.clone(),
+        capabilities: session.capabilities.clone(),
+        watermark: session.sink.watermark(),
+    }
+}
+
+fn live_configuration_error(session: &CodexBinding, error: ProviderError) -> ProviderError {
+    use forge_provider_api::ProviderPhase;
+    if error.primary_failure().is_some_and(|failure| {
+        failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
+    }) {
+        return error;
+    }
+    invalidate_configuration(session, error, ProviderPhase::Observation)
 }
 
 /// Preserve the live observer and unchanged binding disposition after read-only configuration preflight fails.

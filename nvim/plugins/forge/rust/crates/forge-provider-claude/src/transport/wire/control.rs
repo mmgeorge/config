@@ -206,6 +206,9 @@ pub(crate) enum OutboundControl {
         server_name: String,
         message: crate::tools::ListChanged,
     },
+    McpSetServers {
+        servers: std::collections::BTreeMap<String, crate::process::McpServer>,
+    },
     McpStatus {},
     GetContextUsage {},
 }
@@ -222,10 +225,18 @@ impl OutboundControl {
             Self::RenameSession { .. } => "rename_session",
             Self::ApplyFlagSettings { .. } => "apply_flag_settings",
             Self::McpMessage { .. } => "mcp_message",
+            Self::McpSetServers { .. } => "mcp_set_servers",
             Self::McpStatus {} => "mcp_status",
             Self::GetContextUsage {} => "get_context_usage",
         }
     }
+}
+
+/// Confirm which server definitions the CLI added and removed.
+#[derive(Deserialize)]
+pub(crate) struct McpSetServersResponse {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 /// Decode only displayable fields, ignoring credentials and launch parameters.

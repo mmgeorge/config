@@ -20,8 +20,9 @@
 //! that no saved conversation exists. Only that specific resume failure lets
 //! the adapter start fresh. Other failures propagate to Harness.
 //!
-//! A loaded thread can ignore settings passed to resume. When configuration
-//! requires replacement, `provider/configure.rs` first releases the old writer.
+//! Update model defaults and native sandbox policy on the live thread. A loaded
+//! thread can ignore settings passed to resume, so release its writer before
+//! applying resources that require replacement.
 //! A fresh thread can be replaced with a new one only until the first possible
 //! input write. After that, even a lost acknowledgement requires preserving
 //! its history. During writer release, `provider/close.rs` subscribes to

@@ -108,20 +108,36 @@ impl ClaudeProvider {
             ProviderOperation::ThreadConfigure,
             &configuration.resources.mcp,
         )?;
-        let resources_changed =
-            !same_resources(&*session.selection.lock().await, &configuration.resources);
-        if let Err(error) = configure_model(
-            &session,
-            &configuration.model,
-            forge_provider_api::ExecutionMode::Default,
-        )
-        .await
-        {
-            if matches!(&error, ProviderError::Unsupported(_))
-                || matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == FailureDisposition::Unchanged)
-            {
-                return Err(error);
-            }
+        let resources = &configuration.resources;
+        let selection = session.selection.lock().await;
+        let restart = selection.native_agents != resources.native_agents
+            || selection.skill_overrides != resources.skill_overrides
+            || selection.mcp_overrides != resources.mcp_overrides;
+        let mcp_changed = selection.mcp != resources.mcp;
+        drop(selection);
+        let model = configuration.model.model.as_deref().unwrap_or("default");
+        let effort = resolve_effort(&session, &configuration.model).await?;
+        let result = if restart {
+            session
+                .conversation
+                .reconfigure(
+                    model,
+                    effort,
+                    servers,
+                    crate::process::ResourceSettings::new(resources),
+                    &session.cleanup,
+                )
+                .await
+        } else {
+            configure_in_place(
+                &session,
+                model,
+                effort.as_deref(),
+                mcp_changed.then_some(servers),
+            )
+            .await
+        };
+        if let Err(error) = result {
             let error = operation_failure(
                 ProviderOperation::ThreadConfigure,
                 &error,
@@ -130,46 +146,6 @@ impl ClaudeProvider {
             );
             session.invalidate(error.clone()).await;
             return Err(error);
-        }
-        if resources_changed {
-            let profile = crate::profile::create(
-                &self.runtime_root,
-                &session.cleanup,
-                &configuration.resources,
-                ProviderOperation::ThreadConfigure,
-            )?;
-            if let Err(error) = session
-                .conversation
-                .reconfigure(
-                    servers,
-                    profile.as_ref().map(|profile| profile.path().to_owned()),
-                    crate::process::ResourceSettings::new(&configuration.resources),
-                    &session.cleanup,
-                )
-                .await
-            {
-                let error = operation_failure(
-                    ProviderOperation::ThreadConfigure,
-                    &error,
-                    ProviderPhase::Preparation,
-                    FailureDisposition::Invalidated,
-                );
-                session.invalidate(error.clone()).await;
-                return Err(error);
-            }
-            let previous = std::mem::replace(&mut *session.profile.lock().await, profile);
-            if let Some(previous) = previous
-                && let Err(error) = previous.close(ProviderOperation::ThreadConfigure).await
-            {
-                let cause = operation_failure(
-                    ProviderOperation::ThreadConfigure,
-                    &error,
-                    ProviderPhase::Collection,
-                    FailureDisposition::Invalidated,
-                );
-                session.invalidate(cause.clone()).await;
-                return Err(cause);
-            }
         }
         *session.selection.lock().await = configuration.resources.clone();
         *session.native_model.lock().await = configuration.model.clone();
@@ -188,7 +164,23 @@ impl ClaudeProvider {
     }
 }
 
-/// Reject native controls this adapter cannot apply before allocating profiles or history.
+async fn configure_in_place(
+    session: &ClaudeBinding,
+    model: &str,
+    effort: Option<&str>,
+    servers: Option<BTreeMap<String, McpServer>>,
+) -> Result<(), ProviderError> {
+    session
+        .conversation
+        .configure(Some(model), effort, false)
+        .await?;
+    if let Some(servers) = servers {
+        session.conversation.configure_mcp(servers).await?;
+    }
+    Ok(())
+}
+
+/// Reject unsupported native controls before launching a conversation.
 pub(super) fn validate_configuration(
     model: &forge_provider_api::session::ModelSelection,
     access: &forge_provider_api::access::AccessPolicy,
@@ -238,6 +230,21 @@ pub(super) async fn configure_model(
     requested: &forge_provider_api::session::ModelSelection,
     mode: forge_provider_api::ExecutionMode,
 ) -> Result<(), ProviderError> {
+    let effort = resolve_effort(session, requested).await?;
+    session
+        .conversation
+        .configure(
+            Some(requested.model.as_deref().unwrap_or("default")),
+            effort.as_deref(),
+            mode == forge_provider_api::ExecutionMode::Planning,
+        )
+        .await
+}
+
+async fn resolve_effort(
+    session: &ClaudeBinding,
+    requested: &forge_provider_api::session::ModelSelection,
+) -> Result<Option<String>, ProviderError> {
     use forge_provider_api::generation::ReasoningSelection;
     validate_model_selection(requested)?;
     let models = session.conversation.models().await;
@@ -257,25 +264,18 @@ pub(super) async fn configure_model(
                 )
                 .into());
             }
-            Some(level.as_str())
+            Some(level.clone())
         }
-        ReasoningSelection::Lowest => Some(selected.reasoning.first().map(String::as_str).ok_or(
+ReasoningSelection::Lowest => Some(selected.reasoning.first().cloned().ok_or(
             forge_provider_api::capability::UnsupportedCapability(
                 forge_provider_api::capability::ProviderFeature::EffortSelection,
             ),
         )?),
     };
-    session
-        .conversation
-        .configure(
-            Some(model),
-            effort,
-            mode == forge_provider_api::ExecutionMode::Planning,
-        )
-        .await
+    Ok(effort)
 }
 
-/// Encode admitted MCP launches in the CLI's `--mcp-config` format.
+/// Encode admitted MCP launches in the CLI wire format.
 pub(super) fn mcp_servers(
     operation: ProviderOperation,
     launches: &[forge_provider_api::session::McpLaunch],
@@ -322,14 +322,4 @@ pub(super) fn mcp_servers(
         servers.insert(launch.name.clone(), config);
     }
     Ok(servers)
-}
-
-fn same_resources(
-    current: &forge_provider_api::session::ResourceOverrides,
-    desired: &forge_provider_api::session::ResourceOverrides,
-) -> bool {
-    current.native_agents == desired.native_agents
-        && current.skill_overrides == desired.skill_overrides
-        && current.mcp_overrides == desired.mcp_overrides
-        && current.mcp == desired.mcp
 }

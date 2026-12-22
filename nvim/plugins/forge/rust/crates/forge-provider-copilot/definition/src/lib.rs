@@ -7,7 +7,10 @@ use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
-    capability::{CapabilityApplication::ReopenSession, CapabilityId},
+    capability::{
+        CapabilityApplication::{Idle, ReopenSession},
+        CapabilityId,
+    },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
@@ -186,12 +189,12 @@ fn capability() -> ProviderCapability {
             mcp_tool_catalog: true,
             tracked_submission: true,
             native_resources: true,
-            // The SDK refreshes the session for access and resource changes.
             applications: vec![
-                (CapabilityId::FilesystemAccess, ReopenSession),
-                (CapabilityId::NativeAgentSuppression, ReopenSession),
-                (CapabilityId::SkillMutation, ReopenSession),
-                (CapabilityId::McpMutation, ReopenSession),
+                (CapabilityId::FilesystemAccess, Idle),
+                (CapabilityId::NativeAgentSuppression, Idle),
+                (CapabilityId::SkillMutation, Idle),
+                (CapabilityId::McpMutation, Idle),
+                (CapabilityId::McpDefinition, ReopenSession),
             ],
             ..Default::default()
         },

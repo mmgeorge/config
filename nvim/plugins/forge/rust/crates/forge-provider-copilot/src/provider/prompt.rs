@@ -559,6 +559,7 @@ async fn run(
             for source in result.sources {
                 if owned_session
                     .disabled_instruction_sources
+                    .lock_unpoisoned()
                     .contains(&source.id)
                 {
                     continue;

@@ -35,7 +35,7 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
 use forge_provider_runtime::pending_input::PendingInputs;
-use forge_provider_runtime::resource_cleanup::{ResourceCleanup, RetainedProfile};
+use forge_provider_runtime::resource_cleanup::ResourceCleanup;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,7 +92,6 @@ struct ClaudeBinding {
     state: Arc<ClaudeSessionState>,
     sink: ProviderEventSink,
     cleanup: ResourceCleanup,
-    profile: Mutex<Option<Arc<RetainedProfile>>>,
     selection: Mutex<forge_provider_api::session::ResourceOverrides>,
     native_model: Mutex<forge_provider_api::ModelSelection>,
     operation: Mutex<()>,
@@ -328,7 +327,7 @@ impl ClaudeProvider {
     }
 
     /// Create an owner that uses the supplied launcher for discovery and every conversation.
-    /// The runtime root holds private session profiles and pending recovery records.
+    /// The runtime root holds pending history repair records.
     pub fn with_launcher(launcher: Arc<dyn ClaudeLauncher>, runtime_root: PathBuf) -> Self {
         Self {
             launcher,

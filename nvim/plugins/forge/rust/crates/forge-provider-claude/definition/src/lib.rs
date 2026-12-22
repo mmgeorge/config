@@ -7,7 +7,10 @@ use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
-    capability::{CapabilityApplication::RestartProcess, CapabilityId},
+    capability::{
+        CapabilityApplication::{Idle, RestartProcess},
+        CapabilityId,
+    },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
@@ -207,6 +210,7 @@ fn capability() -> ProviderCapability {
                 (CapabilityId::NativeAgentSuppression, RestartProcess),
                 (CapabilityId::SkillMutation, RestartProcess),
                 (CapabilityId::McpMutation, RestartProcess),
+                (CapabilityId::McpDefinition, Idle),
             ],
             ..Default::default()
         },

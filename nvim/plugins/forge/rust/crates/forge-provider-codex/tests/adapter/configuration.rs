@@ -1,5 +1,152 @@
-//! Check configuration replacement and retained history ownership.
+//! Check live configuration, replacement, and retained history ownership.
 use super::*;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsUpdate {
+    thread_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+    sandbox_policy: Option<UpdateSandbox>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum UpdateSandbox {
+    DangerFullAccess,
+}
+
+#[tokio::test]
+async fn configures_existing_codex_thread_without_replacing_its_socket() {
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let mut updated = configuration();
+    updated.model.model = Some("native-model".into());
+    updated.access.sandbox = false;
+    let peer = async {
+        no_background_terminals(&mut socket).await;
+        let frame = answer_native_request(&mut socket, "thread/settings/update", ACK).await;
+        let request: SettingsUpdate = frame.parameters();
+        assert_eq!(request.thread_id, peer::THREAD);
+        assert_eq!(request.model.as_deref(), Some("native-model"));
+        assert_eq!(request.effort.as_deref(), Some("low"));
+        assert_eq!(
+            request.sandbox_policy,
+            Some(UpdateSandbox::DangerFullAccess)
+        );
+    };
+    let (configured, ()) = tokio::join!(
+        provider.thread_configure(context(), &session.binding.id, updated.clone()),
+        peer
+    );
+    assert_eq!(configured.unwrap().configuration, updated);
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn changes_codex_read_scope_without_a_native_request() {
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let mut desired = configuration();
+    desired.access.read_access = forge_provider_api::access::DirectoryScope::Full;
+    let configured = tokio::select! {
+        result = provider.thread_configure(context(), &session.binding.id, desired.clone()) => result.unwrap(),
+        request = receive(&mut socket) => panic!("unexpected native request {}", request.method),
+        connection = session.listener.accept() => panic!("unexpected connection {connection:?}"),
+    };
+    assert_eq!(configured.configuration, desired);
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_live_codex_update_preserves_the_existing_binding() {
+    use forge_provider_api::FailureDisposition;
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let mut updated = configuration();
+    updated.model.model = Some("native-model".into());
+    let (result, _) = tokio::join!(
+        provider.thread_configure(context(), &session.binding.id, updated.clone()),
+        answer_native_request(
+            &mut socket,
+            "thread/settings/update",
+            error(-32602, Some("model refused"))
+        )
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.message(), Some("model refused"));
+    assert_eq!(
+        error.primary_failure().unwrap().disposition(),
+        FailureDisposition::Unchanged
+    );
+    let (retry, _) = tokio::join!(
+        provider.thread_configure(context(), &session.binding.id, updated),
+        answer_native_request(&mut socket, "thread/settings/update", ACK)
+    );
+    retry.unwrap();
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_live_codex_update_reply_invalidates_configuration() {
+    use forge_provider_api::FailureDisposition;
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let mut updated = configuration();
+    updated.model.model = Some("native-model".into());
+    let (result, _) = tokio::join!(
+        provider.thread_configure(context(), &session.binding.id, updated),
+        answer_native_request(&mut socket, "thread/settings/update", Reply::Result(42))
+    );
+    let error = result.unwrap_err();
+    let failure = error.primary_failure().unwrap();
+    assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_codex_settings_resume_history_in_one_configuration_step() {
+    let history = forge_provider_api::ProviderSessionId::try_from(peer::THREAD.to_owned()).unwrap();
+    let (provider, session, _events, mut socket) =
+        open(forge_provider_api::SessionHistory::Durable {
+            resume: Some(history),
+        })
+        .await;
+    let mut desired = resource_configuration();
+    desired.model.model = Some("native-model".into());
+    let peer = async {
+        no_background_terminals(&mut socket).await;
+        let mut replacement = replacement_socket(&session).await;
+        answer_native_request(&mut replacement, "config/read", peer::native_settings()).await;
+        #[derive(Serialize)]
+        struct Subscription {
+            status: &'static str,
+        }
+        answer_native_request(
+            &mut socket,
+            "thread/unsubscribe",
+            Reply::Result(Subscription {
+                status: "unsubscribed",
+            }),
+        )
+        .await;
+        answer_native_request(&mut socket, "thread/loaded/list", empty_page()).await;
+        let resumed =
+            answer_native_request(&mut replacement, "thread/resume", opened(peer::THREAD)).await;
+        let resources = resumed.parameters::<peer::ThreadSettings>().config;
+        assert!(
+            resources
+                .skills
+                .unwrap()
+                .config
+                .iter()
+                .any(|skill| skill.name == "dock-check" && !skill.enabled)
+        );
+        replacement
+    };
+    let (result, _replacement) = tokio::join!(
+        provider.thread_configure(context(), &session.binding.id, desired.clone()),
+        peer
+    );
+    assert_eq!(result.unwrap().configuration, desired);
+    provider.shutdown(context()).await.unwrap();
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,25 +397,39 @@ async fn invalidate(
 ) -> ProviderError {
     let peer = async {
         no_background_terminals(socket).await;
-        let (stream, _) = session.listener.accept().await.unwrap();
-        let mut replacement = tokio_tungstenite::accept_async(stream).await.unwrap();
-        answer_native_request(
-            &mut replacement,
-            "initialize",
-            Reply::Result(peer::Initialize {
-                user_agent: Some("codex/0.167.0"),
-            }),
-        )
-        .await;
-        assert_eq!(receive(&mut replacement).await.method, "initialized");
+        let mut replacement = replacement_socket(session).await;
         answer_native_request(&mut replacement, "config/read", reply).await;
         replacement
     };
     let (result, _replacement) = tokio::join!(
-        provider.thread_configure(context(), &session.binding.id, configuration()),
+        provider.thread_configure(context(), &session.binding.id, resource_configuration()),
         peer
     );
     result.expect_err("replacement must fail")
+}
+
+async fn replacement_socket(session: &Session) -> Socket {
+    let (stream, _) = session.listener.accept().await.unwrap();
+    let mut replacement = tokio_tungstenite::accept_async(stream).await.unwrap();
+    answer_native_request(
+        &mut replacement,
+        "initialize",
+        Reply::Result(peer::Initialize {
+            user_agent: Some("codex/0.167.0"),
+        }),
+    )
+    .await;
+    assert_eq!(receive(&mut replacement).await.method, "initialized");
+    replacement
+}
+
+fn resource_configuration() -> forge_provider_api::SessionConfiguration {
+    let mut configuration = configuration();
+    configuration
+        .resources
+        .skill_overrides
+        .insert("dock-check".into(), false);
+    configuration
 }
 
 /// Keep native configuration text independent of observer ownership and effect classification.
@@ -280,7 +441,7 @@ async fn provider_error_message_survives_configuration_handoff() {
         let (provider, session, _events, mut socket) = open_durable().await;
         let reply = error(-32602, message);
         let (result, _) = tokio::join!(
-            provider.thread_configure(context(), &session.binding.id, configuration()),
+            provider.thread_configure(context(), &session.binding.id, resource_configuration()),
             answer_native_request(&mut socket, "thread/backgroundTerminals/list", reply)
         );
         let preflight = result.expect_err("preflight must fail");

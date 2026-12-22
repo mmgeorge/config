@@ -1,6 +1,7 @@
 use super::{SettingsStore, SkillResource};
 use crate::error::Result;
 use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
+use forge_provider_api::capability::CapabilityId;
 use forge_provider_api::registry::ProviderCatalog;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceOverrides};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
@@ -28,6 +29,38 @@ pub(crate) struct SessionResources {
     pub(crate) launch_notice: std::collections::HashMap<String, String>,
     /// Saved Copilot exclusions for the workspace being opened.
     pub(crate) copilot_instruction_exclusions: std::collections::BTreeSet<String>,
+}
+
+/// Separate native enablement from changes to the set of launched servers.
+/// Clearing an explicit native override also restores provider defaults.
+pub(crate) fn mcp_changes(
+    provider: &str,
+    previous: &BTreeMap<String, bool>,
+    desired: &BTreeMap<String, bool>,
+    definition_changed: bool,
+) -> Vec<CapabilityId> {
+    let prefix = format!("native:{provider}:");
+    let mut native = false;
+    let mut launches = definition_changed;
+    for key in previous.keys().chain(desired.keys()) {
+        if previous.get(key) == desired.get(key) {
+            continue;
+        }
+        if key.starts_with(&prefix) {
+            native = true;
+            launches |= !desired.contains_key(key);
+        } else if !key.starts_with("native:") {
+            launches = true;
+        }
+    }
+    let mut changes = Vec::new();
+    if native {
+        changes.push(CapabilityId::McpMutation);
+    }
+    if launches {
+        changes.push(CapabilityId::McpDefinition);
+    }
+    changes
 }
 
 impl SessionResources {

@@ -108,6 +108,8 @@ pub enum CapabilityId {
     PermissionCallbacks,
     /// Enforceable operating-system isolation policy.
     OsSandbox,
+    /// Select a platform-specific sandbox backend.
+    IsolationMode,
     /// Binding-owned shell inventory.
     BackgroundTerminals,
     /// Structured provider file-change observations.
@@ -120,8 +122,10 @@ pub enum CapabilityId {
     NativeAgentSuppression,
     /// Skill enablement applied through complete session configuration.
     SkillMutation,
-    /// MCP enablement applied through complete session configuration.
+    /// Override enablement for a provider-discovered MCP server.
     McpMutation,
+    /// Replace Forge-managed MCP launches or restore provider defaults.
+    McpDefinition,
     /// Read-only observed MCP readiness.
     McpRuntimeStatus,
     /// Read-only observed MCP tools.
@@ -418,6 +422,7 @@ impl CapabilityManifest {
                 Immediate,
             ),
             (CapabilityId::OsSandbox, flags.os_sandbox, Idle),
+            (CapabilityId::IsolationMode, !integration.isolation_modes.is_empty(), Idle),
             (
                 CapabilityId::BackgroundTerminals,
                 flags.background_terminals,
@@ -441,6 +446,7 @@ impl CapabilityManifest {
             ),
             (CapabilityId::SkillMutation, flags.catalog.skill, Idle),
             (CapabilityId::McpMutation, flags.catalog.mcp, Idle),
+            (CapabilityId::McpDefinition, flags.catalog.mcp, Idle),
             (
                 CapabilityId::McpRuntimeStatus,
                 flags.catalog.mcp && integration.mcp_runtime_status,

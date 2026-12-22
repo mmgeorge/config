@@ -154,11 +154,24 @@ impl ClaudeLauncher for PeerLauncher {
                     return;
                 }
             };
+            let mut managed_servers = std::collections::BTreeSet::new();
             let mut lines = BufReader::new(peer_stdin).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let frame: Frame = serde_json::from_str(&line).expect("Forge writes JSON lines");
                 record.lock().unwrap().frames.push(frame.clone());
-                let replies = handler(&frame).unwrap_or_else(|| default_reply(&frame));
+                let replies = handler(&frame).unwrap_or_else(|| {
+                    if frame.request.subtype != "mcp_set_servers" {
+                        return default_reply(&frame);
+                    }
+                    let desired = frame.request.servers.keys().cloned().collect();
+                    let response = ControlResult::ServersUpdated {
+                        added: frame.request.servers.keys().cloned().collect(),
+                        removed: managed_servers.difference(&desired).cloned().collect(),
+                        errors: Default::default(),
+                    };
+                    managed_servers = desired;
+                    vec![success(frame.request_id.clone(), response)]
+                });
                 for reply in replies {
                     let mut line = serde_json::to_vec(&reply).unwrap();
                     line.push(b'\n');
@@ -208,8 +221,15 @@ pub(super) struct Request {
     pub cancel_queued: bool,
     #[serde(rename = "sdkMcpServers")]
     pub sdk_mcp_servers: Option<Vec<String>>,
+    pub servers: std::collections::BTreeMap<String, ConfiguredServer>,
     #[serde(rename = "systemPrompt")]
     pub system_prompt: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct ConfiguredServer {
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -667,6 +687,11 @@ pub(super) enum ControlResult {
     #[serde(rename_all = "camelCase")]
     Servers {
         mcp_servers: Vec<Server>,
+    },
+    ServersUpdated {
+        added: Vec<String>,
+        removed: Vec<String>,
+        errors: std::collections::BTreeMap<String, String>,
     },
     #[serde(rename_all = "camelCase")]
     Breakdown {

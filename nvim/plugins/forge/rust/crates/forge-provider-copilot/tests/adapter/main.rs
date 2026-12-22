@@ -228,7 +228,7 @@ async fn unapplied_notification_type_warns_once_per_binding() {
     provider.shutdown(context("warned-shutdown")).await.unwrap();
 }
 
-/// Host permission changes between turns must leave model switching on the existing session.
+/// Apply a mixed model, skill, and access change to the current SDK session.
 #[tokio::test]
 async fn configuration_and_turn_reuse_the_startup_model_list() {
     let (provider, mut opened, _root, peer) = opened_fixture(HelperBehavior::CompleteTurn).await;
@@ -236,6 +236,11 @@ async fn configuration_and_turn_reuse_the_startup_model_list() {
     let mut configured = configuration();
     configured.model.model = Some("alternate".into());
     configured.access.write_access = forge_provider_api::access::WriteScope::Off;
+    configured.access.read_access = forge_provider_api::access::DirectoryScope::Full;
+    configured
+        .resources
+        .skill_overrides
+        .insert("orchard".into(), false);
     configured.approval = forge_provider_api::approval::ApprovalMode::Ask;
     configured.resources.agent_overrides.insert(
         "surveyor".into(),
@@ -260,12 +265,112 @@ async fn configuration_and_turn_reuse_the_startup_model_list() {
             .iter()
             .any(|request| request.method == "session.resume")
     );
+    let settings = requests
+        .iter()
+        .find(|request| request.method == "session.options.update")
+        .unwrap();
+    assert_eq!(
+        settings.session_id(),
+        opened
+            .binding
+            .provider_session_id
+            .as_ref()
+            .unwrap()
+            .as_str()
+    );
+    let patch = settings.params::<copilot_sdk::rpc::SessionUpdateOptionsParams>();
+    assert_eq!(
+        patch.skills.unwrap().disabled_skills.unwrap(),
+        vec!["orchard".to_owned()]
+    );
     assert_eq!(
         requests
             .iter()
             .filter(|request| request.method == "models.list")
             .count(),
         1
+    );
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
+/// Reset the session skill exclusion while retaining the same SDK session.
+#[tokio::test]
+async fn removing_a_skill_override_clears_the_native_exclusions_in_place() {
+    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::CompleteTurn).await;
+    let binding = &opened.binding.id;
+    let mut configured = configuration();
+    configured
+        .resources
+        .skill_overrides
+        .insert("orchard".into(), false);
+    provider
+        .thread_configure(context("exclude"), binding, configured)
+        .await
+        .unwrap();
+    provider
+        .thread_configure(context("reset"), binding, configuration())
+        .await
+        .unwrap();
+    let requests = peer.requests();
+    let native = opened.binding.provider_session_id.as_ref().unwrap();
+    let patches = requests
+        .iter()
+        .filter(|request| request.method == "session.options.update");
+    let mut exclusions = Vec::new();
+    for request in patches {
+        assert_eq!(request.session_id(), native.as_str());
+        let patch = request.params::<copilot_sdk::rpc::SessionUpdateOptionsParams>();
+        exclusions.push(patch.skills.unwrap().disabled_skills.unwrap());
+    }
+    assert_eq!(exclusions, [vec!["orchard".to_owned()], Vec::new()]);
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method == "session.resume")
+    );
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
+/// Fence the binding when a later resource update in a mixed change fails.
+#[tokio::test]
+async fn rejected_resource_update_fences_a_partly_configured_session() {
+    let (provider, opened, _root, _) =
+        support::open(tempfile::tempdir().unwrap(), None, |request| {
+            if request.method == "session.options.update" {
+                return vec![test_peer::response(
+                    request,
+                    copilot_sdk::rpc::SessionUpdateOptionsResult {
+                        success: false,
+                        ..Default::default()
+                    },
+                )];
+            }
+            support::session_reply(request)
+        })
+        .await;
+    let mut configured = configuration();
+    configured.model.model = Some("alternate".into());
+    configured
+        .resources
+        .skill_overrides
+        .insert("orchard".into(), false);
+    let binding = &opened.binding.id;
+    assert!(
+        provider
+            .thread_configure(context("configure"), binding, configured)
+            .await
+            .is_err()
+    );
+    let error = provider
+        .thread_configure(context("retry"), binding, configuration())
+        .await
+        .unwrap_err();
+    let forge_provider_api::ProviderError::Failure { failure, .. } = error else {
+        panic!("expected a fenced binding, received {error:?}");
+    };
+    assert_eq!(
+        failure.kind(),
+        forge_provider_api::ProviderFailureKind::BindingClosed
     );
     provider.shutdown(context("shutdown")).await.unwrap();
 }

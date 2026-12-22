@@ -16,27 +16,47 @@ Forge samples native launch switches when the host starts. The editor distinguis
 
 ## Configuration timing
 
-Each adapter declares application timing in `ProviderIntegration.applications`.
-Harness compares the applied and requested values after resolving inheritance
-and provider limits. The binding's capability manifest chooses the strictest
-requirement among changed capabilities. Harness owns callback draining, turn
-collection and replay. The adapter owns native reconfiguration.
+Each adapter declares when a change can apply in `ProviderIntegration.applications`.
+Harness compares effective values after inheritance and provider limits. The
+binding's capability manifest sets the strictest requirement for a batch.
+The adapter checks the actual delta before writing to the native session.
 
-For a startup-only setting, the provider loads the saved value when it starts.
-`/config` shows the saved and running values when they differ. A provider that
-can replace its private process during reconfiguration, such as Claude, can
-apply a saved change during the current conversation.
+**Live** keeps the CLI and its native session. **Session restart** replaces
+the native session on the existing CLI. **CLI restart** launches a new process
+and resumes the conversation. Forge handles all three automatically.
+**Next open** leaves the current session unchanged until it opens again.
+A dash means Forge does not offer that setting for the provider.
 
-| Provider | Changes requiring native replacement | What happens |
-| --- | --- | --- |
-| Codex | Model, context window, effort, service tier, read scope, directory grants, sandbox, isolation mode, delegation, skills, MCP | Release the writer and start or resume a thread on the existing app server. |
-| Copilot | Read scope, directory grants, delegation, skills, MCP | Refresh the SDK session. A model-only edit keeps the session. |
-| Claude | Delegation, skills, MCP | Resume the conversation in a new CLI process. |
-| Antigravity | Delegation | Load the new agent profile at startup. The active ACP session rejects resource changes. |
+| Setting | Codex | Copilot | Claude | Antigravity |
+| --- | --- | --- | --- | --- |
+| Model and reasoning effort | Live¹ | Live | Live | Live |
+| Fast and ultrafast | Live | — | — | — |
+| Read and write access, extra directories | Live | Live | Live | Live |
+| Approval mode, check editing and TUI test | Live | Live | Live | Live |
+| OS sandbox | Live | — | — | — |
+| Windows isolation mode | Session restart | — | — | — |
+| Subagent tools | Session restart | Live | CLI restart | Next open |
+| Skills | Session restart | Live | CLI restart | — |
+| Provider MCP server enablement | Session restart | Live² | CLI restart | Next open |
+| Forge-managed MCP launches | Session restart | Session restart | Live | Next open |
+| Instruction exclusions | — | Next open | — | — |
+| LSP and session history tools, timeouts | Live | Live | Live | Live |
 
-A write-scope edit alone drains Harness callbacks. Approval, check editing,
-TUI test approval, LSP and session history tools remain host decisions.
-Provider launch switches have a separate host restart requirement.
+1. Codex reopens when a model switch changes native delegation support while delegation is enabled or requires clearing a prior effort that the update cannot reset.
+2. Copilot refreshes the SDK session to restore inherited MCP defaults after removing an override. Changing a launch definition also requires a refresh.
+
+A live change can still require an idle conversation. Harness owns turn interruption,
+collection and replay. Idle changes preserve running checks. Reopening a session
+or replacing a process can require collecting checks first. A write-scope edit alone
+drains host callbacks. Approval, check editing, TUI test, LSP and session history
+tools remain host decisions. Provider launch switches require a host restart.
+
+Codex updates the loaded thread for model, effort, speed and sandbox changes.
+It keeps the event reader attached. Changes to the sandbox backend or launch
+resources require releasing the old writer before starting or resuming the thread
+on the same app server. A native update failure follows the normal recovery path.
+Harness never assumes a failed write left the previous settings intact without
+evidence from the adapter.
 
 ## Workspace instructions
 
@@ -50,7 +70,9 @@ Saved overrides and explicit imports describe what Harness requests at launch. T
 
 For interactive sessions, Harness sends explicit skill and MCP choices keyed by provider and resource name. An empty set of overrides leaves native defaults in effect, so a newly installed resource can appear without a Forge configuration change. Tool-free background work retains its separate isolation policy.
 
-Codex applies thread configuration. Copilot supplies exclusions at startup and verifies explicit settings through session calls. Claude uses process settings because its live MCP toggle can write project preferences. Antigravity applies choices in a private CLI profile when the conversation opens. Enablement and readiness are separate observations. A configured MCP server can still be connecting or require authentication, and Antigravity does not report live readiness.
+Copilot updates session options and verifies explicit skill and MCP choices against the native catalog. Claude registers Forge-managed MCP servers dynamically from the first open, keeping the host tool server in every replacement set. Servers loaded from a startup file would survive removal from that set. Claude still uses process settings for native server preferences because the native toggle can write project preferences. Antigravity loads its private profile at startup.
+
+Enablement and readiness are separate observations. A configured MCP server can still be connecting or require authentication, and Antigravity does not report live readiness.
 
 Native open and resource edits share an admission boundary. A pending open retains its selection until the outcome is known. If a provider cannot change resources on a live binding, the picker can update defaults for a later open while showing the current binding's effective selection.
 
