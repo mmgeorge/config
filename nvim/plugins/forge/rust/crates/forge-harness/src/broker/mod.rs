@@ -1114,10 +1114,10 @@ impl ForegroundJob {
                 use crate::exchange::recovery::Recovery;
                 let mut cleanup = match recovery {
                     Recovery::Keep => Ok(()),
-                    Recovery::Interrupt | Recovery::Block | Recovery::BlockHost => {
+                    Recovery::Interrupt | Recovery::Block(_) => {
                         engine.cancel_exchange(scope).await
                     }
-                    Recovery::Replace(_) => engine.close().await,
+                    Recovery::ReplaceSession => engine.close().await,
                 };
                 while let Some(result) = native.join_next().await {
                     if let Err(error) = result

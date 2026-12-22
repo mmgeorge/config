@@ -218,7 +218,11 @@ impl ObservationRecovery {
                         tracing::warn!(session_id = %owner.session_id(), %failure, "provider observation ended");
                     }
                     Err(error @ ProviderError::Cleanup(_)) => {
-                        recover_uncollected(&registry, &owner, error).await?;
+                        tracing::warn!(session_id = %owner.session_id(), %error, "execution collection failed");
+                        registry
+                            .retire_failed_execution(&owner, error)
+                            .await
+                            .map_err(ProviderLifecycleFailure::Provider)?;
                     }
                     Err(error) => return Err(ProviderLifecycleFailure::Provider(error)),
                 }

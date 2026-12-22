@@ -838,7 +838,7 @@ impl ExchangeDriver {
         let admission = self.admission(services, state, closed);
         if admission.request_restart {
             self.recover_after_failure(
-                env, state, step, FailedWork::StreamClosed, Recovery::Replace(RestartCause::StreamClosed),
+                env, state, step, FailedWork::StreamClosed, Recovery::ReplaceSession,
             );
         }
         if self.observation_recovery.active() {

@@ -69,18 +69,18 @@ impl ExchangeDriver {
             target: "forge::record", event_name = "provider.recovery.decision",
             session_id, step, ?recovery, state = ?self.execution_state,
         );
-        if recovery == Recovery::Block {
+        if recovery == Recovery::Block(BlockReason::Storage) {
             self.failure_reason.get_or_insert_with(|| {
                 "Forge could not confirm the saved outcome. Work may have run. Check the workspace and reopen the session from /sessions.".into()
             });
             self.commands.retention_failed(session_id, step);
         }
-        if recovery == Recovery::BlockHost {
+        if recovery == Recovery::Block(BlockReason::Host) {
             self.failure_reason.get_or_insert_with(|| {
                 "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.".into()
             });
         }
-        if recovery == Recovery::BlockHost
+        if recovery == Recovery::Block(BlockReason::Host)
             || self.execution_state == ExecutionState::Failed
             || self.commands.storage_unavailable()
         {
@@ -89,7 +89,7 @@ impl ExchangeDriver {
             self.execution_fail(services);
             return;
         }
-        let Recovery::Replace(cause) = recovery else {
+        let Recovery::ReplaceSession = recovery else {
             drop(failed);
             if self.execution_state == ExecutionState::Stopping
                 && state.tasks.stops.is_empty()
@@ -101,7 +101,6 @@ impl ExchangeDriver {
             }
             return;
         };
-        let cause = cause.code();
         if state.retain_failed_work(failed) {
             queued_turns_reject(
                 &mut state.pending,
@@ -114,13 +113,13 @@ impl ExchangeDriver {
         {
             tracing::debug!(
                 target: "forge::record", event_name = "provider.recovery.joined",
-                session_id, step, recovery_step = first, cause,
+                session_id, step, recovery_step = first,
             );
             return;
         }
         tracing::warn!(
             target: "forge::record", event_name = "provider.recovery.requested",
-            session_id, step, cause,
+            session_id, step,
         );
         self.execution_restart_begin(services);
     }

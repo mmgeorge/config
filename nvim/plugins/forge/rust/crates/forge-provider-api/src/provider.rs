@@ -234,7 +234,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<(), ProviderError>;
 
     /// Force the entire instance offline after graceful collection failed or timed out.
-    /// Only registry recovery invokes this operation. Revoke every binding and pending
+    /// Only registry shutdown invokes this operation. Revoke every binding and pending
     /// open before waiting for native resources. Success guarantees no writer or callback
     /// can outlive this instance. Preserve native history and allow cleanup retries.
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError>;

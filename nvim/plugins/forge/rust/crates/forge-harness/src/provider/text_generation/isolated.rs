@@ -376,15 +376,18 @@ async fn release_generation(
         Ok(Err(error)) => error,
         Err(_) => failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout),
     };
-    recover_generation(instance, primary).await
+    shutdown_after_cleanup_failure(instance, primary).await
 }
 
-async fn recover_generation(
+async fn shutdown_after_cleanup_failure(
     instance: &api::registry::ProviderLease,
     primary: ProviderError,
 ) -> Result<(), ProviderError> {
-    match crate::provider::bridge::recovery::recover_instance(instance).await {
-        Ok(()) => Err(primary),
+    match crate::provider::bridge::recovery::shutdown_instance(instance).await {
+        Ok(()) => {
+            tracing::warn!(error = %primary, "collected temporary generation through provider shutdown");
+            Ok(())
+        }
         Err(secondary) => Err(ProviderError::Combined {
             primary: Box::new(primary),
             secondary: vec![secondary],
@@ -519,7 +522,7 @@ async fn generate(
     operations.close = Some(close_operation.context().id().clone());
     let closed = match close(provider.as_ref(), &close_operation, &binding, &mut events).await {
         Ok(()) => Ok(()),
-        Err(primary) => recover_generation(instance, primary).await,
+        Err(primary) => shutdown_after_cleanup_failure(instance, primary).await,
     };
     match (result, closed) {
         (Ok(text), Ok(())) => Ok(text),
@@ -1216,22 +1219,11 @@ mod tests {
             }
             release.add_permits(1);
             if !drop_waiter {
-                let error = waiter.await?.expect_err("validation and cleanup both fail");
-                let ProviderError::Combined { primary, secondary } = error else {
-                    panic!("both independently attributed causes must survive: {error:?}");
-                };
-                assert_eq!(primary.message(), Some("validator rejected output"));
-                assert_eq!(secondary[0].message(), Some("close failed"));
-                assert!(
-                    matches!(*primary, ProviderError::Failure { failure: error, .. }
-            if error.operation() == ProviderOperation::TurnStart
-                && error.kind() == ProviderFailureKind::Rejected)
-                );
-                assert!(
-                    matches!(secondary.as_slice(), [ProviderError::Failure { failure: error, .. }]
-            if error.operation() == ProviderOperation::ThreadClose
-                && error.kind() == ProviderFailureKind::Runtime)
-                );
+                let error = waiter.await?.expect_err("validation failed before successful disposal");
+                assert_eq!(error.message(), Some("validator rejected output"));
+                assert!(matches!(error, ProviderError::Failure { failure, .. }
+                    if failure.operation() == ProviderOperation::TurnStart
+                        && failure.kind() == ProviderFailureKind::Rejected));
             }
             async {
                 while closed.load(Ordering::Acquire) == 0 {
@@ -1241,7 +1233,8 @@ mod tests {
             .await;
             jobs.shutdown().await?;
             assert_eq!(validated.load(Ordering::Acquire), 1);
-            assert_eq!(closed.load(Ordering::Acquire), 1);
+            // Graceful instance shutdown retries the binding whose close failed.
+            assert_eq!(closed.load(Ordering::Acquire), 1 + usize::from(reject));
         }
         Ok(())
     }

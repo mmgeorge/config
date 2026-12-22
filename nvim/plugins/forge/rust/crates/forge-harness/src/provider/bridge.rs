@@ -3197,8 +3197,15 @@ impl ProviderBridge {
         let shared = self.instance.shared();
         let mut provisional = Vec::new();
         for owner in owners {
-            if let Err(error) = self.retire_owner(&owner).await {
-                provisional.push((owner, error));
+            match tokio::time::timeout(recovery::SESSION_CLOSE_DEADLINE, self.retire_owner(&owner))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => provisional.push((owner, error)),
+                Err(_) => provisional.push((
+                    owner,
+                    failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout),
+                )),
             }
         }
         if let Err(error) = self.utility.shutdown().await {
@@ -3207,19 +3214,19 @@ impl ProviderBridge {
         if shared {
             // A shared adapter stays live. Only escalate owners whose close failed.
             for (owner, primary) in provisional {
-                if let Err(error) = self.recover_failed_retirement(&owner, None, &primary).await {
-                    errors.extend([primary, error]);
-                } else if let Err(error) = self.retire_owner(&owner).await {
-                    errors.extend([primary, error]);
+                match self.recover_retained_owner(&owner, &primary).await {
+                    Ok(true) => {
+                        if let Err(error) = self.retire_owner(&owner).await {
+                            errors.extend([primary, error]);
+                        }
+                    }
+                    Ok(false) => errors.push(primary),
+                    Err(error) => errors.extend([primary, error]),
                 }
             }
             return combined(errors);
         }
-        let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
-        let span = self.operation_span(Some(&context), None, None, "shutdown");
-        let shutdown = trace(ProviderOperation::Shutdown, self.instance.shutdown_dedicated(context))
-            .instrument(span)
-            .await;
+        let shutdown = recovery::shutdown_instance(&self.instance).await;
         match shutdown {
             Ok(()) => {
                 self.binding_collection.confirm_collection();
@@ -3274,7 +3281,7 @@ impl ProviderBridge {
         for invocation in session.invocations.lock().await.values() {
             invocation.cancel();
         }
-        if self.instance.terminated() {
+        if self.instance.collected() {
             self.binding_collection.confirm_collection();
             if let Some(opening) = session.open_operation.pending_id() {
                 session.open_operation.release_stopped(&opening);
@@ -3309,7 +3316,7 @@ impl ProviderBridge {
                     forge_provider_api::ExecutionFault::ownership_conflict(),
                 ));
             }
-            if self.binding_collection.collected() || self.instance.terminated() {
+            if self.binding_collection.collected() {
                 *native.retired.lock().await = true;
                 if let Some(events) = &native.rejected_events {
                     events.lock().await.take();
@@ -4188,9 +4195,8 @@ async fn relay_events(
 
 /// End the relay after the owner's receiver closed.
 ///
-/// An owner that announced its stop released the receiver on purpose, and the forced termination
-/// that follows collects the binding, so the relay ends without a close of its own; see
-/// [`OwnerStop`]. Any other closed receiver is a lost observer, whose binding the relay closes.
+/// An owner that announced its stop collects the binding itself. The relay closes
+/// the binding only when the receiver disappeared without an [`OwnerStop`].
 async fn retire_closed_owner(
     host: &HostSession,
     binding: &BindingId,

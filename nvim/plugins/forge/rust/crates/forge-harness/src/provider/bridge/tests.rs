@@ -55,6 +55,7 @@ struct BridgeFixtureProvider {
     shutdown_failed: std::sync::atomic::AtomicBool,
     shutdown_calls: AtomicUsize,
     fail_fence: bool,
+    close_blocked: std::sync::atomic::AtomicBool,
     close_failed: std::sync::atomic::AtomicBool,
     retire_calls: AtomicUsize,
     terminate_calls: AtomicUsize,
@@ -120,6 +121,7 @@ impl BridgeFixtureProvider {
             shutdown_failed: std::sync::atomic::AtomicBool::new(false),
             shutdown_calls: AtomicUsize::new(0),
             fail_fence,
+            close_blocked: std::sync::atomic::AtomicBool::new(false),
             close_failed: std::sync::atomic::AtomicBool::new(false),
             retire_calls: AtomicUsize::new(0),
             terminate_calls: AtomicUsize::new(0),
@@ -463,6 +465,9 @@ impl NativeProvider for BridgeFixtureProvider {
             .lock()
             .unwrap()
             .push(operation.id().clone());
+        if self.close_blocked.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
         if self.fail_fence && !self.close_failed.swap(true, Ordering::AcqRel) {
             let error =
                 provider_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime);
@@ -507,6 +512,7 @@ impl NativeProvider for BridgeFixtureProvider {
             ));
         }
         self.sinks.lock().unwrap().clear();
+        self.duplicate_sinks.lock().unwrap().clear();
         Ok(())
     }
 
@@ -842,20 +848,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             .await?;
         native.shutdown_failed.store(true, Ordering::Release);
         *stage.lock().unwrap() = "first shutdown";
-        assert!(provider.shutdown().await.is_err());
+        provider.shutdown().await?;
         assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
-        assert!(
-            rejected
-                .initialized
-                .get()
-                .unwrap()
-                .rejected_events
-                .as_ref()
-                .unwrap()
-                .lock()
-                .await
-                .is_some()
-        );
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
         assert!(matches!(
             observer.await?,
@@ -866,7 +860,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         *stage.lock().unwrap() = "second shutdown";
         provider.shutdown().await?;
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
-        assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 2);
+        assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
         assert!(provider.sessions.lock().await.is_empty());
         assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
         assert!(
@@ -1400,12 +1394,18 @@ async fn close_watermark_ends_when_the_owner_refuses_or_drops_a_published_event(
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Result<()> {
-    for (close_fails, termination_fails) in [(false, false), (true, false), (true, true)] {
+    for (close_fails, close_blocks, shutdown_fails) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+    ] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(close_fails);
+        native.close_blocked.store(close_blocks, Ordering::Release);
         native
-            .terminate_fails
-            .store(termination_fails, Ordering::Release);
+            .shutdown_failed
+            .store(shutdown_fails, Ordering::Release);
         let provider = Arc::new(bridge(root.path(), native.clone()).await?);
         let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
             provider.clone(),
@@ -1415,25 +1415,17 @@ async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Resul
         let owner = request.owner()?;
         let engine = registry.owner(owner.clone()).await?;
         provider.thread_open(request).await?;
-        let outcome = provider.retire_interrupted_owner(&owner, &engine).await;
-        if termination_fails {
-            let Err(ProviderError::Combined { primary, secondary }) = outcome else {
-                panic!("expected both close and termination failures, got {outcome:?}");
-            };
-            assert_eq!(primary.to_string(), "provider ThreadClose failed: Runtime");
-            assert_eq!(secondary.len(), 1);
-            assert_eq!(
-                secondary[0].to_string(),
-                "provider Shutdown failed: Transport"
-            );
-        } else {
-            outcome?;
+        let start = tokio::time::Instant::now();
+        provider.retire_interrupted_owner(&owner, &engine).await?;
+        if close_blocks {
+            assert_eq!(start.elapsed(), super::recovery::SESSION_CLOSE_DEADLINE);
         }
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 1);
         assert_eq!(
-            native.terminate_calls.load(Ordering::Acquire),
-            usize::from(close_fails)
+            native.shutdown_calls.load(Ordering::Acquire),
+            usize::from(close_fails || close_blocks)
         );
+        assert_eq!(native.terminate_calls.load(Ordering::Acquire), usize::from(shutdown_fails));
         registry.close().await?;
         provider.shutdown().await?;
     }
@@ -1485,22 +1477,22 @@ async fn restart_after_forced_stop_with_a_streamed_event(
         .unwrap();
     let _relay_result = tokio::time::timeout(bound, relay).await??;
 
-    let terminated = provider
-        .recover_failed_retirement(&owner, Some(&engine), &ProviderError::MutationUnconfirmed)
-        .await
-        .map(drop);
+    let terminated = provider.retire_interrupted_owner(&owner, &engine).await;
     // The owner consumes its last observations before it replaces the generation.
     let inbox = registry.observer(owner.clone())?;
     inbox.close();
     while !inbox.drain().unwrap_or_default().is_empty() {}
-    let restart_failure = registry
-        .replace(owner.clone())
-        .await
-        .err()
-        .map(|error| error.to_string());
+    let restart_failure = if terminated.is_ok() {
+        registry.replace(owner.clone()).await.err().map(|error| error.to_string())
+    } else {
+        None
+    };
     let closes = native.retire_calls.load(Ordering::Acquire);
+    assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
     let _ = registry.close().await;
-    let _ = provider.shutdown().await;
+    // Final shutdown retries a failed disposal, but never repeats a successful one.
+    native.terminate_fails.store(false, Ordering::Release);
+    provider.shutdown().await?;
     Ok((terminated, restart_failure, closes))
 }
 
@@ -1517,16 +1509,14 @@ async fn restart_after_streamed_event_respects_forced_termination_result()
     for fails in [false, true] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(true);
+        native.shutdown_failed.store(true, Ordering::Release);
         native.terminate_fails.store(fails, Ordering::Release);
         let (terminated, restart_failure, closes) =
             restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
         assert_eq!(terminated.is_err(), fails);
-        assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
-        assert_eq!(
-            restart_failure.as_deref(),
-            fails.then_some("provider ThreadClose failed: Runtime")
-        );
-        assert_eq!(closes, usize::from(fails));
+        assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1 + usize::from(fails));
+        assert_eq!(restart_failure, None);
+        assert_eq!(closes, 1);
     }
     Ok(())
 }

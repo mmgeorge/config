@@ -91,15 +91,8 @@ struct ReviewedCommand<Review> {
     selection: Review,
 }
 
-/// Bound each phase of stopping a failed owner before it is reopened.
-///
-/// A failed owner's provider has already stopped, so no phase waits on native work that could
-/// still finish usefully. Ten seconds is the shortest cleanup boundary the provider API defines,
-/// the point at which a cancellation is first reported as pending, and it covers the five-second
-/// exit grace a CLI adapter gives its process before killing it.
+/// Bound the controller's own workers while stopping a failed owner.
 const FAILED_OWNER_STOP_BOUND: Duration = Duration::from_secs(10);
-/// Retire a failed owner's binding this many times before force-terminating it.
-const FAILED_OWNER_RETIREMENT_ATTEMPTS: u32 = 2;
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1606,12 +1599,10 @@ impl SessionController {
     ///
     /// A failed owner never executes again, so its shutdown commits nothing: the exchange task is
     /// aborted rather than closed, which drops the broker lock and every resource it retained, and
-    /// storage keeps the transcript and input queue as last committed. Retirement of the provider
-    /// binding is retried `FAILED_OWNER_RETIREMENT_ATTEMPTS` times, each bounded by
-    /// `FAILED_OWNER_STOP_BOUND`; when none succeeds the binding is force-terminated, so the
-    /// replacement controller never shares the native conversation with a live old binding.
+    /// storage keeps the transcript and input queue as last committed. If session closure fails,
+    /// the provider instance must be collected before the replacement can acquire that conversation.
     ///
-    /// Only a binding that could be neither retired nor terminated fails the stop. A lease that
+    /// Only a binding that could not be collected fails retirement. A lease that
     /// cannot be released is reported and left to the replacement, which takes over a lease this
     /// client holds once the old broker drops its runtime lock.
     async fn stop_failed_owner(&self, reported_startup_failure: bool) -> Result<()> {
@@ -1687,40 +1678,18 @@ impl SessionController {
         }
         let owner = crate::provider::ThreadOwner::root(&session_id);
         let registry = self.broker.lock().await.execution_registry();
-        let mut retired = false;
-        let mut retirement_failure = None;
-        for _ in 1..=FAILED_OWNER_RETIREMENT_ATTEMPTS {
-            match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, registry.forget(&owner)).await {
-                Ok(Ok(())) => {
-                    retired = true;
-                    break;
+        if let Err(primary) = registry.forget(&owner).await {
+            match registry.recover_failed_retirement(&owner, &primary).await {
+                Ok(diagnostic) => {
+                    tracing::warn!(%session_id, error = %primary, ?diagnostic,
+                        "collected failed provider binding");
                 }
-                Ok(Err(error)) => retain_shutdown_failure(&mut retirement_failure, error),
-                Err(error) => retain_shutdown_failure(
-                    &mut retirement_failure,
-                    crate::error::HarnessError::from(error)
-                        .context("provider binding retirement attempt expired"),
-                ),
-            }
-        }
-        if !retired && let Some(primary) = &retirement_failure {
-            let recovery = registry.recover_failed_retirement(&owner, primary);
-            match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, recovery).await {
-                Ok(Ok(None)) => {}
-                Ok(Ok(Some(error)) | Err(error)) => retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context("recover the failed provider binding"),
-                ),
                 Err(error) => retain_shutdown_failure(
                     &mut failure,
                     crate::error::HarnessError::from(error)
-                        .context("the failed provider binding did not terminate in time"),
+                        .context(primary),
                 ),
             }
-        }
-        if let Some(error) = retirement_failure {
-            retain_shutdown_failure(&mut failure, error);
         }
         match self.presentation.lock() {
             Ok(mut presentation) => {

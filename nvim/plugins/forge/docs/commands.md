@@ -2701,7 +2701,9 @@ may still be handling the interrupt in the background, and the new work starts w
 has. Forge warns after 5 seconds without an answer to the interrupt. After 20 seconds,
 or when the provider fails the interrupt, Forge reports an interrupt timeout or failure
 that names the step it waited on. Forge tries to close the affected provider session.
-If cleanup fails, Forge can terminate and replace its provider instance.
+If the session cannot close, Forge asks the provider instance to shut down.
+Forge forces termination only if graceful shutdown fails or times out.
+Successful cleanup leaves the original turn failure visible.
 A prompt still in the queue can run after
 recovery. A turn the host had already admitted fails with the same error.
 

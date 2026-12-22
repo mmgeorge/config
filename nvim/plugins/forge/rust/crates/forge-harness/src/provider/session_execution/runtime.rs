@@ -243,7 +243,7 @@ impl SessionExecutionRegistry {
             // Reader closure is not native collection evidence. Perform this
             // even if an earlier fence already joined the reader, and retain
             // the binding on any failure so a later close retries it.
-            if let Some(binding) = self.provider.session_close_owner(owner).await? {
+            if let Some(binding) = self.provider.close_owner_before_shutdown(owner).await? {
                 slot.observer.record_retired_binding(binding)?;
             }
             if let Some(engine) = slot.engine.get() {
@@ -294,15 +294,39 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
-/// Recover the failed instance and distinguish owner retirement from stale observations.
+    /// Close the failed execution's session while preserving its inbox for recovery.
+    pub(crate) async fn retire_failed_execution(
+        &self,
+        owner: &ThreadOwner,
+        failure: ProviderError,
+    ) -> Result<(), ProviderError> {
+        let slot = self.slot(owner)?;
+        let engine = slot.engine.get().map(Arc::as_ref);
+        if let Err(error) = self.provider.close_owner_before_shutdown(owner).await
+            && let Err(shutdown) = self.provider.recover_uncollected_owner(owner, engine, &error).await
+        {
+            return Err(ProviderError::Combined {
+                primary: Box::new(failure),
+                secondary: vec![error, shutdown],
+            });
+        }
+        if let Some(engine) = engine {
+            // Reconcile the joined driver's cleanup result against the confirmed close.
+            engine.close().await?;
+        }
+        slot.observer.close();
+        Ok(())
+    }
+
+    /// Recover the failed instance and distinguish owner retirement from stale observations.
     ///
     /// A joined execution can retain an observation error after native resources are gone. The
-    /// owner slot may be released when termination succeeds, while the diagnostic remains
+    /// owner slot may be released when instance shutdown succeeds, while the diagnostic remains
     /// available to the caller.
     pub(crate) async fn recover_failed_retirement(
         &self,
         owner: &ThreadOwner,
-        primary: &(dyn std::fmt::Display + Sync),
+        primary: &ProviderError,
     ) -> Result<Option<ProviderError>, ProviderError> {
         let slot = self
             .owners
@@ -378,7 +402,7 @@ impl SessionExecutionRegistry {
         }
         old.observer.retire()?;
         self.provider
-            .session_close_owner(&owner)
+            .close_owner_before_shutdown(&owner)
             .await
             .map_err(RegistryError::Retirement)?;
         if self.provider.instance().invalidated() {
@@ -1565,8 +1589,7 @@ impl SessionExecution {
             })
             .await
             .map_err(|_| protocol("execution owner closed before exchange release"))?;
-        // The caller interrupts only after this answer, so a refused abandonment leaves the
-        // provider untouched for the caller's termination.
+        // The caller interrupts only after the owner confirms abandonment.
         admission
             .await
             .map_err(|_| protocol("execution owner closed before exchange release"))??;
@@ -2038,11 +2061,10 @@ impl SessionExecution {
         self.forced_stop.is_cancelled()
     }
 
-    /// Revoke the actor independently of native process termination and its collection proof.
+    /// Revoke the actor before attempting to close its session.
     ///
-    /// The driver exits and drops its event stream before the caller's termination reaches the
-    /// provider bridge. Announcing the stop first lets the bridge's relay tell that release from
-    /// a lost observer, so it does not close the binding the termination is about to end.
+    /// Announce the stop before dropping the event stream so the relay leaves
+    /// session closure to the caller.
     pub(crate) fn begin_forced_stop(&self) {
         self.begin_orderly_shutdown();
         self.stream_stop.announce();
@@ -4636,7 +4658,7 @@ async fn collect_failed_execution(
     use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
 
     let collection = provider
-        .session_close_owner(owner)
+        .close_owner_before_shutdown(owner)
         .await
         .and_then(|binding| {
             if let (Some(observer), Some(binding)) = (observer, binding) {

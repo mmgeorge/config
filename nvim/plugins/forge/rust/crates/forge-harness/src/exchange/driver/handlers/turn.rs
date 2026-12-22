@@ -287,8 +287,8 @@ impl ExchangeDriver {
                         .release_failed_host_settlement(&settlement)
                 {
                     finalization.push(error.context("release stopped host settlement"));
-                    if recovery != Recovery::Block {
-                        recovery = Recovery::BlockHost;
+                    if recovery != Recovery::Block(BlockReason::Storage) {
+                        recovery = Recovery::Block(BlockReason::Host);
                     }
                 }
                 if stop.is_some() {
@@ -315,7 +315,7 @@ impl ExchangeDriver {
                             }
                             Err(error) => {
                                 finalization.push(error.context("finish stopped exchange"));
-                                recovery = Recovery::Block;
+                                recovery = Recovery::Block(BlockReason::Storage);
                             }
                         }
                     } else if let Some(runtime) = runtime.as_mut()
@@ -325,7 +325,7 @@ impl ExchangeDriver {
                             .record_stopped_native_checkpoint(&mut runtime.transaction)
                     {
                         finalization.push(error.context("record stopped native checkpoint"));
-                        recovery = Recovery::Block;
+                        recovery = Recovery::Block(BlockReason::Storage);
                     }
                 }
                 publish_updates(
@@ -373,7 +373,7 @@ impl ExchangeDriver {
                     }
                 }
                 let recovery = recovery.settled(cleanup.as_ref().err(), &finalization);
-                if stop.is_some() && matches!(recovery, Recovery::Block | Recovery::BlockHost) {
+                if stop.is_some() && matches!(recovery, Recovery::Block(_)) {
                     let failures = cleanup.as_ref().err().map(|error| format!("{error:#}"))
                         .into_iter()
                         .chain(finalization.iter().map(|error| format!("{error:#}")))
@@ -396,6 +396,9 @@ impl ExchangeDriver {
                     tracing::error!(session_id, step, error = %format_args!("{failure:#}"), "stopped work finalization failed");
                     error = error.with_secondary(failure);
                 }
+                if recovery == Recovery::ReplaceSession {
+                    tracing::warn!(session_id, step, error = %format_args!("{error:#}"), "foreground failure requires session replacement");
+                }
                 let failed = if let Some(mut runtime) = runtime {
                     let completion =
                         std::mem::replace(&mut runtime.completion, ForegroundCompletion::Notified);
@@ -404,8 +407,8 @@ impl ExchangeDriver {
                 } else {
                     FailedWork::Unknown
                 };
-                if let Some((cause, reason)) = stop_failure {
-                    tracing::warn!(session_id, step, cause = cause.code(), "reject prompts waiting on failed interruption");
+                if let Some((code, reason)) = stop_failure {
+                    tracing::warn!(session_id, step, cause = code, "reject prompts waiting on failed interruption");
                     for queued in state.pending.drain(..) {
                         notify(
                             queued.completion,
@@ -427,7 +430,7 @@ impl ExchangeDriver {
             Some(Err(error)) => {
                 tracing::error!(session_id, step, %error, "foreground collection worker failed");
                 self.recover_after_failure(
-                    env, state, step, FailedWork::Unknown, Recovery::Replace(RestartCause::ForegroundLost),
+                    env, state, step, FailedWork::Unknown, Recovery::ReplaceSession,
                 );
             }
             None => {}

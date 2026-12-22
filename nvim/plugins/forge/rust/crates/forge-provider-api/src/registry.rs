@@ -8,9 +8,16 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+    time::Duration,
 };
 use thiserror::Error;
+use tokio::{sync::watch, time::Instant};
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const TERMINATION_LIMIT: Duration = Duration::from_secs(20);
+
+type ShutdownResult = watch::Receiver<Option<Result<(), ProviderError>>>;
 
 /// Retain immutable registration metadata together with its adapter and fixture controls.
 #[derive(Clone)]
@@ -122,28 +129,28 @@ struct Instances {
 pub trait InstanceProcesses: Send + Sync {
     /// Block new spawns and capture descendants before the adapter ends its processes.
     fn fence(&self);
+    /// Verify graceful shutdown left no host-owned descendants.
+    fn verify_empty(&self) -> Result<(), ProviderError>;
     /// Stop any descendants that survived native termination.
     fn stop_remaining(&self) -> Result<(), ProviderError>;
 }
 
 struct Instance {
-    lifecycle: tokio::sync::Mutex<()>,
+    shutdown: Mutex<Option<ShutdownResult>>,
     processes: Mutex<Vec<std::sync::Weak<dyn InstanceProcesses>>>,
     started: OnceLock<Result<RegisteredProvider, ProviderError>>,
     collected: std::sync::atomic::AtomicBool,
     invalidated: tokio::sync::watch::Sender<bool>,
-    terminated: tokio::sync::OnceCell<()>,
 }
 
 impl Default for Instance {
     fn default() -> Self {
         Self {
-            lifecycle: tokio::sync::Mutex::new(()),
+            shutdown: Mutex::default(),
             processes: Mutex::default(),
             started: OnceLock::new(),
             collected: false.into(),
             invalidated: tokio::sync::watch::Sender::new(false),
-            terminated: tokio::sync::OnceCell::new(),
         }
     }
 }
@@ -192,23 +199,15 @@ impl ProviderLease {
         *self.instance.invalidated.borrow()
     }
 
-    /// Check whether all native writers have been stopped.
-    pub fn terminated(&self) -> bool {
-        self.instance.terminated.initialized()
+    /// Check whether shutdown confirmed collection of the adapter and its descendants.
+    pub fn collected(&self) -> bool {
+        self.instance.collected.load(Ordering::Acquire)
     }
 
-    /// Wait for any in-flight recovery before allowing a replacement to take over.
+    /// Wait for disposal of the invalidated generation before opening its replacement.
     pub async fn confirm_recovery(&self) -> Result<(), ProviderError> {
-        let _guard = self.instance.lifecycle.lock().await;
-        if self.terminated()
-            || self
-                .instance
-                .collected
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        Err(ProviderError::MutationUnconfirmed)
+        let result = self.instance.shutdown.lock().unwrap().clone();
+        await_shutdown(result.ok_or(ProviderError::MutationUnconfirmed)?).await
     }
 
     /// Get metadata and fixture controls for the acquired generation.
@@ -228,17 +227,13 @@ impl ProviderLease {
 
     /// Whether this exact instance still admits new work.
     pub fn healthy(&self) -> bool {
-        !self
-            .instance
-            .collected
-            .load(std::sync::atomic::Ordering::Acquire)
-            && !self.invalidated()
+        !self.collected() && !self.invalidated()
             && self.registered.adapter().instance_healthy()
     }
 
-    /// Collect an exclusive instance after its host has drained admission.
-    pub async fn shutdown_dedicated(&self, context: OperationContext) -> Result<(), ProviderError> {
-        assert!(!self.shared);
+    /// Dispose of this exact generation, including every binding that shares it.
+    /// Call after draining admission or when an isolated session cannot be closed.
+    pub async fn shutdown_instance(&self, context: OperationContext) -> Result<(), ProviderError> {
         ProviderInstanceRegistry::shutdown_instance(&self.instance, &self.registered, context).await
     }
 }
@@ -302,7 +297,7 @@ impl ProviderInstanceRegistry {
             }
             let instance = if let Some(key) = key {
                 if state.shared.get(key).is_some_and(|instance| {
-                    *instance.invalidated.borrow() && !instance.terminated.initialized()
+                    *instance.invalidated.borrow() && !instance.collected.load(Ordering::Acquire)
                 }) {
                     return Err(ProviderError::MutationUnconfirmed);
                 }
@@ -368,71 +363,84 @@ impl ProviderInstanceRegistry {
         })
     }
 
-    /// Fence an exact generation after failed collection and stop all its native writers.
-    /// Concurrent owners share confirmation. An unsuccessful attempt leaves the instance
-    /// fenced and retryable. Shutdown still owns residual profile and reader cleanup.
-    pub async fn recover(
-        lease: &ProviderLease,
-        context: OperationContext,
-    ) -> Result<(), ProviderError> {
-        Self::recover_instance(&lease.instance, &lease.registered, context).await
-    }
-
-    async fn recover_instance(
-        instance: &Instance,
-        registered: &RegisteredProvider,
-        context: OperationContext,
-    ) -> Result<(), ProviderError> {
-        let _guard = instance.lifecycle.lock().await;
-        instance.invalidated.send_replace(true);
-        instance.terminated.get_or_try_init(|| async {
-            if instance.collected.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(());
-            }
-            let scopes = instance.processes.lock().unwrap()
-                .iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>();
-            for scope in &scopes {
-                scope.fence();
-            }
-            let (native, mut failures) = tokio::join!(
-                biased;
-                registered.adapter().terminate(context),
-                async { scopes.iter().filter_map(|scope| scope.stop_remaining().err()).collect::<Vec<_>>() },
-            );
-            if let Err(error) = native {
-                failures.insert(0, error);
-            }
-            collect_failures(failures)
-        }).await.copied()
-    }
-
+    /// Keep one worker alive across concurrent callers and dropped waiters. Only a
+    /// completed failure permits another attempt against this fenced generation.
     async fn shutdown_instance(
-        instance: &Instance,
+        instance: &Arc<Instance>,
         registered: &RegisteredProvider,
         context: OperationContext,
     ) -> Result<(), ProviderError> {
-        let guard = instance.lifecycle.lock().await;
-        if instance
-            .collected
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        let Err(primary) = registered.adapter().shutdown(context).await else {
-            instance
-                .collected
-                .store(true, std::sync::atomic::Ordering::Release);
-            return Ok(());
+        let result = {
+            let mut current = instance.shutdown.lock().unwrap();
+            // The worker owns the only sender until it publishes its result.
+            if let Some(result) = current.as_ref()
+                && (result.has_changed().is_ok() || instance.collected.load(Ordering::Acquire))
+            {
+                result.clone()
+            } else {
+                instance.invalidated.send_replace(true);
+                let (sender, result) = watch::channel(None);
+                *current = Some(result.clone());
+                let instance = instance.clone();
+                let adapter = registered.adapter().clone();
+                tokio::spawn(async move {
+                    let outcome = Self::dispose(&instance, adapter.as_ref(), context).await;
+                    if outcome.is_ok() {
+                        instance.collected.store(true, Ordering::Release);
+                    }
+                    sender.send_replace(Some(outcome));
+                });
+                result
+            }
         };
-        drop(guard);
-        // A failed shutdown can still own profiles and readers. Leave it retryable
-        // even when recovery confirms that all native writers have stopped.
-        let id = crate::OperationId::new(uuid::Uuid::new_v4().to_string())?;
-        let recovery = OperationContext::unbounded(id, crate::OperationCancellation::channel().1);
-        match Self::recover_instance(instance, registered, recovery).await {
-            Ok(()) => Err(primary),
-            Err(secondary) => collect_failures(vec![primary, secondary]),
+        await_shutdown(result).await
+    }
+
+    async fn dispose(
+        instance: &Instance,
+        adapter: &dyn crate::provider::Provider,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
+        let scopes = instance.processes.lock().unwrap().iter()
+            .filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>();
+        for scope in &scopes {
+            scope.fence();
         }
+
+        let context = context.bounded_by(Instant::now() + SHUTDOWN_GRACE);
+        let result = tokio::time::timeout_at(
+            context.deadline().expect("bounded shutdown"), adapter.shutdown(context),
+        ).await.unwrap_or_else(|_| Err(shutdown_timeout()));
+        match result.and_then(|()| scopes.iter().try_for_each(|scope| scope.verify_empty())) {
+            Ok(()) => Ok(()),
+            Err(primary) => Self::finish_failed_shutdown(adapter, scopes, primary).await,
+        }
+    }
+
+    async fn finish_failed_shutdown(
+        adapter: &dyn crate::provider::Provider,
+        scopes: Vec<Arc<dyn InstanceProcesses>>,
+        primary: ProviderError,
+    ) -> Result<(), ProviderError> {
+        // An expired shutdown context cannot authorize a fresh termination attempt.
+        let id = crate::OperationId::new(uuid::Uuid::new_v4().to_string())?;
+        let deadline = Instant::now() + TERMINATION_LIMIT;
+        let context = OperationContext::unbounded(id, crate::OperationCancellation::channel().1)
+            .bounded_by(deadline);
+        let (native, mut failures) = tokio::join!(
+            biased;
+            tokio::time::timeout_at(deadline, adapter.terminate(context)),
+            async { scopes.iter().filter_map(|scope| scope.stop_remaining().err()).collect::<Vec<_>>() },
+        );
+        if let Err(error) = native.unwrap_or_else(|_| Err(shutdown_timeout())) {
+            failures.insert(0, error);
+        }
+        if failures.is_empty() {
+            tracing::warn!(target: "forge::record", event_name = "provider.shutdown.forced",
+                error = %primary, "Forced termination collected the provider after graceful shutdown failed");
+            return Ok(());
+        }
+        Err(ProviderError::Combined { primary: Box::new(primary), secondary: failures })
     }
 
     /// Reject acquisitions and collect open instance generations after the host drains bindings.
@@ -486,6 +494,17 @@ impl ProviderInstanceRegistry {
         }
         collect_failures(failures)
     }
+}
+
+async fn await_shutdown(mut result: ShutdownResult) -> Result<(), ProviderError> {
+    match result.wait_for(Option::is_some).await {
+        Ok(outcome) => outcome.clone().expect("completed shutdown"),
+        Err(_) => Err(ProviderError::MutationUnconfirmed),
+    }
+}
+
+fn shutdown_timeout() -> ProviderError {
+    ProviderError::failure(ProviderOperation::Shutdown, ProviderFailureKind::Timeout)
 }
 
 fn collect_failures(failures: Vec<ProviderError>) -> Result<(), ProviderError> {

@@ -270,7 +270,7 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
         })
         .await?;
     let text = notice.text.context("missing failure")?;
-    assert!(text.contains("restarts the provider"), "{text}");
+    assert!(text.contains("reopen the session"), "{text}");
     let after = test.chat("New prompt after Stop").await?;
     assert_eq!(after.state(), ExchangeState::Complete);
     while let Ok(prompt) = dispatch.prompts.try_recv() {

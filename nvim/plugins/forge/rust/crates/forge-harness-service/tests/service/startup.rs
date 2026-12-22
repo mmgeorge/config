@@ -124,13 +124,9 @@ impl Provider for StartupProvider {
     }
     async fn terminate(
         &self,
-        context: forge_provider_api::OperationContext,
+        _: forge_provider_api::OperationContext,
     ) -> std::result::Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::Shutdown)?;
-        if self.pending_open.lock().unwrap().take().is_some() {
-            self.collected_open.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(())
+        panic!("graceful shutdown collects the pending open")
     }
     async fn turn_interrupt(
         &self,
@@ -148,7 +144,11 @@ impl Provider for StartupProvider {
         &self,
         context: forge_provider_api::OperationContext,
     ) -> std::result::Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::Shutdown)
+        context.check_admission(ProviderOperation::Shutdown)?;
+        if self.pending_open.lock().unwrap().take().is_some() {
+            self.collected_open.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
 }
 

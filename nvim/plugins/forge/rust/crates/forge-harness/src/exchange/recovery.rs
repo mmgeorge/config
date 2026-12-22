@@ -10,31 +10,18 @@ pub(crate) enum Recovery {
     /// Collect only the selected exchange and commit its settlement ticket.
     Interrupt,
     /// Fence this generation until its replacement is ready.
-    Replace(RestartCause),
-    /// A required storage write could not be certified.
-    Block,
-    /// Host effects or authority could not be settled independently of provider health.
-    BlockHost,
+    ReplaceSession,
+    /// Block further execution until the session is reopened.
+    Block(BlockReason),
 }
 
-/// Preserve the first reason a generation became unusable across concurrent reports.
+/// Explain which host evidence must be resolved before execution can resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RestartCause {
-    StreamClosed,
-    Execution(forge_provider_api::ExecutionFaultKind),
-    DeliveryFailed,
-    MissingSettlement,
-    DeliveryUncertain,
-    MutationUnconfirmed,
-    BindingInvalidated,
-    CollectionFailed,
-    ForegroundLost,
-    StopFailed,
-    StopLost,
-    InputStopFailed,
-    InputStopLost,
-    InterruptFailed,
-    InterruptTimeout,
+pub(crate) enum BlockReason {
+    /// A required write or persisted state could not be verified.
+    Storage,
+    /// Host effects or authority could not be settled independently of provider health.
+    Host,
 }
 
 impl Recovery {
@@ -64,7 +51,7 @@ impl Recovery {
         // The bridge collects a refused attempt before returning either no-start result.
         match error.outcome() {
             ProviderError::NotConsumed | ProviderError::PreparationFailed(_) => Self::Keep,
-            _ => Self::Replace(RestartCause::MissingSettlement),
+            _ => Self::ReplaceSession,
         }
     }
 
@@ -100,18 +87,18 @@ impl Recovery {
                 Self::Keep => Self::Interrupt,
                 recovery => recovery,
             },
-            HarnessError::ExecutionFault(fault) => Self::Replace(RestartCause::Execution(fault.kind())),
-            HarnessError::Settlement(_) => Self::Replace(RestartCause::MutationUnconfirmed),
-            HarnessError::StorageError(_) | HarnessError::CommandJournalError(_) => Self::Block,
-            _ if super::failure::storage_failure(error) => Self::Block,
-            _ => Self::Replace(RestartCause::ForegroundLost),
+            HarnessError::ExecutionFault(_) => Self::ReplaceSession,
+            HarnessError::Settlement(_) => Self::ReplaceSession,
+            HarnessError::StorageError(_) | HarnessError::CommandJournalError(_) => Self::Block(BlockReason::Storage),
+            _ if super::failure::storage_failure(error) => Self::Block(BlockReason::Storage),
+            _ => Self::ReplaceSession,
         }
     }
 
     /// Fence work when a driver failure bypassed broker settlement.
     pub(super) fn unsettled(error: &HarnessError) -> Self {
         match Self::foreground(error) {
-            Self::Keep | Self::Interrupt => Self::Replace(RestartCause::CollectionFailed),
+            Self::Keep | Self::Interrupt => Self::ReplaceSession,
             recovery => recovery,
         }
     }
@@ -122,7 +109,7 @@ impl Recovery {
         if let Some(error) = cleanup {
             action = action
                 .merge(Self::provider(error))
-                .merge(Self::Replace(RestartCause::CollectionFailed));
+                .merge(Self::ReplaceSession);
         }
         for error in secondary {
             action = action.merge(Self::foreground(error));
@@ -133,13 +120,16 @@ impl Recovery {
         }
     }
 
-    /// Keep the first replacement cause unless local state prevents any restart.
+    /// Prefer blocking over replacement when local state prevents further work.
     fn merge(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Block, _) | (_, Self::Block) => Self::Block,
-            (Self::BlockHost, _) | (_, Self::BlockHost) => Self::BlockHost,
-            (Self::Replace(_), _) => self,
-            (_, Self::Replace(_)) => other,
+            (Self::Block(BlockReason::Storage), _) | (_, Self::Block(BlockReason::Storage)) => {
+                Self::Block(BlockReason::Storage)
+            }
+            (Self::Block(BlockReason::Host), _) | (_, Self::Block(BlockReason::Host)) => {
+                Self::Block(BlockReason::Host)
+            }
+            (Self::ReplaceSession, _) | (_, Self::ReplaceSession) => Self::ReplaceSession,
             (Self::Interrupt, _) | (_, Self::Interrupt) => Self::Interrupt,
             _ => Self::Keep,
         }
@@ -150,10 +140,6 @@ impl Recovery {
         match error.outcome() {
             Error::NotConsumed | Error::Unsupported(_) => Self::Keep,
             Error::PreparationFailed(cause) => Self::provider(cause),
-            Error::MutationUnconfirmed => Self::Replace(RestartCause::MutationUnconfirmed),
-            Error::Execution(fault) => Self::Replace(RestartCause::Execution(fault.kind())),
-            Error::Delivery(_) => Self::Replace(RestartCause::DeliveryFailed),
-            Error::Cleanup(_) => Self::Replace(RestartCause::CollectionFailed),
             Error::Combined { primary, secondary } => {
                 Self::collection_failed(primary, secondary)
             }
@@ -163,73 +149,35 @@ impl Recovery {
             Error::Failure { failure, .. } => Self::disposition(*failure),
             Error::Retryable(retry) => match retry.result().failure_error() {
                 Some(failure) => Self::provider(&failure),
-                None => Self::Replace(RestartCause::ForegroundLost),
+                None => Self::ReplaceSession,
             },
-            _ => Self::Replace(RestartCause::ForegroundLost),
+            _ => Self::ReplaceSession,
         }
     }
 
     fn collection_failed(primary: &ProviderError, secondary: &[ProviderError]) -> Self {
-        if Self::provider(primary) == Self::Block
-            || secondary.iter().any(|error| Self::provider(error) == Self::Block)
+        if Self::provider(primary) == Self::Block(BlockReason::Storage)
+            || secondary.iter().any(|error| Self::provider(error) == Self::Block(BlockReason::Storage))
         {
-            return Self::Block;
+            return Self::Block(BlockReason::Storage);
         }
-        Self::Replace(RestartCause::CollectionFailed)
+        Self::ReplaceSession
     }
 
     fn disposition(failure: ProviderFailure) -> Self {
         use ProviderFailureKind as Kind;
         match failure.kind() {
-            Kind::Persistence => Self::Block,
+            Kind::Persistence => Self::Block(BlockReason::Storage),
             Kind::BindingClosed | Kind::BindingInvalidated | Kind::ExecutionActive
             | Kind::ExecutionNotTerminal | Kind::WrongInvocation | Kind::SessionMissing => {
-                Self::Replace(RestartCause::BindingInvalidated)
+                Self::ReplaceSession
             }
             _ => match failure.disposition() {
                 FailureDisposition::Unchanged => Self::Keep,
-                FailureDisposition::Uncertain => Self::Replace(RestartCause::DeliveryUncertain),
-                FailureDisposition::Invalidated | FailureDisposition::Closed => {
-                    Self::Replace(RestartCause::BindingInvalidated)
+                FailureDisposition::Uncertain | FailureDisposition::Invalidated | FailureDisposition::Closed => {
+                    Self::ReplaceSession
                 }
             },
-        }
-    }
-}
-
-impl RestartCause {
-    /// Name the decision in the session trace and interruption diagnostics.
-    pub(super) fn code(self) -> &'static str {
-        match self {
-            Self::StreamClosed => "stream_closed",
-            Self::MissingSettlement => "missing_settlement",
-            Self::DeliveryFailed => "event_delivery_failed",
-            Self::Execution(kind) => {
-                use forge_provider_api::ExecutionFaultKind::*;
-                match kind {
-                    CompletionUnconfirmed => "completion_unconfirmed",
-                    ExecutionTaskLost => "execution_task_lost",
-                    TransportDisconnected => "transport_disconnected",
-                    EventStreamClosed => "event_stream_closed",
-                    EventStreamOverflow => "event_stream_overflow",
-                    EventSequenceGap { .. } => "event_sequence_gap",
-                    UnpublishedEvent => "unpublished_event",
-                    InvalidRequiredEvent => "invalid_required_event",
-                    ExecutionOwnershipConflict => "execution_ownership_conflict",
-                    UnexpectedExecution => "unexpected_execution",
-                }
-            }
-            Self::DeliveryUncertain => "delivery_uncertain",
-            Self::MutationUnconfirmed => "mutation_unconfirmed",
-            Self::BindingInvalidated => "binding_invalidated",
-            Self::CollectionFailed => "collection_failed",
-            Self::ForegroundLost => "turn_lost",
-            Self::StopFailed => "stop_failed",
-            Self::StopLost => "stop_lost",
-            Self::InputStopFailed => "input_stop_failed",
-            Self::InputStopLost => "input_stop_lost",
-            Self::InterruptFailed => "stop_interrupt_failed",
-            Self::InterruptTimeout => "stop_interrupt_timeout",
         }
     }
 }
@@ -243,11 +191,12 @@ mod tests {
         let read = std::io::Error::from(std::io::ErrorKind::NotFound).into();
         let secondary = &[read];
         assert_eq!(Recovery::Interrupt.settled(None, secondary), Recovery::Keep);
-        let lost = Recovery::Replace(RestartCause::MissingSettlement);
+        let lost = Recovery::ReplaceSession;
         assert_eq!(lost.settled(None, secondary), lost);
         assert_eq!(
-            Recovery::BlockHost.settled(Some(&ProviderError::MutationUnconfirmed), secondary),
-            Recovery::BlockHost
+            Recovery::Block(BlockReason::Host)
+                .settled(Some(&ProviderError::MutationUnconfirmed), secondary),
+            Recovery::Block(BlockReason::Host)
         );
     }
 }

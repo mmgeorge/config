@@ -4,9 +4,8 @@ use super::*;
 use crate::provider::session_execution::SessionExecution;
 use std::time::Duration;
 
-/// Leave time for escalation and observation drain within the restart deadline.
-const RETIREMENT_DEADLINE: Duration = Duration::from_secs(10);
-const TERMINATION_DEADLINE: Duration = Duration::from_secs(20);
+/// Bound session closure independently of instance shutdown.
+pub(super) const SESSION_CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 
 impl ProviderBridge {
     /// Close the captured owner first. Escalate failed collection to its entire instance.
@@ -18,26 +17,30 @@ impl ProviderBridge {
         // The unanswered interrupt can still hold the execution driver. Revoke its
         // dispatch before closing the binding, independently of native escalation.
         engine.begin_forced_stop();
-        let primary = match tokio::time::timeout(
-            RETIREMENT_DEADLINE,
-            self.session_close_owner(owner),
-        )
-        .await
-        {
-            Ok(Ok(_)) => return Ok(()),
-            Ok(Err(error)) => error,
-            Err(_) => close_timeout(),
+        let primary = match self.close_owner_before_shutdown(owner).await {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
         };
-        let recovery = self.recover_failed_retirement(owner, None, &primary);
-        let secondary = match tokio::time::timeout(TERMINATION_DEADLINE, recovery).await {
-            Ok(Ok(_)) => return Ok(()),
-            Ok(Err(error)) => error,
-            Err(_) => close_timeout(),
-        };
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        })
+        match self.recover_retained_owner(owner, &primary).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(primary),
+            Err(secondary) => Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary: vec![secondary],
+            }),
+        }
+    }
+
+    /// Give the affected session a bounded opportunity to close before shutting down its instance.
+    pub(in crate::provider) async fn close_owner_before_shutdown(
+        &self,
+        owner: &ThreadOwner,
+    ) -> Result<Option<BindingId>, ProviderError> {
+        tokio::time::timeout(SESSION_CLOSE_DEADLINE, self.session_close_owner(owner))
+            .await
+            .map_err(|_| {
+                ProviderError::failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout)
+            })?
     }
 
     /// Escalate only if graceful retirement left native work uncollected.
@@ -52,30 +55,28 @@ impl ProviderBridge {
         if !host.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(false);
         }
-        let retained = match host.initialized.get() {
-            Some(bound) => !*bound.retired.lock().await,
+        let native_retained = match host.initialized.get() {
+            Some(bound) => !bound.retired.try_lock().is_ok_and(|retired| *retired),
             None => host.open_operation.pending_id().is_some(),
         };
-        if !retained {
+        if !native_retained
+            && host.process_scope.as_ref().is_none_or(|scope| scope.finish().is_ok())
+        {
             return Ok(false);
         }
-        self.recover_failed_retirement(owner, None, primary).await?;
+        self.shutdown_retained_instance(owner, primary).await?;
         Ok(true)
     }
 
     /// Fence this owner before escalating to the registry. Other owners of the same
     /// instance learn of invalidation through their event streams.
-    pub(super) async fn recover_failed_retirement(
+    async fn shutdown_retained_instance(
         &self,
         owner: &ThreadOwner,
-        engine: Option<&SessionExecution>,
-        primary: &(dyn std::fmt::Display + Sync),
-    ) -> Result<Option<BindingId>, ProviderError> {
-        if let Some(engine) = engine {
-            engine.begin_forced_stop();
-        }
+        primary: &ProviderError,
+    ) -> Result<(), ProviderError> {
         let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
-            return Ok(None);
+            return Ok(());
         };
         host.closing
             .store(true, std::sync::atomic::Ordering::Release);
@@ -85,7 +86,7 @@ impl ProviderBridge {
                 invocation.cancel();
             }
         }
-        let binding = host.initialized.get().map(|bound| {
+        if let Some(bound) = host.initialized.get() {
             bound
                 .retiring
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -95,67 +96,62 @@ impl ProviderBridge {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forwarded();
             bound.relay_stop.send_replace(Some(forwarded));
-            bound.binding.id.clone()
-        });
+        }
         host.changed.notify_waiters();
         let session_id = owner.session_id();
-        tracing::warn!(target: "forge::record", event_name = "provider.termination.requested",
+        tracing::warn!(target: "forge::record", event_name = "provider.shutdown.requested",
             %session_id, error = %primary);
-        let result = recover_instance(&self.instance).await;
-        tracing::info!(target: "forge::record", event_name = "provider.termination.finished",
+        let result = shutdown_instance(&self.instance).await;
+        tracing::info!(target: "forge::record", event_name = "provider.shutdown.finished",
             %session_id, succeeded = result.is_ok());
         result?;
         self.binding_collection.confirm_collection();
-        Ok(binding)
+        Ok(())
     }
 
-    /// Forget an exclusively held owner after failed retirement and confirmed termination.
+    /// Forget an exclusively held owner after failed retirement and confirmed instance shutdown.
     pub(crate) async fn recover_uncollected_owner(
         &self,
         owner: &ThreadOwner,
         engine: Option<&SessionExecution>,
-        primary: &(dyn std::fmt::Display + Sync),
+        primary: &ProviderError,
     ) -> Result<(), ProviderError> {
-        let retired_binding = self
-            .recover_failed_retirement(owner, engine, primary)
-            .await?;
+        if let Some(engine) = engine {
+            engine.begin_forced_stop();
+        }
+        if !self.recover_retained_owner(owner, primary).await? {
+            self.close_owner_before_shutdown(owner).await?;
+            return Ok(());
+        }
         let Some(host) = self.sessions.lock().await.get(owner).cloned() else {
             return Ok(());
         };
-        if host.initialized.get().is_none() {
-            self.session_close_owner(owner).await?;
+        let Some(bound) = host.initialized.get() else {
+            self.close_owner_before_shutdown(owner).await?;
             return Ok(());
-        }
+        };
         if let Some(scope) = &host.process_scope {
             scope.finish().map_err(process_scope_failure)?;
         }
         self.sessions.lock().await.remove(owner);
-        if let Some(bound) = host.initialized.get() {
-            bound
-                .relay_stop
-                .send_replace(Some(bound.registrations.watermark()));
-            if let Ok(mut relay) = bound.relay.try_lock()
-                && let Some(task) = relay.take()
-            {
-                task.abort();
-            }
+        bound
+            .relay_stop
+            .send_replace(Some(bound.registrations.watermark()));
+        if let Ok(mut relay) = bound.relay.try_lock()
+            && let Some(task) = relay.take()
+        {
+            task.abort();
         }
         self.binding_collection
-            .record_retired(owner, retired_binding);
+            .record_retired(owner, Some(bound.binding.id.clone()));
         Ok(())
     }
 }
 
-fn close_timeout() -> ProviderError {
-    ProviderError::failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout)
-}
-
 /// Use a fresh shutdown context because the operation that failed may have expired.
-pub(in crate::provider) async fn recover_instance(
+pub(in crate::provider) async fn shutdown_instance(
     instance: &forge_provider_api::registry::ProviderLease,
 ) -> Result<(), ProviderError> {
     let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
-    let recovery =
-        forge_provider_api::registry::ProviderInstanceRegistry::recover(instance, context);
-    trace(ProviderOperation::Shutdown, recovery).await
+    trace(ProviderOperation::Shutdown, instance.shutdown_instance(context)).await
 }

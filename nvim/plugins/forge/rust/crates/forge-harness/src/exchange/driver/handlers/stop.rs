@@ -86,7 +86,6 @@ impl ExchangeDriver {
                             host,
                             abandonment,
                             retained.host_collection_unconfirmed(),
-                            RestartCause::StopFailed,
                         );
                         retained.release_legacy_control();
                         *retained_cancellation = Some(retained);
@@ -103,7 +102,7 @@ impl ExchangeDriver {
                         .push_back(crate::broker::ForegroundSignal::CollectionFailed);
                 }
                 self.recover_after_failure(
-                    env, state, step, FailedWork::Unknown, Recovery::Replace(RestartCause::StopLost),
+                    env, state, step, FailedWork::Unknown, Recovery::ReplaceSession,
                 );
             }
             None => {}
@@ -288,7 +287,7 @@ impl ExchangeDriver {
                     state,
                     step,
                     FailedWork::Unknown,
-                    Recovery::Replace(RestartCause::InputStopLost),
+                    Recovery::ReplaceSession,
                 );
             }
             None => {}
@@ -326,7 +325,6 @@ fn input_cleanup_recovery(
         host,
         abandonment,
         work.retained.host_collection_unconfirmed(),
-        RestartCause::InputStopFailed,
     );
     let original_receipt = match &work.failure {
         OperationFailure::Domain(error) => error
@@ -345,7 +343,7 @@ fn input_cleanup_recovery(
                 | OperationFailure::Transition(TransitionFailure::Domain(_))
         )
     {
-        recovery = Recovery::Block;
+        recovery = Recovery::Block(BlockReason::Storage);
     } else if recovery == Recovery::Keep {
         match &work.failure {
             OperationFailure::InputObservation(error)
@@ -353,7 +351,7 @@ fn input_cleanup_recovery(
                     failure.kind() == forge_provider_api::ProviderFailureKind::Persistence
                 }) =>
             {
-                recovery = Recovery::Block;
+                recovery = Recovery::Block(BlockReason::Storage);
             }
             OperationFailure::Reconciliation(error) => {
                 recovery = Recovery::native(error, None);
@@ -370,34 +368,33 @@ fn cleanup_recovery(
     host: Result<()>,
     abandonment: Result<()>,
     host_collection_unconfirmed: bool,
-    cause: RestartCause,
 ) -> Recovery {
     let mut recovery = Recovery::Keep;
     if let Err(error) = collection {
         tracing::error!(%error, "native collection or its commit failed");
         recovery = match error {
-            TransitionFailure::Domain(_) => Recovery::Block,
+            TransitionFailure::Domain(_) => Recovery::Block(BlockReason::Storage),
             TransitionFailure::Rejected(_) => Recovery::Keep,
             TransitionFailure::Overdue
             | TransitionFailure::Uncertain
             | TransitionFailure::UncertainProvider(_) => {
                 if host_collection_unconfirmed {
-                    Recovery::BlockHost
+                    Recovery::Block(BlockReason::Host)
                 } else {
-                    Recovery::Replace(cause)
+                    Recovery::ReplaceSession
                 }
             }
         };
     }
     if let Err(error) = host {
         tracing::error!(%error, "failed to drain stopped host jobs");
-        if recovery != Recovery::Block {
-            recovery = Recovery::BlockHost;
+        if recovery != Recovery::Block(BlockReason::Storage) {
+            recovery = Recovery::Block(BlockReason::Host);
         }
     }
     if let Err(error) = abandonment {
         tracing::error!(%error, "failed to abandon stopped settlement");
-        recovery = Recovery::Block;
+        recovery = Recovery::Block(BlockReason::Storage);
     }
     recovery
 }

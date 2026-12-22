@@ -40,14 +40,17 @@ impl forge_provider_api::registry::InstanceProcesses for ProcessScope {
         self.close_admission();
     }
 
-    fn stop_remaining(&self) -> Result<(), forge_provider_api::ProviderError> {
-        self.stop().map_err(|error| {
-            super::lifecycle_error::classify(
-                forge_provider_api::ProviderOperation::Shutdown,
-                error.into(),
-            )
-        })
+    fn verify_empty(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.verify_descendants().map_err(shutdown_failure)
     }
+
+    fn stop_remaining(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.stop().map_err(shutdown_failure)
+    }
+}
+
+fn shutdown_failure(error: io::Error) -> forge_provider_api::ProviderError {
+    super::lifecycle_error::classify(forge_provider_api::ProviderOperation::Shutdown, error.into())
 }
 
 impl ProcessScope {
@@ -57,6 +60,29 @@ impl ProcessScope {
             root: root.to_owned(),
             state: Mutex::new(ProcessState::Open(None)),
         }
+    }
+
+    /// Check both the containment and processes that escaped before graceful shutdown.
+    fn verify_descendants(&self) -> io::Result<()> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ProcessState::Closed(Some(process)) = &*state else {
+            return Ok(());
+        };
+        if let Some(cause) = &process.unlisted {
+            return Err(io::Error::other(cause.clone()));
+        }
+        if let Some(containment) = &process.containment && !containment.collected()? {
+            return Err(io::Error::other("provider containment still owns native processes"));
+        }
+        if !process.members.is_empty() {
+            let table = forge_process::process_tree::snapshot()?;
+            if table.iter().any(|row| process.members.contains(&row.identity))
+                || !forge_process::process_tree::descendants(&table, &process.members).is_empty()
+            {
+                return Err(io::Error::other("provider descendants survived graceful shutdown"));
+            }
+        }
+        Ok(())
     }
 
     /// Close the spawn gate before ending the registered process tree.

@@ -1,6 +1,6 @@
 //! Fence a failed foreground owner before exposing its error to the caller.
 use crate::exchange::ExchangeOutcome;
-use crate::exchange::recovery::Recovery;
+use crate::exchange::recovery::{BlockReason, Recovery};
 use crate::provider::lifecycle_error::display;
 
 use crate::broker::checkpoint_settlement::FinalCheckpointJob;
@@ -1882,8 +1882,8 @@ impl HarnessBroker {
         };
         let mut failure = admission.failure.take().context("failure state missing")?;
         if let Err(error) = collected {
-            if failure.recovery != Recovery::Block {
-                failure.recovery = Recovery::BlockHost;
+            if failure.recovery != Recovery::Block(BlockReason::Storage) {
+                failure.recovery = Recovery::Block(BlockReason::Host);
             }
             failure
                 .secondary

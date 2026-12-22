@@ -31,7 +31,7 @@ use super::input_receipts::{InputReceiptFact, InputReceiptWake, InputReceipts};
 use super::journal::CommandJournalError;
 use super::native_command::NativeCommandProgress;
 use super::queue::{CommandAdmission, CommandQueue};
-use super::recovery::{Recovery, RestartCause};
+use super::recovery::{BlockReason, Recovery};
 use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::OwnerServices;
 use super::task_command::TaskCommandProgress;
@@ -1228,7 +1228,7 @@ struct FailedForeground {
     unpublished: Vec<crate::broker::publication::SessionUpdate>,
     stop: Option<StopCollection>,
     /// Why a Stop's native interrupt did not settle, worded for the user.
-    stop_failure: Option<(RestartCause, String)>,
+    stop_failure: Option<(&'static str, String)>,
     stopped_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
 }
 
@@ -1449,8 +1449,9 @@ impl StopTarget {
 /// Retain the exact failed adapter call and its already published explanation.
 struct StopInterruptFailure {
     scope: crate::provider::InvocationScope,
-    cause: RestartCause,
+    code: &'static str,
     message: String,
+    owns_invocation: bool,
 }
 
 /// Collect external work without mutating lifecycle state or notifying its waiter.
@@ -1515,7 +1516,7 @@ async fn collect_failed_foreground(
                     Ok(Some(target)) => target,
                     Ok(None) => return Ok(()),
                     Err(error) => {
-                        recovery = Recovery::Replace(RestartCause::BindingInvalidated);
+                        recovery = Recovery::ReplaceSession;
                         publish_stop_interrupt(&services, "stop_scope_unavailable", &format!(
                             "Forge could not establish which invocation to stop. {error:#}"
                         ), Some(crate::exchange::notification::Severity::Error));
@@ -1525,7 +1526,7 @@ async fn collect_failed_foreground(
                 let release = match target.engine.abandon_exchange(target.scope.exchange_id.clone()).await {
                     Ok(release) => release,
                     Err(error) => {
-                        recovery = Recovery::BlockHost;
+                        recovery = Recovery::Block(BlockReason::Host);
                         return Err(error);
                     }
                 };
@@ -1542,9 +1543,9 @@ async fn collect_failed_foreground(
                     ),
                 };
                 if let Some(failure) = failure {
-                    recovery = Recovery::Replace(failure.cause);
-                    stop_failure = Some((failure.cause, failure.message));
-                    if failure.cause == RestartCause::BindingInvalidated
+                    recovery = Recovery::ReplaceSession;
+                    stop_failure = Some((failure.code, failure.message));
+                    if !failure.owns_invocation
                         || !target.can_retire(&failure.scope)?
                     {
                         return Ok(());
@@ -1568,14 +1569,14 @@ async fn collect_failed_foreground(
                         crate::provider::NativeInterrupt::Answered { result: Ok(()), .. }
                     );
                     recovery = if interrupt_answered {
-                        Recovery::BlockHost
+                        Recovery::Block(BlockReason::Host)
                     } else {
-                        Recovery::Replace(RestartCause::BindingInvalidated)
+                        Recovery::ReplaceSession
                     };
                     return Err(error);
                 }
                 if let Err(error) = release.released().await {
-                    recovery = Recovery::Replace(RestartCause::MissingSettlement);
+                    recovery = Recovery::ReplaceSession;
                     return Err(error);
                 }
                 Ok(())
@@ -1593,8 +1594,8 @@ async fn collect_failed_foreground(
     .catch_unwind();
     let (approvals, native) = tokio::join!(approvals, native);
     let approvals = approvals.unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
-    if approvals.is_err() && stop.is_some() && recovery != Recovery::Block {
-        recovery = Recovery::BlockHost;
+    if approvals.is_err() && stop.is_some() && recovery != Recovery::Block(BlockReason::Storage) {
+        recovery = Recovery::Block(BlockReason::Host);
     }
     let native = native.unwrap_or(Err(crate::provider::ProviderError::MutationUnconfirmed));
     let mut errors = native.err().into_iter().chain(approvals.err()).collect::<Vec<_>>();
@@ -1609,8 +1610,8 @@ async fn collect_failed_foreground(
         }
         // A steering job that finished during collection can return its input to this turn.
         runtime.release_steering();
-        if !host_errors.is_empty() && stop.is_some() && recovery != Recovery::Block {
-            recovery = Recovery::BlockHost;
+        if !host_errors.is_empty() && stop.is_some() && recovery != Recovery::Block(BlockReason::Storage) {
+            recovery = Recovery::Block(BlockReason::Host);
         }
         errors.extend(host_errors.into_iter().map(|error| {
             crate::provider::lifecycle_error::classify(
@@ -1681,10 +1682,10 @@ async fn observe_stop_interrupt(
             () = tokio::time::sleep_until(started_at + delay) => {
                 if warning_sent {
                     let message = format!(
-                        "Interrupt timeout: the provider did not answer Stop within {} seconds. Forge restarts the provider. A command the stopped turn started may still be running.",
+                        "Interrupt timeout: the provider did not answer Stop within {} seconds. Forge will reopen the session if cleanup succeeds. A command the stopped turn started may still be running.",
                         STOP_INTERRUPT_DEADLINE.as_secs(),
                     );
-                    return Some(report_interrupt_failure(services, scope, RestartCause::InterruptTimeout, message));
+                    return Some(report_interrupt_failure(services, scope, "stop_interrupt_timeout", message, true));
                 }
                 publish_stop_interrupt(services, "stop_interrupt_slow", &format!(
                     "The provider has not answered the interrupt after {} seconds. Forge keeps waiting for up to {} seconds.",
@@ -1704,31 +1705,28 @@ fn answered_interrupt_failure(
     let crate::provider::NativeInterrupt::Answered { scope, result: Err(error) } = interrupt else {
         return None;
     };
-    let cause = if crate::provider::interrupt_ownership_failure(&error) {
-        RestartCause::BindingInvalidated
+    let owns_invocation = !crate::provider::interrupt_ownership_failure(&error);
+    let code = if owns_invocation {
+        "stop_interrupt_failed"
     } else {
-        RestartCause::InterruptFailed
+        "stop_scope_unavailable"
     };
     let message = format!(
-        "The provider failed to interrupt the turn. {error:#}. Forge restarts the provider. A command the stopped turn started may still be running."
+        "The provider failed to interrupt the turn. {error:#}. Forge will reopen the session if cleanup succeeds. A command the stopped turn started may still be running."
     );
-    Some(report_interrupt_failure(services, scope, cause, message))
+    Some(report_interrupt_failure(services, scope, code, message, owns_invocation))
 }
 
 fn report_interrupt_failure(
     services: &OwnerServices,
     scope: crate::provider::InvocationScope,
-    cause: RestartCause,
+    code: &'static str,
     message: String,
+    owns_invocation: bool,
 ) -> StopInterruptFailure {
-    let code = if cause == RestartCause::BindingInvalidated {
-        "stop_scope_unavailable"
-    } else {
-        cause.code()
-    };
-    tracing::warn!(session_id = %scope.owner().session_id(), ?scope, cause = code, "native interruption unconfirmed");
+    tracing::warn!(session_id = %scope.owner().session_id(), ?scope, cause = code, %message, "native interruption unconfirmed");
     publish_stop_interrupt(services, code, &message, Some(crate::exchange::notification::Severity::Error));
-    StopInterruptFailure { scope, cause, message }
+    StopInterruptFailure { scope, code, message, owns_invocation }
 }
 
 /// Publish the interrupt failure before starting binding recovery.

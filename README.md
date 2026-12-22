@@ -12,7 +12,9 @@ Both platforms install missing CLI tools and Cargo applications, including
 `cargo-nextest`.
 
 - **Windows** requires PowerShell 7 and WinGet. Setup also configures Rust,
-  user paths, fonts, PowerToys and Kanata. It reuses an existing GitHub login.
+  user paths, fonts, PowerToys and Kanata. It turns off Smart App Control,
+  detaches antivirus filters from Dev Drives, and enables Developer Mode and sudo.
+  It reuses an existing GitHub login.
   For first-time sign-in, run `nu --no-config-file setup.nu github`. See the
   [Windows guide](setup/windows/README.md) for `--desktop` and `--apply-powertoys-config`.
 - **macOS** requires Homebrew and a working Rust toolchain. Setup adds Microsoft's
