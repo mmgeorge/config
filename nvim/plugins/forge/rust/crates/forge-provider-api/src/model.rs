@@ -1,6 +1,11 @@
 use crate::{
-    ServiceTier, access::AccessPolicy, agent::AgentCapability, approval::ApprovalMode,
-    catalog::CatalogCapability, compaction::CompactionCapability,
+    ServiceTier,
+    access::AccessPolicy,
+    agent::AgentCapability,
+    approval::ApprovalMode,
+    capability::{CapabilityApplication, CapabilityId, FeatureLimitation},
+    catalog::CatalogCapability,
+    compaction::CompactionCapability,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -248,11 +253,23 @@ pub struct ProviderIntegration {
     #[serde(default)]
     pub native_resources: bool,
     pub isolation_modes: Vec<IsolationMode>,
-    pub limitations: Vec<crate::capability::FeatureLimitation>,
+    pub limitations: Vec<FeatureLimitation>,
+    /// Provider-specific application boundaries for configurable capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applications: Vec<(CapabilityId, CapabilityApplication)>,
     /// Message role that carries each turn's `<forge>` instruction elements, which the open-time
     /// instructions describe to the model.
     #[serde(default)]
     pub context_channel: crate::forge::ContextChannel,
+}
+
+impl ProviderIntegration {
+    /// Check the registration's startup restriction before a binding reports capabilities.
+    pub fn requires_startup(&self, id: CapabilityId) -> bool {
+        self.limitations
+            .iter()
+            .any(|entry| entry.id == id && entry.support.requires_startup())
+    }
 }
 
 impl ProviderCapability {

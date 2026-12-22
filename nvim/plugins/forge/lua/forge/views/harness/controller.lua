@@ -376,13 +376,13 @@ local function permission_highlight(code)
   return code and not code:find("w", 1, true) and "ForgeHarnessReadOnlyPrompt" or "ForgeHarnessPrompt"
 end
 
----The access picker sends settings batches while the composer sends individual commands.
+---Track permission intents from the picker and composer until the owner replies.
 ---@param state ForgeHarnessPresentationState
 ---@return boolean
 local function permission_waiting(state)
   if task_control.permission_pending(state) then return true end
   for _, request in ipairs(state.configuration_requests or {}) do
-    if request.change.access and state.session and request.session_id == state.session.id
+    if (request.change.access or request.change.sandbox_override) and state.session and request.session_id == state.session.id
       and request.runtime_epoch == state.runtime_epoch and request.generation == client.host_get_generation() then
       return true
     end
@@ -2412,6 +2412,39 @@ function M.open_config(editor)
   require("forge.views.harness.settings").open(state, host)
 end
 
+--- Open the permission controls for the currently addressed conversation.
+---@param editor? table
+function M.open_permissions(editor)
+  local state = harness_state()
+  if not state.session then M.report_uninitialized(state, "Harness permissions") return end
+  local session_id, epoch, generation = state.session.id, state.runtime_epoch, client.host_get_generation()
+  local owns_prompt = editor and require("forge.shared.prompt").capture_owner(editor)
+  local function current()
+    local owns_editor = owns_prompt and owns_prompt() or not editor and harness_state() == state
+    return owns_editor and state.session and state.session.id == session_id
+      and state.runtime_epoch == epoch and client.host_get_generation() == generation
+  end
+  local window = vim.api.nvim_get_current_win()
+  local host = editor and { window_list = { window }, control_win = window } or picker_host(state)
+  require("forge.views.harness.permissions").open({
+    state = state, host = host, current = current,
+    refresh = function(completed) synchronize_state(completed, state) end,
+    permission = function(change, completed)
+      M.with_state(state, function()
+        M.task_transition({ action = "permission", change = change }, nil, completed, rpc.active.permission_set)
+      end)
+    end,
+    check_editing = function(enabled, completed) M.set_check_editing(state, enabled, completed) end,
+    tui_test = function(completed) M.toggle_tui_test(state, completed) end,
+    sandbox_override = function(value, completed)
+      M.with_state(state, function()
+        M.configure({ sandbox_override = value == nil and vim.empty_dict() or { value = value } }, completed)
+      end)
+    end,
+    config = function() M.with_state(state, function() M.open_config(editor) end) end,
+  })
+end
+
 ---List provider-owned background shells and terminate only the selected shell.
 function M.open_background_picker()
   local state = harness_state()
@@ -2701,17 +2734,7 @@ local function dispatch_slash_command(state, parsed)
   local check_editing = text:match("^/checks%s+edit%s+(%S+)$")
   if check_editing == "on" or check_editing == "off" then
     set_composer_text(state.composer_buf, "")
-    local session_id = state.session.id
-    rpc.active.check_editing_set(session_id, { enabled = check_editing == "on" }, function(result, failure)
-      if not state.session or state.session.id ~= session_id then return end
-      if failure then
-        notifications.error(failure, "Harness checks")
-      else
-        state.check_editing = result.check_editing == true
-        M.refresh_winbar()
-      end
-      synchronize_state()
-    end)
+    M.set_check_editing(state, check_editing == "on")
     return
   end
   if text == "/skills" then
@@ -2745,16 +2768,6 @@ local function dispatch_slash_command(state, parsed)
   if text == "/questions" then
     set_composer_text(state.composer_buf, "")
     M.reopen_question()
-    return
-  end
-  local agent_tools_action = text:match("^/agents%s+(%S+)%s*$")
-  if agent_tools_action == "on" or agent_tools_action == "off" then
-    if agent_tools_action == "on" and ((state.capability or {}).integration or {}).native_delegation == false then
-      notifications.warn("Native delegation is unavailable. See /capabilities for details.", "Agents")
-      return
-    end
-    set_composer_text(state.composer_buf, "")
-    M.configure({ subagent_tools = agent_tools_action == "on" })
     return
   end
   if text == "/agents edit" then
@@ -2842,6 +2855,11 @@ local function dispatch_slash_command(state, parsed)
   if text == "/fast" or text == "/ultrafast" then
     set_composer_text(state.composer_buf, "")
     M.toggle_service_tier(text:sub(2))
+    return
+  end
+  if text == "/permissions" then
+    set_composer_text(state.composer_buf, "")
+    M.open_permissions()
     return
   end
   if text == "/config" or parsed.name == "/log" then
@@ -3567,29 +3585,15 @@ function M.toggle_write()
   M.task_transition({ action = "permission", change = { kind = "toggle_write_enabled" } })
 end
 
----Merge a later configuration change over an earlier one. Nested settings merge by field, so a
----partial access change keeps the earlier change's other access fields; lists are replaced whole.
----@param earlier table
----@param later table
----@return table
-function M.merge_configuration_change(earlier, later)
-  local merged = vim.deepcopy(earlier)
-  for key, value in pairs(later) do
-    local current = merged[key]
-    if type(current) == "table" and type(value) == "table" and not vim.islist(current) and not vim.islist(value) then
-      merged[key] = M.merge_configuration_change(current, value)
-    else
-      merged[key] = vim.deepcopy(value)
-    end
-  end
-  return merged
+-- A different set of fields can select another persistence target. Keep each sandbox override's completion.
+local function same_configuration_fields(first, later)
+  if first.sandbox_override then return false end
+  for key in pairs(first) do if later[key] == nil then return false end end
+  for key in pairs(later) do if first[key] == nil then return false end end
+  return true
 end
 
----Send every unsent configuration change of one session and generation as a single request.
----
----The host stops and replays a running turn for each settings command it applies, so changes made
----while one request is in flight wait and leave together: three quick changes restart the turn at
----most twice, and the last value of each field wins.
+---Coalesce consecutive edits to the same settings while a previous request is in flight.
 ---@param state ForgeHarnessPresentationState
 ---@param session_id string
 ---@param generation integer
@@ -3598,8 +3602,9 @@ function M.send_configuration_batch(state, session_id, generation)
   for _, request in ipairs(state.configuration_requests or {}) do
     if request.session_id == session_id and request.generation == generation then
       if request.sent then return end
+      if change and not same_configuration_fields(change, request.change) then break end
       batch[#batch + 1] = request
-      change = change and M.merge_configuration_change(change, request.change) or vim.deepcopy(request.change)
+      change = request.change
     end
   end
   if #batch == 0 then return end
@@ -3661,23 +3666,53 @@ function M.configure(next_config, completed)
   configure_now(next_config, completed)
 end
 
+--- Set the session's check editing permission through its command owner.
+---@param state ForgeHarnessPresentationState
+---@param enabled boolean
+---@param completed? fun(applied: boolean)
+function M.set_check_editing(state, enabled, completed)
+  local session_id, generation, epoch = state.session.id, client.host_get_generation(), state.runtime_epoch
+  rpc.active.check_editing_set(session_id, { enabled = enabled }, function(result, failure)
+    if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
+      or client.host_get_generation() ~= generation then
+      if completed then completed(false) end
+      return
+    end
+    if failure then
+      notifications.error(failure, "Harness checks")
+    else
+      state.check_editing = result.check_editing == true
+      if harness_state() == state then M.refresh_winbar() end
+    end
+    if completed then completed(not failure)
+    else synchronize_state(nil, state) end
+  end)
+end
+
 ---Toggle the session's tui-test permission through its command owner.
 ---@param state ForgeHarnessPresentationState
----@param completed? fun()
+---@param completed? fun(applied: boolean)
 function M.toggle_tui_test(state, completed)
-  if not state.session or state.tui_test_pending then return end
-  local session_id = state.session.id
+  if not state.session or state.tui_test_pending then
+    if completed then completed(false) end
+    return
+  end
+  local session_id, generation, epoch = state.session.id, client.host_get_generation(), state.runtime_epoch
   state.tui_test_pending = true
   rpc.active.tui_test_toggle(session_id, {}, function(result, failure)
     state.tui_test_pending = nil
-    if not state.session or state.session.id ~= session_id then return end
+    if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
+      or client.host_get_generation() ~= generation then
+      if completed then completed(false) end
+      return
+    end
     if failure then
       notifications.error(failure, "tui-test")
     else
       state.tui_test = result.tui_test == true
       if harness_state() == state then M.refresh_winbar() end
     end
-    if completed then completed() end
+    if completed then completed(not failure) end
   end)
 end
 

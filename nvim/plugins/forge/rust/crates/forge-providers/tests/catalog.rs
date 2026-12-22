@@ -40,6 +40,70 @@ fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
     }
 }
 
+/// Pin the native replacement boundary independently of the current delegation toggle.
+#[test]
+fn providers_advertise_which_settings_replace_the_native_session() {
+    use forge_provider_api::capability::{CapabilityApplication::*, CapabilityId::*};
+    for entry in catalog()
+        .descriptors()
+        .into_iter()
+        .filter(|entry| entry.selectable)
+    {
+        let expected = match entry.id.as_str() {
+            "codex" => vec![
+                ModelSelection,
+                EffortSelection,
+                FastMode,
+                UltrafastMode,
+                OsSandbox,
+                NativeAgentSuppression,
+                SkillMutation,
+                McpMutation,
+                FilesystemAccess,
+            ],
+            "copilot" => vec![
+                NativeAgentSuppression,
+                SkillMutation,
+                McpMutation,
+                FilesystemAccess,
+            ],
+            "claude" => vec![NativeAgentSuppression, SkillMutation, McpMutation],
+            "antigravity" => vec![NativeAgentSuppression],
+            other => panic!("missing restart contract for {other}"),
+        };
+        let manifest =
+            forge_provider_api::CapabilityManifest::from_descriptor(entry.clone().descriptor());
+        let actual = manifest
+            .capability
+            .iter()
+            .filter(|row| {
+                matches!(
+                    manifest.application(row.id),
+                    Some(ReopenSession | RestartProcess)
+                )
+            })
+            .map(|row| row.id)
+            .collect::<std::collections::HashSet<_>>();
+        let boundary = match entry.id.as_str() {
+            "codex" | "copilot" => ReopenSession,
+            _ => RestartProcess,
+        };
+        for &id in &expected {
+            assert_eq!(manifest.plan_configuration(&[id]), boundary, "{id:?}");
+            assert_eq!(
+                manifest.requires_startup(id),
+                entry.id.as_str() == "antigravity"
+            );
+        }
+        assert_eq!(
+            actual,
+            expected.into_iter().collect(),
+            "{}",
+            manifest.provider.as_str()
+        );
+    }
+}
+
 /// Reading capabilities before a session must require no handshake or fallback binding.
 #[test]
 fn capability_queries_are_local_and_reject_foreign_bindings() {

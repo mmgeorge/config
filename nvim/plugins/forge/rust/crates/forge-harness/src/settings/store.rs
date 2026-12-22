@@ -5,7 +5,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::SessionPermissions;
 use super::receipt::SettingsRequest;
+use super::resolution::{
+    FileDefaults, SessionOrigin, SessionOverrides, WriteRestriction, write_restricted,
+};
 use crate::session::ShellCommand;
 use crate::storage::configuration::event_settings;
 
@@ -308,12 +312,21 @@ pub struct PortableSettings {
     pub hide_rename_references: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<forge_trace::LogLevel>,
-    /// Default approval policy for newly created sessions.
+    /// Session approval choice or a retained restrictive file default.
     pub approval_mode: Option<crate::session::ApprovalMode>,
     /// Requests native compaction after completed turns reach this token threshold.
     pub auto_compaction: Option<crate::session::AutoCompaction>,
     /// Controls reported file authorization and requested OS isolation independently of approval mode.
     pub access: Option<crate::session::AccessPolicy>,
+    /// Legacy restriction retained when the editable access group is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_access: Option<WriteRestriction>,
+    /// Explicit sandbox choice for this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_override: Option<bool>,
+    /// Restore the file default when committing a session patch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_sandbox_override: bool,
     /// Selects the check shell used by Harness execution.
     pub shell: Option<crate::session::CheckShell>,
     /// Automatic validation boundary for the editor's work queue.
@@ -399,7 +412,8 @@ impl PortableSettings {
                 "auto_compaction",
                 self.auto_compaction != previous.auto_compaction,
             ),
-            ("access", self.access != previous.access),
+            ("access", self.access != previous.access || self.write_access != previous.write_access),
+            ("sandbox_override", self.sandbox_override != previous.sandbox_override),
             ("shell", self.shell != previous.shell),
             ("check_timing", self.check_timing != previous.check_timing),
             (
@@ -496,6 +510,12 @@ impl PortableSettings {
         if overriding.access.is_some() {
             self.access = overriding.access;
         }
+        if overriding.write_access.is_some() {
+            self.write_access = overriding.write_access;
+        }
+        if overriding.sandbox_override.is_some() {
+            self.sandbox_override = overriding.sandbox_override;
+        }
         if overriding.shell.is_some() {
             self.shell = overriding.shell;
         }
@@ -583,40 +603,61 @@ impl PortableSettings {
         Ok(())
     }
 
-    /// Apply validated portable choices while preserving provider-local model identity.
-    pub fn apply(
-        &self,
-        providers: forge_provider_api::registry::ProviderCatalog,
-        session: &mut crate::session::HarnessSession,
-        native_compact: bool,
-    ) -> Result<()> {
-        if let Some(mode) = self.approval_mode {
-            session.approval_mode = mode;
+    pub(crate) fn initial_permissions(&self) -> SessionPermissions {
+        let mut access = self.access.clone().unwrap_or_default();
+        if let Some(enabled) = self.sandbox_override {
+            access.sandbox = enabled;
         }
+        SessionPermissions {
+            access,
+            approval_mode: self.approval_mode.unwrap_or_default(),
+        }
+    }
+
+    /// Keep the conversation's scopes while refreshing the workspace's directories and isolation.
+    pub(crate) fn session_access(
+        &self,
+        session: &crate::session::HarnessSession,
+    ) -> crate::session::AccessPolicy {
+        let mut access = self.initial_permissions().access;
+        access.read_access = session.access.read_access;
+        access.write_access = session.access.write_access;
+        access
+    }
+
+    /// Apply the same override resolution on first open, resume and workspace changes.
+    pub(crate) fn apply_session(
+        &mut self,
+        session: &mut crate::session::HarnessSession,
+        capability: &crate::provider::ProviderCapability,
+        overrides: Option<Self>,
+        origin: SessionOrigin,
+    ) -> Result<()> {
+        if let Some(layer) = overrides {
+            self.inherit(SessionOverrides::read(layer).into_settings());
+        }
+        let permissions = match origin {
+            SessionOrigin::Fresh => self.initial_permissions(),
+            SessionOrigin::Resume => SessionPermissions {
+                access: self.session_access(session),
+                approval_mode: session.approval_mode,
+            },
+        };
+        session.approval_mode = permissions.approval_mode;
+        session.access = capability.resolve_access(permissions.access.validate()?);
         if let Some(policy) = &self.auto_compaction {
             policy.validate(session.context_usage.as_ref())?;
             session.auto_compaction = policy.clone();
         }
-        if let Some(access) = &self.access {
-            session.access = access.clone().validate()?;
-        }
-        session.access = providers
-            .resolve(&providers.select(&session.provider)?)?
-            .capability
-            .resolve_access(session.access.clone());
         if let Some(shell) = self.shell {
             shell.executable()?;
             session.shell = shell;
         }
         if let Some(enabled) = self.plan_compact {
-            session.plan_compact = enabled && native_compact;
+            session.plan_compact = enabled && capability.native_compact;
         }
-        if let Some(timeout) = self.approval_timeout {
-            session.approval_timeout = timeout.validate()?;
-        }
-        if let Some(timeout) = self.tool_timeout {
-            session.tool_timeout = timeout.require_expiry()?;
-        }
+        session.approval_timeout = self.approval_timeout.unwrap_or_default().validate()?;
+        session.tool_timeout = self.tool_timeout.unwrap_or_default().require_expiry()?;
         Ok(())
     }
 }
@@ -1001,9 +1042,13 @@ fn layer_path(root: &Path, scope: &str, identity: &str) -> Result<PathBuf> {
 
 // A checkout cannot authorize its own tool access. Remember the exact controls
 // confirmed locally, separately from the tracked document.
-fn unapproved_controls(layer: &mut PortableSettings, approved: &PortableSettings) -> PortableSettings {
+fn unapproved_controls(
+    layer: &mut PortableSettings,
+    approved: &PortableSettings,
+) -> PortableSettings {
     let mut blocked = PortableSettings::default();
     blocked.access = unconfirmed(&mut layer.access, &approved.access);
+    blocked.write_access = unconfirmed(&mut layer.write_access, &approved.write_access);
     blocked.approval_mode = unconfirmed(&mut layer.approval_mode, &approved.approval_mode);
     blocked.shell = unconfirmed(&mut layer.shell, &approved.shell);
     blocked.automatic_checks = unconfirmed_grant(&mut layer.automatic_checks, approved.automatic_checks);
@@ -1044,13 +1089,49 @@ pub(super) fn read_layer(root: &Path, scope: &str, identity: &str) -> Result<Por
         return Ok(PortableSettings::default());
     }
     let path = layer_path(root, scope, identity)?;
-    let mut layer: PortableSettings = config_file::section(&path, "settings")?;
+    let mut layer = FileDefaults::read(config_file::section(&path, "settings")?).into_settings();
     if scope == "workspace" {
         let approved = Records::load(root)?.get(&format!("trusted:{identity}"))?.unwrap_or_default();
-        unapproved_controls(&mut layer, &approved);
+        unapproved_controls(&mut layer, &FileDefaults::read(approved).into_settings());
     }
     validate_config(&layer)?;
     Ok(layer)
+}
+
+fn prepare_file_edit(setting: &mut PortableSettings, previous: &PortableSettings) -> Result<()> {
+    use crate::session::{DirectoryScope, WriteScope};
+    ensure!(
+        setting.approval_mode.is_none() || setting.approval_mode == previous.approval_mode,
+        "change approval mode through /permissions"
+    );
+    ensure!(
+        setting.check_editing.is_none()
+            && setting.tui_test.is_none()
+            && setting.sandbox_override.is_none()
+            && !setting.clear_sandbox_override,
+        "permission overrides require a session"
+    );
+    ensure!(
+        !write_restricted(setting) || write_restricted(previous),
+        "change read and write scope through /permissions"
+    );
+    if let Some(access) = &setting.access {
+        ensure!(
+            access.read_access == DirectoryScope::Workspace
+                && access.write_access != WriteScope::Full,
+            "change read and write scope through /permissions"
+        );
+    }
+    setting.approval_mode = previous.approval_mode;
+    setting.write_access = None;
+    if write_restricted(previous) {
+        if let Some(access) = &mut setting.access {
+            access.write_access = WriteScope::Off;
+        } else {
+            setting.write_access = Some(WriteRestriction::Off);
+        }
+    }
+    Ok(())
 }
 
 fn validate_config(layer: &PortableSettings) -> Result<()> {
@@ -1064,43 +1145,63 @@ fn validate_config(layer: &PortableSettings) -> Result<()> {
     layer.validate_layer()
 }
 
-fn write_file(root: &Path, scope: &str, identity: &str, setting: &PortableSettings, editor: &mut Editor) -> Result<()> {
+fn write_file(
+    root: &Path,
+    scope: &str,
+    identity: &str,
+    setting: &PortableSettings,
+    editor: &mut Editor,
+) -> Result<()> {
     validate_config(setting)?;
     let path = layer_path(root, scope, identity)?;
     if scope == "workspace" {
         ensure!(!identity.is_empty(), "workspace settings need a workspace");
         let key = format!("trusted:{identity}");
-        let approved = editor.get(&key)?.unwrap_or_default();
-        let mut document = config_file::section(&path, "settings")?;
+        let approved = FileDefaults::read(editor.get(&key)?.unwrap_or_default()).into_settings();
+        let mut document = FileDefaults::read(config_file::section(&path, "settings")?).into_settings();
         let mut pending = unapproved_controls(&mut document, &approved);
         pending.inherit(setting.clone());
         let confirmed = unapproved_controls(&mut setting.clone(), &PortableSettings::default());
         editor.set(&key, &confirmed)?;
-        config_file::update(&path, "settings", &pending)?;
-        return Ok(());
+        return write_settings_section(&path, &pending);
     }
-    config_file::update(&path, "settings", setting)?;
+    write_settings_section(&path, setting)
+}
+
+fn write_settings_section(path: &Path, settings: &PortableSettings) -> Result<()> {
+    let mut document = toml_edit::ser::to_document(settings)
+        .map_err(|error| crate::HarnessError::External(Box::new(error)))
+        .context("serialize settings")?;
+    if let Some(access) = document
+        .get_mut("access")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        access.remove("read_access");
+        if settings
+            .access
+            .as_ref()
+            .is_some_and(|access| access.write_access == crate::session::WriteScope::Workspace)
+        {
+            access.remove("write_access");
+        }
+    }
+    config_file::update_section(path, "settings", document)?;
     Ok(())
 }
 
-fn decode_settings(
+fn resolve_settings(
     revision: u64,
-    layers: crate::protocol::settings::Layers,
+    layers: &crate::protocol::settings::Layers,
     provider: &str,
-) -> Result<(SettingsSnapshot, crate::protocol::settings::Layers)> {
-    let mut desired = layers.global.clone();
-    desired.inherit(layers.user.clone());
-    desired.inherit(layers.workspace.clone());
+) -> SettingsSnapshot {
+    let mut desired = FileDefaults::resolve(layers).into_settings();
     desired.inherit(layers.session.clone());
     let provider = desired.provider_settings.get(provider).cloned();
-    Ok((
-        SettingsSnapshot {
-            revision,
-            desired,
-            provider,
-        },
-        layers,
-    ))
+    SettingsSnapshot {
+        revision,
+        desired,
+        provider,
+    }
 }
 
 fn decode_resource(
@@ -1218,7 +1319,7 @@ impl SettingsStore {
             &config_root,
         ))?)
         .into();
-        let (settings, layers) = decode_settings(revision, layers, provider)?;
+        let settings = resolve_settings(revision, &layers, provider);
         let mut catalog = CatalogSnapshot {
             settings,
             skill: Vec::new(),
@@ -1350,11 +1451,20 @@ impl SettingsStore {
     /// Reject unsupported or malformed saved settings without replacing user choices.
     pub fn get(&self, workspace: &str, session: &str, provider: &str) -> Result<SettingsSnapshot> {
         let revision = Records::load(self.connection.data_root())?.revision;
-        Ok(decode_settings(revision, self.layers(workspace, session)?, provider)?.0)
+        Ok(resolve_settings(
+            revision,
+            &self.layers(workspace, session)?,
+            provider,
+        ))
     }
 
     /// Resolve the selected configuration tab without higher-priority overrides.
-    pub fn through_scope(&self, workspace: &str, scope: SettingScope, provider: &str) -> Result<SettingsSnapshot> {
+    pub fn through_scope(
+        &self,
+        workspace: &str,
+        scope: SettingScope,
+        provider: &str,
+    ) -> Result<SettingsSnapshot> {
         let revision = Records::load(self.connection.data_root())?.revision;
         let mut layers = self.layers(workspace, "")?;
         if scope == SettingScope::Global {
@@ -1363,7 +1473,7 @@ impl SettingsStore {
         if scope != SettingScope::Workspace {
             layers.workspace = PortableSettings::default();
         }
-        Ok(decode_settings(revision, layers, provider)?.0)
+        Ok(resolve_settings(revision, &layers, provider))
     }
 
     fn layers(&self, workspace: &str, session: &str) -> Result<crate::protocol::settings::Layers> {
@@ -1517,8 +1627,11 @@ impl SettingsStore {
                 transaction.commit()?;
             } else {
                 let (scope, identity) = layer_key(target.scope, target.workspace, target.session);
-                let mut setting = read_layer(root, scope, identity)?;
+                let previous = read_layer(root, scope, identity)?;
+                let mut setting = previous.clone();
                 setting.inherit(patch.clone());
+                let mut setting = FileDefaults::read(setting).into_settings();
+                prepare_file_edit(&mut setting, &previous)?;
                 write_file(root, scope, identity, &setting, &mut editor)?;
             }
             editor.records.revision += 1;
@@ -1693,14 +1806,22 @@ impl SettingsStore {
             );
         }
         let previous = self.portable_layer(scope, identity)?;
-        let setting = match change {
+        let mut setting = match change {
             SettingLayerChange::Replace { setting, .. } => setting.clone(),
+            SettingLayerChange::Patch(patch) if scope == "session" => {
+                SessionOverrides::patch(previous.clone(), patch)
+            }
             SettingLayerChange::Patch(patch) => {
                 let mut setting = previous.clone();
                 setting.inherit(patch.clone());
                 setting
             }
         };
+        if scope == "session" {
+            setting = SessionOverrides::read(setting).into_settings();
+        } else {
+            prepare_file_edit(&mut setting, &previous)?;
+        }
         setting.validate_layer()?;
         let mut field = setting.changed_fields(&previous);
         for resource in imported {
@@ -1779,9 +1900,9 @@ impl SettingsStore {
 
     fn portable_layer(&self, scope: &str, identity: &str) -> Result<PortableSettings> {
         if scope == "session" {
-            return Ok(
-                event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default(),
-            );
+            let layer =
+                event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default();
+            return Ok(SessionOverrides::read(layer).into_settings());
         }
         read_layer(self.connection.data_root(), scope, identity)
     }

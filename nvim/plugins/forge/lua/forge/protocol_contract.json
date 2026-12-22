@@ -1192,13 +1192,6 @@
       "admission": "ordinary",
       "recovery": "none"
     },
-    "session.active.input.timeout.configure": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
-    },
     "session.list": {
       "session_context": "none",
       "ownership": "none",

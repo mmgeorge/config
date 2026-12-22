@@ -15,12 +15,17 @@ pub fn read(path: &Path) -> Result<DocumentMut> {
 
 /// Preserve unrelated keys, comments and formatting during a targeted edit.
 pub fn update(path: &Path, key: &str, value: &impl serde::Serialize) -> Result<()> {
+    let replacement = toml_edit::ser::to_document(value)
+        .map_err(|error| StorageError::InvalidState(error.to_string()))?;
+    update_section(path, key, replacement)
+}
+
+/// Publish a prepared section while preserving unrelated document content.
+pub fn update_section(path: &Path, key: &str, replacement: DocumentMut) -> Result<()> {
     let parent = path.parent().context("configuration path requires a directory")?;
     fs::create_dir_all(parent)?;
     let _lock = crate::state::exclusive_file_lock(&path.with_added_extension("lock"), "configuration")?;
     let mut document = read(path)?;
-    let replacement = toml_edit::ser::to_document(value)
-        .map_err(|error| StorageError::InvalidState(error.to_string()))?;
     if replacement.is_empty() {
         document.remove(key);
     } else if let Some(table) = document.get_mut(key).and_then(Item::as_table_mut) {

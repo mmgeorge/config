@@ -49,32 +49,40 @@ impl CopilotProvider {
             .require_native_idle(ProviderOperation::ThreadConfigure)
             .await?;
         let mut next_request = state.request.lock().await.clone();
-        if configuration == next_request.configuration {
-            return Ok(ConfiguredSession {
-                configuration,
-                capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                    self.descriptor(),
-                ),
-                watermark: state.sink.watermark(),
-            });
-        }
-        if matches!(next_request.history, SessionHistory::Temporary) {
+        // Harness updates approval and write scope through callbacks. They can differ
+        // from the last SDK request without requiring a native session refresh.
+        next_request.configuration.approval = configuration.approval;
+        next_request.configuration.access.write_access = configuration.access.write_access;
+        if matches!(next_request.history, SessionHistory::Temporary)
+            && configuration != next_request.configuration
+        {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Policy,
             ));
         }
         let session = state.session.read().await.clone();
-        let mut agent_change = next_request.configuration.clone();
-        agent_change.resources.agent_overrides.clone_from(&configuration.resources.agent_overrides);
-        if agent_change == configuration && super::profile::delegation_enabled(&next_request) {
-            crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
-            session.apply_agents(
-                &configuration.resources.agent_overrides,
-                ProviderOperation::ThreadConfigure,
-            ).await?;
+        // Per-turn role preferences can also change independently of session resources.
+        let agents_changed = super::profile::delegation_enabled(&next_request)
+            && next_request.configuration.resources.agent_overrides
+                != configuration.resources.agent_overrides;
+        next_request
+            .configuration
+            .resources
+            .agent_overrides
+            .clone_from(&configuration.resources.agent_overrides);
+        if next_request.configuration == configuration {
+            if agents_changed {
+                crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+                session
+                    .apply_agents(
+                        &configuration.resources.agent_overrides,
+                        ProviderOperation::ThreadConfigure,
+                    )
+                    .await?;
+            }
             state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-            state.request.lock().await.configuration = configuration.clone();
+            *state.request.lock().await = next_request;
             return Ok(ConfiguredSession {
                 configuration,
                 capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
@@ -84,7 +92,6 @@ impl CopilotProvider {
             });
         }
         if configuration.access == next_request.configuration.access
-            && configuration.approval == next_request.configuration.approval
             && configuration.resources == next_request.configuration.resources
         {
             // Model selection changes neither native resource ownership nor the
@@ -103,14 +110,24 @@ impl CopilotProvider {
                 )
             })?;
             crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
-            if let Err(cause) = session
-                .set_model_confirmed(
-                    model.as_deref().unwrap_or("auto"),
-                    reasoning,
-                    configuration.model.context_window.as_deref(),
-                )
-                .await
-            {
+            let applied = async {
+                session
+                    .set_model_confirmed(
+                        model.as_deref().unwrap_or("auto"),
+                        reasoning,
+                        configuration.model.context_window.as_deref(),
+                    )
+                    .await?;
+                if agents_changed {
+                    session.apply_agents(
+                        &configuration.resources.agent_overrides,
+                        ProviderOperation::ThreadConfigure,
+                    ).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(cause) = applied {
                 let primary =
                     state.invalidate_configuration(crate::error::trace_failure_kind(&cause));
                 return Err(crate::error::configuration_failure(primary, cause));

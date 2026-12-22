@@ -129,8 +129,6 @@ local M = {}
 ---@field prepend boolean
 ---@field retracted? string
 
----@alias ForgeActiveTimeoutChange {operation_id?:string, approval_timeout?:ForgeInputTimeout, tool_timeout?:ForgeInputTimeout}
----@alias ForgeActiveTimeouts {approval_timeout:ForgeInputTimeout, tool_timeout:ForgeInputTimeout}
 ---@alias ForgeActiveRecorded {recorded:boolean}
 ---@alias ForgeActiveSubmitted {input_id:string, accepted:boolean}
 
@@ -167,20 +165,17 @@ local M = {}
 ---@alias ForgeActiveApprovalMode "ask"|"deny"|"allow"
 ---@alias ForgeActivePermissionChange {kind:"toggle_read_scope"|"toggle_write_enabled"|"enable_workspace_writes"|"toggle_write_scope"|"toggle_yolo"}|{kind:"set_approval", mode:ForgeActiveApprovalMode}
 ---@alias ForgeActivePermission {operation_id?:string, action?:"permission", change:ForgeActivePermissionChange}
+---@alias ForgePermissionName "sandbox"|"subagent_tools"|"lsp_tools"|"session_tools"
 
 ---@class ForgeActiveConfiguration: ForgeActiveModel
 ---@field operation_id? string
 ---@field access? ForgeSessionRpcAccess
 ---@field approval_mode? ForgeActiveApprovalMode
+---@field sandbox_override? {value?:boolean}
 ---@field shell? "system"|"nushell"
 ---@field auto_compaction? boolean
 ---@field check_timing? ForgeActiveTiming
 ---@field automatic_checks? boolean
----@field approval_timeout? ForgeInputTimeout
----@field tool_timeout? ForgeInputTimeout
----@field subagent_tools? boolean
----@field lsp_tools? boolean
----@field session_tools? boolean
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
 ---@field show_context_growth? boolean
@@ -234,7 +229,6 @@ local M = {}
 ---| {configuration:"check_editing"|"tui_test", enabled:boolean}
 ---| {configuration:"check_preferences", check_timing:ForgeActiveTiming, automatic_checks:boolean, checks_deferred:boolean}
 ---| {configuration:"check_overrides", overrides:ForgeActiveCheckOverrides, check_configuration:ForgeActiveCheckSnapshot, scope:{scope:"conversation"|"task", task?:{id:string, revision:string}}}
----| {configuration:"input_timeouts", approval_timeout:ForgeInputTimeout, tool_timeout:ForgeInputTimeout}
 ---@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"continuation_reserved"|"workflow_awaiting_input"|"continued"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
 ---@alias ForgeActiveTaskOutcome {disposition:ForgeActiveTaskDisposition, task?:string|{id:string, revision:string}, input?:string, plan?:string|ForgeSessionRpcPlan, source?:{id:string, session_id:string, document_version:integer, model_revision:integer, user_revision:integer, state:ForgeSessionRpcPlanState}}
 ---@alias ForgeActiveOutcome
@@ -487,9 +481,6 @@ M.input_get = bind("session.active.input.get")
 
 ---@type fun(session_id: string, params: ForgeActiveId, callback: fun(result: ForgeInputUpdate?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.input_operation_get = bind("session.active.input.operation.get")
-
----@type fun(session_id: string, params: ForgeActiveTimeoutChange, callback: fun(result: ForgeActiveTimeouts?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.input_timeout_configure = bind("session.active.input.timeout.configure")
 
 ---@type fun(session_id: string, params: ForgeActiveAnalyze, callback: fun(result: ForgeActiveAnalysis?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.lsp_analyze = bind("session.active.lsp.analyze")

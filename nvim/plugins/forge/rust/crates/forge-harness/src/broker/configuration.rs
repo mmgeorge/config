@@ -2,6 +2,18 @@ use super::*;
 use crate::exchange::command::{ConfigurationRejection, SelectionChange, SettingsFields};
 use crate::provider::ProviderModel;
 use crate::session::ShellCommand;
+use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
+
+pub(super) fn delegation_requires_startup(
+    capability: &ProviderCapability,
+    manifest: Option<&forge_provider_api::CapabilityManifest>,
+) -> bool {
+    let id = CapabilityId::NativeAgentSuppression;
+    manifest.map_or_else(
+        || capability.integration.requires_startup(id),
+        |view| view.requires_startup(id),
+    )
+}
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
 ///
@@ -14,12 +26,8 @@ pub(crate) enum ConfigurationEffect {
     Local,
     /// Drain host tool callbacks and resume the root on its existing native binding.
     WriteScope,
-    /// Configure the idle root binding: stop and replay a running root turn, keep children and
-    /// checks, and wait for the root turn to end instead while children are running.
-    Settled,
-    /// Configure a change that replaces the native process or session: stop the root turn, its
-    /// children, and its checks first.
-    Restart,
+    /// Reconcile the native binding using the provider's declared timing.
+    Native(CapabilityApplication),
 }
 
 /// Remember the portable selections sampled for the existing binding.
@@ -37,6 +45,26 @@ impl From<&crate::settings::PortableSettings> for ResourceSelection {
             skill: settings.skill.clone(),
             mcp: settings.mcp.clone(),
         }
+    }
+}
+
+impl ResourceSelection {
+    fn changes(
+        &self,
+        desired: &crate::settings::PortableSettings,
+        fields: &[String],
+    ) -> Vec<CapabilityId> {
+        let mut changed = Vec::new();
+        if self.native_agents != desired.subagent_tools.unwrap_or(true) {
+            changed.push(CapabilityId::NativeAgentSuppression);
+        }
+        if self.skill != desired.skill || fields.iter().any(|field| field == "skill_definition") {
+            changed.push(CapabilityId::SkillMutation);
+        }
+        if self.mcp != desired.mcp || fields.iter().any(|field| field == "mcp_definition") {
+            changed.push(CapabilityId::McpMutation);
+        }
+        changed
     }
 }
 
@@ -230,17 +258,12 @@ pub(crate) struct ConfigurationCandidate {
     params: SettingsFields,
     configured: Box<crate::session::HarnessSession>,
     access: Option<crate::session::AccessPolicy>,
-    check_timing: Option<crate::checks::CheckTiming>,
-    automatic_checks: Option<bool>,
-    subagent_tools: Option<bool>,
-    lsp_tools: Option<bool>,
-    session_tools: Option<bool>,
-    status_thoughts: Option<bool>,
+    change: ConfigurationChange,
     question_model: Option<crate::settings::AskModel>,
-    /// The binding's effective capability manifest, which declares how each change applies.
-    manifest: forge_provider_api::CapabilityManifest,
+    pub(crate) effect: ConfigurationEffect,
     update_model_preference: bool,
-    resource_selection: Option<crate::settings::PortableSettings>,
+    defaults: Option<crate::settings::PortableSettings>,
+    resources_changed: bool,
     reconciled: Arc<std::sync::atomic::AtomicBool>,
     uncertainty: Option<ConfigurationWriteGuard>,
     receipt: Option<crate::provider::ConfigureReceipt>,
@@ -248,13 +271,98 @@ pub(crate) struct ConfigurationCandidate {
     commit_deadline: Option<std::time::Instant>,
 }
 
+/// Capture the edit target before expanding inherited values into runtime settings.
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigurationChange {
+    Session,
+    Defaults,
+    ApplyRevision,
+}
+
+impl ConfigurationChange {
+    fn resolve(fields: &SettingsFields) -> Result<Self> {
+        if fields.settings_revision.is_some() {
+            return Ok(Self::ApplyRevision);
+        }
+        if fields.session_policy {
+            return Ok(Self::Session);
+        }
+        let session = fields.auto_compaction.is_some()
+            || fields.sandbox_override.is_some()
+            || fields.access.is_some()
+            || fields.show_transcript_guides.is_some()
+            || fields.show_exchange_timestamps.is_some()
+            || fields.show_sticky_prompt.is_some()
+            || fields.auto_scroll_timeline.is_some();
+        if !session {
+            return Ok(Self::Defaults);
+        }
+        crate::error::ensure!(
+            fields.shell.is_none()
+                && fields.check_timing.is_none()
+                && fields.automatic_checks.is_none()
+                && fields.plan_compact.is_none()
+                && fields.status_thoughts.is_none()
+                && fields.show_token_usage.is_none()
+                && fields.show_context_growth.is_none()
+                && matches!(fields.ask_model, SelectionChange::Keep),
+            "Choose session_policy or send defaults separately from session edits"
+        );
+        Ok(Self::Session)
+    }
+
+    fn scope(self) -> crate::settings::SettingScope {
+        use crate::settings::SettingScope;
+        match self {
+            Self::Session | Self::ApplyRevision => SettingScope::Session,
+            Self::Defaults => SettingScope::Global,
+        }
+    }
+}
+
 pub(crate) struct ConfigurationPreparation {
+    change: ConfigurationChange,
+    changed_resources: Vec<CapabilityId>,
     authority: Box<ConfigurationAuthority>,
     params: SettingsFields,
-    resource_selection: Option<crate::settings::PortableSettings>,
+    defaults: Option<crate::settings::PortableSettings>,
 }
 
 impl ConfigurationCandidate {
+    fn portable_patch(&self) -> Option<crate::settings::PortableSettings> {
+        use crate::settings::PortableSettings;
+        if self.change == ConfigurationChange::ApplyRevision {
+            return None;
+        }
+        let fields = &self.params;
+        let mut patch = PortableSettings {
+            shell: fields.shell,
+            check_timing: fields.check_timing,
+            automatic_checks: fields.automatic_checks,
+            auto_compaction: fields.auto_compaction.clone(),
+            plan_compact: fields.plan_compact.map(|_| self.configured.plan_compact),
+            status_thoughts: fields.status_thoughts,
+            show_token_usage: fields.show_token_usage,
+            show_context_growth: fields.show_context_growth,
+            show_transcript_guides: fields.show_transcript_guides,
+            show_exchange_timestamps: fields.show_exchange_timestamps,
+            show_sticky_prompt: fields.show_sticky_prompt,
+            auto_scroll_timeline: fields.auto_scroll_timeline,
+            ..Default::default()
+        };
+        // Scopes live in the session record. Persisting the full policy would pin inherited directories.
+        patch.sandbox_override = self
+            .access
+            .as_ref()
+            .map(|access| access.sandbox)
+            .filter(|value| *value != self.authority.session.access.sandbox);
+        if let Some(selection) = fields.sandbox_override {
+            patch.sandbox_override = selection.value;
+            patch.clear_sandbox_override = selection.value.is_none();
+        }
+        (patch != PortableSettings::default()).then_some(patch)
+    }
+
     /// Retry storage contention during commit until the enclosing command's deadline.
     pub(crate) fn retry_commit_until(&mut self, deadline: std::time::Instant) {
         self.commit_deadline = Some(deadline);
@@ -262,59 +370,9 @@ impl ConfigurationCandidate {
 
     /// Report whether this candidate applies a resource selection that needs fresh launch notices.
     pub(crate) fn has_resource_selection(&self) -> bool {
-        self.resource_selection.is_some()
+        self.resources_changed
     }
 
-    /// Get the provider capabilities whose native configuration this change alters.
-    ///
-    /// Shell, approval mode, toolsets, timeouts, and check policy are Harness-owned: Harness
-    /// enforces them itself, so they touch no provider capability.
-    fn changed_capabilities(&self) -> Vec<forge_provider_api::capability::CapabilityId> {
-        use forge_provider_api::capability::CapabilityId;
-        let previous = &self.authority.session;
-        let selected = &self.configured;
-        let mut changed = Vec::new();
-        if selected.model != previous.model
-            || selected.resolved_model != previous.resolved_model
-            || selected.context_window != previous.context_window
-        {
-            changed.push(CapabilityId::ModelSelection);
-        }
-        if selected.effort != previous.effort {
-            changed.push(CapabilityId::EffortSelection);
-        }
-        if selected.service_tier != previous.service_tier {
-            changed.push(CapabilityId::FastMode);
-        }
-        if self.resource_selection.is_some() {
-            changed.extend([CapabilityId::SkillMutation, CapabilityId::McpMutation]);
-            if self.subagent_tools.is_some() {
-                changed.push(CapabilityId::NativeSpawn);
-            }
-        }
-        let mut previous_access = previous.access.clone();
-        previous_access.write_access = selected.access.write_access;
-        if selected.access != previous_access {
-            changed.push(CapabilityId::FilesystemAccess);
-            if selected.access.sandbox != previous.access.sandbox {
-                changed.push(CapabilityId::OsSandbox);
-            }
-        }
-        changed
-    }
-
-    /// Get the execution scope affected by this validated effective change.
-    ///
-    /// The strictest application the binding's manifest declares among the changed capabilities
-    /// decides the effect. A capability without a declared application is treated as settled,
-    /// because Harness reconciles native configuration only on an idle binding.
-    pub(crate) fn effect(&self) -> ConfigurationEffect {
-        configuration_effect(
-            &self.changed_capabilities(),
-            self.configured.access.write_access != self.authority.session.access.write_access,
-            &self.manifest,
-        )
-    }
 
     /// Preserve observations committed after preparation while applying only configuration fields.
     fn rebase(&mut self, current: &crate::session::HarnessSession) {
@@ -348,30 +406,63 @@ impl ConfigurationCandidate {
     }
 }
 
-/// Select the effect of a change from the provider capabilities it alters.
-///
-/// A write-scope change alone needs no native call: Harness enforces write scope in its own
-/// callbacks, so it drains them and resumes the root.
+/// Choose the strictest timing among the settings that actually changed.
 fn configuration_effect(
-    changed: &[forge_provider_api::capability::CapabilityId],
-    write_scope_changed: bool,
+    previous: &HarnessSession,
+    selected: &HarnessSession,
+    mut changed: Vec<CapabilityId>,
     manifest: &forge_provider_api::CapabilityManifest,
 ) -> ConfigurationEffect {
-    use forge_provider_api::capability::CapabilityApplication;
-    if changed.is_empty() {
-        return if write_scope_changed {
-            ConfigurationEffect::WriteScope
-        } else {
-            ConfigurationEffect::Local
-        };
+    model_changes(previous, selected, &mut changed);
+    access_changes(&previous.access, &selected.access, &mut changed);
+    if !changed.is_empty() {
+        return ConfigurationEffect::Native(manifest.plan_configuration(&changed));
     }
-    if changed
-        .iter()
-        .any(|capability| manifest.application(*capability) == Some(CapabilityApplication::Restart))
+    if previous.access.write_access != selected.access.write_access {
+        return ConfigurationEffect::WriteScope;
+    }
+    ConfigurationEffect::Local
+}
+
+fn model_changes(
+    previous: &HarnessSession,
+    selected: &HarnessSession,
+    changed: &mut Vec<CapabilityId>,
+) {
+    use crate::provider::ServiceTier;
+    if selected.model != previous.model
+        || selected.resolved_model != previous.resolved_model
+        || selected.context_window != previous.context_window
     {
-        ConfigurationEffect::Restart
-    } else {
-        ConfigurationEffect::Settled
+        changed.push(CapabilityId::ModelSelection);
+    }
+    if selected.effort != previous.effort {
+        changed.push(CapabilityId::EffortSelection);
+    }
+    if selected.service_tier != previous.service_tier {
+        for tier in [previous.service_tier, selected.service_tier] {
+            match tier {
+                ServiceTier::Fast => changed.push(CapabilityId::FastMode),
+                ServiceTier::Ultrafast => changed.push(CapabilityId::UltrafastMode),
+                ServiceTier::Standard => {}
+            }
+        }
+    }
+}
+
+fn access_changes(
+    before: &crate::session::AccessPolicy,
+    after: &crate::session::AccessPolicy,
+    changed: &mut Vec<CapabilityId>,
+) {
+    if before.sandbox != after.sandbox || before.isolation_mode != after.isolation_mode {
+        changed.push(CapabilityId::OsSandbox);
+    }
+    if before.read_access != after.read_access
+        || before.readable_directory != after.readable_directory
+        || before.writable_directory != after.writable_directory
+    {
+        changed.push(CapabilityId::FilesystemAccess);
     }
 }
 
@@ -762,6 +853,9 @@ impl HarnessBroker {
             "settings changed before application confirmation"
         );
         let mut effective = snapshot.desired;
+        if delegation_requires_startup(&self.capability, self.latest_manifest.as_ref()) {
+            effective.subagent_tools = Some(self.resource_selection.native_agents);
+        }
         if let Some(resources) = immutable_resources {
             effective.skill = resources
                 .skill
@@ -843,6 +937,41 @@ impl HarnessBroker {
         Ok(())
     }
 
+    /// Resolve an inherited permission before classifying its effect on native execution.
+    fn resolve_sandbox_override(&self, params: &mut SettingsFields) -> Result<()> {
+        let Some(selection) = params.sandbox_override else {
+            return Ok(());
+        };
+        crate::error::ensure!(
+            params.settings_revision.is_none(),
+            "permission overrides require a session edit"
+        );
+        crate::error::ensure!(
+            self.capability.supports_sandbox(),
+            "Sandbox unavailable for this provider"
+        );
+        let enabled = match selection.value {
+            Some(value) => value,
+            None => {
+                crate::settings::SettingsStore::read_only(&self.data_root)?
+                    .through_scope(
+                        &self.session.workspace,
+                        crate::settings::SettingScope::Workspace,
+                        &self.session.provider,
+                    )?
+                    .desired
+                    .initial_permissions()
+                    .access
+                    .sandbox
+            }
+        };
+        params
+            .access
+            .get_or_insert_with(|| self.session.access.clone())
+            .sandbox = enabled;
+        Ok(())
+    }
+
     pub(crate) fn prepare_configuration(
         &self,
         mut params: SettingsFields,
@@ -853,62 +982,61 @@ impl HarnessBroker {
                 .is_none(),
             "session configuration requires durable recovery"
         );
-        let mut resource_selection = None;
-        let native_delegation = self.capability.integration.native_delegation;
-        if params.settings_revision.is_none() && params.subagent_tools.is_some() {
+        let change = ConfigurationChange::resolve(&params)?;
+        if let Some(access) = &params.access {
+            let current = &self.session.access;
             crate::error::ensure!(
-                native_delegation || params.subagent_tools == Some(false),
-                "Native delegation is unavailable for this provider. See /capabilities."
+                access.readable_directory == current.readable_directory
+                    && access.writable_directory == current.writable_directory
+                    && access.isolation_mode == current.isolation_mode,
+                "change extra directories and isolation mode through /config"
             );
-            if native_delegation {
-                let mut desired = crate::settings::SettingsStore::open(&self.data_root)?
-                    .get(
-                        &self.session.workspace,
-                        &self.session.id,
-                        &self.session.provider,
-                    )?
-                    .desired;
-                desired.subagent_tools = params.subagent_tools;
-                resource_selection = Some(desired);
-            }
         }
-        if params.settings_revision.is_some() {
-            let store = crate::settings::SettingsStore::open(&self.data_root)?;
-            let settings = store.get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?;
-            crate::error::ensure!(
-                params.settings_revision == Some(settings.revision),
-                ConfigurationRejection::SettingsChanged
-            );
-            params.apply_defaults(&settings.desired, self.capability.native_compact);
-            params.access = Some(
-                self.capability
-                    .resolve_access(settings.desired.access.clone().unwrap_or_default()),
-            );
-            let resource_fields_changed = params.setting_fields.as_ref().is_some_and(|fields| {
-                fields.iter().any(|field| {
-                    matches!(
-                        field.as_str(),
-                        "skill" | "mcp" | "skill_definition" | "mcp_definition"
-                    )
-                })
-            });
-            if resource_fields_changed
-                || self.resource_selection != ResourceSelection::from(&settings.desired)
-            {
-                resource_selection = Some(settings.desired);
-            }
-        }
+        self.resolve_sandbox_override(&mut params)?;
+        let desired = self.configuration_defaults(&mut params)?;
+        let changed_resources = desired.as_ref().map_or_else(Vec::new, |settings| {
+            self.resource_selection.changes(
+                settings,
+                params.setting_fields.as_deref().unwrap_or_default(),
+            )
+        });
         let mut authority = self.capture_configuration_authority()?;
         authority.settings_revision = params.settings_revision;
         Ok(Box::new(ConfigurationPreparation {
+            change,
+            changed_resources,
             authority,
             params,
-            resource_selection,
+            defaults: desired,
         }))
+    }
+
+    fn configuration_defaults(
+        &self,
+        params: &mut SettingsFields,
+    ) -> Result<Option<crate::settings::PortableSettings>> {
+        let Some(revision) = params.settings_revision else {
+            return Ok(None);
+        };
+        let settings = crate::settings::SettingsStore::read_only(&self.data_root)?.get(
+            &self.session.workspace,
+            &self.session.id,
+            &self.session.provider,
+        )?;
+        crate::error::ensure!(
+            revision == settings.revision,
+            ConfigurationRejection::SettingsChanged
+        );
+        let mut desired = settings.desired;
+        if delegation_requires_startup(&self.capability, self.latest_manifest.as_ref()) {
+            desired.subagent_tools = Some(self.resource_selection.native_agents);
+        }
+        params.apply_defaults(&desired, self.capability.native_compact);
+        params.access = Some(
+            self.capability
+                .resolve_access(desired.session_access(&self.session)),
+        );
+        Ok(Some(desired))
     }
 
     pub(crate) fn build_configuration_candidate(
@@ -918,13 +1046,13 @@ impl HarnessBroker {
     ) -> Result<Box<ConfigurationCandidate>> {
         self.validate_configuration_authority(&preparation.authority)?;
         let ConfigurationPreparation {
+            change,
+            changed_resources,
             authority,
             params,
-            resource_selection,
+            defaults,
         } = *preparation;
         let mut configured = Box::new(self.session.clone());
-        let check_timing = params.check_timing;
-        let automatic_checks = params.automatic_checks;
         if let Some(policy) = params.auto_compaction.clone() {
             policy
                 .validate(configured.context_usage.as_ref())
@@ -954,12 +1082,12 @@ impl HarnessBroker {
         if let Some(mode) = params.approval_mode {
             configured.approval_mode = mode;
         }
-        if let Some(timeout) = params.approval_timeout {
-            configured.approval_timeout = timeout.validate()?;
+        if let Some(settings) = &defaults {
+            configured.approval_timeout =
+                settings.approval_timeout.unwrap_or_default().validate()?;
+            configured.tool_timeout = settings.tool_timeout.unwrap_or_default().require_expiry()?;
         }
-        if let Some(timeout) = params.tool_timeout {
-            configured.tool_timeout = timeout.require_expiry()?;
-        }
+        let resources_changed = !changed_resources.is_empty();
         let requested_service_tier = params.service_tier;
         if let Some(tier) = requested_service_tier {
             tier.validate(&self.capability)
@@ -1137,10 +1265,6 @@ impl HarnessBroker {
                 *selection = resolved;
             }
         }
-        let subagent_tools = params.subagent_tools;
-        let lsp_tools = params.lsp_tools;
-        let session_tools = params.session_tools;
-        let status_thoughts = params.status_thoughts;
         // The candidate persists the requested policy as the saved preference, while the session
         // runs with the subset this provider can enforce, so an unsupported sandbox stays selected.
         // Isolation modes come only from the provider's advertised list, so an unknown mode is a
@@ -1158,28 +1282,44 @@ impl HarnessBroker {
             || requested_effort.is_some()
             || context_changed
             || params.service_tier.is_some();
-        let reconciled = Arc::new(std::sync::atomic::AtomicBool::new(
-            resource_selection.is_none(),
-        ));
+        let reconciled = Arc::new(std::sync::atomic::AtomicBool::new(!resources_changed));
+        let baseline;
+        let manifest = match &self.latest_manifest {
+            Some(manifest) => manifest,
+            None => {
+                baseline = forge_provider_api::CapabilityManifest::from_descriptor(
+                    self.provider.descriptor().clone(),
+                );
+                &baseline
+            }
+        };
+        let effect =
+            configuration_effect(&authority.session, &configured, changed_resources, manifest);
+        crate::error::ensure!(
+            !matches!(
+                effect,
+                ConfigurationEffect::Native(CapabilityApplication::Unsupported)
+            ),
+            "Provider does not support this configuration change"
+        );
+        crate::error::ensure!(
+            !matches!(
+                effect,
+                ConfigurationEffect::Native(CapabilityApplication::RestartHost)
+            ),
+            "This change requires restarting the host"
+        );
         Ok(Box::new(ConfigurationCandidate {
+            effect,
             update_model_preference,
             authority,
             params,
             configured,
             access,
-            check_timing,
-            automatic_checks,
-            subagent_tools,
-            lsp_tools,
-            session_tools,
-            status_thoughts,
+            change,
             question_model,
-            manifest: self.latest_manifest.clone().unwrap_or_else(|| {
-                forge_provider_api::CapabilityManifest::from_descriptor(
-                    self.provider.descriptor().clone(),
-                )
-            }),
-            resource_selection,
+            defaults,
+            resources_changed,
             reconciled,
             uncertainty: None,
             receipt: None,
@@ -1193,14 +1333,14 @@ impl HarnessBroker {
     ) -> Result<Option<ConfigurationReconcileJob>> {
         self.validate_configuration_authority(&candidate.authority)?;
         if matches!(
-            candidate.effect(),
+            candidate.effect,
             ConfigurationEffect::Local | ConfigurationEffect::WriteScope
         ) {
             return Ok(None);
         }
         self.validate_native_configuration_authority(&candidate.authority)?;
         let configured = &candidate.configured;
-        let selection = match &candidate.resource_selection {
+        let selection = match &candidate.defaults {
             Some(selection) => selection.clone(),
             None => {
                 crate::settings::SettingsStore::open(&self.data_root)?
@@ -1238,52 +1378,6 @@ impl HarnessBroker {
         let mut job = self.prepare_configuration_reconcile(request, selection)?;
         job.completed = Some(Arc::clone(&candidate.reconciled));
         Ok(Some(job))
-    }
-
-    /// Apply a session's own timeout edit to its settings layer, its record, and its deadlines.
-    ///
-    /// The edit belongs to this session, so the global defaults that other and new sessions read
-    /// stay unchanged, and the in-memory session takes the values at once so that a later
-    /// configuration, which starts from this session, cannot restore the earlier ones.
-    pub(crate) fn owner_configure_input_timeouts(
-        &mut self,
-        approval_timeout: Option<crate::session::InputTimeout>,
-        tool_timeout: Option<crate::session::InputTimeout>,
-    ) -> Result<(crate::session::InputTimeout, crate::session::InputTimeout)> {
-        let approval_timeout = approval_timeout
-            .map(crate::session::InputTimeout::validate)
-            .transpose()?;
-        let tool_timeout = tool_timeout
-            .map(crate::session::InputTimeout::require_expiry)
-            .transpose()?;
-        crate::settings::SettingsStore::open(&self.data_root)?.patch(
-            crate::settings::SettingTarget {
-                scope: crate::settings::SettingScope::Session,
-                workspace: &self.session.workspace,
-                session: &self.session.id,
-            },
-            &crate::settings::PortableSettings {
-                approval_timeout,
-                tool_timeout,
-                ..Default::default()
-            },
-        )?;
-        let previous = self.session.clone();
-        if let Some(timeout) = approval_timeout {
-            self.session.approval_timeout = timeout;
-        }
-        if let Some(timeout) = tool_timeout {
-            self.session.tool_timeout = timeout;
-        }
-        self.permission_coordinator
-            .configure_timeout(&self.session.id, self.session.approval_timeout)?;
-        if let Err(error) = self.save_session() {
-            self.permission_coordinator
-                .configure_timeout(&previous.id, previous.approval_timeout)?;
-            self.session = previous;
-            return Err(error);
-        }
-        Ok((self.session.approval_timeout, self.session.tool_timeout))
     }
 
     pub(crate) fn commit_configuration_candidate(
@@ -1327,13 +1421,13 @@ impl HarnessBroker {
                 crate::provider::ConfigureReceipt::Applied(receipt) => Some(receipt.clone()),
                 crate::provider::ConfigureReceipt::Deferred => None,
             });
-        let refresh_check_policy =
-            candidate.automatic_checks.is_some() || candidate.authority.settings_revision.is_some();
+        let refresh_check_policy = candidate.params.automatic_checks.is_some()
+            || candidate.authority.settings_revision.is_some();
         let resource_selection = candidate
-            .resource_selection
+            .defaults
             .as_ref()
+            .filter(|_| candidate.resources_changed)
             .map(ResourceSelection::from);
-        let session_tools = candidate.session_tools;
         let mut uncertainty = candidate.uncertainty.take();
         let commit_deadline = candidate.commit_deadline;
         let previous_approval = candidate.authority.session.approval_mode;
@@ -1343,98 +1437,8 @@ impl HarnessBroker {
         let workspace = candidate.configured.workspace.clone();
         let session_id = candidate.configured.id.clone();
         let provider_id = candidate.configured.provider.clone();
-        // Session policy edits belong to the current session. The standalone defaults editor
-        // writes the global layer through `settings.update`.
-        let scope = if candidate.params.auto_compaction.is_some()
-            || candidate.params.session_policy
-            || candidate.params.access.is_some()
-            || candidate.params.approval_timeout.is_some()
-            || candidate.params.tool_timeout.is_some()
-            || candidate.params.show_transcript_guides.is_some()
-            || candidate.params.show_exchange_timestamps.is_some()
-            || candidate.params.show_sticky_prompt.is_some()
-            || candidate.params.auto_scroll_timeline.is_some()
-        {
-            crate::settings::SettingScope::Session
-        } else {
-            crate::settings::SettingScope::Global
-        };
-        let mut portable = crate::settings::PortableSettings::default();
-        let mut changed = false;
-        if candidate.params.settings_revision.is_none() {
-            if let Some(access) = &candidate.access {
-                portable.access = Some(access.clone());
-                changed = true;
-            }
-            if candidate.params.shell.is_some() {
-                portable.shell = Some(candidate.configured.shell);
-                changed = true;
-            }
-            if let Some(value) = candidate.check_timing {
-                portable.check_timing = Some(value);
-                changed = true;
-            }
-            if let Some(value) = candidate.automatic_checks {
-                portable.automatic_checks = Some(value);
-                changed = true;
-            }
-            if candidate.params.auto_compaction.is_some() {
-                portable.auto_compaction = Some(candidate.configured.auto_compaction.clone());
-                changed = true;
-            }
-            if candidate.params.plan_compact.is_some() {
-                portable.plan_compact = Some(candidate.configured.plan_compact);
-                changed = true;
-            }
-            if candidate.params.approval_timeout.is_some() {
-                portable.approval_timeout = Some(candidate.configured.approval_timeout);
-                changed = true;
-            }
-            if candidate.params.tool_timeout.is_some() {
-                portable.tool_timeout = Some(candidate.configured.tool_timeout);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.subagent_tools {
-                portable.subagent_tools = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.lsp_tools {
-                portable.lsp_tools = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.session_tools {
-                portable.session_tools = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.status_thoughts {
-                portable.status_thoughts = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.show_token_usage {
-                portable.show_token_usage = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.show_context_growth {
-                portable.show_context_growth = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.show_transcript_guides {
-                portable.show_transcript_guides = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.show_exchange_timestamps {
-                portable.show_exchange_timestamps = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.show_sticky_prompt {
-                portable.show_sticky_prompt = Some(enabled);
-                changed = true;
-            }
-            if let Some(enabled) = candidate.params.auto_scroll_timeline {
-                portable.auto_scroll_timeline = Some(enabled);
-                changed = true;
-            }
-        }
+        let scope = candidate.change.scope();
+        let portable = candidate.portable_patch();
         // Remember deliberate main model choices independently of configuration edits.
         let remember_model = candidate.params.settings_revision.is_none()
             && candidate.update_model_preference;
@@ -1467,7 +1471,7 @@ impl HarnessBroker {
             provider: provider_id.clone(),
             revision: intent_revision,
             scope,
-            portable: changed.then(|| portable.clone()),
+            portable,
             provider_setting: provider_setting.clone(),
         };
         let committed = controller.with_task_snapshot(|current| {
@@ -1478,7 +1482,7 @@ impl HarnessBroker {
             settings.commit_configuration(
                 expected_revision,
                 target,
-                changed.then_some(&portable),
+                intent.portable.as_ref(),
                 provider_setting
                     .as_ref()
                     .map(|value| (provider_id.as_str(), value)),
@@ -1489,8 +1493,11 @@ impl HarnessBroker {
                 || {
                     let ConfigurationCandidate {
                         configured,
-                        lsp_tools,
-                        status_thoughts,
+                        defaults,
+                        params:
+                            SettingsFields {
+                                status_thoughts, ..
+                            },
                         ..
                     } = *candidate;
                     // Prepare and persist the configured session before it replaces the owned one, so a
@@ -1543,8 +1550,12 @@ impl HarnessBroker {
                             self.session.approval_mode,
                         )?;
                     }
-                    if let Some(enabled) = lsp_tools {
-                        self.lsp.set_enabled(&self.session.id, enabled);
+                    if let Some(settings) = defaults {
+                        self.observer
+                            .subagent_tools
+                            .store(settings.subagent_tools.unwrap_or(true), Ordering::Relaxed);
+                        self.lsp
+                            .set_enabled(&self.session.id, settings.lsp_tools.unwrap_or(true));
                     }
                     if let Some(enabled) = status_thoughts {
                         self.observer
@@ -1614,9 +1625,6 @@ impl HarnessBroker {
         }
         if let Some(selection) = resource_selection {
             self.resource_selection = selection;
-        }
-        if let Some(enabled) = session_tools {
-            self.session_tools_enabled = enabled;
         }
         self.permission_coordinator
             .apply_write_scope(&session_id, self.session.access.write_access);
@@ -1891,23 +1899,6 @@ impl HarnessBroker {
                     .supports_sandbox(),
             );
         }
-        if matches!(
-            change,
-            crate::task::PermissionChange::ToggleReadScope
-                | crate::task::PermissionChange::ToggleWriteEnabled
-                | crate::task::PermissionChange::EnableWorkspaceWrites
-                | crate::task::PermissionChange::ToggleWriteScope
-        ) && let Some(preference) = crate::settings::SettingsStore::read_only(&self.data_root)?
-            .get(
-                &self.session.workspace,
-                &self.session.id,
-                &self.session.provider,
-            )?
-            .desired
-            .access
-        {
-            access.sandbox = preference.sandbox;
-        }
         let selected_access = if matches!(change, crate::task::PermissionChange::SetApproval { .. })
         {
             None
@@ -2017,10 +2008,12 @@ impl HarnessBroker {
                     self.session.approval_mode,
                 )?;
             }
-            if let Some(access) = captured.selected_access {
+            if let Some(access) = &captured.selected_access
+                && access.sandbox != previous.access.sandbox
+            {
                 let mut settings = crate::settings::SettingsStore::open(&self.data_root)?;
                 let portable = crate::settings::PortableSettings {
-                    access: Some(access),
+                    sandbox_override: Some(access.sandbox),
                     ..Default::default()
                 };
                 settings.patch(
@@ -2031,6 +2024,8 @@ impl HarnessBroker {
                     },
                     &portable,
                 )?;
+            }
+            if captured.selected_access.is_some() {
                 self.permission_coordinator
                     .apply_write_scope(&self.session.id, self.session.access.write_access);
             }
@@ -2162,6 +2157,87 @@ mod owned_tests {
             description: None,
             is_default: true,
         }]
+    }
+
+    #[tokio::test]
+    async fn configuration_keeps_startup_delegation_until_relaunch() -> Result<()> {
+        use forge_provider_api::capability::{CapabilityRestriction, FeatureLimitation, Support};
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
+        let integration = &mut broker.capability.integration;
+        integration.native_delegation = true;
+        integration.native_agent_suppression = true;
+        integration.limitations.push(FeatureLimitation {
+            id: CapabilityId::NativeAgentSuppression,
+            support: Support::Limited {
+                restrictions: vec![CapabilityRestriction::StartupOnly],
+            },
+        });
+        let mut settings = crate::settings::SettingsStore::open(data.path())?;
+        let session = &broker.session;
+        let current = settings.get(&session.workspace, &session.id, &session.provider)?;
+        let revision = settings.update(
+            current.revision,
+            crate::settings::SettingScope::Global,
+            &session.workspace,
+            &session.id,
+            &crate::settings::PortableSettings {
+                subagent_tools: Some(false),
+                ..Default::default()
+            },
+        )?;
+        let prepared = broker.prepare_configuration(SettingsFields {
+            settings_revision: Some(revision),
+            ..Default::default()
+        })?;
+        assert!(
+            !prepared
+                .changed_resources
+                .contains(&CapabilityId::NativeAgentSuppression)
+        );
+        let candidate = broker.build_configuration_candidate(prepared, &[])?;
+        broker.commit_configuration_candidate(candidate)?;
+        let status = broker.snapshot()?.permission_state.subagent_tools;
+        assert!(status.running && !status.saved);
+        assert!(status.pending_restart.is_some() && status.disabled_reason.is_some());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configuration_collects_only_for_changed_restart_settings() -> Result<()> {
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let broker = super::super::test::fixture_broker(workspace.path(), data.path());
+        let mut descriptor = broker.provider.descriptor().clone();
+        descriptor.capability.catalog.mcp = true;
+        descriptor.capability.catalog.skill = true;
+        descriptor.capability.integration.applications = vec![(
+            CapabilityId::McpMutation,
+            CapabilityApplication::RestartProcess,
+        )];
+        let manifest = forge_provider_api::CapabilityManifest::from_descriptor(descriptor);
+        let defaults = crate::settings::PortableSettings::default();
+        let resources = ResourceSelection::from(&defaults);
+        let effect = |fields: &[String]| {
+            configuration_effect(
+                &broker.session,
+                &broker.session,
+                resources.changes(&defaults, fields),
+                &manifest,
+            )
+        };
+        assert_eq!(effect(&[]), ConfigurationEffect::Local);
+        assert_eq!(
+            effect(&["skill_definition".into()]),
+            ConfigurationEffect::Native(CapabilityApplication::Idle)
+        );
+        assert_eq!(
+            effect(&["skill_definition".into(), "mcp_definition".into()]),
+            ConfigurationEffect::Native(CapabilityApplication::RestartProcess)
+        );
+        Ok(())
     }
 
     /// Persist ordered identity before inbox delivery.

@@ -185,11 +185,12 @@ pub struct BrokerSnapshot {
     pub ask_model: crate::settings::AskModel,
     /// Saved access choices before provider capability limits are applied.
     pub access_preference: crate::session::AccessPolicy,
+    /// Explicit sandbox selection, omitted when inheriting the configured default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_override: Option<bool>,
+    pub permission_state: crate::protocol::session::PermissionState,
     /// Confirmed access label computed by the authoritative filesystem policy.
     pub access_abbreviation: String,
-    pub subagent_tools: bool,
-    pub lsp_tools: bool,
-    pub session_tools: bool,
     pub status_thoughts: bool,
     /// Explicit visibility of the exchange token-usage section, enabled when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1727,9 +1728,7 @@ enum SessionStartup<'source> {
         id: Uuid,
         reservation: &'source crate::storage::thread::Reservation,
     },
-    /// Fork an idle source chat onto the request's provider: provider defaults and the source's
-    /// access policy, like a provider destination, saved as a fork of the source with no selected
-    /// turn so its first prompts carry the source's `<handoff>`.
+    /// Fork an idle chat to another provider with fresh permissions and a first-turn handoff.
     Continuation(&'source HarnessSession),
 }
 
@@ -2367,7 +2366,6 @@ pub(crate) struct BrokerStartupTiming {
 
 struct ProvisionalSession {
     seed_preference: bool,
-    inherited_access: Option<crate::session::AccessPolicy>,
     fork: Option<Box<ProvisionalFork>>,
 }
 
@@ -2457,7 +2455,6 @@ pub struct HarnessBroker {
     reported_skill_overrides: HashSet<String>,
     resource_selection: configuration::ResourceSelection,
     new_session_model_verified: bool,
-    session_tools_enabled: bool,
     presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     prompt_admission: Option<(Option<forge_buffer::identity::DocumentId>, u64)>,
     pub(crate) input_submission: Option<Arc<crate::provider::submission::Submission>>,
@@ -2534,11 +2531,8 @@ impl HarnessBroker {
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .commit_fork_lineage();
         } else {
-            self.store.insert_owned_conversation(
-                &self.session,
-                &self.client_id,
-                creation.inherited_access.as_ref(),
-            )?;
+            self.store
+                .insert_owned_conversation(&self.session, &self.client_id)?;
         }
         let seed_preference = creation.seed_preference;
         self.provisional = None;
@@ -2717,7 +2711,7 @@ impl HarnessBroker {
         )
     }
 
-    /// Create a root with an optional verified model and a source's access policy.
+/// Create a root with an optional verified model and fresh permissions.
     ///
     /// A continuation carries the source transcript as a first-turn handoff without sharing the
     /// source provider's conversation.
@@ -2804,8 +2798,6 @@ impl HarnessBroker {
         presentation: Option<Arc<std::sync::Mutex<SessionPresentation>>>,
         new_session_model: Option<NewSessionModel>,
     ) -> Result<Self> {
-        // A continuation takes the source's approval mode and access exactly like a provider
-        // destination; only its final write differs.
         let interactive = matches!(
             startup,
             Some(SessionStartup::Interactive(_) | SessionStartup::NativeFork(_))
@@ -2822,16 +2814,14 @@ impl HarnessBroker {
             _ => None,
         };
         let inherited = source.filter(|source| request.provider.kind.as_str() == source.provider);
-        let destination_policy =
-            source.filter(|source| request.provider.kind.as_str() != source.provider);
         let (startup, native_fork) = match startup {
             Some(SessionStartup::NativeFork(fork)) => (None, Some(fork)),
             other => (other, None),
         };
-        let (policy_source, discussion, continuation) = match startup {
-            Some(SessionStartup::Continuation(source)) => (Some(source), None, Some(source)),
+        let (discussion, continuation) = match startup {
+            Some(SessionStartup::Continuation(source)) => (None, Some(source)),
             Some(SessionStartup::InlineDiscussion { id, reservation }) => {
-                (None, Some((id, reservation)), None)
+                (Some((id, reservation)), None)
             }
             Some(
                 SessionStartup::Resume
@@ -2839,7 +2829,7 @@ impl HarnessBroker {
                 | SessionStartup::Interactive(_)
                 | SessionStartup::NativeFork(_),
             )
-            | None => (destination_policy, None, None),
+            | None => (None, None),
         };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -2988,10 +2978,7 @@ impl HarnessBroker {
                                     tool_timeout: Default::default(),
                                     context_window: selection.context_window,
                                     service_tier: selection.service_tier,
-                                    access: preference
-                                        .as_ref()
-                                        .map(|value| value.access.clone())
-                                        .unwrap_or_default(),
+                                    access: Default::default(),
                                     shell: preference
                                         .as_ref()
                                         .map_or(Default::default(), |preference| preference.shell),
@@ -3040,15 +3027,10 @@ impl HarnessBroker {
             }
             session.workspace.clone_from(&workspace);
             let preference = workspace_settings.choice.as_ref();
-            session.access = preference
-                .as_ref()
-                .map(|value| value.access.clone())
-                .unwrap_or_default();
             session.shell = preference
                 .as_ref()
                 .map(|value| value.shell)
                 .unwrap_or_default();
-            session.approval_mode = ApprovalMode::Ask;
         }
         if session.provider_label.is_empty() {
             session.provider_label = provider_descriptor.label.clone();
@@ -3058,39 +3040,16 @@ impl HarnessBroker {
         if moved {
             overrides = store.destination_overrides(&session.id)?;
         }
-        if let Some(overrides) = overrides {
-            shared.desired.inherit(overrides);
-        }
-        let discussion_writes = (!created_session
-            && session.purpose == crate::session::SessionPurpose::InlineDiscussion)
-            .then(|| {
-                (
-                    session.access.write_access,
-                    session.access.writable_directory.clone(),
-                )
-            });
-        shared.desired.apply(
-            runtime.providers,
+        shared.desired.apply_session(
             &mut session,
-            provider_descriptor.capability.native_compact,
+            &provider_descriptor.capability,
+            overrides,
+            if created_session || moved {
+                crate::settings::SessionOrigin::Fresh
+            } else {
+                crate::settings::SessionOrigin::Resume
+            },
         )?;
-        if let Some((scope, directories)) = discussion_writes {
-            // Inherited settings must not grant writes when resuming a read-only discussion.
-            session.access.write_access = scope;
-            session.access.writable_directory = directories;
-        }
-        if let Some(source) = policy_source {
-            crate::settings::PortableSettings {
-                approval_mode: Some(source.approval_mode),
-                access: Some(source.access.clone()),
-                ..Default::default()
-            }
-            .apply(
-                runtime.providers,
-                &mut session,
-                provider_descriptor.capability.native_compact,
-            )?;
-        }
         if created_session && native_fork.is_none() && !request.background {
             shared.apply_provider_defaults(&mut session, workspace_settings.choice.as_ref())?;
         }
@@ -3103,8 +3062,12 @@ impl HarnessBroker {
         if request.background || new_discussion {
             session.access.write_access = crate::session::WriteScope::Off;
         }
-        if new_discussion {
+        if session.purpose == crate::session::SessionPurpose::InlineDiscussion
+            && session.access.write_access == crate::session::WriteScope::Off
+        {
             session.access.writable_directory.clear();
+        }
+        if new_discussion {
             provider_descriptor
                 .capability
                 .validate_access(&session.access)
@@ -3131,21 +3094,6 @@ impl HarnessBroker {
             store.save_session(&session)?;
         } else if created_session && !provisional {
             store.save_session(&session)?;
-        }
-        if let Some(source) = policy_source
-            && !provisional
-        {
-            crate::settings::SettingsStore::open(&data_root)?.patch(
-                crate::settings::SettingTarget {
-                    scope: crate::settings::SettingScope::Session,
-                    workspace: &session.workspace,
-                    session: &session.id,
-                },
-                &crate::settings::PortableSettings {
-                    access: Some(source.access.clone()),
-                    ..Default::default()
-                },
-            )?;
         }
         // Opening saved sessions must not turn their models into workspace defaults.
         let seed_preference = created_session
@@ -3279,6 +3227,7 @@ impl HarnessBroker {
             input_schedule: tokio::sync::watch::channel(Default::default()).0,
             lsp: runtime.lsp.clone(),
             status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
+            subagent_tools: AtomicBool::new(shared.desired.subagent_tools.unwrap_or(true)),
             compaction_waiting: AtomicBool::new(false),
             check_editing: Arc::new(AtomicBool::new(
                 shared.desired.check_editing.unwrap_or(false),
@@ -3334,7 +3283,6 @@ impl HarnessBroker {
             provider_fork,
             provisional: provisional.then_some(ProvisionalSession {
                 seed_preference,
-                inherited_access: destination_policy.map(|source| source.access.clone()),
                 fork: native_fork,
             }),
             previous_workspace: if created_session {
@@ -3409,7 +3357,6 @@ impl HarnessBroker {
             reported_skill_overrides: HashSet::new(),
             resource_selection: configuration::ResourceSelection::from(&shared.desired),
             new_session_model_verified,
-            session_tools_enabled: shared.desired.session_tools.unwrap_or(true),
             presentation,
             prompt_admission: None,
             input_submission: None,
@@ -4217,9 +4164,6 @@ impl HarnessBroker {
                     response: PlanQuestionResponse::Skipped,
                 })
                 .and_then(|reply| encode_reply(id, reply))
-            }
-            RuntimeMethod::SessionInputTimeoutConfigure => {
-                crate::error::bail!("input timeout settings require the service coordinator")
             }
             RuntimeMethod::SessionExchangeRollbackPreview => encode_reply(
                 id,

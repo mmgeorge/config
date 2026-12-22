@@ -6,11 +6,37 @@ Each [provider](providers.md) owns its configuration and discovers its native re
 
 Harness merges the `[settings]` layer from the global, user and workspace TOML files in that order. It loads session overrides from the versioned history database and applies them to the inherited settings. Workspace values that govern access or tool behavior require matching locally approved values. A repository checkout cannot authorize those changes on its own.
 
+The file layers hold extra directories, Windows isolation mode, timeouts and availability of subagent, LSP and session history tools. Sandbox enablement has a file default and a session override. The session owns its read and write scopes, approval mode, check editing and TUI test approval. Existing file settings that disable writes or set approval to Deny can still supply restrictive defaults. Applying file changes to a live session preserves its permission choices. See [session permissions](permissions.md#access-and-approval).
+
 The versioned state directory holds remembered provider and model choices in `history.toml`. Choices are shared across workspaces and model selections are keyed by provider. Resuming a session restores its saved selection. Utility model choices inherit through the configuration files.
 
 Configuration edits lock the shared document and preserve unrelated TOML sections. The host stores imported resources, local preferences and configuration operation receipts in private storage. If an operation spans session state and settings, the committed session intent lets the host finish the settings write after interruption.
 
 Forge samples native launch switches when the host starts. The editor distinguishes saved switches from the running host's selection so a restart requirement remains visible.
+
+## Configuration timing
+
+Each adapter declares application timing in `ProviderIntegration.applications`.
+Harness compares the applied and requested values after resolving inheritance
+and provider limits. The binding's capability manifest chooses the strictest
+requirement among changed capabilities. Harness owns callback draining, turn
+collection and replay. The adapter owns native reconfiguration.
+
+For a startup-only setting, the provider loads the saved value when it starts.
+`/config` shows the saved and running values when they differ. A provider that
+can replace its private process during reconfiguration, such as Claude, can
+apply a saved change during the current conversation.
+
+| Provider | Changes requiring native replacement | What happens |
+| --- | --- | --- |
+| Codex | Model, context window, effort, service tier, read scope, directory grants, sandbox, isolation mode, delegation, skills, MCP | Release the writer and start or resume a thread on the existing app server. |
+| Copilot | Read scope, directory grants, delegation, skills, MCP | Refresh the SDK session. A model-only edit keeps the session. |
+| Claude | Delegation, skills, MCP | Resume the conversation in a new CLI process. |
+| Antigravity | Delegation | Load the new agent profile at startup. The active ACP session rejects resource changes. |
+
+A write-scope edit alone drains Harness callbacks. Approval, check editing,
+TUI test approval, LSP and session history tools remain host decisions.
+Provider launch switches have a separate host restart requirement.
 
 ## Workspace instructions
 

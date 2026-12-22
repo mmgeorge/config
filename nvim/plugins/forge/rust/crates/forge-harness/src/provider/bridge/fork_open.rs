@@ -153,12 +153,9 @@ impl ProviderBridge {
         }
         let mut target = request.source;
         target.provider_session_id = None;
-        let inherited_scope = std::mem::replace(
-            &mut target.harness_session_id,
-            owner.session_id().as_str().to_owned(),
-        );
+        target.harness_session_id = owner.session_id().as_str().to_owned();
         let (opening, resources) = self
-            .prepare_binding_open(&owner, &host, &target, Some(&inherited_scope))
+            .prepare_binding_open(&owner, &host, &target)
             .await?;
         let outcome = super::super::operation::observe_owned(
             &self.core_events,

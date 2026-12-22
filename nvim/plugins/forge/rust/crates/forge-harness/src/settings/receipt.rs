@@ -119,6 +119,8 @@ submitted_layer! {
     approval_mode: session::ApprovalMode,
     auto_compaction: session::AutoCompaction,
     access: SubmittedAccess,
+    write_access: super::WriteRestriction,
+    sandbox_override: bool,
     shell: session::CheckShell,
     check_timing: crate::checks::CheckTiming,
     automatic_checks: bool,
@@ -146,7 +148,8 @@ struct SubmittedAccess {
     sandbox: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     read_access: Option<session::DirectoryScope>,
-    write_access: session::WriteScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_access: Option<session::WriteScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     readable_directory: Option<Vec<String>>,
     writable_directory: Vec<String>,

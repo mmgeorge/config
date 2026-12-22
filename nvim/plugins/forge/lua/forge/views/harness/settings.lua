@@ -24,7 +24,6 @@ local configuration_category_list = {
 
 local configuration_field_description = {
   ["branch-prefix"] = "Default prefix for new worktree branches. Repository settings override it. Leave blank for none.",
-  ["tui-test"] = "Automatically approve tui-test commands, subject to saved denies.",
   ["ask-override"] = "By default, Ask uses the main model used for planning. Enable Override to choose separate settings.",
   ["ask-model"] = "Model used for Ask requests when Override is enabled.",
   ["ask-thinking"] = "How much reasoning the Ask model uses.",
@@ -42,11 +41,7 @@ local configuration_field_description = {
   ["background-compact"] = "Automatically compact context for background requests.",
   ["background-threshold"] = "Context size in tokens that triggers automatic background compaction.",
   ["shell"] = "Shell used to run project checks.",
-  ["check-editing"] = "Allow the assistant to edit project checks. Also controlled by /checks edit on/off.",
-  ["approval-mode"] = "Tool approval policy: Ask prompts for requests not covered by rules; Deny rejects them; Approve allows them. Explicit deny rules still apply.",
-  ["read-access"] = "Directories the assistant may read.",
   ["readable-directories"] = "Edit additional readable directories, one directory per line.",
-  ["write-access"] = "Directories the assistant may modify.",
   ["writable-directories"] = "Edit additional writable directories, one directory per line.",
   ["approval_timeout"] = "Time allowed for approval. Enter to edit; Up/Down adjust from 15 seconds to 60 minutes.",
   ["tool_timeout"] = "Deadline for new Forge checks. Native tools use provider limits unless they support this default.",
@@ -87,8 +82,7 @@ local function configuration_pages(row_list, provider_features)
     for _, source in ipairs(row.fields) do
       local field = vim.deepcopy(source)
       field.description = assert(field.description or configuration_field_description[field.id], "Configuration field requires a description: " .. field.id)
-      if field.id == "readable-directories" or field.id == "writable-directories"
-        or field.id == "compact-threshold" or field.id == "background-threshold" then
+      if field.id == "compact-threshold" or field.id == "background-threshold" then
         local previous = assert(page.option_list[#page.option_list], "Compound setting requires a preceding field")
         previous.fields[#previous.fields + 1] = field
       else
@@ -563,15 +557,9 @@ function M.open_scoped(state, host, resume_state, defaults)
         configure({ [id] = duration.change(active[id], direction or 1) })
         return
       end
-      if id == "sandbox" or id == "read-access" or id == "write-access" or id == "isolation-mode" then
+      if id == "sandbox" or id == "isolation-mode" then
         local policy = access.policy(active)
         if id == "sandbox" then policy.sandbox = not policy.sandbox
-        elseif id == "read-access" then policy.read_access = policy.read_access == "workspace" and "full" or "workspace"
-        elseif id == "write-access" then
-          local values = { "off", "workspace", "full" }
-          local position = 1
-          for index, value in ipairs(values) do if value == policy.write_access then position = index end end
-          policy.write_access = values[(position - 1 + (direction or 1)) % #values + 1]
         else
           local values = vim.tbl_map(function(mode) return mode.id end, ((state.capability or {}).integration or {}).isolation_modes or {})
           if #values == 0 then return end
@@ -588,19 +576,11 @@ function M.open_scoped(state, host, resume_state, defaults)
           id == "readable-directories" and "read" or "write")
         return
       end
-      if id == "approval-mode" then
-        configure({ approval_mode = cycle({ "ask", "deny", "allow" }, active.approval_mode or "ask", direction or 1) })
-        return
-      end
       if id == "shell" then
         local values = { "system" }
         if vim.fn.executable("nu") == 1 then values[#values + 1] = "nushell" end
         local position = active.shell == "nushell" and #values or 1
         configure({ shell = values[(position - 1 + (direction or 1)) % #values + 1] })
-      elseif id == "tui-test" then
-        configure({ tui_test = not active.tui_test })
-      elseif id == "check-editing" then
-        configure({ check_editing = not active.check_editing })
       elseif id == "subagent-tools" then
         configure({ subagent_tools = active.subagent_tools ~= true })
       elseif id == "lsp-tools" then
@@ -632,7 +612,7 @@ function M.open_scoped(state, host, resume_state, defaults)
     current = function()
       return M._revision == owner_revision and defaults.current()
     end
-    local provider_features = require("forge.views.harness.provider_features").new(current, function()
+    local provider_features = require("forge.views.harness.provider_features").new(defaults.workspace, current, function()
       if not loading and picker.is_open("harness-config") then picker.update(build_spec()) end
     end)
     local capabilities = state.source and require("forge.views.harness.capability_picker").new(state.source,
@@ -753,28 +733,17 @@ function M.open_scoped(state, host, resume_state, defaults)
             row("workflow", "check-execution", "Checks", "Execution", {
               field("shell", "choice", active.shell == "nushell" and "Nushell" or "System", "Shell"),
             }),
-            row("permissions", "read-access", "Access", "Read", {
-              field("read-access", "choice", policy.read_access, nil),
-              field("readable-directories", "action", tostring(#policy.readable_directory) .. "…", "Extra directories"),
+            row("permissions", "readable-directories", "Directories", "Extra readable directories", {
+              field("readable-directories", "action", tostring(#policy.readable_directory) .. "…", nil),
             }),
-            row("permissions", "write-access", "Access", "Write", {
-              field("write-access", "choice", policy.write_access, nil),
-              field("writable-directories", "action", tostring(#policy.writable_directory) .. "…", "Extra directories"),
-            }),
-            row("permissions", "tool-mode", "Tools", "Mode", {
-              field("approval-mode", "choice", ({ ask = "Ask", deny = "Deny", allow = "Approve" })[active.approval_mode] or "Ask", nil),
-            }),
-            row("permissions", "tui-test", "Tools", "tui-test", {
-              field("tui-test", "toggle", active.tui_test == true, nil),
+            row("permissions", "writable-directories", "Directories", "Extra writable directories", {
+              field("writable-directories", "action", tostring(#policy.writable_directory) .. "…", nil),
             }),
             row("permissions", "approval-timeout", "Tools", "Approval timeout", {
               field("approval_timeout", "input", duration.render(active.approval_timeout), nil),
             }),
             row("permissions", "tool-timeout", "Tools", "Execution timeout", {
               field("tool_timeout", "input", duration.render(active.tool_timeout), nil),
-            }),
-            row("permissions", "check-editing", "Checks", "Allow editing", {
-              field("check-editing", "toggle", active.check_editing == true, nil),
             }),
             row("permissions", "sandbox", "Sandbox", "Sandbox", sandbox),
             row("tools", "subagent-tools", "Tools", "Subagents", (capability.integration or {}).native_delegation and {
@@ -857,7 +826,10 @@ function M.open_scoped(state, host, resume_state, defaults)
               local started = defaults.unset(context.field.id, model_provider(context.field.id), function()
                 pending = false
                 if not current() then return end
-                if picker.is_open("harness-config") then load_scope() end
+                if picker.is_open("harness-config") then
+                  load_scope()
+                  if category.id == "providers" then provider_features.load() end
+                end
               end)
               if not started then pending = false end
             end },
@@ -915,7 +887,7 @@ function M.open_scoped(state, host, resume_state, defaults)
             pending = true
             defaults.feature(id, not context.field.value, function()
               pending = false
-              if current() and picker.is_open("harness-config") then picker.update(build_spec()) end
+              if current() and picker.is_open("harness-config") then provider_features.load() end
             end)
           elseif action == "activate" then activate(id)
           elseif id == "compact-threshold" then

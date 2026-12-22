@@ -90,6 +90,12 @@ local M = {}
 
 ---@alias ForgeSessionRpcStartup {phases:table<string,number>, broker?:table<string,number>}
 
+---@class ForgePermissionState
+---@field saved boolean
+---@field running boolean
+---@field disabled_reason? string
+---@field pending_restart? string
+
 ---@class ForgeSessionRpcSnapshot
 ---@field session ForgeSessionRpcRecord
 ---@field runtime_epoch string
@@ -97,10 +103,9 @@ local M = {}
 ---@field timeline_revision integer
 ---@field access_preference ForgeSessionRpcAccess
 ---@field access_abbreviation string
+---@field sandbox_override? boolean
+---@field permission_state? table<ForgePermissionName, ForgePermissionState>
 ---@field ask_model {model?:string, effort?:string, service_tier?:ForgeSessionRpcTier}
----@field subagent_tools boolean
----@field lsp_tools boolean
----@field session_tools boolean
 ---@field status_thoughts boolean
 ---@field show_token_usage? boolean
 ---@field show_context_growth? boolean

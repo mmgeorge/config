@@ -490,14 +490,14 @@ const HOST_WORKFLOW: &[(HostCapabilityId, &str, &str, CapabilityApplication, &st
         HostCapabilityId::LspTools,
         "Tool access",
         "Language servers",
-        CapabilityApplication::Settled,
+        CapabilityApplication::Immediate,
         "Let the model query editor language servers within its access permissions.",
     ),
     (
         HostCapabilityId::SessionTools,
         "Tool access",
         "Session history",
-        CapabilityApplication::Settled,
+        CapabilityApplication::Immediate,
         "Let the model search and inspect sessions. It can always inspect configuration.",
     ),
 ];
@@ -555,8 +555,10 @@ impl CapabilityMenu {
             .iter()
             .map(|&(id, group, label, application, reason)| {
                 let enabled = match id {
-                    HostCapabilityId::LspTools => settings.lsp_tools,
-                    HostCapabilityId::SessionTools => settings.session_tools,
+                    HostCapabilityId::LspTools => settings.permission_state.lsp_tools.running,
+                    HostCapabilityId::SessionTools => {
+                        settings.permission_state.session_tools.running
+                    }
                     HostCapabilityId::Goals
                     | HostCapabilityId::Queue
                     | HostCapabilityId::Undo

@@ -38,8 +38,12 @@ local workaround_method = {
 
 local timing = {
   immediate = "Immediate",
-  settled = "When idle",
-  restart = "Requires restart",
+  next_turn = "Next turn",
+  idle = "When idle",
+  reopen_session = "Reopen session",
+  restart_process = "Restart provider process",
+  restart_host = "Restart Forge host",
+  unsupported = "Unsupported",
 }
 
 ---@class ForgeCapabilityRow

@@ -28,8 +28,9 @@ use forge_checks::explicit::{Builtin, Definition};
 use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use forge_harness::protocol::{
     session::SessionSnapshot,
-    settings::{ConfigureTimeouts, DeleteCheck, SetCheckIgnored},
+    settings::{DeleteCheck, GetSettings, SetCheckIgnored, UpdateSettings},
 };
+use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -40,6 +41,12 @@ use tokio::sync::mpsc;
 async fn cross_workspace_check_catalog_uses_target_definitions() -> Result<()> {
     let target = cross_workspace_check_target()?;
     let (mut test, mut turns) = cross_workspace_check_session().await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SetPermission::new("read-target", PermissionChange::ToggleReadScope),
+        )
+        .await?;
     test.submit("List the other workspace's checks").await?;
     let turn = turns.recv().await.context("missing provider turn")?;
     let catalog: CatalogReply = forge_test::provider::query_tool(
@@ -212,14 +219,7 @@ fn cross_workspace_invocation(workspace: &std::path::Path) -> RunToolRequest {
 #[tokio::test]
 async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     let (mut test, mut turns) = cross_workspace_check_session().await?;
-    let timeout = |amount| ConfigureTimeouts {
-        approval_timeout: None,
-        tool_timeout: Some(InputTimeout {
-            amount,
-            unit: TimeoutUnit::S,
-        }),
-    };
-    test.client.rpc(Some(&test.session), timeout(15)).await?;
+    set_tool_timeout(&mut test, 15).await?;
     let prompt = test.submit("Verify the index").await?;
     let turn = turns.recv().await.context("missing provider turn")?;
     let started: StartedReply = forge_test::provider::query_tool(
@@ -231,7 +231,7 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     let mut command = test.checks.started("local-build").await?;
     turn.finish(COMPLETED)?;
     parked(&mut test.client, &test.store, &test.session).await?;
-    test.client.rpc(Some(&test.session), timeout(60)).await?;
+    set_tool_timeout(&mut test, 60).await?;
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(16)).await;
@@ -246,6 +246,32 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     assert!(error.contains("execution deadline"), "{error}");
     test.settled(&prompt).await?;
     test.shutdown().await
+}
+
+async fn set_tool_timeout(test: &mut Test, amount: u32) -> Result<()> {
+    let session = Some(test.session.as_str());
+    let settings = test
+        .client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
+    test.client
+        .rpc(
+            session,
+            UpdateSettings::portable(
+                SettingScope::User,
+                settings.revision,
+                PortableSettings {
+                    tool_timeout: Some(InputTimeout {
+                        amount,
+                        unit: TimeoutUnit::S,
+                    }),
+                    ..settings.layers.user
+                },
+            ),
+        )
+        .await?;
+    Ok(())
 }
 
 /// Keep a third identical request queued until the first command actually exits.

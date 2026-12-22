@@ -1,7 +1,5 @@
 use super::HarnessBroker;
-use crate::provider::{
-    PromptMode, ProviderCapability, ProviderForkRequest, ProviderInput, ProviderRequest,
-};
+use crate::provider::{PromptMode, ProviderForkRequest, ProviderInput, ProviderRequest};
 use crate::session::{ForkCreation, HarnessSession, SessionPurpose, SessionStore};
 
 use crate::error::{Context, Result};
@@ -88,13 +86,15 @@ impl HarnessBroker {
     /// Select the native fork source without creating the target session.
     pub(crate) fn prepare_event_fork(
         store: &mut crate::storage::SqliteStore,
-        configured_provider: &str,
-        capability: &ProviderCapability,
+        settings_cache: &crate::settings::SettingsCache,
+        provider: &forge_provider_api::ProviderDescriptor,
         default_source: &str,
         params: &ForkSession,
         target: ForkTarget,
         resident: Option<(HarnessSession, Option<ResidentCheckpoint>)>,
     ) -> Result<ForkPreparation> {
+        let configured_provider = provider.kind.as_str();
+        let capability = &provider.capability;
         let source_id = params.session_id.as_deref().unwrap_or(default_source);
         let (source, checkpoint) = match resident {
             Some((source, checkpoint)) if source.id == source_id => (source, checkpoint),
@@ -147,6 +147,11 @@ impl HarnessBroker {
         child.id = target_id.to_string();
         child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
         child.purpose = purpose;
+        let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
+        let defaults = &workspace.catalog.settings.desired;
+        let permissions = defaults.initial_permissions();
+        child.access = capability.resolve_access(permissions.access);
+        child.approval_mode = permissions.approval_mode;
         if params.aside && child.aside.is_none() {
             child.aside = Some(crate::session::AsideOrigin {
                 session_id: source.id.clone(),
@@ -164,7 +169,6 @@ impl HarnessBroker {
                 .validate_access(&child.access)
                 .context("provider cannot enforce read-only discussion access")?;
         }
-        child.access = capability.resolve_access(child.access);
         child.active_task = None;
         child.context_usage = None;
         child.provider_session_id = None;
@@ -231,7 +235,11 @@ impl HarnessBroker {
                             == checkpoint.native.checkpoint_id.as_deref()
                 })
                 .cloned();
-            (self.session.clone(), checkpoint)
+            let mut source = self.session.clone();
+            if let Some(name) = self.observer.session_metadata.published_name() {
+                source.name = name;
+            }
+            (source, checkpoint)
         })
     }
 }

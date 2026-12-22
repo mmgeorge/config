@@ -231,12 +231,6 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     let source = "pub fn callback_source() {}\n";
     let path = test.state.path().join("source.rs");
     std::fs::write(&path, source)?;
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().lsp_tools(true),
-        )
-        .await?;
     let prompt = test.submit("Inspect source.rs").await?;
     let turn = turns.recv().await.context("missing LSP turn")?;
     use forge_harness::protocol::lsp::{Analysis, Analyze, Authorize, Reply, Respond};
@@ -441,14 +435,8 @@ async fn ledger_lsp_session(
 ) -> Result<forge_test::Test> {
     let providers = forge_test::provider::MockProvider::default();
     providers.session(super::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let test = forge_test::Test::new().provider(providers).await?;
     std::fs::write(test.state.path().join("ledger.rs"), "fn subtotal() {}\n")?;
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().lsp_tools(true),
-        )
-        .await?;
     Ok(test)
 }
 

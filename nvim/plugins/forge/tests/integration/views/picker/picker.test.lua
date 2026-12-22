@@ -1301,12 +1301,24 @@ local function open_scoped_settings(hold_catalogs, background_provider)
   mock:respond(rpc.host_trace_status, { level = "none" })
   mock:respond(rpc.provider_model_pin_list, {})
   mock:handle(rpc.settings_get, function(request)
+    if request.spec.params.provider_features_only then
+      eq(request.spec.params.workspace, vim.fn.getcwd())
+      local provider = (layers.global.provider_settings or {}).fixture_alpha
+      request:reply({ revision = revision, provider_features = { {
+        provider = "fixture_alpha", section = "Orchard", running = false, default = false,
+        saved = provider and provider.features.harvest or false,
+        feature = { id = "harvest", label = "Harvest", editable = true, description = "Collect fruit." },
+      } } })
+      return
+    end
     if request.spec.params.include_models and hold_catalogs then
       eq(request.spec.params.workspace, vim.fn.getcwd())
       catalog_requests[#catalog_requests + 1] = request
       return
     end
-    request:reply({ revision = revision, layers = layers, selected_provider = "fixture_alpha",
+    local user = vim.tbl_extend("force", layers.global, layers.user)
+    local resolved = { global = layers.global, user = user, workspace = vim.tbl_extend("force", user, layers.workspace) }
+    request:reply({ revision = revision, layers = layers, resolved = resolved, selected_provider = "fixture_alpha",
       provider_features = {}, model_catalog = { capability = { model_selection = true }, models = models } })
   end)
   mock:handle(rpc.settings_update, function(request)
@@ -1333,6 +1345,21 @@ local function open_scoped_settings(hold_catalogs, background_provider)
     keymap.invoke(key, { buffer = picker._state_for_test().buf })
   end
   return picker, layers, press, catalog_requests
+end
+
+T["provider feature edits show the pending host restart until the saved choice is restored"] = function()
+  local picker, layers, press = open_scoped_settings()
+  for _ = 1, 4 do press("<Down>") end
+  press("<CR>")
+  local instance = picker._state_for_test()
+  press("<CR>")
+  eq(layers.global.provider_settings.fixture_alpha.features.harvest, true)
+  local text = buffer.text(instance.buf)
+  assert(text:find("restart pending", 1, true), text)
+  assert(text:find("Saved on · Running off", 1, true), text)
+  press("J")
+  eq(layers.global.provider_settings, nil)
+  eq(buffer.find_row(instance.buf, "restart pending"), nil)
 end
 
 T["settings wait for one catalog shared by all model sections"] = function()
@@ -1393,7 +1420,7 @@ T["escape clears the setting highlight before closing settings"] = function()
   eq(picker.is_open(), false)
 end
 
-T["horizontal arrows edit only the focused setting"] = function()
+T["horizontal arrows do not edit directory actions"] = function()
   local _, layers, press = open_scoped_settings()
   press("<Down>")
   press("<Down>")
@@ -1402,9 +1429,8 @@ T["horizontal arrows edit only the focused setting"] = function()
   press("<CR>")
   press("<Down>")
   press("<Right>")
-  eq(layers.global.access.write_access, "full")
   press("<Left>")
-  eq(layers.global.access.write_access, "workspace")
+  eq(layers.global.access, nil)
 end
 
 T["settings navigation keeps categories, rows and fields separate"] = function()
@@ -1421,13 +1447,11 @@ T["settings navigation keeps categories, rows and fields separate"] = function()
   eq(focus(), { "Workflow" })
   press("<Down>")
   press("<CR>")
-  eq(focus(), { "Permissions", "read-access" })
-  press("<Tab>")
   eq(focus(), { "Permissions", "readable-directories" })
-  press("<S-Tab>")
-  eq(focus(), { "Permissions", "read-access" })
   press("<Down>")
-  eq(focus(), { "Permissions", "write-access" })
+  eq(focus(), { "Permissions", "writable-directories" })
+  press("<Up>")
+  eq(focus(), { "Permissions", "readable-directories" })
   press("<Esc>")
   eq(focus(), { "Permissions" })
   press("<Up>")

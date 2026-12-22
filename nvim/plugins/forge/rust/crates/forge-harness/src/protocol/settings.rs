@@ -1,5 +1,4 @@
 //! Settings requests for the editor and the shared service.
-use crate::session::InputTimeout;
 use crate::settings::{ImportKind, PortableSettings, SettingScope};
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
@@ -187,6 +186,8 @@ pub struct SettingsView {
     pub desired: PortableSettings,
     pub provider: Option<ProviderSelection>,
     pub layers: Layers,
+    /// Defaults through each scope, excluding session overrides.
+    pub resolved: Layers,
     pub catalog: Catalog,
     pub model_catalog: Option<ModelCatalog>,
 }
@@ -479,28 +480,6 @@ pub enum SettingsState {
     Completed,
     Failed,
     OutcomeUnknown,
-}
-
-/// Update one or both input deadlines.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigureTimeouts {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_timeout: Option<InputTimeout>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_timeout: Option<InputTimeout>,
-}
-
-impl RpcRequest for ConfigureTimeouts {
-    const METHOD: &'static str = "session.active.input.timeout.configure";
-    type Response = Timeouts;
-}
-
-/// Read the effective deadlines after an update.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Timeouts {
-    pub approval_timeout: InputTimeout,
-    pub tool_timeout: InputTimeout,
 }
 
 fn global() -> SettingScope {

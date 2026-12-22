@@ -69,15 +69,15 @@ pub struct BrokerSnapshot {
     pub access_preference: crate::session::AccessPolicy,
     /// Confirmed access label computed by the authoritative filesystem policy.
     pub access_abbreviation: String,
-    pub subagent_tools: bool,
-    pub lsp_tools: bool,
-    pub session_tools: bool,
+    pub sandbox_override: Option<bool>,
+    pub permission_state: crate::protocol::session::PermissionState,
     pub status_thoughts: bool,
     /// Effective visibility of top-level transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
     pub check_editing: bool,
+    pub tui_test: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,
     pub checks_running: bool,
@@ -106,6 +106,13 @@ pub struct BrokerSnapshot {
     pub approval: Vec<ApprovalRequestView>,
 }
 ```
+
+`sandbox_override` is an optional boolean. When omitted, the session follows
+the configured sandbox default. For `sandbox`, `subagent_tools`, `lsp_tools`,
+and `session_tools`, `permission_state` reports `saved` after inheritance and
+`running` after provider and session restrictions. Optional
+`disabled_reason` and `pending_restart` strings explain unavailable edits
+and changes waiting for startup.
 
 ## AgentSnapshot
 
@@ -884,6 +891,7 @@ pub enum CapabilityRestriction {
     CheckpointRequired,
     /// Require settled foreground execution before applying configuration or history mutation.
     SettledOnly,
+    StartupOnly,
 }
 ```
 
@@ -944,10 +952,12 @@ Source: [capability.rs](../../rust/crates/forge-provider-api/src/capability.rs).
 pub enum CapabilityApplication {
     /// Applies live, even during a turn.
     Immediate,
-    /// Needs an idle binding; keeps the same native process and session.
-    Settled,
-    /// Replaces the binding's native process or session and ends its native background work.
-    Restart,
+    NextTurn,
+    Idle,
+    ReopenSession,
+    RestartProcess,
+    RestartHost,
+    Unsupported,
 }
 ```
 

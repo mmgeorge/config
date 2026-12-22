@@ -7,7 +7,10 @@ use forge_provider_api::discovery::NativeSources;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
-    capability::{CapabilityId, CapabilityRestriction, FeatureLimitation, Support},
+    capability::{
+        CapabilityApplication::RestartProcess, CapabilityId, CapabilityRestriction,
+        FeatureLimitation, Support,
+    },
     catalog::CatalogCapability,
     registration::{ProviderDefinition, ProviderFactory},
     session::{McpLaunch, McpTransport},
@@ -39,7 +42,7 @@ pub fn capability_report(
             "Enable agents and restart the interactive session.",
         )
     };
-    spawn.application = forge_provider_api::capability::CapabilityApplication::Restart;
+    spawn.application = RestartProcess;
     let mut replay = Capability::unavailable(
         Id::ChildReplay,
         Reason::Unsupported,
@@ -186,6 +189,9 @@ fn capability() -> ProviderCapability {
     ProviderCapability {
         integration: ProviderIntegration {
             native_delegation: true,
+            native_agent_suppression: true,
+            // The ACP agent definition fixes delegation tools when the session opens.
+            applications: vec![(CapabilityId::NativeAgentSuppression, RestartProcess)],
             host_tool_endpoint: true,
             compact_tool_definitions: true,
             isolated_generation: true,
@@ -193,23 +199,26 @@ fn capability() -> ProviderCapability {
             native_resources: true,
             limitations: vec![
                 FeatureLimitation {
+                    id: CapabilityId::NativeAgentSuppression,
+                    support: Support::Limited {
+                        restrictions: vec![CapabilityRestriction::StartupOnly],
+                    },
+                },
+                FeatureLimitation {
                     id: CapabilityId::FileDiff,
                     support: Support::Limited {
                         restrictions: vec![CapabilityRestriction::UnstructuredDiffs],
                     },
-                    application: None,
                 },
                 FeatureLimitation {
                     id: CapabilityId::PermissionCallbacks,
                     support: Support::Limited {
                         restrictions: vec![CapabilityRestriction::EnterpriseTerminalPolicy],
                     },
-                    application: None,
                 },
                 FeatureLimitation {
                     id: CapabilityId::McpMutation,
                     support: Support::Unsupported,
-                    application: None,
                 },
             ],
             ..Default::default()

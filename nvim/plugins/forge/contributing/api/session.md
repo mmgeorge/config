@@ -206,9 +206,9 @@ Apply session configuration.
 
 ### Contract
 
-Accepts the fields of [session command configuration](session-command-configuration.md) directly, including model/effort/context window/service tier, access and approval policy, shell, executor policy, automatic checks, input timeouts, and tool exposure. Omitted fields retain their current value. `validate: true` validates requested model choices against provider discovery. `settings_revision` instead captures an exact saved settings revision and reconciles its desired state; superseded revisions fail. `session_policy: true` saves supported settings to session scope rather than global defaults. A sole `ask_model` field uses the provider-local [AskModel](runtime-schemas.md#askmodel) setting and returns `{ "ask_model": ... }`.
+Accepts the fields of [session command configuration](session-command-configuration.md) directly, including model, effort, context window, service tier, access and approval policy, `sandbox_override`, shell, executor policy, and automatic checks. Omitted fields retain their current value. `validate: true` validates requested model choices against provider discovery. `settings_revision` captures an exact saved settings revision and reconciles its desired state. Superseded revisions fail. `session_policy: true` saves supported settings to session scope. A sole `ask_model` field uses the provider-local [AskModel](runtime-schemas.md#askmodel) setting and returns `{ "ask_model": ... }`.
 
-Ordinary configuration returns the saved [HarnessSession](runtime-schemas.md#harnesssession) and publishes `session_configured`. Unsupported capability/model/effort/window/tier, invalid access or timeout values, concurrent settings changes, and provider reconciliation failures are explicit. Configuration can change saved global or session preferences and can require provider cleanup. Use canonical `session.active.command.apply` when the action must coordinate interruption/resumption of active work.
+Ordinary configuration returns the saved [HarnessSession](runtime-schemas.md#harnesssession) and publishes `session_configured`. Unsupported capability/model/effort/window/tier, invalid access values, concurrent settings changes, and provider reconciliation failures are explicit. Configuration can change saved global or session preferences and can require provider cleanup. Use `session.active.command.apply` when the action must coordinate interruption and resumption of active work.
 
 ## `session.delete`
 
@@ -648,24 +648,6 @@ Read the outcome of an identified input operation.
 ### Contract
 
 Requires `id` (string), the original input operation identity. Returns [InputUpdate](runtime-schemas.md#inputupdate) or JSON null when the current queue owner has no such operation. A found update includes the current snapshot so an editor can reconnect to the same owner after losing a response.
-
-## `session.active.input.timeout.configure`
-
-Update session input/approval timeout policy.
-
-- **Context:** Explicit existing session.
-- **Input:** The timeout settings accepted by the coordinator.
-- **Result and effects:** Returns the resulting configuration/state.
-- **Boundary:** This changes policy and does not imply an immediate timeout event.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Accepts a nonempty object containing `approval_timeout`, `tool_timeout`, or both. Each supplied value is [InputTimeout](runtime-schemas.md#inputtimeout): integer `amount` and `unit` equal to `"s"`, `"m"`, or `"h"`. Zero disables approval expiry, but `tool_timeout` requires a positive amount. Omitted fields retain their saved setting. Null, unknown fields, and durations outside the platform timer range fail.
-
-Returns both effective timeout values. This saves the supplied fields in global settings, then updates this session's permission coordinator for approval expiry. It can run during provider work without submitting a prompt. Provider turns and check subprocesses capture the tool policy when starting; existing deadlines retain their captured timer state.
 
 ## `session.list`
 

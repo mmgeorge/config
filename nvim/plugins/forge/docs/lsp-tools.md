@@ -1,7 +1,8 @@
 # Agent LSP tools
 
-**LSP tools** in `/config` defaults to on for new sessions and exposes eleven read-only
-tools and two rename tools to eligible root and child agents. Semantic commands require `workspace: { path, language }`, where `path`
+**LSP** under **Tools** in `/config` controls whether eligible root and child
+agents can use eleven read-only tools and two rename tools. It defaults to on. Semantic
+commands require `workspace: { path, language }`, where `path`
 is a project directory relative to the session repository and `language` is
 `rust`, `typescript` (including JavaScript), or `lua`. Every request uses one LSP.
 `lsp_workspace_list` lists project directories and language keys without starting servers; `lsp_source_symbols`

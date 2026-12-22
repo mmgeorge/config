@@ -214,7 +214,7 @@ async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
             .iter()
             .map(|turn| turn.access_label())
             .collect::<Vec<_>>(),
-        [Some("rxw"), Some("rxw"), Some("rxwx")]
+        [Some("rw"), Some("rw"), Some("rxwx")]
     );
     test.shutdown().await
 }

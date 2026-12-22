@@ -128,6 +128,7 @@ pub(crate) struct BrokerObserver {
     /// keeps this current; the idle status reads as a hand-off while it holds.
     pub(crate) compaction_waiting: AtomicBool,
     pub(crate) check_editing: Arc<AtomicBool>,
+    pub(crate) subagent_tools: AtomicBool,
     pub(crate) completion_queue: crate::checks::CompletionQueue,
     pub(crate) session_events:
         RwLock<Arc<crate::provider::session_execution::SessionObservationInbox>>,
@@ -170,7 +171,6 @@ pub(super) struct OpeningProjection {
     agent_revision: u64,
     settings: crate::settings::PortableSettings,
     ask_model: crate::settings::AskModel,
-    access_preference: Option<crate::session::AccessPolicy>,
     artifacts: Vec<ArtifactSummary>,
     agent_summary: std::collections::HashMap<String, AgentSummary>,
 }
@@ -185,7 +185,6 @@ impl OpeningProjection {
             agent_revision: 0,
             settings,
             ask_model,
-            access_preference: None,
             artifacts: Vec::new(),
             agent_summary: Default::default(),
         }
@@ -198,6 +197,60 @@ enum SnapshotSource<'exchange> {
     Opening(&'exchange Exchange),
     Resident,
     ClientState,
+}
+
+impl ObservationMetadata {
+    fn permission_state(
+        &self,
+        session: &HarnessSession,
+        saved: &crate::settings::PortableSettings,
+        subagent_tools: bool,
+        lsp_tools: bool,
+    ) -> crate::protocol::session::PermissionState {
+        use crate::protocol::session::{PermissionState, PermissionStatus};
+        let status = |saved, running, reason: Option<&str>| PermissionStatus {
+            running,
+            saved,
+            disabled_reason: reason.map(String::from),
+            pending_restart: None,
+        };
+        let delegation = self.capability.integration.native_delegation;
+        let startup = super::configuration::delegation_requires_startup(
+            &self.capability,
+            self.manifest.as_ref(),
+        );
+        let reason = if !delegation {
+            Some("Provider does not support delegation")
+        } else {
+            startup.then_some("Delegation is fixed at provider startup")
+        };
+        let mut agents = status(
+            saved.subagent_tools.unwrap_or(true),
+            delegation && subagent_tools,
+            reason,
+        );
+        if delegation && startup && agents.saved != agents.running {
+            agents.pending_restart = Some("Restart the provider to apply".into());
+        }
+        PermissionState {
+            sandbox: status(
+                saved.initial_permissions().access.sandbox,
+                session.access.sandbox,
+                (!self.capability.supports_sandbox())
+                    .then_some("Provider does not support sandboxing"),
+            ),
+            subagent_tools: agents,
+            lsp_tools: status(saved.lsp_tools.unwrap_or(true), lsp_tools, None),
+            session_tools: status(
+                saved.session_tools.unwrap_or(true),
+                session.session_tools_enabled(saved.session_tools),
+                session
+                    .aside
+                    .is_some()
+                    .then_some("Asides require access to the origin session"),
+            ),
+        }
+    }
 }
 
 impl BrokerObserver {
@@ -723,25 +776,13 @@ impl BrokerObserver {
         };
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let mut session = source_session.clone();
-        let (settings, ask_model, access_preference) = if let Some(projection) = &resident {
-            (
-                projection.settings.clone(),
-                projection.ask_model.clone(),
-                projection.access_preference.clone(),
-            )
+        let (settings, ask_model) = if let Some(projection) = &resident {
+            (projection.settings.clone(), projection.ask_model.clone())
         } else {
             let store = crate::settings::SettingsStore::read_only(&self.data_root)?;
             let snapshot = store.get(&session.workspace, &session.id, &session.provider)?;
             let ask_model = snapshot.ask_model()?;
-            // The Permissions tab shows the session's own choice or the access it opened with.
-            let access = store
-                .layer_settings(
-                    crate::settings::SettingScope::Session,
-                    &session.workspace,
-                    &session.id,
-                )?
-                .access;
-            (snapshot.desired, ask_model, access)
+            (snapshot.desired, ask_model)
         };
         let check_timing = settings.check_timing.unwrap_or_default();
         let automatic_checks = settings.automatic_checks_enabled();
@@ -1145,12 +1186,17 @@ impl BrokerObserver {
                     agent_revision,
                     settings: settings.clone(),
                     ask_model: ask_model.clone(),
-                    access_preference: access_preference.clone(),
                     artifacts: artifact.clone(),
                     agent_summary: summary,
                 }));
             }
         }
+        let permission_state = metadata.permission_state(
+            &session,
+            &settings,
+            self.subagent_tools.load(Ordering::Relaxed),
+            self.lsp.enabled(&source_session.id),
+        );
         Ok(BrokerSnapshot {
             activity: self
                 .activity
@@ -1159,12 +1205,13 @@ impl BrokerObserver {
                 .clone(),
             questions: self.questions.snapshot()?,
             ask_model,
-            access_preference: access_preference.unwrap_or_else(|| session.access.clone()),
+            access_preference: crate::session::AccessPolicy {
+                sandbox: settings.sandbox_override.unwrap_or(session.access.sandbox),
+                ..session.access.clone()
+            },
+            sandbox_override: settings.sandbox_override,
             access_abbreviation: session.access.abbreviation().into(),
-            subagent_tools: settings.subagent_tools.unwrap_or(true)
-                && metadata.capability.integration.native_delegation,
-            lsp_tools: self.lsp.enabled(&source_session.id),
-            session_tools: settings.session_tools.unwrap_or(true),
+            permission_state,
             status_thoughts,
             show_token_usage: settings.show_token_usage,
             show_context_growth: settings.show_context_growth,

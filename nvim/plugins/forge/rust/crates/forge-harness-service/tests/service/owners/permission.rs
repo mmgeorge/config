@@ -179,7 +179,7 @@ async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Re
     assert_eq!(exchanges[0].turn.len(), 1);
     let next = test.chat("Continue read-only").await?;
     assert_eq!(next.state(), ExchangeState::Complete);
-    assert_eq!(next.turn[0].access_label(), Some("rx"));
+    assert_eq!(next.turn[0].access_label(), Some("r"));
     test.shutdown().await
 }
 
@@ -367,7 +367,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
         .iter()
         .map(|turn| turn.access_label())
         .collect();
-    assert_eq!(scopes, [Some("rxw"), Some("rx")]);
+    assert_eq!(scopes, [Some("rw"), Some("r")]);
     assert_eq!(std::fs::read_to_string(written)?, "first");
     test.shutdown().await
 }

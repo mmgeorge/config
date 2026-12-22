@@ -269,11 +269,12 @@ impl HarnessInspectionScope {
         if session.aside.is_some() {
             return Ok(true);
         }
-        Ok(SettingsStore::read_only(data_root)?
-            .get(&session.workspace, &session.id, &session.provider)?
-            .desired
-            .session_tools
-            .unwrap_or(true))
+        let settings = SettingsStore::read_only(data_root)?.get(
+            &session.workspace,
+            &session.id,
+            &session.provider,
+        )?;
+        Ok(session.session_tools_enabled(settings.desired.session_tools))
     }
 
     /// Reject work after cancellation or release of the owning interaction.

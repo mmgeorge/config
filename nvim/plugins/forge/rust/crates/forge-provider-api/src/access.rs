@@ -52,6 +52,7 @@ pub struct AccessPolicy {
     pub sandbox: bool,
     #[serde(default)]
     pub read_access: DirectoryScope,
+    #[serde(default)]
     pub write_access: WriteScope,
     #[serde(default)]
     pub readable_directory: Vec<String>,
@@ -70,7 +71,7 @@ impl Default for AccessPolicy {
     fn default() -> Self {
         Self {
             sandbox: true,
-            read_access: DirectoryScope::Full,
+            read_access: DirectoryScope::Workspace,
             write_access: WriteScope::Workspace,
             readable_directory: Vec::new(),
             writable_directory: Vec::new(),
@@ -84,8 +85,8 @@ impl Default for AccessPolicy {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectoryScope {
-    Workspace,
     #[default]
+    Workspace,
     Full,
 }
 

@@ -5,6 +5,7 @@ M.completions = {
   { label = "/checks edit on", detail = "Enable check editing without sending a prompt" },
   { label = "/checks edit off", detail = "Disable check editing without sending a prompt" },
   { label = "/config", detail = "Configure Harness settings" },
+  { label = "/permissions", detail = "Inspect and change this session's permissions" },
   { label = "/capabilities", detail = "Inspect supported and unsupported provider capabilities" },
   { label = "/usage", detail = "Show this session's usage and provider account limits" },
   { label = "/health", detail = "Compare model timings for this session, day, and week" },
@@ -23,8 +24,6 @@ M.completions = {
   { label = "/report feat", detail = "Draft a Forge feature request for review" },
   { label = "/bg", detail = "List and terminate background terminals" },
   { label = "/agents", detail = "Inspect Main and child timelines" },
-  { label = "/agents on", detail = "Request native delegation for this session" },
-  { label = "/agents off", detail = "Disable future native delegation" },
   { label = "/agents edit", detail = "Inspect native definitions and edit supported preferences" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/detach", detail = "Remove a file from the composer" },
@@ -196,8 +195,11 @@ function M.parse(text)
     elseif argument:match("^edit%s") then
       return invalid("Use /agents edit or /agents edit <profile>")
     else
+      if argument == "on" or argument == "off" then
+        return invalid("Use /config to change subagent tools.")
+      end
       if argument == "spawn" or argument == "send" or argument:find("%s") then
-        return invalid("Use /agents, /agents on|off or /agents edit [name].")
+        return invalid("Use /agents, /agents <name> or /agents edit [name].")
       end
       if not fixed[words] then parsed.profile = argument end
     end

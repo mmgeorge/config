@@ -16,10 +16,19 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
         &session::SessionRow::from_session(&source, None),
     )?;
     let first = PortableSettings {
-        lsp_tools: Some(false),
+        show_transcript_guides: Some(false),
         ..PortableSettings::default()
     };
-    patch_overrides(&transaction, &source.id, &first)?;
+    // Earlier hosts stored tool and timeout overrides alongside display preferences.
+    let previous = PortableSettings {
+        lsp_tools: Some(false),
+        session_tools: Some(false),
+        subagent_tools: Some(false),
+        approval_timeout: Some(Default::default()),
+        tool_timeout: Some(Default::default()),
+        ..first.clone()
+    };
+    session::set_settings_overrides(&transaction, &source.id, &previous)?;
     begin_application(&transaction, &source.id, "application", 3)?;
     confirm_application(&transaction, &source.id, "application", 3, first)?;
     transaction.commit()?;
@@ -35,7 +44,7 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
         revision: 3,
         scope: SettingScope::Session,
         portable: Some(PortableSettings {
-            session_tools: Some(true),
+            show_exchange_timestamps: Some(true),
             ..PortableSettings::default()
         }),
         provider_setting: Some(crate::settings::ProviderPreferences::question(crate::settings::AskModel {
@@ -95,8 +104,14 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
 
     let child_override = session::settings_overrides(&connection, &child.id)?
         .context("child inherits the explicit layer")?;
-    assert_eq!(child_override.lsp_tools, Some(false));
-    assert_eq!(child_override.session_tools, Some(true));
+    assert_eq!(
+        child_override,
+        PortableSettings {
+            show_transcript_guides: Some(false),
+            show_exchange_timestamps: Some(true),
+            ..Default::default()
+        }
+    );
     assert!(session::settings_application(&connection, &child.id)?.is_none());
     assert!(pending_effect(&connection, &child.id)?.is_none());
     Ok(())

@@ -485,6 +485,7 @@ struct CatalogResponse<'a> {
     selected_provider: &'a str,
     catalog: Resources,
     layers: crate::protocol::settings::Layers,
+    resolved: crate::protocol::settings::Layers,
     application: crate::settings::SettingsApplication,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_catalog: Option<crate::protocol::settings::ModelCatalog>,
@@ -581,6 +582,7 @@ async fn settings(
                 mcp: snapshot.catalog.server,
                 skill: snapshot.catalog.skill,
             },
+            resolved: crate::settings::resolved_defaults(&snapshot.layers),
             layers: snapshot.layers,
             application: settings.application(session_key)?,
             model_catalog: None,
@@ -695,7 +697,20 @@ async fn settings(
                         .await?;
                     return Ok(());
                 }
-                Change::Desired(desired) => desired,
+                Change::Desired(desired) => {
+                    if matches!(update.scope, SettingScope::Session) {
+                        ensure!(
+                            desired.subagent_tools.is_none()
+                                && desired.lsp_tools.is_none()
+                                && desired.session_tools.is_none()
+                                && desired.approval_timeout.is_none()
+                                && desired.tool_timeout.is_none()
+                                && desired.access.is_none(),
+                            "tool settings, timeouts and directory defaults require a file scope"
+                        );
+                    }
+                    desired
+                }
             };
             (
                 update.scope,

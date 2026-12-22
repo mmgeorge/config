@@ -37,7 +37,7 @@ def 'main github' [] {
 # Install Kanata independently or validate a keyboard profile without changing startup.
 def 'main kanata' [
   --executable: path  # Use an existing Kanata executable.
-  --config: path      # Override the default kanata/layer.kbd layout.
+  --config: path      # Load only this profile instead of layer.kbd and default.kbd.
   --check             # Validate without installing or registering startup.
   --preview           # Preview Windows installation, sign-in task and optional desktop shortcut.
   --desktop           # Also create a Windows desktop shortcut.

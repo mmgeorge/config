@@ -127,7 +127,7 @@ pub(super) fn from_source(
         } else {
             Default::default()
         },
-        access: preference.map_or_else(|| source.access.clone(), |value| value.access.clone()),
+        access: Default::default(),
         shell: preference.map_or(source.shell, |value| value.shell),
         approval_mode: ApprovalMode::Ask,
         active_task: None,

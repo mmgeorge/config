@@ -11,6 +11,17 @@ pub(crate) struct PreparedSessionFork(
 );
 
 impl PreparedSessionFork {
+    /// Remove execution permissions inherited from the source conversation.
+    pub(super) fn new(mut preparation: Preparation<crate::task::Task, SessionSettings>) -> Self {
+        let overrides = preparation
+            .child
+            .settings
+            .overrides()
+            .map(|layer| crate::settings::SessionOverrides::read(layer).for_fork());
+        preparation.child.settings.inherit(overrides);
+        Self(preparation)
+    }
+
     /// Capture the boundary and display metadata before the child has a saved row.
     pub(crate) fn lineage(&self, notice: Option<ForkNotice>) -> Option<PreparedLineage> {
         if notice.is_none() && self.0.child.source_turn_id.is_none() {

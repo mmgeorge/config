@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::exchange::command::{
-    CheckPreferencesUpdate, Command, CommandId, CommandOutcome, CommandRequest, ConfigurationChange,
-    InputControl, InputTimeoutConfiguration, PermissionChange,
+    CheckPreferencesUpdate, Command, CommandId, CommandOutcome, CommandRequest,
+    ConfigurationChange, InputControl, PermissionChange,
 };
 
 /// Select a supported transport spelling before entering the typed configuration path.
@@ -13,7 +13,6 @@ enum ConfigurationRoute {
     TuiTest,
     CheckPreferences,
     CheckOverrides,
-    InputTimeouts,
 }
 
 impl ConfigurationRoute {
@@ -23,7 +22,6 @@ impl ConfigurationRoute {
             "session.active.check.override" => Some(Self::CheckOverrides),
             "session.active.check.editing.set" => Some(Self::CheckEditing),
             "session.active.tui_test.toggle" => Some(Self::TuiTest),
-            "session.active.input.timeout.configure" => Some(Self::InputTimeouts),
             "session.active.configure" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -132,11 +130,6 @@ pub(super) async fn apply(
                     values,
                 )?)
             }
-        }
-        ConfigurationRoute::InputTimeouts => {
-            let patch =
-                PolicyRequest::<InputTimeoutConfiguration>::deserialize(&request.params)?.patch;
-            ConfigurationChange::InputTimeouts(patch)
         }
     };
     let command = Command::ConfigureSession(change);

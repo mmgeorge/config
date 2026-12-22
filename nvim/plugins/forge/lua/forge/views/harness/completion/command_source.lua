@@ -338,8 +338,6 @@ function CommandSource:get_completions(context, callback)
       local command_prefix = command_label and prefix:sub(command_start):gsub("%s+", " ")
       for _, command in ipairs(command_list) do
         if command.label == "/agents edit" and not can_edit then goto continue end
-        if (command.label == "/agents on" or command.label == "/agents off")
-          and (capability.integration or {}).native_delegation == false then goto continue end
         if editor and not prompt.supports_command(editor, command.label) then goto continue end
         if command_prefix and command.label:sub(1, #command_prefix) ~= command_prefix then
           goto continue

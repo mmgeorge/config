@@ -1,6 +1,8 @@
 use super::{Context, Duration, Result, descriptor, normal_completion, settled};
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
+use forge_harness::protocol::settings::{GetSettings, UpdateSettings};
+use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
     exchange::ExchangeState, protocol::session::NewSessionRequest, session::SessionStore,
 };
@@ -536,7 +538,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     assert!(resume.error.is_none(), "{resume:?}");
     let history = settled(&test.store, session, 2).await?;
     assert_eq!(history[1].input_message_id.as_deref(), Some("after"));
-    assert_eq!(history[1].turn[0].access_label(), Some("rx"));
+    assert_eq!(history[1].turn[0].access_label(), Some("r"));
     test.shutdown().await
 }
 
@@ -545,26 +547,35 @@ async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Resu
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
+    let settings = client
+        .rpc(Some(session), GetSettings::default())
+        .await?
+        .settings()?;
+    client
+        .rpc(
+            Some(session),
+            UpdateSettings::portable(
+                SettingScope::User,
+                settings.revision,
+                PortableSettings {
+                    tool_timeout: Some(forge_harness::session::InputTimeout {
+                        amount: 43,
+                        unit: forge_harness::session::TimeoutUnit::S,
+                    }),
+                    approval_timeout: Some(forge_harness::session::InputTimeout {
+                        amount: 45,
+                        unit: forge_harness::session::TimeoutUnit::S,
+                    }),
+                    ..settings.layers.user
+                },
+            ),
+        )
+        .await?;
     let reasoning = TestPromptStep::Message {
         content: TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary),
         text: "Considering the evidence".into(),
     };
     hold_after(client, session, "reasoning", [reasoning]).await?;
-    client
-        .rpc(
-            Some(session),
-            ConfigureSession::default().timeouts(
-                forge_harness::session::InputTimeout {
-                    amount: 43,
-                    unit: forge_harness::session::TimeoutUnit::S,
-                },
-                forge_harness::session::InputTimeout {
-                    amount: 45,
-                    unit: forge_harness::session::TimeoutUnit::S,
-                },
-            ),
-        )
-        .await?;
     let before = test
         .store
         .load_session(session)?

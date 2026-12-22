@@ -441,6 +441,8 @@ M.view_specs = {
       prompt_slash = "/effort" },
     { id = "config", label = "config", desc = "Configure Harness settings", modes = "n",
       prompt_slash = "/config", prompt_picker = "open_config" },
+    { id = "permissions", label = "permissions", desc = "Change current session permissions", modes = "n",
+      prompt_slash = "/permissions", prompt_picker = "open_permissions" },
     { id = "provider", label = "provider", desc = "Select a provider", modes = "n",
       prompt_slash = "/provider", prompt_picker = "select_provider" },
     { id = "skills", label = "skills", desc = "Browse and configure provider skills", modes = "n",

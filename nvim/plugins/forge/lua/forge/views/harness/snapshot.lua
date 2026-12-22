@@ -98,6 +98,8 @@ function HarnessSnapshot.apply(state, result)
   state.session = result.session
   state.access_preference = result.access_preference
   state.access_abbreviation = result.access_abbreviation
+  state.sandbox_override = result.sandbox_override
+  state.permission_state = result.permission_state
   if same_context and previous_session_id == (result.session and result.session.id or nil)
     and previous_context_usage and not state.session.context_usage
   then
@@ -109,9 +111,6 @@ function HarnessSnapshot.apply(state, result)
     require("forge.views.harness.recap").clear(state)
   end
   state.capability = result.capability or {}
-  state.subagent_tools = result.subagent_tools == true
-  state.lsp_tools = result.lsp_tools == true
-  state.session_tools = result.session_tools ~= false
   state.status_thoughts = result.status_thoughts == true
   state.show_token_usage = result.show_token_usage ~= false
   state.show_context_growth = result.show_context_growth == true

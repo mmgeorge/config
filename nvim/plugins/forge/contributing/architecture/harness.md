@@ -12,7 +12,7 @@ An interactive open reserves the document and view identities in Neovim. The hos
 
 For a new interactive conversation the broker keeps the reserved session in memory until the exchange owner accepts the provider binding. The owner inserts the conversation with its native identity before releasing queued input. A failed launch leaves the draft with the live owner and creates no empty conversation in the catalog.
 
-A fork reserves a separate owner for the child. Ordinary forks and asides ask the provider to copy its latest available conversation state when the source binding supports live forks. The source owner can keep running during that copy. A provider that supports only checkpoint forks needs a completed checkpoint. Historical forks always use the selected checkpoint.
+A fork reserves a separate owner for the child. The child starts with its own [permission policy](permissions.md#access-and-approval) resolved from destination settings. Ordinary forks and asides ask the provider to copy its latest available conversation state when the source binding supports live forks. The source owner can keep running during that copy. A provider that supports only checkpoint forks needs a completed checkpoint. Historical forks always use the selected checkpoint.
 
 Attached editors can queue input during the copy. Other callers wait for the owner to accept the copied binding and commit the child. A failed copy or binding open leaves no saved child.
 

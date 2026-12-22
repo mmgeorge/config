@@ -7,11 +7,8 @@ local sequence = 0
 local scope_list = { "global", "user", "workspace" }
 local scope_label = { global = "Global", user = "User", workspace = "Workspace", default = "Default" }
 local field_paths = {
-  ["approval-mode"] = { "approval_mode" },
   ["auto-compact"] = { "auto_compaction", "enabled" },
   ["compact-threshold"] = { "auto_compaction", "threshold_tokens" },
-  ["read-access"] = { "access", "read_access" },
-  ["write-access"] = { "access", "write_access" },
   ["readable-directories"] = { "access", "readable_directory" },
   ["writable-directories"] = { "access", "writable_directory" },
   ["sandbox"] = { "access", "sandbox" },
@@ -90,10 +87,10 @@ local function default_settings(provider, workspace, source)
   return {
     provider = provider, workspace = workspace, model = active.model or harness.model or "default",
     effort = active.effort or harness.effort or "default", service_tier = active.service_tier or "default",
-    approval_mode = "ask", status_thoughts = true, show_token_usage = true, show_context_growth = false,
+    status_thoughts = true, show_token_usage = true, show_context_growth = false,
     show_transcript_guides = true, show_exchange_timestamps = true, show_sticky_prompt = true,
     auto_scroll_timeline = true,
-    session_tools = true, subagent_tools = true, lsp_tools = true, check_editing = false, tui_test = false,
+    session_tools = true, subagent_tools = true, lsp_tools = true,
     logging = config.options.log_level, shell = "system", approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
     access = require("forge.views.harness.access").policy({}), branch_prefix = config.options.branch_prefix or "",
     tree_sitter_diff = true, diff_delimiters = true, diff_extractions = true, hide_rename_references = false,
@@ -134,11 +131,7 @@ function M.open(host, source, resume_state)
     local target = { current = current, focused = focused, scope = function() return scope end, workspace = workspace,
       scope_list = scope_list, scope_label = scope_label }
     local function sync()
-      local selected = vim.deepcopy(defaults)
-      for _, layer in ipairs(scope_list) do
-        selected = vim.tbl_deep_extend("force", selected, snapshot.layers[layer] or {})
-        if layer == scope then break end
-      end
+      local selected = vim.tbl_extend("force", defaults, snapshot.resolved[scope])
       selected.ask_model = get(selected, { "provider_settings", provider, "ask_model" }) or {}
       state.session, state.ask_model = selected, selected.ask_model
     end
@@ -166,23 +159,28 @@ function M.open(host, source, resume_state)
     local saving = false
     local function write(selected_scope, edit, completed)
       local desired = vim.deepcopy(snapshot.layers[selected_scope] or vim.empty_dict())
-      local previous_scroll = desired.auto_scroll_timeline
+      local previous = snapshot.layers[selected_scope]
       edit(desired)
       if not next(desired) then desired = vim.empty_dict() end
       rpc.settings_update(nil, { scope = selected_scope, provider = provider, workspace = workspace,
         expected_revision = snapshot.revision, desired = desired }, function(_, save_failure)
-        -- Read the effective preference after a toggle or unset, including higher-priority overrides.
-        if not save_failure and state.source and state.source.presentation
-          and previous_scroll ~= desired.auto_scroll_timeline then
-          require("forge.views.harness.controller").synchronize_state(nil, state.source)
-        end
         if not current() then return end
         if save_failure then notifications.error(save_failure, "ForgeConfig") end
-        target.refresh(function(loaded)
+        local function finish(loaded)
           saving = false
           if loaded and not save_failure and source and source.on_model_change then source.on_model_change() end
           completed(not save_failure and loaded)
-        end)
+        end
+        -- Refresh the session's running values separately from the defaults shown in this scope.
+        if not save_failure and state.source and state.source.presentation then
+          for _, key in ipairs({ "auto_scroll_timeline", "access", "subagent_tools", "lsp_tools", "session_tools" }) do
+            if not vim.deep_equal(previous[key], desired[key]) then
+              require("forge.views.harness.controller").synchronize_state(function() target.refresh(finish) end, state.source)
+              return
+            end
+          end
+        end
+        target.refresh(finish)
       end)
     end
     local function save(edit, completed)
@@ -211,12 +209,19 @@ function M.open(host, source, resume_state)
           layer.provider_settings[provider] = layer.provider_settings[provider] or {}
           layer.provider_settings[provider].ask_model = params.ask_model
         else
-          for key, value in pairs(params) do layer[key] = value end
+          for key, value in pairs(params) do
+            if key == "access" then
+              value = vim.tbl_extend("force", {}, value)
+              value.read_access = nil
+              value.write_access = layer.access and layer.access.write_access == "off" and "off" or nil
+            end
+            layer[key] = value
+          end
         end
       end, completed)
     end
     target.feature = function(id, value, completed)
-      local _, feature_provider, feature_id = unpack(field_path(id, provider))
+      local _, feature_provider, _, feature_id = unpack(field_path(id, provider))
       save(function(layer)
         layer.provider_settings = layer.provider_settings or {}
         local settings = layer.provider_settings[feature_provider] or {}
@@ -248,10 +253,18 @@ function M.open(host, source, resume_state)
       end
       field.muted = field.muted or inherited ~= scope
       local description = field.description or ""
+      local statuses = state.source and state.source.permission_state
+      local status = statuses and statuses[field.id:gsub("-", "_")]
+      if status then
+        description = "Current session · " .. require("forge.views.harness.permissions").details(status) .. "\n" .. description
+        if status.pending_restart then field.suffix = (field.suffix or "") .. " (restart pending)" end
+      end
       if #unit < #path then description = description .. " This value inherits and unsets with its group." end
       field.description = description .. ("\n\nDefault  %s\nGlobal  %s\nUser  %s\nWorkspace  %s")
         :format(display(values.default), display(values.global), display(values.user), display(values.workspace))
-      return values[inherited]
+      local selected = get(snapshot.resolved[scope], path)
+      if selected == nil then return values.default end
+      return selected
     end
     target.unset = function(id, selected_provider, completed)
       local path = inheritance_unit(field_path(id, provider, selected_provider))

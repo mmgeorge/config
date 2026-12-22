@@ -4,12 +4,12 @@ use forge_harness::protocol::configuration::{
     ConfigurationState, ConfigureSession, PermissionChange, PermissionCommand,
 };
 use forge_harness::protocol::settings::{
-    ConfigureTimeouts, GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
+    GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
 };
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
     protocol::session::{ListSessions, NewSessionRequest, ResumeSession},
-    session::{ApprovalMode, SessionStore, WriteScope},
+    session::{AccessPolicy, ApprovalMode, DirectoryScope, SessionStore, WriteScope},
 };
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
 use std::time::Duration;
@@ -181,6 +181,12 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     // Catalog discovery resolves the "default" alias after the opening snapshot.
     let mut launch = initialize(&fixture)?;
     launch.model = "mock-model".into();
+    let root = std::path::Path::new(&launch.data_root);
+    forge_harness_storage::layout::prepare(root)?;
+    std::fs::write(
+        root.join("config.toml"),
+        "[settings]\napproval_mode = 'deny'\naccess = { sandbox = true, read_access = 'full', write_access = 'off', writable_directory = [] }\n",
+    )?;
     host.initialize_services(1, launch.clone()).await?;
     let mut client = Client::new(&host);
     let defaults = client.rpc(None, mock_defaults()).await?.settings()?;
@@ -188,13 +194,13 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         SettingScope::Global,
         defaults.revision,
         PortableSettings {
-            approval_mode: Some(ApprovalMode::Deny),
             show_token_usage: Some(false),
             show_sticky_prompt: Some(false),
             auto_scroll_timeline: Some(false),
-            ..PortableSettings::default()
+            ..defaults.layers.global
         },
     )).await?;
+    assert!(!std::fs::read_to_string(root.join("config.toml"))?.contains("read_access"));
     let preview = client
         .rpc(None, mock_models())
         .await?
@@ -212,10 +218,95 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     assert!(!initial.show_sticky_prompt);
     assert!(!initial.auto_scroll_timeline);
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
+    assert_eq!(
+        initial.session.access.read_access,
+        DirectoryScope::Workspace
+    );
+    assert_eq!(initial.session.access.write_access, WriteScope::Off);
     assert_eq!(initial.session.model, "mock-model");
     assert_eq!(initial.session.model, preview.model);
     assert_eq!(initial.session.effort, preview.effort);
     host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn file_settings_reject_session_permission_elevation() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let edit = PortableSettings {
+        access: Some(AccessPolicy {
+            write_access: WriteScope::Full,
+            ..AccessPolicy::default()
+        }),
+        ..PortableSettings::default()
+    };
+    let failed = test
+        .client
+        .rpc(
+            None,
+            UpdateSettings::portable(SettingScope::Global, snapshot.revision, edit),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{failed:#}").contains("change read and write scope through /permissions"));
+    assert_eq!(
+        test.client
+            .rpc(None, mock_defaults())
+            .await?
+            .settings()?
+            .revision,
+        snapshot.revision
+    );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn session_edits_cannot_pin_file_settings() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let session = Some(test.session.as_str());
+    let before = test
+        .client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
+    for edit in [
+        PortableSettings {
+            subagent_tools: Some(false),
+            ..Default::default()
+        },
+        PortableSettings {
+            lsp_tools: Some(false),
+            ..Default::default()
+        },
+        PortableSettings {
+            session_tools: Some(false),
+            ..Default::default()
+        },
+        PortableSettings {
+            access: Some(AccessPolicy::default()),
+            ..Default::default()
+        },
+        PortableSettings {
+            approval_timeout: Some(InputTimeout::default()),
+            ..Default::default()
+        },
+        PortableSettings {
+            tool_timeout: Some(InputTimeout::default()),
+            ..Default::default()
+        },
+    ] {
+        let request = UpdateSettings::portable(SettingScope::Session, before.revision, edit);
+        let error = test.client.rpc(session, request).await.unwrap_err();
+        assert!(format!("{error:#}").contains("require a file scope"));
+    }
+    let after = test
+        .client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.layers.session, before.layers.session);
+    test.shutdown().await
 }
 
 #[tokio::test]
@@ -245,6 +336,11 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
     assert_eq!(snapshot.desired.show_sticky_prompt, Some(false));
     assert_eq!(snapshot.layers.workspace.show_sticky_prompt, None);
     assert_eq!(snapshot.layers.user.show_token_usage, None);
+    assert_eq!(snapshot.resolved.global.show_sticky_prompt, Some(true));
+    assert_eq!(snapshot.resolved.user.show_token_usage, Some(true));
+    assert_eq!(snapshot.resolved.user.show_sticky_prompt, Some(false));
+    assert_eq!(snapshot.resolved.workspace.show_token_usage, Some(false));
+    assert_eq!(snapshot.resolved.workspace.show_sticky_prompt, Some(false));
 
     test.client.rpc(None, UpdateSettings::portable(
         SettingScope::Workspace, snapshot.revision, PortableSettings::default()
@@ -253,7 +349,7 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
     assert_eq!(snapshot.desired.show_token_usage, Some(true));
     assert_eq!(snapshot.desired.show_sticky_prompt, Some(false));
     let next = test.client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
-    assert!(next.lsp_tools);
+    assert!(next.permission_state.lsp_tools.running);
 
     test.client.rpc(None, UpdateSettings::portable(
         SettingScope::User, snapshot.revision, PortableSettings {
@@ -263,7 +359,7 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
         },
     )).await?;
     let disabled = test.client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
-    assert!(!disabled.lsp_tools);
+    assert!(!disabled.permission_state.lsp_tools.running);
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     assert_eq!(snapshot.desired.subagent_tools, Some(false));
     test.shutdown().await
@@ -298,7 +394,44 @@ async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Res
     test.shutdown().await
 }
 
-/// Mixed dialog and slash-command edits must preserve the session's own timeout and write scope.
+#[tokio::test]
+async fn changing_providers_inherits_persistent_tool_settings() -> Result<()> {
+    let providers = forge_test::provider::MockProvider::default();
+    providers.record_turns("claude", "alternate-model")?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    test.chat("Sort the fruit labels").await?;
+    test.wait_idle().await?;
+    let settings = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            UpdateSettings::portable(
+                SettingScope::User,
+                settings.revision,
+                PortableSettings {
+                    lsp_tools: Some(false),
+                    session_tools: Some(false),
+                    ..settings.layers.user
+                },
+            ),
+        )
+        .await?;
+    let child = test.fork_to("claude").await?;
+    let snapshot = test
+        .client
+        .rpc(
+            Some(&child),
+            ResumeSession {
+                session_id: child.clone(),
+            },
+        )
+        .await?;
+    assert!(!snapshot.permission_state.lsp_tools.running);
+    assert!(!snapshot.permission_state.session_tools.running);
+    test.shutdown().await
+}
+
+/// Mix configuration and permission edits while preserving their respective scopes.
 #[tokio::test]
 async fn session_overrides_survive_permission_changes_without_changing_defaults() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
@@ -309,13 +442,21 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         amount: 45,
         unit: TimeoutUnit::S,
     };
+    let settings = client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
     client
         .rpc(
             session,
-            ConfigureTimeouts {
-                approval_timeout: Some(timeout),
-                tool_timeout: None,
-            },
+            UpdateSettings::portable(
+                SettingScope::User,
+                settings.revision,
+                PortableSettings {
+                    approval_timeout: Some(timeout),
+                    ..settings.layers.user
+                },
+            ),
         )
         .await?;
     let toggle = PermissionCommand::new(PermissionChange::ToggleYolo);
@@ -366,20 +507,15 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     assert_eq!(layers.session.show_transcript_guides, Some(false));
     assert_eq!(layers.session.show_exchange_timestamps, Some(false));
     assert_eq!(layers.session.show_sticky_prompt, Some(false));
-    assert_eq!(layers.session.approval_timeout, Some(timeout));
+    assert!(layers.session.approval_timeout.is_none());
     assert!(layers.global.show_transcript_guides.is_none());
     assert!(layers.global.show_exchange_timestamps.is_none());
     assert!(layers.global.show_sticky_prompt.is_none());
-    assert!(layers.global.approval_timeout.is_none());
+    assert_eq!(layers.user.approval_timeout, Some(timeout));
     let sibling = client.rpc(session, NewSessionRequest::default()).await?;
     assert!(sibling.show_transcript_guides);
     assert!(sibling.show_exchange_timestamps);
     assert!(sibling.show_sticky_prompt);
-    let sibling_id = sibling.session.id.as_str();
-    let other = client
-        .rpc(Some(sibling_id), GetSettings::default())
-        .await?
-        .settings()?;
-    assert!(other.desired.approval_timeout.is_none());
+    assert_eq!(sibling.session.approval_timeout, timeout);
     test.shutdown().await
 }

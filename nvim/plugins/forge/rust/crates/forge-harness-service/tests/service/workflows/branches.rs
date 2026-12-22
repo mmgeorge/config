@@ -8,7 +8,7 @@ use forge_harness::protocol::thread::{
     ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads,
     OpenThread, Reservation, SourceAnchor, SourceScope,
 };
-use forge_harness::session::{SessionPurpose, WriteScope};
+use forge_harness::session::{ApprovalMode, DirectoryScope, SessionPurpose, WriteScope};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget},
@@ -253,11 +253,16 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
 }
 
 #[tokio::test]
-async fn attached_provider_switch_keeps_source_access_and_delivers_the_first_prompt() -> Result<()>
-{
+async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut turns = providers.record_turns("claude", "alternate-model")?;
     let mut test = Test::new().provider(providers).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SetPermission::new("source-access", PermissionChange::ToggleYolo),
+        )
+        .await?;
     let source = test
         .store
         .load_session(&test.session)?
@@ -273,7 +278,10 @@ async fn attached_provider_switch_keeps_source_access_and_delivers_the_first_pro
     .await?;
     let destination = opened.id;
     assert_ne!(destination, source.id);
-    assert_eq!(opened.access, source.access);
+    assert_eq!(source.access.write_access, WriteScope::Full);
+    assert_eq!(opened.access.write_access, WriteScope::Workspace);
+    assert_eq!(opened.access.read_access, DirectoryScope::Workspace);
+    assert_eq!(opened.approval_mode, ApprovalMode::Ask);
     test.client
         .submit(&destination, "catalog", "Sort the index")
         .await?;
@@ -282,9 +290,42 @@ async fn attached_provider_switch_keeps_source_access_and_delivers_the_first_pro
         .store
         .load_session(&destination)?
         .context("missing destination")?;
-    assert_eq!(saved.access, source.access);
+    assert_eq!(saved.access.write_access, WriteScope::Workspace);
+    assert_eq!(saved.approval_mode, ApprovalMode::Ask);
     assert_eq!(saved.provider, "claude");
-    assert_eq!(turns.try_recv()?.input.label(), "Sort the index");
+    let first_turn = turns.try_recv()?;
+    assert_eq!(first_turn.input.label(), "Sort the index");
+    assert_eq!(
+        first_turn.configuration.access.write_access,
+        WriteScope::Workspace
+    );
+    assert_eq!(first_turn.configuration.approval, ApprovalMode::Ask);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn fork_starts_with_workspace_access_after_source_elevation() -> Result<()> {
+    let mut test = Test::new().await?;
+    test.chat("Index the orchard varieties").await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SetPermission::new("source-access", PermissionChange::ToggleYolo),
+        )
+        .await?;
+    let child = fork(
+        &mut test.client,
+        &test.store,
+        &test.session,
+        ForkSession::default(),
+    )
+    .await?;
+    let child = test.store.load_session(&child)?.context("missing child")?;
+    assert_eq!(child.access.read_access, DirectoryScope::Workspace);
+    assert_eq!(child.access.write_access, WriteScope::Workspace);
+    assert_eq!(child.approval_mode, ApprovalMode::Ask);
+    let source = test.client.state(&test.session).await?;
+    assert_eq!(source.session.access.write_access, WriteScope::Full);
     test.shutdown().await
 }
 

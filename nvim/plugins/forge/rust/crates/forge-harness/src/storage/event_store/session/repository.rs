@@ -394,17 +394,7 @@ impl SqliteStore {
     fn portable_overrides(
         overrides: Option<crate::settings::PortableSettings>,
     ) -> Option<crate::settings::PortableSettings> {
-        let mut settings = overrides?;
-        settings.access = None;
-        settings.approval_mode = None;
-        settings.shell = None;
-        settings.check_timing = None;
-        settings.automatic_checks = None;
-        settings.check_editing = None;
-        settings.tui_test = None;
-        settings.skill.clear();
-        settings.mcp.clear();
-        Some(settings)
+        overrides.map(|layer| crate::settings::SessionOverrides::read(layer).for_destination())
     }
 
     /// Get explicit conversation preferences that can follow a workspace change.
@@ -437,11 +427,10 @@ impl SqliteStore {
         &self,
         session: &HarnessSession,
         client_id: &str,
-        inherited_access: Option<&crate::session::AccessPolicy>,
     ) -> Result<()> {
         let owner = self.session_owner(&session.id, client_id)?;
         let transaction = self.connection.unchecked_transaction()?;
-        admit_session(&transaction, session, inherited_access)?;
+        admit_session(&transaction, session)?;
         transaction.commit()?;
         owner.initialize_name(&session.name);
         Ok(())
@@ -484,7 +473,7 @@ impl SqliteStore {
                 view.purpose == crate::session::SessionPurpose::Conversation,
                 "discussion creation requires an opening reservation"
             );
-            admit_session(&transaction, view, None)?;
+            admit_session(&transaction, view)?;
             true
         };
         transaction.commit()?;
@@ -513,7 +502,7 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        admit_session(&transaction, view, None)?;
+        admit_session(&transaction, view)?;
         crate::storage::thread::reserve(
             &transaction,
             &view.id,
@@ -759,7 +748,6 @@ impl SqliteStore {
                 selected,
                 resident,
             )
-            .map(fork::PreparedSessionFork)
         })
     }
 
@@ -843,7 +831,7 @@ impl SqliteStore {
             None,
             None,
         )?;
-        fork::commit(&transaction, prepared, None)?;
+        fork::commit(&transaction, prepared.0, None)?;
         transaction.commit()?;
         drop(detached_source_lease);
         Ok(())
@@ -857,7 +845,7 @@ fn select_fork(
     creation: &ForkCreation,
     selected: Option<fork::Boundary<'_>>,
     resident: Option<&forge_harness_storage::fork::ResidentCheckpoint>,
-) -> Result<forge_harness_storage::fork::Preparation<Task, SessionSettings>> {
+) -> Result<fork::PreparedSessionFork> {
     let default_boundary = match creation {
         ForkCreation::Continuation => fork::Boundary::Continuation,
         ForkCreation::InlineDiscussion {
@@ -894,7 +882,8 @@ fn select_fork(
             SessionParent::InlineDiscussion(Some(source_id.to_owned()))
         }
     };
-    Ok(fork::prepare(connection, source_id, child, boundary)?)
+    let prepared = fork::prepare(connection, source_id, child, boundary)?;
+    Ok(fork::PreparedSessionFork::new(prepared))
 }
 
 fn reserve_fork_discussion(
@@ -972,18 +961,8 @@ fn validate_task(connection: &Connection, id: &str, task: &Task) -> Result<()> {
     Ok(())
 }
 
-fn admit_session(
-    transaction: &Connection,
-    view: &HarnessSession,
-    inherited_access: Option<&crate::session::AccessPolicy>,
-) -> Result<()> {
+fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> {
     let mut row = SessionRow::from_session(view, None);
-    if let Some(access) = inherited_access {
-        row.settings.overrides = Some(crate::settings::PortableSettings {
-            access: Some(access.clone()),
-            ..Default::default()
-        });
-    }
     row.workspace_path = canonical_workspace(&view.workspace);
     ensure!(
         view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),

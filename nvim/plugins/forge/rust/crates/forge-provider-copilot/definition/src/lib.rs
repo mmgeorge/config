@@ -7,6 +7,7 @@ use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
+    capability::{CapabilityApplication::ReopenSession, CapabilityId},
     catalog::CatalogCapability,
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
@@ -53,10 +54,10 @@ pub fn capability_report(
             )
             .with_workaround("Forge blocks Main-only tools on calls it can link to a child."),
             Capability::native(Id::InstructionCatalog, Application::Immediate),
-            Capability::native(Id::InstructionSelection, Application::Settled),
-            Capability::native(Id::AgentEnablement, Application::Settled),
-            Capability::native(Id::AgentModel, Application::Settled),
-            Capability::native(Id::AgentEffort, Application::Settled),
+            Capability::native(Id::InstructionSelection, ReopenSession),
+            Capability::native(Id::AgentEnablement, Application::NextTurn),
+            Capability::native(Id::AgentModel, Application::NextTurn),
+            Capability::native(Id::AgentEffort, Application::NextTurn),
             Capability::limited(
                 Id::AgentCatalog,
                 Method::Native,
@@ -64,7 +65,7 @@ pub fn capability_report(
                 "Copilot lists workspace agents. Built-ins appear when the SDK supports listing them.",
             ),
             if native_agents {
-                Capability::native(Id::NativeSpawn, Application::Settled)
+                Capability::native(Id::NativeSpawn, Application::Idle)
             } else {
                 Capability::unavailable(
                     Id::NativeSpawn,
@@ -191,6 +192,13 @@ fn capability() -> ProviderCapability {
             mcp_tool_catalog: true,
             tracked_submission: true,
             native_resources: true,
+            // The SDK refreshes the session for access and resource changes.
+            applications: vec![
+                (CapabilityId::FilesystemAccess, ReopenSession),
+                (CapabilityId::NativeAgentSuppression, ReopenSession),
+                (CapabilityId::SkillMutation, ReopenSession),
+                (CapabilityId::McpMutation, ReopenSession),
+            ],
             ..Default::default()
         },
         native_fork: true,

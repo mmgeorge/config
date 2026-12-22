@@ -324,14 +324,21 @@ impl SettingsRun {
             .build_configuration_candidate(preparation, models)
             .map_err(OperationFailure::Domain)?;
         if matches!(purpose, PreparationPurpose::Inspect) {
-            let checks = match candidate.effect() {
+            let checks = match candidate.effect {
                 ConfigurationEffect::Local => None,
                 ConfigurationEffect::WriteScope => {
                     self.stage = SettingsStage::AwaitingCollection;
                     return Ok(SettingsProgress::WriteScope);
                 }
-                ConfigurationEffect::Settled => Some(CheckCollectionPolicy::Preserve),
-                ConfigurationEffect::Restart => Some(CheckCollectionPolicy::Collect),
+                ConfigurationEffect::Native(application) => {
+                    use forge_provider_api::capability::CapabilityApplication::*;
+                    match application {
+                        Immediate | NextTurn => None,
+                        Idle => Some(CheckCollectionPolicy::Preserve),
+                        ReopenSession | RestartProcess => Some(CheckCollectionPolicy::Collect),
+                        RestartHost | Unsupported => unreachable!("rejected during preparation"),
+                    }
+                }
             };
             if let Some(checks) = checks {
                 self.stage = SettingsStage::AwaitingCollection;

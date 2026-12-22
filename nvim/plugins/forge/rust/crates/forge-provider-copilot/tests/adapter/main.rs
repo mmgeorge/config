@@ -228,19 +228,38 @@ async fn unapplied_notification_type_warns_once_per_binding() {
     provider.shutdown(context("warned-shutdown")).await.unwrap();
 }
 
-/// Switching models and submitting a turn both reuse startup discovery.
+/// Host permission changes between turns must leave model switching on the existing session.
 #[tokio::test]
 async fn configuration_and_turn_reuse_the_startup_model_list() {
     let (provider, mut opened, _root, peer) = opened_fixture(HelperBehavior::CompleteTurn).await;
     let binding = &opened.binding.id;
     let mut configured = configuration();
     configured.model.model = Some("alternate".into());
+    configured.access.write_access = forge_provider_api::access::WriteScope::Off;
+    configured.approval = forge_provider_api::approval::ApprovalMode::Ask;
+    configured.resources.agent_overrides.insert(
+        "surveyor".into(),
+        forge_provider_api::session::AgentOverride {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    );
     provider
         .thread_configure(context("set-model"), binding, configured)
         .await
         .unwrap();
     completed_turn_events(&provider, binding, &mut opened.events, "reuse-model-list").await;
     let requests = peer.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "session.model.switchTo")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method == "session.resume")
+    );
     assert_eq!(
         requests
             .iter()

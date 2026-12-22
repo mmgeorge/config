@@ -8,8 +8,8 @@ export def setup-kanata [
 ] {
     let executable = $paths.executable?
     const adapter = path self ../windows/native/kanata.ps1
-    const default_config_path = path self ../../kanata/layer.kbd
-    let config_path = ($paths.config? | default $default_config_path | path expand)
+    const layer_path = path self ../../kanata/layer.kbd
+    const qwerty_path = path self ../../kanata/default.kbd
     let platform = $nu.os-info.name
     if $preview and $platform != 'windows' {
         error make {msg: '--preview is Windows-only. Use --check on macOS.'}
@@ -71,7 +71,11 @@ export def setup-kanata [
     if $platform == 'windows' and (($validator_path == $executable_path) or not ($validator_path | path exists)) {
         error make {msg: 'Select a kanata_windows_gui_* executable with its matching kanata_windows_tty_* validator installed beside it.'}
     }
-    let config_path_list = [$config_path]
+    let config_path_list = if $paths.config? == null {
+        [$layer_path $qwerty_path]
+    } else {
+        [($paths.config | path expand)]
+    }
     for profile_path in $config_path_list {
         if not ($profile_path | path exists) {
             error make {msg: $'Kanata configuration does not exist: ($profile_path)'}

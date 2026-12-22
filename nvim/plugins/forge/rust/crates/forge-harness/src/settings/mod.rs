@@ -4,6 +4,7 @@ mod import;
 mod model_selection;
 mod provider_features;
 mod receipt;
+mod resolution;
 mod resources;
 mod store;
 pub use ask_model::AskModel;
@@ -15,6 +16,10 @@ pub(crate) use import::{ImportedResource, NativeImport};
 pub(crate) use model_selection::{ModelSelectionError, ValidatedModelSelection};
 pub(crate) use provider_features::ProviderFeatures;
 pub(crate) use receipt::SettingsRequest;
+pub use resolution::WriteRestriction;
+pub(crate) use resolution::{
+    SessionOrigin, SessionOverrides, SessionPermissions, resolved_defaults,
+};
 pub(crate) use resources::{SessionResources, select_skills};
 pub use store::{
     ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,

@@ -1164,6 +1164,10 @@ pub struct PortableSettings {
     pub auto_compaction: Option<crate::session::AutoCompaction>,
     /// Controls reported file authorization and requested OS isolation independently of approval mode.
     pub access: Option<crate::session::AccessPolicy>,
+    /// Preserve legacy off when the access group is cleared.
+    pub write_access: Option<WriteRestriction>,
+    /// Pin sandbox enablement without copying directories.
+    pub sandbox_override: Option<bool>,
     /// Selects the check shell used by Harness execution.
     pub shell: Option<crate::session::CheckShell>,
     /// Automatic validation boundary for the editor's work queue.
@@ -1178,7 +1182,7 @@ pub struct PortableSettings {
     pub approval_timeout: Option<crate::session::InputTimeout>,
     /// Limits each tool invocation and shell command; defaults to ten minutes.
     pub tool_timeout: Option<crate::session::InputTimeout>,
-    /// Enables the root's model-facing child tools without restricting manual admission.
+    /// Enable provider-native delegation for interactive prompts.
     pub subagent_tools: Option<bool>,
     /// Enables editor-backed code queries and permission-checked rename tools.
     pub lsp_tools: Option<bool>,

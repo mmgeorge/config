@@ -220,6 +220,11 @@ pub fn catalog_model_label(
 }
 
 impl HarnessSession {
+    /// Keep origin inspection available in an aside.
+    pub(crate) fn session_tools_enabled(&self, selection: Option<bool>) -> bool {
+        self.aside.is_some() || selection.unwrap_or(true)
+    }
+
     /// Check whether this session can capture Git workspace checkpoints.
     pub(crate) fn git_checkpoints_enabled(&self) -> bool {
         !self.background

@@ -60,7 +60,7 @@ fn baseline_selection_and_resource_changes_settle() {
     ] {
         assert_eq!(
             manifest.application(id),
-            Some(CapabilityApplication::Settled),
+            Some(CapabilityApplication::Idle),
             "{id:?}"
         );
     }
@@ -70,7 +70,7 @@ fn baseline_selection_and_resource_changes_settle() {
 #[test]
 fn application_respects_support_and_adapter_overrides() {
     for (support, expected) in [
-        (Support::Supported, Some(CapabilityApplication::Restart)),
+        (Support::Supported, Some(CapabilityApplication::ReopenSession)),
         (Support::Unsupported, None),
     ] {
         let mut capability = selectable();
@@ -78,16 +78,20 @@ fn application_respects_support_and_adapter_overrides() {
             limitations: vec![FeatureLimitation {
                 id: CapabilityId::SkillMutation,
                 support,
-                application: Some(CapabilityApplication::Restart),
             }],
+            applications: vec![(CapabilityId::SkillMutation, CapabilityApplication::ReopenSession)],
             ..Default::default()
         };
         let manifest = manifest(capability);
         assert_eq!(manifest.application(CapabilityId::SkillMutation), expected);
         assert_eq!(
             manifest.application(CapabilityId::McpMutation),
-            Some(CapabilityApplication::Settled)
+            Some(CapabilityApplication::Idle)
         );
         assert_eq!(manifest.application(CapabilityId::NativeFork), None);
+        assert_eq!(
+            manifest.plan_configuration(&[CapabilityId::SkillMutation, CapabilityId::ModelSelection]),
+            expected.unwrap_or(CapabilityApplication::Unsupported)
+        );
     }
 }

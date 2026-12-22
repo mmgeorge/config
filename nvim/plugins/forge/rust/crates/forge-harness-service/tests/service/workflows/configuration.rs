@@ -2,8 +2,41 @@ use super::*;
 use crate::descriptor;
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::ConfigureSession;
+use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
+use forge_harness::protocol::session::ResumeSession;
 use serde::Deserialize;
+
+#[tokio::test]
+async fn clearing_the_sandbox_override_reapplies_the_inherited_default() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let mut descriptor = descriptor();
+    descriptor.capability.os_sandbox = true;
+    let (peer, _) = forge_test::provider::recording_provider(descriptor);
+    providers.session(crate::with_models(peer)?);
+    let mut test = Test::new().provider(providers).await?;
+    test.chat("Count the orchard rows").await?;
+    test.wait_idle().await?;
+    let resume = ResumeSession {
+        session_id: test.session.clone(),
+    };
+    for value in [Some(false), None] {
+        let receipt = test
+            .client
+            .rpc(
+                Some(test.session.as_str()),
+                ConfigureSession::default().sandbox_override(value),
+            )
+            .await?;
+        assert_eq!(receipt.state, ConfigurationState::Completed, "{receipt:?}");
+        let snapshot = test
+            .client
+            .rpc(Some(test.session.as_str()), resume.clone())
+            .await?;
+        assert_eq!(snapshot.session.access.sandbox, value.unwrap_or(true));
+        assert_eq!(snapshot.sandbox_override, value);
+    }
+    test.shutdown().await
+}
 
 async fn current_effort(client: &mut Client, session: &str) -> Result<String> {
     Ok(client.state(session).await?.session.effort)

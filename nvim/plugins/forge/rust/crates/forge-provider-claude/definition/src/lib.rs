@@ -7,7 +7,7 @@ use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
-    capability::{CapabilityApplication, CapabilityId, FeatureLimitation, Support},
+    capability::{CapabilityApplication::RestartProcess, CapabilityId},
     catalog::CatalogCapability,
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
@@ -207,19 +207,11 @@ fn capability() -> ProviderCapability {
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             native_resources: true,
-            // Claude replaces its CLI process, resuming the same session, when skills or MCP
-            // servers change.
-            limitations: vec![
-                FeatureLimitation {
-                    id: CapabilityId::SkillMutation,
-                    support: Support::Supported,
-                    application: Some(CapabilityApplication::Restart),
-                },
-                FeatureLimitation {
-                    id: CapabilityId::McpMutation,
-                    support: Support::Supported,
-                    application: Some(CapabilityApplication::Restart),
-                },
+            // Claude resumes its history in a new CLI process with the selected resources.
+            applications: vec![
+                (CapabilityId::NativeAgentSuppression, RestartProcess),
+                (CapabilityId::SkillMutation, RestartProcess),
+                (CapabilityId::McpMutation, RestartProcess),
             ],
             ..Default::default()
         },

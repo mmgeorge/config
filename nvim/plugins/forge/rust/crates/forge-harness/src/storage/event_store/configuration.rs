@@ -32,8 +32,8 @@ pub(crate) fn patch_overrides(
     id: &str,
     patch: &PortableSettings,
 ) -> Result<()> {
-    let mut layer = session::settings_overrides(transaction, id)?.unwrap_or_default();
-    layer.inherit(patch.clone());
+    let previous = session::settings_overrides(transaction, id)?.unwrap_or_default();
+    let layer = crate::settings::SessionOverrides::patch(previous, patch);
     layer.validate_layer()?;
     session::set_settings_overrides(transaction, id, &layer).map_err(crate::HarnessError::from)
 }

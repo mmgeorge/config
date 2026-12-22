@@ -496,7 +496,8 @@ local function register_controls(editor)
       commands.register(set, spec.id, function()
         M.open_picker(editor, function()
           controller().with_state(target.session, function()
-            if method == "open_config" or method == "open_mcp_picker" or method == "open_skill_picker" then
+            if method == "open_config" or method == "open_permissions"
+              or method == "open_mcp_picker" or method == "open_skill_picker" then
               controller()[method](editor)
             else
               controller()[method]()

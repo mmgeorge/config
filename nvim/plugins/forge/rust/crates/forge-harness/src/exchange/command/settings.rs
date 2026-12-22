@@ -1,6 +1,7 @@
 //! Validate settings patches before they cross the durable command boundary.
 
 use super::SelectionChange;
+use crate::protocol::configuration::SandboxOverride;
 use serde::{Deserialize, Serialize};
 
 /// Apply a partial update using the same field types as the durable owner command.
@@ -19,6 +20,12 @@ pub struct ConfigureSession {
 }
 
 impl ConfigureSession {
+    /// Set sandboxing for this session or restore the configured default.
+    pub fn sandbox_override(mut self, value: Option<bool>) -> Self {
+        self.fields.sandbox_override = Some(SandboxOverride { value });
+        self
+    }
+
     /// Select a model by its provider catalog identity.
     pub fn model(mut self, model: &str) -> crate::error::Result<Self> {
         self.fields.model = Some(ModelSelection::try_from(model.to_owned())?);
@@ -49,32 +56,10 @@ impl ConfigureSession {
         self
     }
 
-    /// Set deadlines for new tool calls and approval requests.
-    pub fn timeouts(
-        mut self,
-        tool: crate::session::InputTimeout,
-        approval: crate::session::InputTimeout,
-    ) -> Self {
-        self.fields.tool_timeout = Some(tool);
-        self.fields.approval_timeout = Some(approval);
-        self
-    }
 
     /// Choose when the session should compact its context.
     pub fn auto_compaction(mut self, policy: crate::session::AutoCompaction) -> Self {
         self.fields.auto_compaction = Some(policy);
-        self
-    }
-
-    /// Control the availability of child delegation tools.
-    pub fn subagent_tools(mut self, enabled: bool) -> Self {
-        self.fields.subagent_tools = Some(enabled);
-        self
-    }
-
-    /// Control the availability of language server tools.
-    pub fn lsp_tools(mut self, enabled: bool) -> Self {
-        self.fields.lsp_tools = Some(enabled);
         self
     }
 
@@ -159,11 +144,6 @@ impl SessionConfigurationPatch {
             auto_compaction: _,
             check_timing: _,
             automatic_checks: _,
-            approval_timeout: _,
-            tool_timeout: _,
-            subagent_tools,
-            lsp_tools,
-            session_tools,
             status_thoughts: _,
             show_token_usage: _,
             show_context_growth: _,
@@ -178,18 +158,17 @@ impl SessionConfigurationPatch {
             settings_revision,
             ask_model,
             setting_fields: _,
+            sandbox_override,
             session_policy: _,
         } = &self.0;
-        model.is_some()
+        sandbox_override.is_some()
+            || model.is_some()
             || effort.is_some()
             || !matches!(context_window, SelectionChange::Keep)
             || service_tier.is_some()
             || access.is_some()
             || approval_mode.is_some()
             || shell.is_some()
-            || subagent_tools.is_some()
-            || lsp_tools.is_some()
-            || session_tools.is_some()
             || *plan_executor_enabled == Some(true)
             || plan_executor_model.is_some()
             || plan_executor_effort.is_some()
@@ -242,7 +221,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
     type Error = SettingsPatchError;
 
     /// Reject invalid values in live requests and recovered command records alike.
-    fn try_from(mut fields: SettingsFields) -> Result<Self, Self::Error> {
+    fn try_from(fields: SettingsFields) -> Result<Self, Self::Error> {
         let SettingsFields {
             model,
             effort,
@@ -254,11 +233,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             auto_compaction,
             check_timing,
             automatic_checks,
-            approval_timeout,
-            tool_timeout,
-            subagent_tools,
-            lsp_tools,
-            session_tools,
             status_thoughts,
             show_token_usage,
             show_context_growth,
@@ -273,9 +247,11 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             settings_revision,
             ask_model,
             setting_fields: _,
+            sandbox_override,
             session_policy: _,
         } = &fields;
-        if model.is_none()
+        if sandbox_override.is_none()
+            && model.is_none()
             && effort.is_none()
             && matches!(context_window, SelectionChange::Keep)
             && service_tier.is_none()
@@ -285,11 +261,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && auto_compaction.is_none()
             && check_timing.is_none()
             && automatic_checks.is_none()
-            && approval_timeout.is_none()
-            && tool_timeout.is_none()
-            && subagent_tools.is_none()
-            && lsp_tools.is_none()
-            && session_tools.is_none()
             && status_thoughts.is_none()
             && show_token_usage.is_none()
             && show_context_growth.is_none()
@@ -305,20 +276,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && matches!(ask_model, SelectionChange::Keep)
         {
             return Err(SettingsPatchError::Empty);
-        }
-        if let Some(timeout) = fields.approval_timeout {
-            fields.approval_timeout = Some(
-                timeout
-                    .validate()
-                    .map_err(SettingsPatchError::ApprovalTimeout)?,
-            );
-        }
-        if let Some(timeout) = fields.tool_timeout {
-            fields.tool_timeout = Some(
-                timeout
-                    .require_expiry()
-                    .map_err(SettingsPatchError::ToolTimeout)?,
-            );
         }
         if fields
             .auto_compaction
@@ -353,12 +310,6 @@ pub(crate) enum SettingsPatchError {
     /// Compaction must use a positive retained-token threshold.
     #[error("compaction threshold must be greater than zero")]
     CompactionThreshold,
-    /// Approval timers must fit the platform timer range.
-    #[error("invalid approval timeout: {0}")]
-    ApprovalTimeout(#[source] crate::session::InputTimeoutError),
-    /// Tool execution must have a nonzero deadline.
-    #[error("invalid execution timeout: {0}")]
-    ToolTimeout(#[source] crate::session::InputTimeoutError),
 }
 
 macro_rules! catalog_selection {
@@ -462,6 +413,8 @@ struct QuestionModelFields {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SettingsFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox_override: Option<SandboxOverride>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
@@ -513,31 +466,6 @@ pub(crate) struct SettingsFields {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) automatic_checks: Option<bool>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) approval_timeout: Option<crate::session::InputTimeout>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) tool_timeout: Option<crate::session::InputTimeout>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) subagent_tools: Option<bool>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) lsp_tools: Option<bool>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) session_tools: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
@@ -623,17 +551,11 @@ impl SettingsFields {
     ) {
         self.shell = Some(desired.shell.unwrap_or_default());
         self.plan_compact = Some(desired.plan_compact.unwrap_or(false) && native_compact);
-        self.approval_timeout = Some(desired.approval_timeout.unwrap_or_default());
-        self.tool_timeout = Some(desired.tool_timeout.unwrap_or_default());
-        self.approval_mode = desired.approval_mode.or(self.approval_mode);
         if let Some(policy) = &desired.auto_compaction {
             self.auto_compaction = Some(policy.clone());
         }
         self.check_timing = desired.check_timing.or(self.check_timing);
         self.automatic_checks = desired.automatic_checks.or(self.automatic_checks);
-        self.subagent_tools = desired.subagent_tools.or(self.subagent_tools);
-        self.lsp_tools = desired.lsp_tools.or(self.lsp_tools);
-        self.session_tools = desired.session_tools.or(self.session_tools);
         self.status_thoughts = desired.status_thoughts.or(self.status_thoughts);
         self.show_token_usage = desired.show_token_usage.or(self.show_token_usage);
         self.show_context_growth = desired.show_context_growth.or(self.show_context_growth);

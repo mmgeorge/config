@@ -107,8 +107,8 @@ Harness agents can inspect configuration with `harness_config` and recall previo
 work through `harness_session_list`, `harness_session_search`,
 `harness_session_exchange_list`, `harness_session_exchange`, `harness_session_tool`,
 `harness_session_status`, and `harness_session_log`. These are model tools, not
-editor commands. `/config` → **Tools** → **Session history** toggles all seven
-history tools. Configuration inspection and the `forge-sessions` skill remain
+editor commands. **Session history** under **Tools** in `/config` controls
+availability of all seven history tools. Configuration inspection and the `forge-sessions` skill remain
 available when history is off. Session-specific reads default to the current
 session. Unfiltered listing/search considers all accessible sessions.
 `harness_session_tool` includes the recorded failure diagnostic when one is available.
@@ -1613,8 +1613,8 @@ its value at once and no marker, though the host takes a second or two to check 
 against the provider's model list before it applies. The marker disappears when all
 selected values are applied, and a rejected change leaves the field with the applied
 values.
-Only full reads, full writes, `allow`, and sandbox off add red `YOLO` text:
-`YOLO · rxwxax`. Working, planning, revision, and review labels remain white
+Full reads, full writes, `allow`, and sandbox off produce the red
+`YOLO · rxwxax` indicator. Working, planning, revision, and review labels remain white
 regardless of the selected policy.
 
 | Access | Read scope | Write scope |
@@ -1628,8 +1628,23 @@ regardless of the selected policy.
 
 The suffix `x` means full filesystem scope for the preceding operation.
 
+Open `/permissions` to set the current conversation's read and write scopes,
+approval mode, check editing, TUI test approval and sandbox override.
+New conversations start with Workspace reads, Workspace writes, Ask, check
+editing off, and TUI test approval off. Existing file settings that disable
+writes or set approval to Deny can supply stricter defaults. On providers with
+sandbox support, **Sandbox** follows the default in `/config` until you set an
+override for the conversation. Press `J` on that row to follow the default
+again.
+
+Permission changes follow the same session when you reopen it in the same
+workspace. New sessions and forks start with their own policy. **Access
+defaults** opens `/config` for extra directories and inherited settings.
+`:ForgePermissions` edits the saved permission rules document.
+
 | Command | Effect |
 | --- | --- |
+| `/permissions` | Open the current session's permission picker. |
 | `/read full` | Toggle workspace/full reads, preserving writes and approval. |
 | `/write` or Shift-Tab | Toggle writes between off and workspace, preserving reads and approval. |
 | `/write full` | Toggle workspace/full writes, enabling full writes from off. |
@@ -1637,7 +1652,7 @@ The suffix `x` means full filesystem scope for the preceding operation.
 | `/ask` | Apply saved rules and ask for remaining tool requests. |
 | `/deny` | Apply saved rules and reject requests that still need approval. |
 | `/allow` | Apply saved rules and approve remaining tool requests once. |
-| `/yolo` | Toggle YOLO. Enter with full reads/writes, `allow`, and sandbox off. Exit with full reads/writes, `ask`, and sandbox enabled where supported. |
+| `/yolo` | Toggle the combination the winbar labels YOLO. Enter with full reads/writes, `allow`, and sandbox off. Exit with full reads/writes, `ask`, and sandbox enabled where supported. |
 
 `/ask`, `/deny`, and `/allow` take effect at once, even during a turn: they never stop or
 restart the response. A request already waiting for approval is decided as a new one would
@@ -1660,8 +1675,8 @@ Stop can supersede that resumption.
 The composer marker turns green when writes are off. The timeline uses the original
 turn's access to color prompts and steers, including in resumed sessions. Read-only input is green and writable input is salmon.
 
-`/tui` also takes effect during a turn. The same toggle appears under Permissions
-in `/config`. The permission bar shows `t` while it is enabled. Forge refuses
+`/tui` also takes effect during a turn. The same toggle appears under Approval
+in `/permissions`. The permission bar shows `t` while it is enabled. Forge refuses
 `tui-test` when the toggle is off, its default. While it is on, Forge approves any
 parsed `tui-test` invocation except ones rejected by a saved deny rule. Each
 other command in the shell request still receives its own permission decision.
@@ -1918,8 +1933,8 @@ a final child result. Open the child to inspect its last reported state. A
 last state of **running** records what the provider reported at that time.
 It does not tell you whether the process is still running.
 
-Use `/agents on` or `/agents off` to control native delegation in an interactive
-session. Main can start checks while children work. A queued or running check
+Use **Subagents** under **Tools** in `/config` to control native delegation
+for the selected scope. Main can start checks while children work. A queued or running check
 never blocks a new child. If a child changes the files under test, ask Main
 to rerun the affected checks.
 
@@ -2875,7 +2890,10 @@ references the agent can inspect with tools. Finish pending source checks before
 submitting. If the composer changes while a submit key waits for a preceding
 paste, Forge keeps the newer draft and shows a notice.
 
-`/config` includes **LSP** and **Subagents** toggles under **Tools**. Both default to on for new sessions. Subagent availability depends on provider support. The LSP toggle enables the
+`/config` controls **LSP**, **Subagents**, and **Session history** under
+**Tools** for the selected scope. All three default to on. Subagent availability
+depends on provider support. When a provider reads delegation at startup, the
+running value stays in effect until the next provider start. The LSP toggle enables the
 [LSP tools](lsp-tools.md) for code exploration and permission-checked symbol,
 file, and directory renames. It also adds LSP guidance after the
 Harness system prompt. Enabling the setting does not start language servers or
@@ -2931,6 +2949,13 @@ select an operation. The right pane explains what it does, how Forge or the
 provider implements it, and any workarounds or limits. Narrow windows show
 the explanation below the list or under the selected row. Page Up and Page
 Down scroll long explanations without changing the selection.
+
+**Immediate** changes can apply during a turn. **When idle** changes keep
+the current native session. **Requires restart** means the provider must
+replace or reopen its native session, which can also replace its CLI process.
+For example, Codex reloads the thread on the existing app server. Claude
+starts a new CLI process when its skills, MCP servers, or delegation change.
+A write-scope change alone goes through Forge's permission callbacks.
 
 **✓ Supported** means the operation is available. **◐ Limited** means it has
 restrictions. **◐ Workaround** identifies another way Forge supplies a feature,
@@ -2996,21 +3021,16 @@ File headings omit the range. PR Review includes the PR number, as in
 or `pr#412@parquet.ts:step-3` for a walkthrough step. Existing sessions keep
 their names.
 
-**Permissions** groups read/write scopes and extra directories under **Access**.
-Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,
-and Execution timeout.
-Ask is the default. Changing Mode in `/config` saves the policy to the selected
-scope. Use `/ask`, `/deny`, or `/allow` to change the current session. The status
-suffixes are `dx` for Deny and `ax` for Approve. The `rx` suffix labels read
-access. **Checks** contains Allow editing, which `/checks edit on/off` controls
-for the current session.
-The **Sandbox** subsection contains the sandbox toggle and Windows sandbox mode.
-Their descriptions follow the selected value, explaining isolation, setup requirements,
-and provider limits. Forge currently exposes native OS sandboxing only for Codex.
-Windows modes explain Elevated setup, Unelevated restrictions, and MXC compatibility
-with Elevated fallback. Both controls remain editable and are gray for non-Codex providers. Windows mode is also gray while Sandbox is off. Saved preferences remain available after restarting or switching to Codex; runtime access still follows provider capabilities. See the
+In `/config`, **Permissions** holds the extra readable and writable directories,
+approval and execution timeouts, sandbox default, and Windows sandbox mode.
+Forge currently exposes native OS sandbox control for Codex. The sandbox and
+Windows mode defaults remain editable for other providers and appear gray when
+the provider cannot use them. Windows mode also appears gray while the sandbox
+is off. Row descriptions explain Elevated setup, Unelevated restrictions,
+and MXC compatibility with Elevated fallback. See the
 [official Windows sandbox documentation](https://learn.chatgpt.com/docs/windows/windows-sandbox)
 for platform requirements.
+
 Extra-directory settings open a text buffer with one directory per line. Save with
 `:write` or Ctrl-S and press `q` to return; `R` reloads the saved list. Blank lines
 are ignored, duplicate paths collapse to one grant, and every nonblank line must
@@ -3024,8 +3044,8 @@ Markdown and highlights fenced code in compact comments and answers. Closing Pla
 while an answer, save, or review edit is running keeps the review open with the notice
 "Plan review stays open until its running answers and edits finish."
 If the buffer is forcibly closed, completed answers remain available after reopening.
-Planning retains the session's current tool-approval mode, configured under
-**Permissions → Tools → Mode**.
+Planning retains the session's current tool-approval mode. Set it under
+**Approval** in `/permissions`.
 Automatic plan acceptance belongs to the active task and is controlled only by
 `/plan accept on/off`; it has no global configuration setting.
 New sessions start in Ask. Plan → Execute retains the current session and its
@@ -3161,7 +3181,8 @@ selected check and saves the worktree preference in Forge’s private preference
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
 Press `Enter` on a check to open its saved JSON definition.
-`/checks edit on` and `/checks edit off` change permission to edit check definitions.
+`/checks edit on`, `/checks edit off`, and **Check editing** in `/permissions`
+change the current session's permission to edit check definitions.
 If the agent is working, Harness resumes the same request with the updated
 tools. Checks already running continue. An idle session stays idle.
 The `forge-checks`

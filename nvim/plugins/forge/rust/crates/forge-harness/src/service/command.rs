@@ -58,7 +58,6 @@ enum CommandReplyBody<'a> {
     Rollback(RollbackPreview<'a>),
     Restored(crate::protocol::rollback::RestoreResult),
     Receipt(CommandReceipt<'a>),
-    Timeouts(crate::protocol::settings::Timeouts),
     Input(Box<crate::input::InputUpdate>),
     Result(&'a CommandResult),
     Edited {
@@ -227,13 +226,6 @@ impl SessionController {
                 overrides,
                 task_id: scope.task_id(),
             },
-            CommandOutcome::Configured(ConfigurationOutcome::InputTimeouts {
-                approval_timeout,
-                tool_timeout,
-            }) => CommandReplyBody::Timeouts(crate::protocol::settings::Timeouts {
-                approval_timeout: *approval_timeout,
-                tool_timeout: *tool_timeout,
-            }),
             CommandOutcome::Configured(ConfigurationOutcome::Settings { ask_model, .. }) => {
                 receipt(Some(CommandAction::Configure), Some(ask_model))
             }

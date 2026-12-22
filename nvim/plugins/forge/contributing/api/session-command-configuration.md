@@ -15,12 +15,11 @@ The configuration object accepts the fields below. Omitted fields retain their c
 
 | Field | Type and validation |
 | --- | --- |
-| `settings_revision` | Unsigned integer matching the current settings revision. Loads the desired settings before applying them and checks the revision again before confirmation. |
-| `access` | [AccessPolicy](native-schemas.md#accesspolicy), validated against the provider's supported sandbox. |
+| `settings_revision` | Unsigned integer matching the current settings revision. Loads the desired settings before applying them and checks the revision again before confirmation. Keeps the session's read scope, write scope and approval mode. |
+| `access` | [AccessPolicy](native-schemas.md#accesspolicy). Keep the current extra directories and isolation mode unchanged. Edit those defaults through `settings.update`. |
+| `sandbox_override` | Object with a boolean `value` to set the session's sandbox override. Send `{}` to restore inheritance. Requires a direct session edit without `settings_revision`. |
 | `shell` | Supported shell selection. The executable must resolve. |
-| `approval_mode` | Approval-mode enum for the current session. New sessions start in Ask. |
-| `approval_timeout` | Validated input-timeout objects. |
-| `tool_timeout` | A validated timeout object with a positive `amount`; defaults to ten minutes per tool or shell invocation. |
+| `approval_mode` | Approval-mode enum for the current session. The built-in default is Ask. An existing restrictive file setting can supply Deny for new sessions. |
 | `auto_compaction` | [AutoCompaction](native-schemas.md#autocompaction). Enabling requires native compaction support. |
 | `check_timing` | `after_queue` or `between_work`. |
 | `automatic_checks` | Boolean. |
@@ -31,11 +30,15 @@ The configuration object accepts the fields below. Omitted fields retain their c
 | `plan_executor_enabled` | Boolean. Enabling requires model-selection support. |
 | `plan_executor_model`, `plan_executor_effort` | Nonempty strings validated against the provider catalog. |
 | `plan_compact` | Boolean. Enabling requires native compaction support. |
-| `subagent_tools`, `lsp_tools`, `session_tools`, `status_thoughts` | Boolean feature selections. Tool-registry changes can clean up provider execution. |
+| `status_thoughts` | Boolean display preference for the latest thought. |
 | `show_transcript_guides` | Boolean session display override, on by default. Changes the transcript gutter without restarting the provider. |
 | `show_exchange_timestamps` | Boolean session display override, on by default. Shows the local start time above each exchange without restarting the provider. |
 | `show_sticky_prompt` | Boolean session display override, on by default. Pins the folded opening prompt when it scrolls out of sight. |
-| `session_policy` | Boolean. True chooses the session settings layer for directly persisted configuration. Auto-compaction changes also use that layer. Other direct portable settings use the global layer. |
+| `session_policy` | Boolean. True targets the session layer for the entire patch. Otherwise send default preferences separately from access, the sandbox override, auto-compaction and session display overrides. Harness rejects ambiguous mixed patches. Approval and read/write scopes always belong to the session record. |
+
+Use [`settings.update`](shared.md#settingsupdate) to save tool availability and
+timeouts in the global, user or workspace settings. With a session context, the
+settings service applies the saved revision.
 
 Portable settings use record format 2. Records from other formats remain hidden without migration; provider-specific model settings use separate storage. Automatic plan acceptance belongs to the active task and is controlled by `/plan accept on/off`, not portable settings.
 

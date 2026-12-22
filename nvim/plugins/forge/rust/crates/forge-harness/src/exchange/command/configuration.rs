@@ -1,7 +1,5 @@
 //! Validate local configuration intent before durable owner admission.
 
-use crate::protocol::settings::ConfigureTimeouts;
-use crate::session::InputTimeout;
 use serde::{Deserialize, Serialize};
 
 /// Change session policy through the same FIFO as input and exchange controls.
@@ -14,8 +12,6 @@ pub(crate) enum ConfigurationChange {
     Permission(PermissionChange),
     /// Commit automatic-check admission policy without changing recorded check outcomes.
     CheckPreferences(CheckPreferencesUpdate),
-    /// Configure future approval/tool deadlines without extending existing waits.
-    InputTimeouts(InputTimeoutConfiguration),
 }
 
 /// Set a host permission without conflating it with an answer to a pending approval.
@@ -206,53 +202,6 @@ struct StoredCheckOverrides {
     values: crate::checks::CheckOverrides,
 }
 
-/// Retain at least one validated timeout change; omitted fields preserve inherited policy.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(try_from = "ConfigureTimeouts")]
-pub(crate) struct InputTimeoutConfiguration {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    approval_timeout: Option<InputTimeout>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_timeout: Option<InputTimeout>,
-}
-
-impl InputTimeoutConfiguration {
-    /// Get a validated update for future approval requests, including disabled expiry.
-    pub(crate) fn approval_timeout(&self) -> Option<InputTimeout> {
-        self.approval_timeout
-    }
-
-    /// Get a validated nonzero execution timeout for future tools and shell commands.
-    pub(crate) fn tool_timeout(&self) -> Option<InputTimeout> {
-        self.tool_timeout
-    }
-}
-
-impl TryFrom<ConfigureTimeouts> for InputTimeoutConfiguration {
-    type Error = TimeoutConfigurationError;
-
-    /// Validate the complete patch before any setting or timer can change.
-    fn try_from(fields: ConfigureTimeouts) -> Result<Self, Self::Error> {
-        let ConfigureTimeouts {
-            approval_timeout,
-            tool_timeout,
-        } = fields;
-        if approval_timeout.is_none() && tool_timeout.is_none() {
-            return Err(TimeoutConfigurationError::Empty);
-        }
-        Ok(Self {
-            approval_timeout: approval_timeout
-                .map(InputTimeout::validate)
-                .transpose()
-                .map_err(TimeoutConfigurationError::Approval)?,
-            tool_timeout: tool_timeout
-                .map(InputTimeout::require_expiry)
-                .transpose()
-                .map_err(TimeoutConfigurationError::Tool)?,
-        })
-    }
-}
-
 /// Report the committed local policy without returning a provider or transport payload.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "configuration", rename_all = "snake_case")]
@@ -286,11 +235,6 @@ pub(crate) enum ConfigurationOutcome {
         overrides: crate::checks::CheckOverrides,
         #[serde(rename = "check_configuration")]
         configuration: Box<crate::checks::ConfigSnapshot>,
-    },
-    /// Effective inherited deadlines after committing the requested update.
-    InputTimeouts {
-        approval_timeout: InputTimeout,
-        tool_timeout: InputTimeout,
     },
 }
 
@@ -434,20 +378,6 @@ impl ConfigurationRejection {
             Self::Unavailable => "configuration_unavailable",
         }
     }
-}
-
-/// Distinguish malformed timeout patches before command admission.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TimeoutConfigurationError {
-    /// An empty patch cannot change timeout policy.
-    #[error("timeout configuration requires approval_timeout or tool_timeout")]
-    Empty,
-    /// Approval timing must fit the platform timer range.
-    #[error("invalid approval timeout: {0}")]
-    Approval(#[source] crate::session::InputTimeoutError),
-    /// Execution requires a nonzero timeout that fits the platform timer range.
-    #[error("invalid execution timeout: {0}")]
-    Tool(#[source] crate::session::InputTimeoutError),
 }
 
 /// Decode the supported automatic-check policy fields at the transport/journal boundary.

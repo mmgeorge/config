@@ -21,7 +21,7 @@ mod task;
 mod task_requests;
 pub(crate) use configuration::{
     CheckPreferencesUpdate, ConfigurationChange, ConfigurationOutcome, ConfigurationRejection,
-    InputTimeoutConfiguration, InvocationDisposition, PermissionChange,
+    InvocationDisposition, PermissionChange,
 };
 pub use settings::ConfigureSession;
 pub(crate) use settings::{SessionConfigurationPatch, SettingsFields, SettingsPatchError};
@@ -89,9 +89,6 @@ impl Command {
             }
             Self::ConfigureSession(ConfigurationChange::CheckPreferences(_)) => {
                 "configure_session.check_preferences"
-            }
-            Self::ConfigureSession(ConfigurationChange::InputTimeouts(_)) => {
-                "configure_session.input_timeouts"
             }
             Self::Input(input) => match input {
                 InputCommand::Submit(_) => "input.submit",

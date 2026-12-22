@@ -174,8 +174,7 @@ impl NativeCommandRun {
             }
             Command::ConfigureSession(
                 ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
-                | ConfigurationChange::CheckPreferences(_)
-                | ConfigurationChange::InputTimeouts(_),
+                | ConfigurationChange::CheckPreferences(_),
             )
             | Command::ContinueWorkflow(_)
             | Command::Rollback(_)
@@ -817,8 +816,7 @@ impl NativeCommandRun {
                             }
                             Command::ConfigureSession(
                                 ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
-                                | ConfigurationChange::CheckPreferences(_)
-                                | ConfigurationChange::InputTimeouts(_),
+                                | ConfigurationChange::CheckPreferences(_),
                             )
                             | Command::ContinueWorkflow(_)
                             | Command::Rollback(_)

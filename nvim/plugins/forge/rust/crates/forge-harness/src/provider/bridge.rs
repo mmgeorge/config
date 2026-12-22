@@ -730,7 +730,7 @@ impl ProviderBridge {
                     session.open_operation.cancel();
                 }
                 let (opening_request, resources) = self
-                    .prepare_binding_open(&owner, &session, request, None)
+                    .prepare_binding_open(&owner, &session, request)
                     .await?;
                 let (opened, resources) = session
                     .open_operation
@@ -803,13 +803,9 @@ impl ProviderBridge {
         owner: &ThreadOwner,
         session: &Arc<HostSession>,
         request: &ProviderRequest,
-        inherit_resources_from: Option<&str>,
     ) -> Result<(SessionRequest, Arc<crate::settings::SessionResources>), ProviderError> {
         let descriptor = self.descriptor();
-        let mut scope: super::ResourceCatalogScope<'_> = request.into();
-        if let Some(source) = inherit_resources_from {
-            scope.session_id = source;
-        }
+        let scope: super::ResourceCatalogScope<'_> = request.into();
         // Background generation is tool-free, so it selects no skills or MCP servers; an
         // empty selection excludes inherited resources rather than restoring defaults.
         let resources = match session.open_operation.pending_resources() {

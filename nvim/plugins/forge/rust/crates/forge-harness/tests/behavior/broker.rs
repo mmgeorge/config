@@ -11,6 +11,7 @@ use forge_harness::{
     broker::{Clock, HarnessBroker, InitializeRequest},
     provider::ProviderLaunch,
     session::{AccessPolicy, ApprovalMode, SessionStore},
+    settings::{PortableSettings, SettingScope, SettingsStore},
     storage::{SqliteStore, state},
 };
 use forge_protocol::RpcRequest;
@@ -55,12 +56,11 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let writable = tempfile::tempdir()?;
-    let mut broker = open(request(workspace.path(), data.path()), 100)?;
-    let policy = AccessPolicy {
-        sandbox: false,
-        writable_directory: vec![writable.path().to_string_lossy().into_owned()],
-        ..Default::default()
-    };
+    let request = request(workspace.path(), data.path());
+    grant_directory(&request, writable.path())?;
+    let mut broker = open(request, 100)?;
+    let mut policy = broker.snapshot()?.session.access;
+    policy.sandbox = false;
     let applied = broker
         .dispatch(ConfigureSession::default().access(policy).into_request(1)?)
         .await;
@@ -75,7 +75,7 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
     let preference = history
         .load_preference(&stored.workspace, &stored.provider)?
         .context("saved preference")?;
-    assert_eq!(preference.access, stored.access);
+    assert_eq!(preference.access, AccessPolicy::default());
     let applied = broker
         .dispatch(
             ConfigureSession::default()
@@ -99,8 +99,7 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
             .access(AccessPolicy {
                 sandbox: true,
                 write_access: WriteScope::Workspace,
-                writable_directory: vec!["relative".into()],
-                isolation_mode: Some("elevated".into()),
+                writable_directory: Vec::new(),
                 ..Default::default()
             })
             .into_request(4)?,
@@ -170,21 +169,19 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
 }
 
 /// A directory grant in one project must not follow the chat into another project.
-#[tokio::test]
-async fn workspace_resume_drops_source_directory_grants() -> Result<()> {
+#[test]
+fn workspace_resume_drops_source_directory_grants() -> Result<()> {
     let source = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let grant = tempfile::tempdir()?;
-    let mut broker = open(request(source.path(), data.path()), 100)?;
-    let policy = AccessPolicy {
-        writable_directory: vec![grant.path().to_string_lossy().into_owned()],
-        ..Default::default()
-    };
-    let applied = broker
-        .dispatch(ConfigureSession::default().access(policy).into_request(1)?)
-        .await;
-    assert!(applied.response.error().is_none());
+    let initial = request(source.path(), data.path());
+    grant_directory(&initial, grant.path())?;
+    let broker = open(initial, 100)?;
+    assert_eq!(
+        broker.snapshot()?.session.access.writable_directory.len(),
+        1
+    );
     let mut resume = request(destination.path(), data.path());
     resume.session_id = Some(broker.snapshot()?.session.id);
     resume.new_session_name = None;
@@ -441,6 +438,19 @@ async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<
             error.message
         );
     }
+    Ok(())
+}
+
+fn grant_directory(request: &InitializeRequest, directory: &Path) -> Result<()> {
+    let mut settings = SettingsStore::open(Path::new(&request.data_root))?;
+    let layer = PortableSettings {
+        access: Some(AccessPolicy {
+            writable_directory: vec![directory.to_string_lossy().into_owned()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    settings.update(0, SettingScope::Workspace, &request.workspace, "", &layer)?;
     Ok(())
 }
 

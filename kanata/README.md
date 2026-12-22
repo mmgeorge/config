@@ -1,9 +1,10 @@
 # Set up Kanata
 
-`setup.nu kanata` installs Kanata when missing, validates the selected configuration,
-and registers automatic startup. The default `layer.kbd` starts in APTv3.
+`setup.nu kanata` installs Kanata when missing, validates both profiles,
+and registers automatic startup with `layer.kbd` first and `default.kbd` second.
+Use `--config` to load a single profile. The default `layer.kbd` starts in APTv3.
 Press backslash to toggle between APTv3 and QWERTY without reloading.
-Windows error and reload notifications are disabled. The optional standalone
+Windows error and reload notifications are disabled. The standalone
 `default.kbd` keeps standard QWERTY, including a literal backslash.
 
 Run commands from the repository root with Nushell installed. Windows requires
@@ -18,7 +19,8 @@ Register a Task Scheduler task for the current user:
 nu --no-config-file setup.nu kanata
 ```
 
-The task launches Kanata in your interactive session at sign-in with no
+Select either profile from the Kanata tray menu. The task launches Kanata
+in your interactive session at sign-in with no
 configured delay. It runs on battery and has no time limit. Setup verifies
 the task before removing the old `Kanata.lnk` from your Startup folder.
 Use `--preview` to inspect the planned changes.

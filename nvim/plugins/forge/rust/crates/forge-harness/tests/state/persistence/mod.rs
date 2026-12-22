@@ -312,7 +312,7 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
     store.confirm_application(&source.id, "first", applied, first)?;
     let desired = store.update(
         applied,
-        SettingScope::Session,
+        SettingScope::Global,
         &source.workspace,
         &source.id,
         &PortableSettings {

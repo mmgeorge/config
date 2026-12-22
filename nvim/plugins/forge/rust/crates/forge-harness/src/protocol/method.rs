@@ -152,8 +152,6 @@ pub enum RuntimeMethod {
     SessionQuestionSkip,
     #[serde(rename = "session.active.question.continue")]
     SessionQuestionContinue,
-    #[serde(rename = "session.active.input.timeout.configure")]
-    SessionInputTimeoutConfigure,
     #[serde(rename = "session.active.goal.set")]
     SessionGoalSet,
     #[serde(rename = "session.active.goal.pause")]

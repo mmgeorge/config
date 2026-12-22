@@ -23,9 +23,15 @@ end
 ---@field path? string
 ---@field rejected_record_count integer
 
+---@alias ForgeRpcSettingsLayers {global:table, user:table, workspace:table, session:table}
+
 ---@class ForgeRpcSettings
 ---@field revision integer
 ---@field desired? table
+---@field layers? ForgeRpcSettingsLayers Explicit values for each scope.
+---@field resolved? ForgeRpcSettingsLayers File preferences through each scope.
+---@field selected_provider? string
+---@field model_catalog? ForgeBackgroundModelCatalog
 ---@field models? table[]
 ---@field skill_catalog? table[]
 ---@field mcp_catalog? table[]

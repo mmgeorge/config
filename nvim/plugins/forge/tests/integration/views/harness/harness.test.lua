@@ -2089,6 +2089,23 @@ T["status_thought_updates_serialize_without_interrupting_work"] = function()
     "a superseded status thought response changed the preference or interrupted work")
 end
 
+T["queued session edits coalesce separately from display preferences"] = function()
+  local _, controller, mock = harness_controller.open()
+  local configure = require("forge.rpc").active.configure
+  mock.host:defer(configure)
+  controller.configure({ effort = "high" })
+  controller.configure({ model = "spruce" })
+  controller.configure({ model = "willow" })
+  controller.configure({ status_thoughts = true })
+  mock.host:take(configure):reply({})
+  local session = mock.host:take(configure)
+  eq(session.spec.params, { model = "willow" })
+  session:reply({})
+  local display = mock.host:take(configure)
+  eq(display.spec.params, { status_thoughts = true })
+  display:reply({})
+end
+
 T["runtime_model_prefers_live_catalog_over_saved_alias"] = function()
   local state, controller, mock = harness_controller.open()
   state.session.model, state.session.resolved_model = "default", nil
@@ -2644,23 +2661,23 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   mock.host:publish("provider_event", {kind="approval_cancelled",data={request_id=root_permission.request_id}},"native-controller")
 end
 
-T["configuration_events_commit_subagent_tools_before_reply"] = function()
+T["configuration_events_commit_sandbox_override_before_reply"] = function()
   local state, controller, mock = harness_controller.open()
-  state.subagent_tools = false
+  state.sandbox_override = false
   for _, enabled in ipairs({true,false}) do
     local applied
-    controller.configure({subagent_tools=enabled},function(result) applied = result end)
+    controller.configure({ sandbox_override = { value = enabled } }, function(result) applied = result end)
     local request = mock.configuration_request[#mock.configuration_request]
-    assert(applied == nil and state.subagent_tools ~= enabled, "unacknowledged command changed committed tools")
+    assert(applied == nil and state.sandbox_override ~= enabled, "unacknowledged command changed the sandbox override")
     local revision = (state.snapshot_revision or 0) + 1
     local committed = { session=vim.deepcopy(state.session), runtime_epoch=state.runtime_epoch,
-      snapshot_revision=revision, subagent_tools=enabled, capability=state.capability }
+      snapshot_revision=revision, sandbox_override=enabled, capability=state.capability }
     mock.host:publish("session_configured", {snapshot=committed},"native-controller")
-    assert(state.subagent_tools == enabled and applied == nil, "configuration event did not update tools independently of its waiter")
+    assert(state.sandbox_override == enabled and applied == nil, "configuration event did not update the sandbox override")
     local stale = vim.deepcopy(committed)
-    stale.snapshot_revision, stale.subagent_tools = revision - 1, not enabled
+    stale.snapshot_revision, stale.sandbox_override = revision - 1, not enabled
     mock.host:publish("session_configured", {snapshot=stale},"native-controller")
-    assert(state.subagent_tools == enabled, "stale configuration replaced committed tools")
+    assert(state.sandbox_override == enabled, "stale configuration replaced the sandbox override")
     request:reply({})
     assert(applied == true, "configuration command did not notify its waiter")
   end
@@ -2710,6 +2727,50 @@ T["goal_commands_bypass_queued_work"] = function()
   end
 end
 
+T["permissions command opens while a turn is running"] = function()
+  local state, controller = busy_composer()
+  local picker = require("forge.views.picker")
+  MiniTest.finally(picker.close)
+  buffer.set(state.composer_buf, { "/permissions" })
+  controller.submit()
+  eq(picker.is_open("harness-permissions"), true)
+  eq(buffer.line(state.composer_buf, 1), "")
+  eq(state.queue, { "keep queued work" })
+end
+
+T["session permissions reset a disabled sandbox override"] = function()
+  local picker = require("forge.views.picker")
+  stub(picker, "focus_taking_settle_ms", nil)
+  local window = vim.api.nvim_get_current_win()
+  local state = { session = { id = "fixture", provider = "fixture_alpha", access = { sandbox = false } },
+    capability = { os_sandbox = true }, sandbox_override = false }
+  local edits = {}
+  MiniTest.finally(picker.close)
+  require("forge.views.harness.permissions").open({
+    state = state, host = { window_list = { window }, control_win = window }, current = function() return true end,
+    sandbox_override = function(value, complete)
+      edits[#edits + 1] = { value = value }
+      state.sandbox_override = nil
+      state.session.access.sandbox = true
+      complete(true)
+    end,
+    refresh = function(complete) complete({ session = state.session }) end,
+  })
+  local instance = picker._state_for_test()
+  local rows = instance.spec.page_list[1].option_list
+  eq(vim.tbl_map(function(row) return row.id end, rows),
+    { "read", "write", "approval", "check_editing", "tui_test", "sandbox", "config" })
+  local sandbox_index = 6
+  for _ = 2, sandbox_index do
+    keymap.invoke("<Down>", { buffer = instance.buf })
+  end
+  keymap.invoke("J", { buffer = instance.buf })
+  eq(edits, { {} })
+  rows = picker._state_for_test().spec.page_list[1].option_list
+  eq(rows[sandbox_index].fields[1].value, true)
+  assert(rows[sandbox_index].fields[1].description:find("Inherited default.", 1, true))
+end
+
 T["agents_command_routes_without_queueing_a_prompt"] = function()
   local state, controller = busy_composer()
   local profiles = require("forge.views.harness.subagent_profiles")
@@ -2717,14 +2778,8 @@ T["agents_command_routes_without_queueing_a_prompt"] = function()
   profiles.open = function(selected_state, _, profile) assert(selected_state == state) routed = { "edit", profile } end
   controller.open_agent_picker = function() routed = { "agents" } end
   controller.select_agent = function(name) routed = { "select", name } end
-  controller.configure = function(params)
-    assert(vim.deep_equal(params, { subagent_tools = params.subagent_tools }))
-    routed = { "tools", params.subagent_tools }
-  end
   state.selected_agent_run_id = "child"
   for _, command in ipairs({
-    { "/agents on", { "tools", true } },
-    { "/agents off", { "tools", false } },
     { "/agents edit", { "edit" } },
     { "/agents edit reviewer", { "edit", "reviewer" } },
     { "/agents", { "agents" } },
@@ -3496,7 +3551,7 @@ T["gutter_key_can_be_remapped_or_disabled"] = function()
   assert(binding.local_map and binding.desc:find("including the diff gutter", 1, true))
   require("keyhelp").open()
   keymap.invoke("<F2>")
-  assert(buffer.find_row(0, " W %S", { pattern = true }), "Keyhelp omitted W")
+  assert(buffer.find_row(0, " W +%S", { pattern = true }), "Keyhelp omitted W")
   keymap.invoke("<Esc>")
   local config = require("forge.infra.config")
   config.setup({ keymaps = { harness = { visual_line_with_gutter = "gW" } } })
@@ -3676,6 +3731,7 @@ local function capability_settings(width)
   local rpc = require("forge.rpc")
   client:respond(rpc.host_trace_status, { level = "none" })
   client:respond(rpc.settings_get, { revision = 0, selected_provider = "mock", provider_features = {},
+    resolved = { global = {}, user = {}, workspace = {} },
     layers = { global = {}, user = {}, workspace = {} }, model_catalog = { models = {}, capability = {} } })
   client:handle(rpc.background_settings, function(request)
     request:reply({ revision = 0, settings = request.spec.params.defaults })
@@ -3707,7 +3763,7 @@ local function capability_report(label)
         implementation = "provider", application = "immediate", reason = "Out of season" },
       { id = "sort", label = "Sort", group = "Orchard", required = false, implementation = "forge", method = "forge",
         support = { limited = { restrictions = { "checkpoint_required" } } },
-        application = "settled", reason = "Sort apples by size" },
+        application = "idle", reason = "Sort apples by size" },
     },
   }
 end
@@ -3738,6 +3794,7 @@ T["wide capabilities keep provider details beside the selected operation"] = fun
   local report = capability_report("Bloom")
   local sort = report.capability[2]
   sort.method = "file_scan"
+  sort.application = "restart_process"
   sort.reason = "Sort apples by size."
   sort.workaround = "Reads the orchard index."
   scene.enter():reply(report)
@@ -3752,7 +3809,7 @@ T["wide capabilities keep provider details beside the selected operation"] = fun
     if detail then detail_lines[#detail_lines + 1] = vim.trim(detail) end
   end
   local details = table.concat(detail_lines, " "):gsub("%s+", " ")
-  for _, phrase in ipairs({ "File scan", "Sort apples by size", "Reads the orchard index", "checkpoint required" }) do
+  for _, phrase in ipairs({ "File scan", "Restart provider process", "Sort apples by size", "Reads the orchard index", "checkpoint required" }) do
     assert(details:find(phrase, 1, true), "Missing " .. phrase .. " in right pane\n" .. text)
   end
   eq(buffer.find_row(scene.buf, "Out of season"), nil)
@@ -3892,6 +3949,7 @@ local function workspace_settings(category)
   local layer = { approval_timeout = { amount = 10, unit = "m" } }
   client:handle(rpc.settings_get, function(request)
     request:reply({ revision = fixture.count, selected_provider = "mock", provider_features = {},
+      resolved = { global = {}, user = {}, workspace = layer },
       layers = { global = {}, user = {}, workspace = layer }, model_catalog = { models = {}, capability = {} } })
   end)
   client:handle(rpc.background_settings, function(request)
@@ -3948,6 +4006,14 @@ T["workspace display settings toggle timeline following from its enabled default
   keymap.invoke("<Space>", bindings)
   eq(fixture.configured.auto_scroll_timeline, false)
   eq(fixture.select("auto-scroll-timeline").value, false)
+end
+
+T["workspace tool settings save LSP to the workspace defaults"] = function()
+  local fixture, bindings = workspace_settings("Tools")
+  eq(fixture.select("lsp-tools").value, true)
+  keymap.invoke("<Space>", bindings)
+  eq(fixture.configured.lsp_tools, false)
+  eq(fixture.select("lsp-tools").value, false)
 end
 
 local function timeout_editor(id)
@@ -4052,57 +4118,6 @@ T["duration_choices_round_trip_and_clamp"] = function()
   assert(duration.render(duration.change({ amount = 10, unit = "h" }, 1)) == "60m")
 end
 
-local function pending_timeouts()
-  local timeout_configuration = require("forge.views.harness.timeout_configuration")
-  local timeout_state = { session = { id = "ordered-timeouts", approval_timeout = { amount = 10, unit = "m" },
-    status_thoughts = true } }
-  local completions, failures = {}, {}
-  local host = mock_client.new()
-  host:defer(require("forge.rpc").active.input_timeout_configure)
-  local function configure_timeout(values)
-    timeout_configuration.configure(timeout_state, values, function(applied) completions[#completions + 1] = applied end,
-      function(message) failures[#failures + 1] = message end)
-  end
-  return timeout_state, host.requests, configure_timeout, completions, failures
-end
-
-T["rapid_timeout_edits_coalesce_to_latest_value"] = function()
-  local timeout_state, requests, configure_timeout, completions = pending_timeouts()
-  configure_timeout({ approval_timeout = { amount = 11, unit = "m" } })
-  configure_timeout({ approval_timeout = { amount = 12, unit = "m" } })
-  configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
-  configure_timeout({ approval_timeout = { amount = 13, unit = "m" } })
-  assert(#requests == 1, "rapid edits sent concurrent timeout writes")
-  requests[1]:reply({ approval_timeout = { amount = 11, unit = "m" } })
-  assert(#requests == 2 and requests[2].spec.params.approval_timeout.amount == 13,
-    "pending edits lost the newest value")
-  assert(timeout_state.session.approval_timeout.amount == 10, "older response replaced a pending edit")
-  requests[2]:reply({ approval_timeout = { amount = 13, unit = "m" } })
-  assert(timeout_state.session.approval_timeout.amount == 13 and timeout_state.session.status_thoughts == true)
-  assert(#completions == 4 and not vim.tbl_contains(completions, false))
-end
-
-T["failed_timeout_write_continues_with_pending_edit"] = function()
-  local timeout_state, requests, configure_timeout, completions, failures = pending_timeouts()
-  configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
-  configure_timeout({ approval_timeout = { amount = 15, unit = "m" } })
-  requests[1]:fail("write failed")
-  assert(#failures == 1 and completions[1] == false and #requests == 2, "a failed write stranded pending edits")
-  requests[2]:reply({ approval_timeout = { amount = 15, unit = "m" }, status_thoughts = false })
-  assert(timeout_state.session.approval_timeout.amount == 15 and timeout_state.session.status_thoughts == true,
-    "timeout response overwrote another setting")
-end
-
-T["session_replacement_rejects_pending_timeout_edits"] = function()
-  local timeout_state, requests, configure_timeout, completions = pending_timeouts()
-  configure_timeout({ approval_timeout = { amount = 16, unit = "m" } })
-  configure_timeout({ approval_timeout = { amount = 17, unit = "m" } })
-  timeout_state.session = { id = "replacement-session", approval_timeout = { amount = 10, unit = "m" } }
-  requests[1]:reply({ approval_timeout = { amount = 16, unit = "m" } })
-  assert(#requests == 1 and timeout_state.session.approval_timeout.amount == 10,
-    "a stale timeout callback wrote to the replacement session")
-  assert(completions[1] == false and completions[2] == false)
-end
 T["model_pins"] = function()
 local pins = require("forge.views.harness.model_pins")
 local model_picker = require("forge.views.harness.model_picker")

@@ -7,7 +7,10 @@ use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
-    capability::{CapabilityId, CapabilityRestriction, FeatureLimitation, Support},
+    capability::{
+        CapabilityApplication::ReopenSession, CapabilityId, CapabilityRestriction,
+        FeatureLimitation, Support,
+    },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
@@ -32,7 +35,7 @@ pub fn capability_report(
             "Applies to custom roles with a unique name and a matching role file.",
         )
         .with_workaround("Forge writes the preference to a private copy of the role configuration when opening or resuming with agents enabled.");
-        preference.application = forge_provider_api::capability::CapabilityApplication::Restart;
+        preference.application = ReopenSession;
         preference
     };
     let mut report = manifest.report(
@@ -251,6 +254,18 @@ fn capability() -> ProviderCapability {
             } else {
                 Vec::new()
             },
+            // Configure releases the native writer and starts or resumes a thread on the same server.
+            applications: vec![
+                (CapabilityId::ModelSelection, ReopenSession),
+                (CapabilityId::EffortSelection, ReopenSession),
+                (CapabilityId::FastMode, ReopenSession),
+                (CapabilityId::UltrafastMode, ReopenSession),
+                (CapabilityId::FilesystemAccess, ReopenSession),
+                (CapabilityId::OsSandbox, ReopenSession),
+                (CapabilityId::NativeAgentSuppression, ReopenSession),
+                (CapabilityId::SkillMutation, ReopenSession),
+                (CapabilityId::McpMutation, ReopenSession),
+            ],
             limitations: vec![FeatureLimitation {
                 id: CapabilityId::FilesystemAccess,
                 support: Support::Limited {
@@ -259,7 +274,6 @@ fn capability() -> ProviderCapability {
                         CapabilityRestriction::UnconfinedReads,
                     ],
                 },
-                application: None,
             }],
             ..Default::default()
         },

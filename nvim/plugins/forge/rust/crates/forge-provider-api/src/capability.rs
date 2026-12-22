@@ -16,6 +16,13 @@ pub enum Support {
     Unsupported,
 }
 
+impl Support {
+    pub(crate) fn requires_startup(&self) -> bool {
+        matches!(self, Self::Limited { restrictions }
+            if restrictions.contains(&CapabilityRestriction::StartupOnly))
+    }
+}
+
 /// Encode actionable limits independently of user-facing explanatory text.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +43,8 @@ pub enum CapabilityRestriction {
     CheckpointRequired,
     /// Require settled foreground execution before applying configuration or history mutation.
     SettledOnly,
+    /// Select the value when launching a process. A live binding cannot replace it.
+    StartupOnly,
     /// Only file-backed custom roles are visible, without proof of enablement.
     CustomRoleFiles,
     /// Only the fields reported by the native catalog are available.
@@ -201,17 +210,25 @@ pub enum CapabilityMethod {
     Forge,
 }
 
-/// Specify when a changed setting takes effect.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Order application boundaries from live updates through rejection. The strongest
+/// requirement governs a batch of settings applied together.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityApplication {
-    /// The change applies live, even during a turn.
+    /// Apply during a running turn.
     Immediate,
-    /// The change needs an idle binding and keeps the binding's native process and session.
-    Settled,
-    /// The change replaces the binding's native process or session and ends its native
-    /// background work.
-    Restart,
+    /// Use the new value on the next turn without interrupting the current one.
+    NextTurn,
+    /// Configure the idle binding in place.
+    Idle,
+    /// Reopen the native session while retaining the provider process.
+    ReopenSession,
+    /// Replace the native provider process.
+    RestartProcess,
+    /// Restart the host before the change can take effect.
+    RestartHost,
+    /// Reject the change because the capability is absent or unavailable.
+    Unsupported,
 }
 
 /// Report one provider capability's support and when a change to it takes effect.
@@ -344,7 +361,7 @@ impl CapabilityManifest {
     /// Adapters refine binding-specific support and its revision before publishing effective snapshots;
     /// registry metadata alone does not prove that a runtime negotiated optional support.
     pub fn from_descriptor(descriptor: ProviderDescriptor) -> Self {
-        use CapabilityApplication::{Immediate, Settled};
+        use CapabilityApplication::{Idle, Immediate};
         let flags = &descriptor.capability;
         let integration = &flags.integration;
         let mut capability: Vec<Capability> = [
@@ -387,14 +404,14 @@ impl CapabilityManifest {
                 flags.compaction.metrics,
                 Immediate,
             ),
-            (CapabilityId::ModelSelection, flags.model_selection, Settled),
+            (CapabilityId::ModelSelection, flags.model_selection, Idle),
             (
                 CapabilityId::EffortSelection,
                 flags.effort_selection,
-                Settled,
+                Idle,
             ),
-            (CapabilityId::FastMode, flags.fast_mode, Settled),
-            (CapabilityId::UltrafastMode, flags.ultrafast_mode, Settled),
+            (CapabilityId::FastMode, flags.fast_mode, Idle),
+            (CapabilityId::UltrafastMode, flags.ultrafast_mode, Idle),
             (CapabilityId::SkillCatalog, flags.catalog.skill, Immediate),
             (CapabilityId::McpCatalog, flags.catalog.mcp, Immediate),
             (
@@ -402,7 +419,7 @@ impl CapabilityManifest {
                 flags.permission_control,
                 Immediate,
             ),
-            (CapabilityId::OsSandbox, flags.os_sandbox, Settled),
+            (CapabilityId::OsSandbox, flags.os_sandbox, Idle),
             (
                 CapabilityId::BackgroundTerminals,
                 flags.background_terminals,
@@ -422,10 +439,10 @@ impl CapabilityManifest {
             (
                 CapabilityId::NativeAgentSuppression,
                 integration.native_agent_suppression,
-                Settled,
+                Idle,
             ),
-            (CapabilityId::SkillMutation, flags.catalog.skill, Settled),
-            (CapabilityId::McpMutation, flags.catalog.mcp, Settled),
+            (CapabilityId::SkillMutation, flags.catalog.skill, Idle),
+            (CapabilityId::McpMutation, flags.catalog.mcp, Idle),
             (
                 CapabilityId::McpRuntimeStatus,
                 flags.catalog.mcp && integration.mcp_runtime_status,
@@ -461,7 +478,7 @@ impl CapabilityManifest {
             support: Support::Limited {
                 restrictions: vec![CapabilityRestriction::PermissionCallbacksOnly],
             },
-            application: Settled,
+            application: Idle,
         });
         if flags.native_conversation_rewind
             && (flags.conversation_rewind_requires_checkpoint
@@ -486,9 +503,11 @@ impl CapabilityManifest {
                 && !matches!(entry.support, Support::Unsupported)
             {
                 entry.support = limitation.support.clone();
-                if let Some(application) = limitation.application {
-                    entry.application = application;
-                }
+            }
+        }
+        for &(id, application) in &integration.applications {
+            if let Some(entry) = capability.iter_mut().find(|entry| entry.id == id) {
+                entry.application = application;
             }
         }
         Self {
@@ -521,6 +540,23 @@ impl CapabilityManifest {
             .find(|capability| capability.id == id)
             .filter(|capability| !matches!(capability.support, Support::Unsupported))
             .map(|capability| capability.application)
+    }
+
+    /// Plan one atomic configuration change against this binding's negotiated support.
+    pub fn plan_configuration(&self, changed: &[CapabilityId]) -> CapabilityApplication {
+        changed
+            .iter()
+            .map(|&id| {
+                self.application(id)
+                    .unwrap_or(CapabilityApplication::Unsupported)
+            })
+            .max()
+            .unwrap_or(CapabilityApplication::Immediate)
+    }
+
+    /// Check whether only a newly launched provider can apply this setting.
+    pub fn requires_startup(&self, id: CapabilityId) -> bool {
+        self.support(id).is_some_and(Support::requires_startup)
     }
 
     /// Report whether one capability is available, fully or with typed restrictions.
@@ -686,7 +722,7 @@ pub enum ProviderFeature {
     NativeSteer,
     /// Checked exact cancelled-input history retraction.
     NativeTurnRollback,
-    /// Settled conversation history rewind to a recorded turn checkpoint.
+    /// Idle conversation history rewind to a recorded turn checkpoint.
     NativeConversationRewind,
     /// Admitted image attachment input.
     ImageInput,
@@ -711,7 +747,4 @@ pub struct FeatureLimitation {
     pub id: CapabilityId,
     /// Typed supported subset; this cannot upgrade an unsupported baseline feature.
     pub support: Support,
-    /// Replaces the baseline application when this adapter applies the change differently.
-    #[serde(default)]
-    pub application: Option<CapabilityApplication>,
 }

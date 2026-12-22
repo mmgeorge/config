@@ -5,7 +5,7 @@ local routes = {
   cancel_exchange = { default = "session.active.turn.cancel" },
   configure_session = {
     settings = "session.active.configure", permission = "session.active.permission.set",
-    check_preferences = "session.active.check.override", input_timeouts = "session.active.input.timeout.configure",
+    check_preferences = "session.active.check.override",
     check_editing = "session.active.check.editing.set",
     tui_test = "session.active.tui_test.toggle",
   },

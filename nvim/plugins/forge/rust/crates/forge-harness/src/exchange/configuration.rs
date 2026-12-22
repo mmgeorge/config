@@ -185,15 +185,6 @@ fn commit_configuration(
                     .map_err(ConfigurationCommitError::CheckPolicy)?,
             })
         }
-        ConfigurationChange::InputTimeouts(patch) => {
-            let (approval_timeout, tool_timeout) = broker
-                .owner_configure_input_timeouts(patch.approval_timeout(), patch.tool_timeout())
-                .map_err(ConfigurationCommitError::Settings)?;
-            Ok(ConfigurationOutcome::InputTimeouts {
-                approval_timeout,
-                tool_timeout,
-            })
-        }
     }
 }
 

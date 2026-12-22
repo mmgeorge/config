@@ -12,7 +12,7 @@ local M = {}
 ---@return ForgeDirectoryPolicy
 function M.policy(session)
   return vim.tbl_deep_extend("force", {
-    sandbox = true, read_access = "full", write_access = "workspace",
+    sandbox = true, read_access = "workspace", write_access = "workspace",
     readable_directory = {}, writable_directory = {},
   }, vim.deepcopy(session.access or {}))
 end

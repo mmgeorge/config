@@ -103,8 +103,7 @@ impl ActiveCommand {
             ) => Self::NativeCommand(Box::new(NativeCommandRun::start(command, services))),
             Command::ConfigureSession(
                 ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
-                | ConfigurationChange::CheckPreferences(_)
-                | ConfigurationChange::InputTimeouts(_),
+                | ConfigurationChange::CheckPreferences(_),
             ) => Self::Configuration(command),
             Command::CancelExchange(request) if !request.steering.is_empty() => {
                 Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))

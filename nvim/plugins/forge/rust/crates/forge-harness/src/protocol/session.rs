@@ -78,6 +78,25 @@ impl RpcRequest for NewSessionRequest {
     type Response = SessionSnapshot;
 }
 
+/// Compare effective saved selections with the current binding.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PermissionState {
+    pub sandbox: PermissionStatus,
+    pub subagent_tools: PermissionStatus,
+    pub lsp_tools: PermissionStatus,
+    pub session_tools: PermissionStatus,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PermissionStatus {
+    pub running: bool,
+    pub saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_restart: Option<String>,
+}
+
 /// Read the opened session and effective settings from the full broker snapshot.
 #[derive(Debug, Deserialize)]
 pub struct SessionSnapshot {
@@ -87,14 +106,17 @@ pub struct SessionSnapshot {
     pub runtime_epoch: String,
     /// Access choices before applying provider limits.
     pub access_preference: crate::session::AccessPolicy,
+    /// Explicit sandbox selection for this conversation.
+    #[serde(default)]
+    pub sandbox_override: Option<bool>,
+    #[serde(default)]
+    pub permission_state: PermissionState,
     /// Initial visibility of transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
     /// Whether live transcript windows follow updates at the bottom.
     pub auto_scroll_timeline: bool,
-    /// Whether the host exposes language server tools to this session.
-    pub lsp_tools: bool,
     /// Visibility of token counts inherited from defaults.
     pub show_token_usage: Option<bool>,
 }

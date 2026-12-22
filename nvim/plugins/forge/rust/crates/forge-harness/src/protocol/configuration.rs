@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 pub use crate::exchange::command::ConfigureSession;
 pub use crate::task::PermissionChange;
 
+/// Set a session override or restore inheritance when the value is omitted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SandboxOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) value: Option<bool>,
+}
+
 /// Set the active session's execution policy without selecting how a running turn restarts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

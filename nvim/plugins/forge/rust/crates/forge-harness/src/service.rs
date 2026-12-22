@@ -3090,10 +3090,9 @@ async fn start_session_fork(
         )?,
     };
     record_fork_timing(&mut timing, source_session_id, "service.source", started);
-    let descriptor = provider.descriptor();
+    let mut descriptor = provider.descriptor().clone();
     let data_root = Path::new(&registry.initialize.data_root);
-    let mut capability = descriptor.capability.clone();
-    capability.live_fork = source.is_some()
+    descriptor.capability.live_fork = source.is_some()
         && provider
             .supports_live_fork(&crate::provider::ThreadOwner::root(source_session_id))
             .await;
@@ -3112,8 +3111,8 @@ async fn start_session_fork(
         let select_started = Instant::now();
         let prepared = HarnessBroker::prepare_event_fork(
             &mut store,
-            descriptor.kind.as_str(),
-            &capability,
+            &registry.runtime.settings_cache,
+            &descriptor,
             &session_id,
             &params,
             target,

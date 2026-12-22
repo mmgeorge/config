@@ -95,6 +95,8 @@ M.empty_diff_rows = {}
 ---@field aborting_plan? boolean
 ---@field session table?
 ---@field access_preference? ForgeDirectoryPolicy Saved choices before provider capability limits.
+---@field sandbox_override? boolean
+---@field permission_state? table<ForgePermissionName, ForgePermissionState>
 ---@field questions? ForgeQuestionView
 ---@field question_answer_state? ForgeQuestionAnswerState
 ---@field question_drafts? table<string, table<string, string>>
@@ -103,7 +105,6 @@ M.empty_diff_rows = {}
 ---@field question_show_history? boolean
 ---@field question_saving? table<string, string>
 ---@field question_failure? string
----@field input_timeout_configuration? ForgeTimeoutConfiguration
 ---@field capability table
 ---@field ask_model? ForgeAskModelSelection
 ---@field model_list table[]?
@@ -131,9 +132,6 @@ M.empty_diff_rows = {}
 ---@field show_exchange_timestamps? boolean
 ---@field show_sticky_prompt? boolean
 ---@field auto_scroll_timeline? boolean
----@field subagent_tools? boolean
----@field lsp_tools? boolean
----@field session_tools? boolean
 ---@field check_editing? boolean
 ---@field tui_test? boolean
 ---@field tui_test_pending? boolean
