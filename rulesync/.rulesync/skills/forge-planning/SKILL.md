@@ -1,9 +1,10 @@
 ---
 name: forge-planning
 description: >-
-  Author, revise, and submit implementation plans. Use only inside Forge Harness
-  when an active Plan task supplies a planning directory. Covers declaration
-  proposals, behavior blocks, design artifacts, test coverage, and submission diagnostics.
+  Investigate, design, review, and submit implementation plans. Use only when
+  Forge Harness supplies a planning directory for a Plan task or an amendment
+  during Implement. Covers revisions, declaration proposals, behavior blocks,
+  design artifacts, test coverage, and submission diagnostics.
 targets:
   - '*'
 ---
@@ -18,11 +19,27 @@ When the accepted contract needs to change, edit the separate amendment director
 
 ## Workflow
 
-1. **Investigate and decide.** Inspect the repository first and keep any existing draft on continuation. Resolve consequential design choices that the code cannot settle with `question_ask`. After a baseline refresh, compare the reported changes against existing proposals and revise before resubmitting.
-2. **Author proposals in `files/`.** Capture every existing repository file with `plan_capture_file` before editing its proposal, create new proposals directly, and keep declarations consistent with the overview.
-3. **Write artifacts in `docs/`.** After the proposals settle, write `docs/overview.md`, `docs/flows.md`, `docs/tests.md`, `docs/checks.md`, and `docs/walkthrough.json`. Follow [references/overview-examples.md](references/overview-examples.md) for `docs/overview.md` tone and depth, and read [references/walkthrough.md](references/walkthrough.md) before authoring `docs/walkthrough.json`.
-4. **Verify and submit.** Call `plan_status` to check the proposal inventory and dirty state, then call `plan_submit` with the active `plan_id`. Include a reason when it helps explain the proposal, and end the turn once it is submitted. Repair reported file and line diagnostics in place and submit again. Failed submissions preserve the draft.
-5. **Wait for execution.** Further edits require resubmission before acceptance. Submission does not authorize editing repository files. Wait for Harness execution instructions.
+Preserve drafts and reviewer edits across revisions and amendments. Follow the `multi-agent` skill’s standing rules. Keep small tasks local. When scope or design changes, revisit affected assumptions, reassess delegation, and review the revised plan as a whole.
+
+1. **Understand the request.** Read the full conversation and review feedback. Separate agreed outcomes and constraints from suggestions and open questions. Retain earlier requirements unless superseded. After a baseline refresh, compare changes against existing proposals.
+
+2. **Investigate.** Trace symptoms to their owners and affected consumers. Compare related implementations, contracts, and tests.
+   - For broad discovery, give parallel `explorer` agents distinct factual questions.
+   - For deeper analysis, pass verified findings to `research` agents to evaluate alternatives and tradeoffs. Reconcile their findings locally.
+
+3. **Design the simplest complete change.** Consider adapting inputs to shared mechanisms. Compare alternatives against the same requirements. Preserve compatibility and intentional differences. Plan removal or migration of obsolete code, callers, tests, and docs. Use `question_ask` for consequential decisions the evidence leaves open.
+
+4. **Author the plan.** Capture existing files with `plan_capture_file` before editing their proposals. Include cleanup in `files/`, then write all five `docs/` artifacts. Read the [overview examples](references/overview-examples.md) and [walkthrough guidance](references/walkthrough.md) before drafting those files.
+
+5. **Review.** For substantial plans, give independent read-only reviewers the agreed scope, proposals, and design files. Run these reviews in parallel and resolve substantive findings before submission.
+   - `review-completion` checks requirements and affected consumers.
+   - `review-logical` challenges assumptions and unnecessary complexity.
+   - `review-dead-code` identifies missing cleanup.
+   - `review-tests` checks coverage of the agreed behavior.
+
+6. **Reconcile and submit.** Recheck the conversation. Match each agreed outcome to a proposal and supporting evidence or planned verification. Resolve gaps and contradictions across artifacts. Verify the draft with `plan_status`, then call `plan_submit` with the active `plan_id` and any required reason.
+
+Correct ordinary diagnostics in place and resubmit. If Harness requires recovery, report the failure and stop. On success, report that the plan awaits review and end the turn. Resubmit any further edits. Wait for execution instructions before changing repository files.
 
 ## Directory layout
 
