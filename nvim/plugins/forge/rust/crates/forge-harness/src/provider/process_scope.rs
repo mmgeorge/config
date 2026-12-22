@@ -41,7 +41,9 @@ impl forge_provider_api::registry::InstanceProcesses for ProcessScope {
     }
 
     fn verify_empty(&self) -> Result<(), forge_provider_api::ProviderError> {
-        self.verify_descendants().map_err(shutdown_failure)
+        self.verify_descendants()
+            .and_then(|()| self.finish())
+            .map_err(shutdown_failure)
     }
 
     fn stop_remaining(&self) -> Result<(), forge_provider_api::ProviderError> {

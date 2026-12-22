@@ -6,96 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use copilot_sdk::Client;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
 use forge_provider_api::lifecycle::ExecutionFault;
-use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
 
-/// Identifies a failed shared client without granting access to a successor.
-#[derive(Clone)]
-pub struct FailedGeneration {
-    generation: ClientGeneration,
-}
-
-impl FailedGeneration {
-    /// Return the first failure shared by every session on this client.
-    pub fn failure(&self) -> ExecutionFault {
-        self.generation
-            .failure()
-            .expect("failed generation retains its first failure")
-    }
-
-    /// Compare recovery ownership without exposing either native client.
-    pub fn same(&self, other: &Self) -> bool {
-        self.generation.same(&other.generation)
-    }
-
-    /// Compare the exact client allocation, independently of session identifiers.
-    pub(crate) fn matches(&self, generation: &ClientGeneration) -> bool {
-        self.generation.same(generation)
-    }
-}
-
-/// Proves the failed SDK client's retained stop task has been joined.
-#[derive(Clone)]
-pub struct CollectedClient {
-    failed: FailedGeneration,
-}
-
-impl CollectedClient {
-    /// Identify the generation whose local session tasks may now be collected.
-    pub fn failed_generation(&self) -> &FailedGeneration {
-        &self.failed
-    }
-}
-
-/// Proves all registered session work for a stopped client has been collected.
-pub struct CollectedSessions {
-    failed: FailedGeneration,
-}
-
-impl CollectedSessions {
-    /// Seal the sessions registry's successful collection of this stopped client.
-    pub(crate) fn new(client: &CollectedClient) -> Self {
-        Self {
-            failed: client.failed.clone(),
-        }
-    }
-
-    /// Identify the cache entry that this collection proof may retire.
-    pub(crate) fn failed_generation(&self) -> &FailedGeneration {
-        &self.failed
-    }
-}
-
-enum Collection {
-    Idle,
-    Running(JoinHandle<Result<(), Arc<ProviderError>>>),
-    Complete(Result<(), Arc<ProviderError>>),
-}
-
-/// Share one transport's sticky failure and retained collection ownership.
+/// Share one transport's sticky health and collection state.
 #[derive(Clone)]
 pub(crate) struct ClientGeneration(Arc<GenerationState>);
 
 struct GenerationState {
-    client: Client,
     spill_directory: Option<Arc<SpillDirectory>>,
     stopped: AtomicBool,
-    failure: watch::Sender<Option<ExecutionFault>>,
-    collection: Mutex<Collection>,
+    disconnected: tokio_util::sync::CancellationToken,
 }
 
 impl ClientGeneration {
     /// Bind fresh health to exactly one SDK client allocation.
     pub(super) fn new(client: Client, spill_directory: Option<SpillDirectory>) -> Self {
-        let (failure, _) = watch::channel(None);
         Self(Arc::new(GenerationState {
-            client,
             spill_directory: spill_directory.map(Arc::new),
             stopped: AtomicBool::new(false),
-            failure,
-            collection: Mutex::new(Collection::Idle),
+            disconnected: client.connection_closed(),
         }))
     }
 
@@ -106,7 +35,12 @@ impl ClientGeneration {
 
     /// Get whether this generation is fenced by failure or its SDK stop has completed.
     pub(crate) fn is_stopped(&self) -> bool {
-        self.failure().is_some() || self.0.stopped.load(Ordering::Acquire)
+        self.disconnected() || self.0.stopped.load(Ordering::Acquire)
+    }
+
+    /// Check shared SDK connection health without using a session subscription as proof.
+    pub(crate) fn disconnected(&self) -> bool {
+        self.0.disconnected.is_cancelled()
     }
 
     /// Get positive SDK collection evidence, independently of a transport failure fence.
@@ -119,104 +53,18 @@ impl ClientGeneration {
         self.0.stopped.store(true, Ordering::Release);
     }
 
-    /// Share the first failure directly with every native intake.
-    pub(crate) fn failures(&self) -> watch::Receiver<Option<ExecutionFault>> {
-        self.0.failure.subscribe()
-    }
-
-    /// Read sticky transport health before admitting new session work.
-    pub(crate) fn failure(&self) -> Option<ExecutionFault> {
-        self.0.failure.borrow().clone()
-    }
-
-    /// Reject work on a stopped generation without implicitly replaying it elsewhere.
+    /// Reject work on a disconnected or collected transport.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
-        match self.failure() {
-            Some(reason) => Err(ProviderError::Execution(reason)),
-            None if self.0.stopped.load(Ordering::Acquire) => Err(native_failure(
+        if self.disconnected() {
+            return Err(ProviderError::Execution(ExecutionFault::EventStreamClosed));
+        }
+        if self.is_collected() {
+            return Err(native_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
                 forge_provider_api::error::ProviderFailureKind::SessionMissing,
-            )),
-            None => Ok(()),
-        }
-    }
-
-    /// Fence new requests and publish the first transport failure for owner recovery.
-    pub(crate) fn fail(&self, reason: ExecutionFault) {
-        self.0.failure.send_if_modified(|current| {
-            if current.is_some() {
-                return false;
-            }
-            *current = Some(reason);
-            true
-        });
-    }
-
-    /// Obtain a recovery token after the first failure has been published.
-    pub(crate) fn failed(&self) -> Option<FailedGeneration> {
-        self.0.failure.borrow().as_ref().map(|_| FailedGeneration {
-            generation: self.clone(),
-        })
-    }
-
-
-    /// Join SDK collection with bounded waiting while retaining ownership on cancellation.
-    pub(crate) async fn collect(
-        &self,
-        failed: &FailedGeneration,
-    ) -> Result<CollectedClient, ProviderError> {
-        if !failed.matches(self) {
-            return Err(native_failure(
-                forge_provider_api::error::ProviderOperation::ThreadOpen,
-                forge_provider_api::error::ProviderFailureKind::Rejected,
             ));
         }
-        let mut collection = self.0.collection.lock().await;
-        if matches!(*collection, Collection::Idle) {
-            let client = self.0.client.clone();
-            *collection = Collection::Running(tokio::spawn(async move {
-                client
-                    .stop()
-                    .await
-                    .map_err(|error| Arc::new(super::error::shutdown_failure(error)))
-            }));
-        }
-        if let Collection::Running(task) = &mut *collection {
-            let result = super::operation::wait(task).await.map_err(|_| {
-                ProviderError::Cleanup(Arc::new(ObservationCleanup::new(
-                    failed.failure(),
-                    None,
-                    None,
-                    Some(CleanupFailure::TimedOut),
-                )))
-            })?;
-            *collection = Collection::Complete(result.unwrap_or_else(|_| {
-                Err(Arc::new(native_failure(
-                    forge_provider_api::error::ProviderOperation::Shutdown,
-                    forge_provider_api::error::ProviderFailureKind::Runtime,
-                )))
-            }));
-        }
-        match &*collection {
-            Collection::Complete(Ok(())) => {
-                self.mark_stopped();
-                Ok(CollectedClient {
-                    failed: failed.clone(),
-                })
-            }
-            Collection::Complete(Err(error)) => Err(ProviderError::PreparationCleanup {
-                cause: Box::new(ProviderError::Execution(failed.failure())),
-                cleanup: Box::new(error.as_ref().clone()),
-            }),
-            Collection::Idle | Collection::Running(_) => {
-                unreachable!("collection is complete after joining its retained worker")
-            }
-        }
-    }
-
-    /// Compare identity without allowing old callbacks to target a new transport.
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Ok(())
     }
 }
 

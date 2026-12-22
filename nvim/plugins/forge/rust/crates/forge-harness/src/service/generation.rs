@@ -19,7 +19,7 @@ pub(super) struct GenerationRuntimes {
 struct GenerationState {
     closed: bool,
     runtimes: HashMap<GenerationKey, Arc<GenerationRuntime>>,
-    retired: Vec<Arc<GenerationRuntime>>,
+    retired: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -143,13 +143,12 @@ impl GenerationRuntimes {
         )
         .await;
         let mut failures = Vec::new();
-        for runtime in &state.retired {
-            if let Err(error) = runtime.shutdown().await {
+        while let Some(collector) = state.retired.last_mut() {
+            let result = collector.await.context("join retired utility collector");
+            state.retired.pop();
+            if let Err(error) = result.and_then(|outcome| outcome) {
                 failures.push(format!("retired utility provider: {error:#}"));
             }
-        }
-        if failures.is_empty() {
-            state.retired.clear();
         }
         for (key, outcome) in outcomes {
             match outcome {
@@ -213,7 +212,9 @@ impl GenerationState {
         }
         let runtime = Arc::new(GenerationRuntime::new(providers, key)?);
         if let Some(retired) = self.runtimes.insert(key.clone(), runtime.clone()) {
-            self.retired.push(retired);
+            // Drop the old adapter and trace when their work drains. Keep the
+            // collector result so host shutdown still observes cleanup failures.
+            self.retired.push(tokio::spawn(async move { retired.collect().await }));
         }
         Ok(runtime)
     }

@@ -245,7 +245,7 @@ fn trace_native_interrupt(
 /// Codex answers an interrupt with an invalid-request error, leaving the thread unchanged, in
 /// two windows: after acknowledging `turn/start` but before registering the turn, and after the
 /// turn finished natively. Neither window leaves native work for the interrupt to stop.
-fn interrupt_found_no_active_turn(error: &ProviderError) -> bool {
+pub(super) fn interrupt_found_no_active_turn(error: &ProviderError) -> bool {
     matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
 }
 

@@ -22,7 +22,6 @@ impl CopilotProvider {
         })?;
         let context = operation.context.clone();
         let operation_id = context.id().clone();
-        let _admission = self.initialization_lock.lock().await;
         if let Some(retained) = self.forks.lock().await.get(&operation_id) {
             if retained.context != context || retained.request != request {
                 return Err(failure(

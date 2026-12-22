@@ -391,13 +391,12 @@ impl CodexProvider {
         let collector = tokio::spawn(async move {
             collect_invocation(collector_session, collector_scope, task).await
         });
-        self.operations.lock().await.push((
-            session.binding.id.clone(),
-            Arc::new(forge_provider_runtime::retained_task::RetainedTask::new(
+        session.collectors.lock().await.push(
+            forge_provider_runtime::retained_task::RetainedTask::new(
                 ProviderOperation::TurnStart,
                 collector,
-            )),
-        ));
+            ),
+        );
         started.started().await?;
         dispatched.confirm();
         Ok(InputAcceptance {

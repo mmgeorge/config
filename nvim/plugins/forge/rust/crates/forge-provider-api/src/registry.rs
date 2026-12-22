@@ -104,6 +104,7 @@ pub struct ProviderSource {
 #[derive(Clone)]
 pub struct ProviderInstanceRegistry {
     source: ProviderSource,
+    scope: Option<Arc<dyn Fn() -> ProcessScope + Send + Sync>>,
     state: Arc<Mutex<Instances>>,
     shutdown: Arc<tokio::sync::Mutex<()>>,
 }
@@ -121,7 +122,6 @@ struct Instances {
     resources: HashMap<LaunchKey, ProviderResources>,
     shared: HashMap<LaunchKey, Arc<Instance>>,
     dedicated: Vec<Arc<Instance>>,
-    retired: Vec<Arc<Instance>>,
 }
 
 /// Collect host-owned descendants that the native adapter cannot see.
@@ -145,7 +145,33 @@ enum BindingState {
     Ambiguous,
 }
 
+struct ProcessScope {
+    owner: Arc<dyn forge_process::process::ProcessOwner>,
+    processes: Arc<dyn InstanceProcesses>,
+}
+
+/// Report confirmed transport or process loss without joining the reporting reader.
+#[derive(Clone, Default)]
+pub struct InstanceLossReporter(std::sync::Weak<Instance>);
+
+impl InstanceLossReporter {
+    /// Fence only the generation that installed this reporter. Disposal owns the join.
+    pub fn report(&self) {
+        let Some(instance) = self.0.upgrade() else {
+            return;
+        };
+        let Some(Ok(registered)) = instance.started.get() else {
+            return;
+        };
+        let id =
+            crate::OperationId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is nonempty");
+        let context = OperationContext::unbounded(id, crate::OperationCancellation::channel().1);
+        ProviderInstanceRegistry::begin_shutdown(&instance, registered, context, false);
+    }
+}
+
 struct Instance {
+    scope: Option<ProcessScope>,
     replacement: OnceLock<Result<std::sync::Weak<Instance>, ProviderError>>,
     bindings: Mutex<HashMap<crate::BindingId, BindingState>>,
     shutdown: Mutex<Option<ShutdownResult>>,
@@ -158,6 +184,7 @@ struct Instance {
 impl Default for Instance {
     fn default() -> Self {
         Self {
+            scope: None,
             replacement: OnceLock::new(),
             bindings: Mutex::default(),
             shutdown: Mutex::default(),
@@ -306,8 +333,26 @@ impl ProviderInstanceRegistry {
     pub fn new(source: ProviderSource) -> Self {
         Self {
             source,
+            scope: None,
             state: Arc::new(Mutex::new(Instances::default())),
             shutdown: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Supply containment for a newly allocated shared instance only.
+    pub fn with_process_scope<T>(&self, create: impl Fn() -> T + Send + Sync + 'static) -> Self
+    where
+        T: InstanceProcesses + forge_process::process::ProcessOwner + 'static,
+    {
+        Self {
+            scope: Some(Arc::new(move || {
+                let scope = Arc::new(create());
+                ProcessScope {
+                    owner: scope.clone(),
+                    processes: scope,
+                }
+            })),
+            ..self.clone()
         }
     }
 
@@ -383,25 +428,27 @@ impl ProviderInstanceRegistry {
                 return Err(registry_closed());
             }
             let instance = if let Some(key) = key {
-                if state.shared.get(key).is_some_and(|instance| {
-                    *instance.invalidated.borrow() && !instance.collected.load(Ordering::Acquire)
-                }) {
-                    return Err(ProviderError::MutationUnconfirmed);
+                if let Some(instance) = state.shared.get(key) {
+                    let active = !*instance.invalidated.borrow();
+                    if active
+                        && let Some(Ok(registered)) = instance.started.get()
+                        && !registered.adapter().instance_healthy()
+                    {
+                        InstanceLossReporter(Arc::downgrade(instance)).report();
+                    }
+                    if *instance.invalidated.borrow() && !instance.collected.load(Ordering::Acquire) {
+                        return Err(ProviderError::MutationUnconfirmed);
+                    }
                 }
-                if state.shared.get(key).is_some_and(|instance| {
-                    *instance.invalidated.borrow()
-                        || instance.started.get().is_some_and(|started| {
-                            started.as_ref().is_ok_and(|registration| !registration.adapter().instance_healthy())
-                        })
-                })
-                    && let Some(retired) = state.shared.remove(key)
+                if state.shared.get(key).is_some_and(|instance| *instance.invalidated.borrow())
                 {
-                    // Existing leases keep their exact instance and callback identities. The
-                    // registry retains any unfinished native collection until shutdown.
-                    state.retired.push(retired);
+                    state.shared.remove(key);
                     state.resources.remove(key);
                 }
-                state.shared.entry(key.clone()).or_default().clone()
+                state.shared.entry(key.clone()).or_insert_with(|| Arc::new(Instance {
+                    scope: self.scope.as_ref().map(|create| create()),
+                    ..Instance::default()
+                })).clone()
             } else {
                 let instance = Arc::new(Instance::default());
                 state.dedicated.retain(|retained| {
@@ -419,7 +466,13 @@ impl ProviderInstanceRegistry {
         // Local construction may fail or block. Waiters on other keys remain independent.
         let start = instance
             .started
-            .get_or_init(|| self.source.create(launch, runtime_root, purpose, resources));
+            .get_or_init(|| {
+                let mut resources = resources;
+                resources.workspace = Some(launch_key.workspace.clone());
+                resources.process_owner = instance.scope.as_ref().map(|scope| scope.owner.clone());
+                resources.loss = InstanceLossReporter(Arc::downgrade(&instance));
+                self.source.create(launch, runtime_root, purpose, resources)
+            });
         start
             .as_ref()
             .map_err(|error| {
@@ -455,11 +508,20 @@ impl ProviderInstanceRegistry {
         registered: &RegisteredProvider,
         context: OperationContext,
     ) -> Result<(), ProviderError> {
-        let result = {
+        await_shutdown(Self::begin_shutdown(instance, registered, context, true)).await
+    }
+
+    fn begin_shutdown(
+        instance: &Arc<Instance>,
+        registered: &RegisteredProvider,
+        context: OperationContext,
+        retry_failed: bool,
+    ) -> ShutdownResult {
+        {
             let mut current = instance.shutdown.lock().unwrap();
             // The worker owns the only sender until it publishes its result.
             if let Some(result) = current.as_ref()
-                && (result.has_changed().is_ok() || instance.collected.load(Ordering::Acquire))
+                && (!retry_failed || result.has_changed().is_ok() || instance.collected.load(Ordering::Acquire))
             {
                 result.clone()
             } else {
@@ -477,8 +539,7 @@ impl ProviderInstanceRegistry {
                 });
                 result
             }
-        };
-        await_shutdown(result).await
+        }
     }
 
     async fn dispose(
@@ -487,7 +548,9 @@ impl ProviderInstanceRegistry {
         context: OperationContext,
     ) -> Result<(), ProviderError> {
         let scopes = instance.processes.lock().unwrap().iter()
-            .filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>();
+            .filter_map(std::sync::Weak::upgrade)
+            .chain(instance.scope.iter().map(|scope| scope.processes.clone()))
+            .collect::<Vec<_>>();
         for scope in &scopes {
             scope.fence();
         }
@@ -543,7 +606,6 @@ impl ProviderInstanceRegistry {
                 .values()
                 .cloned()
                 .chain(state.dedicated.iter().cloned())
-                .chain(state.retired.iter().cloned())
                 .collect::<Vec<_>>()
         };
         let mut failures = Vec::new();
@@ -567,11 +629,6 @@ impl ProviderInstanceRegistry {
                     .load(std::sync::atomic::Ordering::Acquire)
             });
             state.dedicated.retain(|instance| {
-                !instance
-                    .collected
-                    .load(std::sync::atomic::Ordering::Acquire)
-            });
-            state.retired.retain(|instance| {
                 !instance
                     .collected
                     .load(std::sync::atomic::Ordering::Acquire)

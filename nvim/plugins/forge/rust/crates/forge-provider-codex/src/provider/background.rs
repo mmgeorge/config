@@ -5,6 +5,7 @@ use super::turn::publish_event;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::{ProviderError, ProviderFailure};
+use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
@@ -80,6 +81,10 @@ pub(super) async fn start_background_reader(
             let mut message = match received {
                 Ok(message) => message,
                 Err(error) => {
+                    if retained.runtime.report_exit().await {
+                        return Ok(());
+                    }
+                    let socket_lost = retained.rpc.lock().await.transport_lost();
                     let observation = match &error {
                         ProviderError::Execution(observation)
                         | ProviderError::Delivery(events::EventDeliveryError::Execution(
@@ -97,11 +102,16 @@ pub(super) async fn start_background_reader(
                         }
                         _ => forge_provider_api::ExecutionFault::CompletionUnconfirmed,
                     };
-                    return Err(
-                        invalidate_background_observer(&retained, error, observation).await,
-                    );
+                    let error = invalidate_background_observer(&retained, error, observation).await;
+                    return if socket_lost { Ok(()) } else { Err(error) };
                 }
             };
+            let parameters = super::turn::NoticeParameters::deserialize(&message.params).unwrap_or_default();
+            if parameters.thread_id.is_some_and(|thread| thread != retained.history_id().as_str())
+                && message.id.is_none()
+            {
+                continue;
+            }
             retained.mcp_context.lock().await.normalize(&mut message);
             if !message.method.is_empty()
                 && let Some(id) = &message.id

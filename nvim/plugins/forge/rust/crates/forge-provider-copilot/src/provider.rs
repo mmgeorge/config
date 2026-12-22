@@ -19,14 +19,14 @@ mod todos;
 mod turn;
 mod usage;
 
-use self::callbacks::{CallbackRouter, NativeCallbackRouter};
+use self::callbacks::CallbackRouter;
 use crate::handle::CopilotSession;
 use crate::runtime::CopilotRuntime;
 use crate::sessions::CopilotSessions;
 use crate::turn::CopilotTurnEvent;
 use async_trait::async_trait;
 use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
-use forge_provider_api::events::{self, ProviderEventSink, ProviderEventStream};
+use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringAcceptance,
     SteeringRequest,
@@ -35,7 +35,8 @@ use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
 use forge_provider_api::{
     CancelRequest, CompactionResult, ConfiguredSession, InputRetractOutcome, InputRetractRequest,
     OpenedSession, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
-    ProviderOperation, SessionConfiguration, SessionForkRequest, TurnInterruptResult,
+    ProviderOperation, ProviderSessionId, SessionConfiguration, SessionForkRequest, ThreadId,
+    TurnInterruptResult,
 };
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
@@ -256,7 +257,6 @@ struct BindingState {
     name: Arc<forge_provider_runtime::thread_name::ThreadName>,
     open_operation: forge_provider_api::OperationId,
     owner: forge_provider_api::ThreadId,
-    runtime: Arc<CopilotRuntime>,
     session: RwLock<Arc<CopilotSession>>,
     request: Mutex<SessionRequest>,
     reported_event_types: crate::events::decoder::ReportedEventTypes,
@@ -295,7 +295,8 @@ struct BindingState {
     terminals: Arc<Mutex<super::terminal::TerminalRegistry>>,
     terminals_collected: std::sync::atomic::AtomicBool,
     native_retired: std::sync::atomic::AtomicBool,
-    history_deleted: std::sync::atomic::AtomicBool,
+    history_cleanup: crate::history_cleanup::HistoryCleanup,
+    retirement: Mutex<()>,
 }
 
 struct RetainedFork {
@@ -402,18 +403,19 @@ impl BindingState {
     }
 }
 
+type OpeningSessions = std::sync::Mutex<HashMap<ThreadId, Option<ProviderSessionId>>>;
+
 /// Own Copilot SDK sessions, callback routers, and normalized event streams.
 #[derive(Clone)]
 pub struct CopilotProvider {
-    /// Own read-only discovery and supply configuration for dedicated binding runtimes.
-    runtime: Arc<CopilotRuntime>,
+    /// One native client for every binding in the allocated instance.
+    pub(super) runtime: Arc<CopilotRuntime>,
     /// Cache the workspace model list across compatible provider leases.
     pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
-    binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
     sessions: Arc<CopilotSessions>,
     bindings: Arc<Mutex<HashMap<BindingId, Arc<BindingState>>>>,
     owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
-    initialization_lock: Arc<Mutex<()>>,
+    opening: Arc<OpeningSessions>,
     shutdown_lock: Arc<Mutex<()>>,
     operations: Arc<Operations>,
     pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
@@ -428,11 +430,10 @@ impl CopilotProvider {
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
             model_catalog: Default::default(),
-            binding_runtimes: Default::default(),
-            sessions: Arc::new(CopilotSessions::new()),
+                    sessions: Arc::new(CopilotSessions::new()),
             bindings: Arc::new(Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
-            initialization_lock: Arc::new(Mutex::new(())),
+            opening: Default::default(),
             shutdown_lock: Arc::new(Mutex::new(())),
             operations: Arc::new(Operations::new()),
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
@@ -444,12 +445,10 @@ impl CopilotProvider {
 
     /// Attach an externally launched Copilot SDK transport before opening its first session.
     ///
-    /// Supply the owning thread for an interactive client, or `None` for discovery and
-    /// persisted history. The caller owns the process and passes its private spill directory
+    /// The caller owns the process and passes its private spill directory
     /// when it configured one. The first operation validates the runtime version.
     pub async fn attach_streams<R, W>(
         &self,
-        thread: Option<&forge_provider_api::ThreadId>,
         reader: R,
         writer: W,
         workspace: PathBuf,
@@ -460,18 +459,13 @@ impl CopilotProvider {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let _shutdown = self.shutdown_lock.lock().await;
-        let _admission = self.initialization_lock.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
             ));
         }
-        let runtime = match thread {
-            Some(thread) => self.binding_runtime(thread).await?,
-            None => self.runtime.clone(),
-        };
-        runtime
+        self.runtime
             .attach_streams(reader, writer, workspace, spill_directory)
             .await
     }
@@ -497,101 +491,14 @@ impl CopilotProvider {
         }
         state.ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
     }
-
-    /// Retain the current process until collection succeeds before reserving its replacement.
-    async fn binding_runtime(
-        &self,
-        owner: &forge_provider_api::ThreadId,
-    ) -> Result<Arc<CopilotRuntime>, ProviderError> {
-        let current = self.binding_runtimes.lock().await.get(owner).cloned();
-        if let Some(runtime) = current {
-            if !runtime.admission_closed() {
-                return Ok(runtime);
-            }
-            runtime.shutdown().await?;
-        }
-        let mut runtimes = self.binding_runtimes.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
-            ));
-        }
-        let runtime = Arc::new(self.runtime.cleanup_runtime());
-        runtimes.insert(owner.clone(), runtime.clone());
-        Ok(runtime)
-    }
-
-    /// Collect a failed process and its local work before permitting a replacement binding.
-    async fn collect_failed_runtime(
-        &self,
-        runtime: &Arc<CopilotRuntime>,
-    ) -> Result<(), ProviderError> {
-        let _recovery = runtime.recovery.lock().await;
-        let Some(failed) = runtime.failed_generation().await else {
-            return Ok(());
-        };
-        self.model_catalog.invalidate();
-        self.sessions.fail_generation(&failed).await?;
-        let retained = self
-            .bindings
-            .lock()
-            .await
-            .values()
-            .filter(|state| Arc::ptr_eq(&state.runtime, runtime))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut bindings = Vec::new();
-        for state in retained {
-            if state.session.read().await.belongs_to(&failed) {
-                drop(self.pending_inputs.fence_binding(&state.binding.id));
-                state
-                    .sink
-                    .fail(events::EventDeliveryError::Execution(failed.failure()));
-                state.callbacks.retire_all(&state.binding.id).await?;
-                bindings.push(state);
-            }
-        }
-        let client = runtime.collect_failed_client(&failed).await?;
-        let sessions = self.sessions.collect_failed_generation(&client).await?;
-        for state in &bindings {
-            // The failed native RPC generation is joined before waiting for preparation handoff.
-            super::operation::wait(self.pending_inputs.cancel_binding(&state.binding.id))
-                .await
-                .map_err(|_| {
-                    ProviderError::from(
-                        ProviderFailure::new(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Timeout,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Collection,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        ),
-                    )
-                })?;
-            // The observer already published terminal failure; only collection itself can block recovery.
-            let _terminal = state.collect_execution().await?;
-            if let Some(shell) = state.callbacks.shell() {
-                shell.start_close().await.await?;
-            }
-        }
-        runtime.finish_recovery(sessions).await?;
-        for state in bindings {
-            self.closed_bindings
-                .lock()
-                .expect("closed binding registry is not poisoned")
-                .insert(state.binding.id.clone());
-            self.bindings.lock().await.remove(&state.binding.id);
-            self.binding_runtimes.lock().await.remove(&state.owner);
-            self.owners.lock().await.remove(&state.owner);
-        }
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for CopilotProvider {
+    fn instance_healthy(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
     async fn capabilities(
         &self,
         binding: Option<&BindingId>,

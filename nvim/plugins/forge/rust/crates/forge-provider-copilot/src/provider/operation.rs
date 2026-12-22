@@ -142,7 +142,6 @@ impl CopilotProvider {
                 }
             }
             InterruptedResource::Opening { owner, operation } => {
-                let _initialization = self.initialization_lock.lock().await;
                 let binding = self.owners.lock().await.get(&owner).cloned();
                 if let Some(binding) = binding {
                     let state = self.bindings.lock().await.get(&binding).cloned();

@@ -1,8 +1,9 @@
+use copilot_sdk::{CliProgram, Client, ClientOptions};
 use forge_process::process::ProcessOwner;
 use forge_provider_api::ProviderError;
-use copilot_sdk::{CliProgram, Client, ClientOptions};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::{path::PathBuf, process::Stdio};
+use forge_provider_api::registry::InstanceLossReporter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{path::PathBuf, process::Stdio, sync::Arc};
 use tokio::sync::Mutex;
 
 use super::file_change::SpillDirectory;
@@ -36,28 +37,30 @@ impl RuntimeClient {
 /// Owns the native client process and retains its collection task across waiter cancellation.
 pub struct CopilotRuntime {
     command: Vec<String>,
+    workspace: Option<PathBuf>,
     client: Mutex<Option<RuntimeClient>>,
     initializing: Mutex<()>,
-    starts: AtomicU64,
+    owner: Option<Arc<dyn ProcessOwner>>,
+    loss: InstanceLossReporter,
     closed: AtomicBool,
     cancelled: tokio_util::sync::CancellationToken,
-    process: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
+    process: Arc<Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>>,
     shutdown: Mutex<Shutdown>,
-    pub(super) recovery: Mutex<()>,
 }
 
 impl CopilotRuntime {
     pub fn new(command: Vec<String>) -> Self {
         Self {
             command,
+            workspace: None,
             client: Mutex::new(None),
             initializing: Mutex::new(()),
-            starts: AtomicU64::new(0),
+            owner: None,
+            loss: InstanceLossReporter::default(),
             closed: AtomicBool::new(false),
             cancelled: tokio_util::sync::CancellationToken::new(),
-            process: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
             shutdown: Mutex::new(Shutdown::Idle),
-            recovery: Mutex::new(()),
         }
     }
 
@@ -66,9 +69,14 @@ impl CopilotRuntime {
         self.cancelled.cancel();
     }
 
-    /// Report whether this runtime refuses every later open.
-    pub(super) fn admission_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+    /// Set the instance containment and loss destination before starting any work.
+    pub(super) fn supervise(
+        &mut self,
+        resources: &forge_provider_api::registration::ProviderResources,
+    ) {
+        self.workspace = resources.workspace().map(PathBuf::from);
+        self.owner = resources.process_owner();
+        self.loss = resources.loss_reporter();
     }
 
     /// Bind an externally supplied transport before this runtime starts a client.
@@ -91,7 +99,7 @@ impl CopilotRuntime {
                 forge_provider_api::error::ProviderFailureKind::Rejected,
             ));
         }
-        *client = Some(RuntimeClient::Unvalidated(CopilotClient::new(
+        let transport = CopilotClient::new(
             Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, workspace).map_err(|error| {
                 super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
@@ -100,7 +108,9 @@ impl CopilotRuntime {
                 )
             })?,
             spill_directory,
-        )));
+        );
+        self.watch_transport(&transport);
+        *client = Some(RuntimeClient::Unvalidated(transport));
         Ok(())
     }
 
@@ -109,15 +119,6 @@ impl CopilotRuntime {
         &self,
         workspace: &str,
     ) -> Result<super::handle::CopilotClient, ProviderError> {
-        self.client_with_process_owner(workspace, None).await
-    }
-
-    /// Start a configured CLI under the binding's process owner when one was supplied.
-    pub(super) async fn client_with_process_owner(
-        &self,
-        workspace: &str,
-        owner: Option<&dyn ProcessOwner>,
-    ) -> Result<CopilotClient, ProviderError> {
         let _initializing = self.initializing.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(provider_failure(
@@ -136,10 +137,19 @@ impl CopilotRuntime {
                 let native = tokio::select! {
                     biased;
                     () = self.cancelled.cancelled() => Err(ProviderError::Cancelled),
-                    started = self.start(workspace, owner) => started,
+                    started = self.start(workspace, self.owner.as_deref()) => started,
                 };
-                let started = native?;
-                self.starts.fetch_add(1, Ordering::Relaxed);
+                let started = match native {
+                    Ok(started) => started,
+                    Err(error) => {
+                        if !self.cancelled.is_cancelled() {
+                            self.close_admission();
+                            self.loss.report();
+                        }
+                        return Err(error);
+                    }
+                };
+                self.watch_transport(&started);
                 *self.client.lock().await = Some(RuntimeClient::Unvalidated(started.clone()));
                 started
             }
@@ -152,17 +162,9 @@ impl CopilotRuntime {
         let validation = match validation {
             Ok(validation) => validation,
             Err(error) => {
-                // Keep the provisional transport addressable until cleanup proves its exit.
-                if self.cancelled.is_cancelled() {
-                    return Err(error);
-                }
-                if let Err(cleanup) = self.stop_client(&transport).await {
-                    return Err(ProviderError::Combined {
-                        primary: Box::new(error),
-                        secondary: vec![cleanup],
-                    });
-                }
-                self.client.lock().await.take();
+                // Keep the provisional client owned by this generation for registry disposal.
+                self.close_admission();
+                self.loss.report();
                 return Err(error);
             }
         };
@@ -186,6 +188,10 @@ impl CopilotRuntime {
         workspace: &str,
         owner: Option<&dyn ProcessOwner>,
     ) -> Result<CopilotClient, ProviderError> {
+        let workspace = self
+            .workspace
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(workspace));
         let spill_directory = SpillDirectory::new().ok();
         let explicit = self.command.first().map(PathBuf::from);
         let configured = explicit.clone().or_else(|| {
@@ -215,6 +221,7 @@ impl CopilotRuntime {
                 .take()
                 .expect("configured Copilot stdout is piped");
             *self.process.lock().await = Some(process);
+            self.watch_process();
             let client = Client::from_streams(
                 copilot_sdk::ClientMode::CodingAgent,
                 reader,
@@ -248,12 +255,15 @@ impl CopilotRuntime {
         let options = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
             .with_runtime(copilot_sdk::RuntimeConnection::SpawnedStdio(options));
         let client = Client::start(options).await.map_err(start_error)?;
-        if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
+        let transport = CopilotClient::new(client, spill_directory);
+        if let (Some(owner), Some(process_id)) = (owner, transport.inner.pid()) {
+            // Retain the launched client even when process containment cannot adopt it.
+            *self.client.lock().await = Some(RuntimeClient::Unvalidated(transport.clone()));
             owner
                 .adopt_external(process_id)
                 .map_err(|_| process_error())?;
         }
-        Ok(CopilotClient::new(client, spill_directory))
+        Ok(transport)
     }
 
     async fn stop_process(&self) -> Result<(), ProviderError> {
@@ -278,72 +288,72 @@ impl CopilotRuntime {
     }
 
     async fn stop_retained_transport(&self) -> Result<(), ProviderError> {
-        match self.client.lock().await.as_ref() {
-            Some(RuntimeClient::Ready { client, .. }) => {
-                client
-                    .generation
-                    .fail(forge_provider_api::ExecutionFault::CompletionUnconfirmed);
-                client.force_stop();
-            }
-            Some(RuntimeClient::Unvalidated(client)) => client.force_stop(),
-            None => {}
+        if let Some(client) = self.client.lock().await.as_ref() {
+            client.client().force_stop();
         }
         self.stop_process().await
     }
 
-    /// Identify the failed cached client without starting or replacing any native work.
-    pub async fn failed_generation(&self) -> Option<super::client_generation::FailedGeneration> {
-        match self.client.lock().await.as_ref() {
-            Some(RuntimeClient::Ready { client, .. }) => client.generation.failed(),
-            Some(RuntimeClient::Unvalidated(_)) | None => None,
-        }
+    /// Monitor a managed root even when a descendant retains its stdio pipe.
+    fn watch_process(&self) {
+        let process = Arc::downgrade(&self.process);
+        let cancelled = self.cancelled.clone();
+        let loss = self.loss.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => return,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+                let Some(process) = process.upgrade() else {
+                    return;
+                };
+                let result = {
+                    let mut retained = process.lock().await;
+                    let Some(child) = retained.as_mut() else {
+                        return;
+                    };
+                    forge_process::process::root_exited(child.as_mut())
+                };
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        loss.report();
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Copilot process exit check failed");
+                        return;
+                    }
+                }
+            }
+        });
     }
 
-    /// Collect only the failed cached client after its affected callback owners are fenced.
-    pub async fn collect_failed_client(
-        &self,
-        failed: &super::client_generation::FailedGeneration,
-    ) -> Result<super::client_generation::CollectedClient, ProviderError> {
-        let current = {
-            let _initializing = self.initializing.lock().await;
-            self.client.lock().await.clone()
-        };
-        match current {
-            Some(RuntimeClient::Ready { client, .. }) if failed.matches(&client.generation) => {
-                let collected = client.generation.collect(failed).await?;
-                self.wait_process().await?;
-                Ok(collected)
+    /// Report an SDK connection closing even when no conversation is active.
+    fn watch_transport(&self, client: &CopilotClient) {
+        let disconnected = client.inner.connection_closed();
+        let closing = self.cancelled.clone();
+        let loss = self.loss.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = closing.cancelled() => {}
+                () = disconnected.cancelled() => {
+                    loss.report();
+                }
             }
-            Some(RuntimeClient::Ready { .. }) | Some(RuntimeClient::Unvalidated(_)) | None => {
-                Err(provider_failure(
-                    forge_provider_api::error::ProviderOperation::ThreadOpen,
-                    forge_provider_api::error::ProviderFailureKind::Rejected,
-                ))
-            }
-        }
+        });
     }
 
-    /// Retire the stopped cache entry only after all of its registered session work is joined.
-    pub async fn finish_recovery(
-        &self,
-        sessions: super::client_generation::CollectedSessions,
-    ) -> Result<(), ProviderError> {
-        let _initializing = self.initializing.lock().await;
-        let mut current = self.client.lock().await;
-        match current.as_ref() {
-            Some(RuntimeClient::Ready { client, .. })
-                if sessions.failed_generation().matches(&client.generation) =>
-            {
-                current.take();
-                Ok(())
-            }
-            Some(RuntimeClient::Ready { .. }) | Some(RuntimeClient::Unvalidated(_)) | None => {
-                Err(provider_failure(
-                    forge_provider_api::error::ProviderOperation::Shutdown,
-                    forge_provider_api::error::ProviderFailureKind::Rejected,
-                ))
-            }
-        }
+    /// Check transport failure without starting any SDK operations.
+    pub(super) async fn transport_lost(&self) -> bool {
+        self.client
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|state| state.client().inner.connection_closed().is_cancelled())
     }
 
     pub async fn shutdown(&self) -> Result<(), ProviderError> {
@@ -352,13 +362,21 @@ impl CopilotRuntime {
             let _initializing = self.initializing.lock().await;
             self.client.lock().await.clone()
         };
+        let transport_lost = self.transport_lost().await;
         let mut shutdown = self.shutdown.lock().await;
         if matches!(*shutdown, Shutdown::Idle | Shutdown::Complete(Err(_))) {
             *shutdown = Shutdown::Running(tokio::spawn(async move {
                 match client {
-                    Some(client) => client.client().stop().await.map_err(|error| {
-                        std::sync::Arc::new(super::error::shutdown_failure(error))
-                    }),
+                    Some(client) => {
+                        let result = client.client().stop().await;
+                        if transport_lost && result.as_ref().is_err_and(only_cancelled_requests) {
+                            // Detach cannot succeed after EOF. Process and containment
+                            // collection are verified before disposal can complete.
+                            client.client().generation.mark_stopped();
+                            return Ok(());
+                        }
+                        result.map_err(|error| Arc::new(super::error::shutdown_failure(error)))
+                    }
                     None => Ok(()),
                 }
             }));
@@ -378,14 +396,6 @@ impl CopilotRuntime {
         self.wait_process().await?;
         self.client.lock().await.take();
         Ok(())
-    }
-
-    async fn stop_client(&self, client: &CopilotClient) -> Result<(), ProviderError> {
-        client
-            .stop()
-            .await
-            .map_err(super::error::shutdown_failure)?;
-        self.wait_process().await
     }
 
     /// Reap a Forge-owned child after the SDK finishes shutting down its transport.
@@ -446,6 +456,15 @@ fn start_error(error: copilot_sdk::Error) -> ProviderError {
         kind,
         error,
     )
+}
+
+fn only_cancelled_requests(error: &copilot_sdk::StopErrors) -> bool {
+    error.errors().iter().all(|error| {
+        matches!(
+            error.kind(),
+            copilot_sdk::ErrorKind::Protocol(copilot_sdk::ProtocolErrorKind::RequestCancelled)
+        )
+    })
 }
 
 fn provider_failure(

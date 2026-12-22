@@ -105,7 +105,7 @@ impl CodexProvider {
             .mcp_aliases()
             .into_keys()
             .collect::<Vec<_>>();
-        let runtime = session.runtime.lock().await.clone();
+        let runtime = session.runtime.clone();
         let connection = match runtime.connect().await {
             Ok(connection) => connection,
             Err(error) => {
@@ -116,7 +116,7 @@ impl CodexProvider {
                 ));
             }
         };
-        let next_rpc = Arc::new(NativeRpc::new(connection));
+        let next_rpc = Arc::new(NativeRpc::new(connection, runtime.clone()));
         session.retired_rpcs.lock().await.push(next_rpc.clone());
         let resumed = async {
             let validated = initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)

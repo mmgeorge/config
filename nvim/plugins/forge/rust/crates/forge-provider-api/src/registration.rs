@@ -85,10 +85,28 @@ pub type ProviderFactory =
 /// Share discovery across compatible launches without sharing binding ownership.
 #[derive(Clone, Default)]
 pub struct ProviderResources {
+    pub(crate) workspace: Option<PathBuf>,
+    pub(crate) process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
+    pub(crate) loss: crate::registry::InstanceLossReporter,
     models: Arc<OnceLock<Arc<dyn Any + Send + Sync>>>,
 }
 
 impl ProviderResources {
+    /// Get the workspace selected by registry allocation, independent of the first operation.
+    pub fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
+    }
+
+    /// Get the process owner retained for the entire shared generation.
+    pub fn process_owner(&self) -> Option<Arc<dyn forge_process::process::ProcessOwner>> {
+        self.process_owner.clone()
+    }
+
+    /// Get the generation-specific failure signal for the native supervisor.
+    pub fn loss_reporter(&self) -> crate::registry::InstanceLossReporter {
+        self.loss.clone()
+    }
+
     /// Get the catalog type chosen by this registration, including native-only metadata.
     /// Every factory call for the same launch key must use the same entry type.
     pub fn model_catalog<T: Send + Sync + 'static>(&self) -> Arc<SharedModels<T>> {

@@ -7,10 +7,9 @@
 //!
 //! # Connection and session state
 //!
-//! [CopilotProvider] keeps an SDK runtime per interactive thread. Discovery
-//! uses a separate runtime. A generation-only provider reuses its runtime and
-//! accepts only temporary sessions. [CopilotProvider::attach_streams] lets a
-//! caller supply the SDK transport for a thread or for discovery.
+//! [CopilotProvider] shares a single SDK client across bindings and discovery.
+//! Temporary generation has its own native session and tool policy.
+//! [CopilotProvider::attach_streams] accepts a caller-owned SDK transport.
 //!
 //! `provider/open.rs` binds the Forge thread to a new or resumed Copilot
 //! session. Copilot discovers its native skills and MCP servers. `session.rs`
@@ -98,6 +97,7 @@ mod file_change;
 #[cfg(test)]
 mod fixture;
 mod handle;
+mod history_cleanup;
 mod history_repair;
 mod input;
 mod instructions;

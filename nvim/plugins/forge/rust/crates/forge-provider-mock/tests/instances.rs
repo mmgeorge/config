@@ -112,12 +112,58 @@ async fn new_session_replaces_a_failed_runtime_without_reopening_its_bindings() 
     first.adapter().shutdown(context("lost")).await.unwrap();
     assert!(!first.healthy());
 
+    assert!(matches!(
+        registry.acquire(launch(), root.clone(), &root, ProviderPurpose::Session),
+        Err(ProviderError::MutationUnconfirmed)
+    ));
+    assert!(first.invalidated());
+    first.confirm_recovery().await.unwrap();
     let next = acquire(ProviderPurpose::Session);
     assert!(next.healthy());
     assert!(next.adapter().capabilities(Some(&old.binding.id)).await.is_err());
     let opened = next.adapter().thread_open(context("new"), session_request("nursery")).await.unwrap();
     let sibling = acquire(ProviderPurpose::Generation);
     assert!(sibling.adapter().capabilities(Some(&opened.binding.id)).await.is_ok());
+    registry.shutdown(context("shutdown")).await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_loss_reports_fence_only_the_generation_that_started_the_monitor() {
+    use forge_provider_api::registry::InstanceLossReporter;
+    use std::sync::OnceLock;
+
+    static FIRST: OnceLock<InstanceLossReporter> = OnceLock::new();
+    const MONITORED: &[ProviderDefinition] = &[ProviderDefinition {
+        create: |launch, root, resources| {
+            FIRST.get_or_init(|| resources.loss_reporter());
+            (REGISTRATION.create)(launch, root, resources)
+        },
+        ..REGISTRATION
+    }];
+    let registry = ProviderInstanceRegistry::from(ProviderCatalog::new(MONITORED).unwrap());
+    let root = runtime_root();
+    let acquire = |purpose| {
+        registry
+            .acquire(launch(), root.clone(), &root, purpose)
+            .unwrap()
+    };
+    let discovery = acquire(ProviderPurpose::Discovery);
+    let generation = acquire(ProviderPurpose::Generation);
+    let session = acquire(ProviderPurpose::Session);
+    let monitor = FIRST.get().unwrap();
+    monitor.report();
+    monitor.report();
+    assert!(discovery.invalidated() && generation.invalidated() && session.invalidated());
+    session.confirm_recovery().await.unwrap();
+    let replacement = registry
+        .replacement(&session, launch(), root.clone(), &root)
+        .unwrap();
+    monitor.report();
+    assert!(replacement.healthy());
+    assert!(Arc::ptr_eq(
+        replacement.adapter(),
+        acquire(ProviderPurpose::Generation).adapter()
+    ));
     registry.shutdown(context("shutdown")).await.unwrap();
 }
 

@@ -1,5 +1,7 @@
 // This fixture builds storage through a handle of its own, outside any running host.
 #![allow(clippy::disallowed_methods)]
+#[path = "provider_multiplexing/cases.rs"]
+mod provider_multiplexing;
 mod support;
 use forge::rpc::{
     Comparison, GenerationInput, GenerationRequest, HostInitialize, Initialized, SessionOpening,
@@ -32,6 +34,7 @@ struct BrokerProcess {
     stdin: ChildStdin,
     stdout: std::sync::mpsc::Receiver<std::io::Result<String>>,
     pending_response: std::collections::HashMap<u64, Response>,
+    provider_notices: Vec<forge_protocol::message::SessionEvent>,
     consumed_bytes: usize,
     consumed_frames: usize,
     next_query_id: u64,
@@ -60,6 +63,7 @@ impl BrokerProcess {
             stdin,
             stdout,
             pending_response: Default::default(),
+            provider_notices: Vec::new(),
             consumed_bytes: 0,
             consumed_frames: 0,
             next_query_id: 10_000,
@@ -97,6 +101,11 @@ impl BrokerProcess {
             .expect("broker did not produce a JSONL message within 30 seconds")
             .unwrap();
         let message = forge_protocol::codec::from_str(&line).unwrap();
+        if let Message::Event(event) = &message
+            && event.event == "provider_event"
+        {
+            self.provider_notices.push(event.clone());
+        }
         self.consumed_bytes += line.len() + 1;
         self.consumed_frames += 1;
         let credit = credit(self.consumed_bytes, self.consumed_frames);

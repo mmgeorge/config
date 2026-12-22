@@ -30,7 +30,7 @@ impl CodexProvider {
             session.check_input_admission(operation)?;
             (
                 session.rpc.lock().await.shared(),
-                session.runtime.lock().await.clone(),
+                session.runtime.clone(),
                 session.history_id(),
                 session.native_model_provider.lock().await.clone(),
             )
@@ -42,7 +42,7 @@ impl CodexProvider {
         else {
             return Ok(None);
         };
-        let inspection = NativeRpc::new(connection);
+        let inspection = NativeRpc::control(connection);
         // Keep the optional estimate from consuming the budget for quota and socket collection.
         let estimate_budget = crate::operation::current()
             .and_then(|native| native.context.remaining())
@@ -67,7 +67,7 @@ impl CodexProvider {
             struct UsageReply {
                 thread_usage: CodexThreadUsage,
             }
-            let estimate_rpc = NativeRpc::new(connection);
+            let estimate_rpc = NativeRpc::control(connection);
             let read = async {
                 initialize_connection(&estimate_rpc, &self.command, operation).await?;
                 estimate_rpc

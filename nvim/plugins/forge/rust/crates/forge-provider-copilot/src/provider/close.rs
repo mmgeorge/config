@@ -5,21 +5,23 @@ use super::callbacks::NativeCallbackRouter;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, SessionHistory};
 use forge_provider_runtime::error::failure;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl CopilotProvider {
     pub(super) async fn close_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        // A failed generation has revoked native session operations. Retire its transport
-        // and collect the bindings attached to that exact generation.
-        let bound = self.bindings.lock().await.get(binding).cloned();
-        if let Some(state) = bound {
-            self.collect_failed_runtime(&state.runtime).await?;
-        }
         let pending_preparation = self.pending_inputs.fence_binding(binding);
         let Some(state) = self.bindings.lock().await.get(binding).cloned() else {
             return crate::operation::wait(pending_preparation).await;
         };
+        let _retirement = state.retirement.lock().await;
+        if self
+            .closed_bindings
+            .lock()
+            .expect("closed binding registry is not poisoned")
+            .contains(binding)
+        {
+            return Ok(());
+        }
         // Revoke authority before waiting for any admitted mutation or native I/O.
         state.closing.store(true, Ordering::Release);
         state.callbacks.close_admission();
@@ -45,13 +47,16 @@ impl CopilotProvider {
                     .is_some_and(|active| !active.task.is_finished())
             }
         };
-        if should_stop && let Err(error) = state.interrupt().await {
+        let session = state.session.read().await.clone();
+        if should_stop
+            && !session.client_collected()
+            && let Err(error) = state.interrupt().await
+        {
             failures.push(error);
         }
 
         // Attempt independent cleanup even when foreground collection failed. The binding
         // retains its resource lease, callbacks, native handle, and each unfinished phase for retry.
-        let session = state.session.read().await.clone();
         if !state.terminals_collected.load(Ordering::Acquire) {
             let terminals = if session.client_collected() {
                 Ok(())
@@ -84,31 +89,25 @@ impl CopilotProvider {
         if state.native_retired.load(Ordering::Acquire) {
             match state.collect_execution().await {
                 Ok(None | Some(Ok(()))) => {}
+                Ok(Some(Err(_))) if session.client_collected() => {}
                 Ok(Some(Err(error))) | Err(error) => failures.push(error),
             }
-            let temporary = matches!(
-                state.request.lock().await.history,
-                SessionHistory::Temporary
-            );
-            if temporary && !state.history_deleted.load(Ordering::Acquire) {
-                match crate::operation::wait(
-                    session.inner.client().delete_session(session.inner.id()),
-                )
-                .await
-                {
-                    Ok(Ok(())) => state.history_deleted.store(true, Ordering::Release),
-                    Ok(Err(error)) => failures.push(crate::error::sdk_failure(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Transport,
-                        error,
-                    )),
-                    Err(error) => failures.push(error),
+            let temporary_workspace = {
+                let request = state.request.lock().await;
+                matches!(request.history, SessionHistory::Temporary).then(|| request.workspace.clone())
+            };
+            if let Some(workspace) = temporary_workspace {
+                let client = session.client();
+                let deletion = state.history_cleanup.delete(
+                    &client,
+                    session.inner.id(),
+                    &workspace,
+                    Some(&self.runtime),
+                );
+                match crate::operation::wait(deletion).await {
+                    Ok(Ok(())) => self.sessions.clear_retired_temporary_slot(&state.owner).await,
+                    Ok(Err(error)) | Err(error) => failures.push(error),
                 }
-            }
-            if temporary {
-                self.sessions
-                    .clear_retired_temporary_slot(&state.owner)
-                    .await;
             }
         }
         // Native retirement precedes this wait so an in-flight preparation RPC cannot form a close cycle.
@@ -151,12 +150,10 @@ impl CopilotProvider {
             *close_failure = Some(primary.clone());
             return Err(primary);
         }
-        state.runtime.shutdown().await?;
         self.closed_bindings
             .lock()
             .expect("closed binding registry is not poisoned")
             .insert(binding.clone());
-        self.binding_runtimes.lock().await.remove(&state.owner);
         self.bindings.lock().await.remove(binding);
         self.owners.lock().await.remove(&state.owner);
         Ok(())
@@ -164,13 +161,18 @@ impl CopilotProvider {
 
     /// Force every retained client to stop before awaiting any instance cleanup.
     pub(super) async fn terminate_native(&self) -> Result<(), ProviderError> {
-        let mut runtimes = self.fence_instance().await;
+        self.fence_instance().await;
+        let mut runtimes = vec![self.runtime.clone()];
         runtimes.extend(
             self.bindings
                 .lock()
                 .await
                 .values()
-                .filter_map(|binding| binding.callbacks.shell()?.history_runtime()),
+                .flat_map(|binding| {
+                    let temporary = binding.history_cleanup.active_runtime();
+                    let shell = binding.callbacks.shell().and_then(|shell| shell.history_runtime());
+                    temporary.into_iter().chain(shell)
+                }),
         );
         let results =
             futures_util::future::join_all(runtimes.iter().map(|runtime| runtime.terminate()))
@@ -178,22 +180,24 @@ impl CopilotProvider {
         collect_failures(results.into_iter().filter_map(Result::err).collect())
     }
 
-    /// Collect a failed initialization whose runtime never installed a binding.
-    pub(super) async fn retire_unbound_runtime(
+    /// Retire a failed open's provisional session and any binding it already published.
+    pub(super) async fn retire_failed_open(
         &self,
         thread: &forge_provider_api::ThreadId,
     ) -> Result<(), ProviderError> {
-        let _initialization = self.initialization_lock.lock().await;
-        if self.owners.lock().await.contains_key(thread) {
-            return Ok(());
+        let binding = self.owners.lock().await.get(thread).cloned();
+        if let Some(binding) = binding {
+            return self.close_binding(&binding).await;
         }
-        let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
-        if let Some(runtime) = runtime {
-            self.collect_failed_runtime(&runtime).await?;
-            runtime.shutdown().await?;
-            self.binding_runtimes.lock().await.remove(thread);
-        }
-        Ok(())
+        self.sessions.retire(thread).await.map_err(|error| {
+            error.into_provider().unwrap_or_else(|error| {
+                crate::error::contextual_failure(
+                    ProviderOperation::ThreadClose,
+                    ProviderFailureKind::Transport,
+                    error,
+                )
+            })
+        })
     }
 
     pub(super) async fn shutdown_native(
@@ -201,7 +205,8 @@ impl CopilotProvider {
         operation_id: &forge_provider_api::OperationId,
     ) -> Result<(), ProviderError> {
         let _shutdown = self.shutdown_lock.lock().await;
-        let runtimes = self.fence_instance().await;
+        self.fence_instance().await;
+        let transport_lost = self.runtime.transport_lost().await;
         let bindings = self
             .bindings
             .lock()
@@ -210,22 +215,23 @@ impl CopilotProvider {
             .cloned()
             .collect::<Vec<_>>();
         let mut failures = Vec::new();
-        for binding in bindings {
-            if let Err(error) = self.close_binding(&binding).await {
-                failures.push(error);
-            }
+        if !transport_lost {
+            self.collect_bindings(&bindings, &mut failures).await;
         }
-        let mut runtime_collection_failed = false;
-        for runtime in runtimes {
-            if let Err(error) = runtime.shutdown().await {
-                runtime_collection_failed = true;
+        let collected = match self.runtime.shutdown().await {
+            Ok(()) => true,
+            Err(error) => {
                 failures.push(error);
+                false
             }
+        };
+        if transport_lost && collected {
+            self.collect_bindings(&bindings, &mut failures).await;
         }
         if let Err(error) = self.operations.collect(operation_id).await {
             failures.push(error);
         }
-        let collection = if !runtime_collection_failed {
+        let collection = if collected {
             crate::sessions::ClientShutdown::Collected
         } else {
             crate::sessions::ClientShutdown::Uncertain
@@ -236,21 +242,27 @@ impl CopilotProvider {
         collect_failures(failures)
     }
 
+    /// Collect independent siblings together before stopping their shared client.
+    async fn collect_bindings(&self, bindings: &[BindingId], failures: &mut Vec<ProviderError>) {
+        let closures = bindings.iter().map(|binding| self.close_binding(binding));
+        failures.extend(
+            futures_util::future::join_all(closures)
+                .await
+                .into_iter()
+                .filter_map(Result::err),
+        );
+    }
+
     /// Revoke every binding and provisional runtime before collecting their work.
-    async fn fence_instance(&self) -> Vec<Arc<crate::runtime::CopilotRuntime>> {
+    async fn fence_instance(&self) {
         self.operations.identities.close_admission();
         self.closed.store(true, Ordering::Release);
-        let mut runtimes = vec![self.runtime.clone()];
-        runtimes.extend(self.binding_runtimes.lock().await.values().cloned());
-        for runtime in &runtimes {
-            runtime.close_admission();
-        }
+        self.runtime.close_admission();
         for state in self.bindings.lock().await.values() {
             state.closing.store(true, Ordering::Release);
             state.callbacks.close_admission();
             drop(self.pending_inputs.fence_binding(&state.binding.id));
         }
-        runtimes
     }
 }
 

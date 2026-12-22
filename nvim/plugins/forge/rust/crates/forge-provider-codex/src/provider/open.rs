@@ -9,7 +9,6 @@ use super::terminal::start_terminal_observer;
 use crate::error::{combine_errors, combine_primary, connection_failure, failure};
 use crate::events::normalization::CodexNormalization;
 use crate::resources::CodexResources;
-use crate::runtime::CodexRuntime;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{self, History, OpenThread};
 use crate::transport::rpc::{NativeRpc, RpcHandle};
@@ -34,16 +33,11 @@ impl CodexProvider {
                 ProviderFailureKind::BindingClosed,
             ));
         }
-        if request.workspace.trim().is_empty()
-            || self.owners.lock().await.contains_key(&request.thread_id)
-        {
+        if request.workspace.trim().is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
             ));
-        }
-        if let Some(history) = request.history.resume_id() {
-            self.ensure_history_available(history).await?;
         }
         let isolated = matches!(
             &request.history,
@@ -81,37 +75,21 @@ impl CodexProvider {
         let mut selection = request.configuration.resources.clone();
         selection.native_agents &= interactive;
         let mut resources = CodexResources::new(selection);
-        let runtime = Arc::new(
-            self.runtime.conversation().owner_bind(
-                request
-                    .resource_lease
-                    .as_ref()
-                    .and_then(|lease| lease.process_owner()),
-            ),
-        );
         let pending = Arc::new(PendingOpen {
             operation_id,
-            runtime: runtime.clone(),
+            owner: request.thread_id.clone(),
             rpc: Mutex::new(None),
             history: Mutex::new(request.history.resume_id().cloned()),
         });
-        {
-            let mut openings = self.pending.lock().await;
-            if self.closed.load(Ordering::Acquire) {
-                return Err(failure(
-                    ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::BindingClosed,
-                ));
-            }
-            openings.insert(binding_id.clone(), pending.clone());
-        }
+        self.reserve_open(&request, &binding_id, pending.clone())
+            .await?;
         crate::operation::mark_changed();
         crate::operation::check()?;
-        let connection = runtime
+        let connection = self.runtime
             .connect()
             .await
             .map_err(|error| connection_failure(ProviderOperation::ThreadOpen, error))?;
-        let rpc = Arc::new(NativeRpc::new(connection));
+        let rpc = Arc::new(NativeRpc::new(connection, self.runtime.clone()));
         {
             let mut opening_rpc = pending.rpc.lock().await;
             if self.closed.load(Ordering::Acquire) {
@@ -223,7 +201,7 @@ impl CodexProvider {
             workspace: request.workspace,
             native_confirmation: Mutex::new(native_model_confirmation(&result)?),
             native_model_provider: Mutex::new(result.model_provider),
-            runtime: Mutex::new(runtime),
+            runtime: self.runtime.clone(),
             rpc: RpcHandle::from_shared(rpc),
             sink,
             stream: Mutex::new(Some(stream)),
@@ -234,6 +212,7 @@ impl CodexProvider {
             _lease: request.resource_lease,
             system_instructions: request.system_instructions,
             approval_context: crate::tools::approval::ApprovalContext::default(),
+            collectors: Mutex::default(),
             active: Mutex::new(None),
             admitting: Mutex::new(None),
             background_reader: Mutex::new(None),
@@ -260,7 +239,9 @@ impl CodexProvider {
             turn_context: Mutex::new(Default::default()),
         });
         {
-            let _openings = self.pending.lock().await;
+            // A competing resume must see the pending writer or the published binding.
+            let _opening = self.opening.lock().await;
+            let mut openings = self.pending.lock().await;
             if self.closed.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
@@ -270,25 +251,56 @@ impl CodexProvider {
             self.bindings
                 .lock_unpoisoned()
                 .insert(binding_id.clone(), retained.clone());
+            self.owners
+                .lock()
+                .await
+                .insert(request.thread_id, binding_id.clone());
+            openings.remove(&binding_id);
         }
         *retained.terminal_observer.lock().await = Some(start_terminal_observer(&retained));
         if let Some(start) = start_background_reader(&retained).await? {
             let _ = start.send(());
         }
-        self.pending.lock().await.remove(&binding_id);
-        self.owners
-            .lock()
-            .await
-            .insert(request.thread_id, binding_id);
         Ok(binding)
     }
 
-    /// Open native history under serialized ownership; the retained operation transfers its stream once.
+    /// Reserve a binding and its history before starting an independent socket.
+    async fn reserve_open(
+        &self,
+        request: &SessionRequest,
+        binding: &BindingId,
+        pending: Arc<PendingOpen>,
+    ) -> Result<(), ProviderError> {
+        let _opening = self.opening.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::BindingClosed,
+            ));
+        }
+        if let Some(history) = request.history.resume_id() {
+            self.ensure_history_available(history).await?;
+        }
+        let mut openings = self.pending.lock().await;
+        if self.owners.lock().await.contains_key(&request.thread_id)
+            || openings
+                .values()
+                .any(|opening| opening.owner == request.thread_id)
+        {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Rejected,
+            ));
+        }
+        openings.insert(binding.clone(), pending);
+        Ok(())
+    }
+
+    /// Open native history and transfer the retained operation's stream once.
     pub(super) async fn open_session(
         &self,
         request: SessionRequest,
     ) -> Result<forge_provider_api::OpenedSession, ProviderError> {
-        let _opening = self.opening.lock().await;
         let operation = crate::operation::current()
             .expect("open retains its operation owner")
             .context
@@ -369,18 +381,20 @@ impl CodexProvider {
         let mut errors = Vec::new();
         for (id, pending) in pending {
             let mut failed = false;
-            if let Some(rpc) = pending.rpc.lock().await.as_ref()
-                && let Err(error) = rpc.close().await
-            {
-                errors.push(error);
-                failed = true;
-            }
-            if pending.runtime.shutdown().await.is_err() {
-                errors.push(failure(
-                    ProviderOperation::Shutdown,
-                    ProviderFailureKind::Transport,
-                ));
-                failed = true;
+            if let Some(rpc) = pending.rpc.lock().await.clone() {
+                if self.runtime.manages_process()
+                    && let Some(history) = pending.history.lock().await.clone()
+                    && let Err(error) = self.release_binding_writer(
+                        &rpc, &history, ProviderOperation::ThreadOpen,
+                    ).await
+                {
+                    errors.push(error);
+                    failed = true;
+                }
+                if let Err(error) = rpc.close().await {
+                    errors.push(error);
+                    failed = true;
+                }
             }
             if !failed {
                 self.pending.lock().await.remove(&id);
@@ -391,9 +405,9 @@ impl CodexProvider {
 }
 
 pub(super) struct PendingOpen {
+    owner: forge_provider_api::ThreadId,
     pub(super) operation_id: forge_provider_api::OperationId,
     pub(super) history: Mutex<Option<forge_provider_api::ProviderSessionId>>,
-    pub(super) runtime: Arc<CodexRuntime>,
     pub(super) rpc: Mutex<Option<Arc<NativeRpc>>>,
 }
 

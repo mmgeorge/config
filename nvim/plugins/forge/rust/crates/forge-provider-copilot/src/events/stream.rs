@@ -90,7 +90,6 @@ impl SessionEventStream {
             accepts,
             harness_session_id,
             StartupState::Finished(StartupOutcome::Started),
-            session.generation.clone(),
         )
     }
 
@@ -101,7 +100,6 @@ impl SessionEventStream {
         accepts: fn(&SessionEvent) -> bool,
         harness_session_id: String,
         initial: StartupState,
-        generation: crate::client_generation::ClientGeneration,
     ) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (startup, mut startup_state) = tokio::sync::watch::channel(initial);
@@ -160,10 +158,7 @@ impl SessionEventStream {
                 }
             }
             .await;
-            result.map_err(|failure| {
-                generation.fail(failure.clone());
-                forge_provider_api::ProviderError::Execution(failure).into()
-            })
+            result.map_err(|failure| forge_provider_api::ProviderError::Execution(failure).into())
         });
         Self {
             receiver: NativeReceiver::Live(receiver),

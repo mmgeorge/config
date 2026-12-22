@@ -204,7 +204,6 @@ pub(crate) async fn open(
     let request = session_request(root.path());
     provider
         .attach_streams(
-            Some(&request.thread_id),
             reader,
             writer,
             root.path().to_owned(),

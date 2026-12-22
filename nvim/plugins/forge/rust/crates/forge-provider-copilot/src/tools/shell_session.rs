@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::handle::CopilotClient;
 use crate::provider::callbacks::NativeCallbackRouter;
-use forge_provider_runtime::error::{LockUnpoisoned, failure};
+use forge_provider_runtime::error::failure;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -82,16 +82,6 @@ enum LaunchDisposition {
     Uncertain,
 }
 
-#[derive(Clone)]
-enum HistoryCleanup {
-    Pending,
-    Deleting(Arc<crate::runtime::CopilotRuntime>),
-    Stopping {
-        runtime: Arc<crate::runtime::CopilotRuntime>,
-        deletion: Result<(), ProviderError>,
-    },
-    Complete,
-}
 
 struct State {
     admission: Admission,
@@ -122,7 +112,7 @@ pub(crate) struct ShellSession {
     interruption: watch::Sender<u64>,
     cancellation: watch::Sender<()>,
     cleanup_factory: std::sync::OnceLock<Arc<crate::runtime::CopilotRuntime>>,
-    history_cleanup: std::sync::Mutex<HistoryCleanup>,
+    history_cleanup: crate::history_cleanup::HistoryCleanup,
 }
 
 /// Expose only tool execution on a session whose model queue remains permanently paused.
@@ -319,7 +309,7 @@ impl ShellSession {
             interruption,
             cancellation,
             cleanup_factory: std::sync::OnceLock::new(),
-            history_cleanup: std::sync::Mutex::new(HistoryCleanup::Pending),
+            history_cleanup: Default::default(),
         }
     }
 
@@ -523,7 +513,13 @@ impl ShellSession {
                 for call in calls {
                     let _ = call.result.await;
                 }
-                self.delete_history(&startup.client, &startup.id, &startup.workspace)
+                self.history_cleanup
+                    .delete(
+                        &startup.client,
+                        &startup.id,
+                        &startup.workspace.to_string_lossy(),
+                        self.cleanup_factory.get().map(Arc::as_ref),
+                    )
                     .await?;
                 return Ok(());
             }
@@ -676,7 +672,13 @@ impl ShellSession {
             && matches!(cleanup.workers, CollectionPhase::Complete)
         {
             if let Err(error) = self
-                .delete_history(&shell.client, shell.session.id(), &shell.workspace)
+                .history_cleanup
+                .delete(
+                    &shell.client,
+                    shell.session.id(),
+                    &shell.workspace.to_string_lossy(),
+                    self.cleanup_factory.get().map(Arc::as_ref),
+                )
                 .await
             {
                 failures.push(error);
@@ -699,64 +701,7 @@ impl ShellSession {
 
     /// Find an auxiliary CLI already started by retained shell history cleanup.
     pub(crate) fn history_runtime(&self) -> Option<Arc<crate::runtime::CopilotRuntime>> {
-        match &*self.history_cleanup.lock_unpoisoned() {
-            HistoryCleanup::Deleting(runtime) | HistoryCleanup::Stopping { runtime, .. } => {
-                Some(runtime.clone())
-            }
-            HistoryCleanup::Pending | HistoryCleanup::Complete => None,
-        }
-    }
-
-    /// Delete only this helper's history and collect any independent cleanup process.
-    async fn delete_history(
-        &self,
-        original: &CopilotClient,
-        id: &SessionId,
-        workspace: &std::path::Path,
-    ) -> Result<(), ProviderError> {
-        // The retained close task is the only writer. Instance recovery can take a snapshot.
-        let mut state = self.history_cleanup.lock_unpoisoned().clone();
-        if matches!(state, HistoryCleanup::Complete) {
-            return Ok(());
-        }
-        if !original.generation.is_collected() {
-            delete_native_history(&original.inner, id).await?;
-            *self.history_cleanup.lock_unpoisoned() = HistoryCleanup::Complete;
-            return Ok(());
-        }
-        if matches!(state, HistoryCleanup::Pending) {
-            let factory = self.cleanup_factory.get().ok_or_else(|| {
-                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
-            })?;
-            state = HistoryCleanup::Deleting(Arc::new(factory.cleanup_runtime()));
-            *self.history_cleanup.lock_unpoisoned() = state.clone();
-        }
-        if let HistoryCleanup::Deleting(runtime) = state {
-            let deletion = match runtime.client(&workspace.to_string_lossy()).await {
-                Ok(client) => delete_native_history(&client.inner, id).await,
-                Err(error) => Err(error),
-            };
-            state = HistoryCleanup::Stopping { runtime, deletion };
-            *self.history_cleanup.lock_unpoisoned() = state.clone();
-        }
-        let HistoryCleanup::Stopping { runtime, deletion } = state else {
-            unreachable!("history cleanup retains its active stage");
-        };
-        if let Err(collection) = runtime.shutdown().await {
-            return Err(match deletion {
-                Ok(()) => collection,
-                Err(deletion) => ProviderError::Combined {
-                    primary: Box::new(deletion),
-                    secondary: vec![collection],
-                },
-            });
-        }
-        *self.history_cleanup.lock_unpoisoned() = if deletion.is_ok() {
-            HistoryCleanup::Complete
-        } else {
-            HistoryCleanup::Pending
-        };
-        deletion
+        self.history_cleanup.active_runtime()
     }
 
     /// Route a shell tool through native permissions while keeping model notification work paused.
@@ -1292,10 +1237,11 @@ async fn open(
                 break;
             };
             let Ok(event) = event else {
-                shell
-                    .client
-                    .generation
-                    .fail(forge_provider_api::ExecutionFault::EventStreamClosed);
+                if !shell.client.generation.disconnected()
+                    && let Some(owner) = owner.upgrade()
+                {
+                    owner.publisher.fail(forge_provider_api::ExecutionFault::EventStreamClosed);
+                }
                 break;
             };
             tracing::trace!(
@@ -1307,10 +1253,9 @@ async fn open(
                 thread_id = %shell.session.id(),
             );
             if event.event_type == "assistant.turn_start" {
-                shell
-                    .client
-                    .generation
-                    .fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
+                if let Some(owner) = owner.upgrade() {
+                    owner.publisher.fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
+                }
                 break;
             }
             if event.event_type == "session.background_tasks_changed" {
@@ -1318,10 +1263,9 @@ async fn open(
                     break;
                 };
                 if owner.refresh(&shell).await.is_err() {
-                    shell
-                        .client
-                        .generation
-                        .fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
+                    if !shell.client.generation.disconnected() {
+                        owner.publisher.fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
+                    }
                     break;
                 }
                 shell
@@ -1488,31 +1432,6 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
             primary: Box::new(primary),
             secondary: failures,
         })
-    }
-}
-
-/// Accept only the native not-found proof as successful idempotent history deletion.
-async fn delete_native_history(
-    client: &copilot_sdk::Client,
-    id: &SessionId,
-) -> Result<(), ProviderError> {
-    match client.delete_session(id).await {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                copilot_sdk::ErrorKind::Session(
-                    copilot_sdk::SessionErrorKind::NotFound(_)
-                )
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(crate::error::sdk_failure(
-            ProviderOperation::ThreadClose,
-            ProviderFailureKind::Transport,
-            error,
-        )),
     }
 }
 

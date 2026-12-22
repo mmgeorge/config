@@ -8,6 +8,41 @@ enum ExecutableSearch {
     PathOnly,
 }
 
+/// Observe root exit without reaping the process-group leader before collection.
+#[cfg(target_os = "macos")]
+pub fn root_exited(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<bool> {
+    let Some(pid) = child.id() else {
+        return Ok(true);
+    };
+    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: The child id comes from the owned handle. The writable status is initialized
+    // and lives for the call. WNOWAIT leaves the root available for process-group collection.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            status.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.kind() {
+            std::io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: Zero-initialization covers the no-exit case. Successful waitid writes the
+    // wait status and process id when a child exited.
+    Ok(unsafe { status.assume_init().si_pid() } != 0)
+}
+
+/// Check the root handle independently of surviving descendants.
+#[cfg(not(target_os = "macos"))]
+pub fn root_exited(child: &mut dyn process_wrap::tokio::ChildWrapper) -> std::io::Result<bool> {
+    child.inner_mut().try_wait().map(|status| status.is_some())
+}
+
 /// Admit native process creation while retaining the caller's repository ownership.
 pub trait ProcessOwner: Send + Sync {
     /// Spawn only while the original operation still permits execution.

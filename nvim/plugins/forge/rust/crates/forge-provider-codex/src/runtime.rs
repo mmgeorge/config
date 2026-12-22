@@ -1,7 +1,9 @@
 use crate::error::CodexError;
 use crate::transport::connection::CodexConnection;
 use forge_process::process;
-use forge_provider_api::{ProviderError, error::RuntimeLaunchFailure};
+use forge_provider_api::{
+    ProviderError, error::RuntimeLaunchFailure, registry::InstanceLossReporter,
+};
 use process_wrap::tokio::ChildWrapper;
 use std::net::TcpListener;
 use std::process::Stdio;
@@ -82,6 +84,7 @@ impl Drop for DiagnosticReader {
 struct CodexAppServer {
     child: Box<dyn ChildWrapper>,
     id: Arc<()>,
+    address: std::net::SocketAddr,
     endpoint: String,
     diagnostics: DiagnosticReader,
 }
@@ -89,10 +92,12 @@ struct CodexAppServer {
 impl CodexAppServer {
     /// Stop the native process and join its owned diagnostic reader before releasing the server.
     async fn collect(&mut self) -> Result<()> {
-        self.child
-            .start_kill()
-            .map_err(CodexError::TerminateServer)?;
-        self.child.wait().await.map_err(CodexError::CollectServer)?;
+        if self.child.try_wait()?.is_none() {
+            self.child
+                .start_kill()
+                .map_err(CodexError::TerminateServer)?;
+            self.child.wait().await.map_err(CodexError::CollectServer)?;
+        }
         self.diagnostics.stop().await
     }
 
@@ -108,7 +113,6 @@ impl Drop for CodexAppServer {
 }
 
 /// Select who owns the native process.
-#[derive(Clone)]
 enum ServerSource {
     Managed(Vec<String>),
     Local {
@@ -121,7 +125,9 @@ enum ServerSource {
 pub struct CodexRuntime {
     source: ServerSource,
     pub(super) models: Arc<crate::transport::rpc::ModelCatalog>,
-    server: Mutex<Option<CodexAppServer>>,
+    server: Arc<Mutex<Option<CodexAppServer>>>,
+    loss_reporter: InstanceLossReporter,
+    monitor: Mutex<Option<JoinHandle<()>>>,
     closed: watch::Sender<bool>,
     process_owner: Option<Arc<dyn process::ProcessOwner>>,
 }
@@ -149,26 +155,98 @@ impl CodexRuntime {
         )
     }
 
-    /// Keep conversation shutdown independent while preserving the server selection.
-    pub(super) fn conversation(&self) -> Self {
-        Self::from_source(self.source.clone(), Arc::clone(&self.models))
-    }
-
     /// Start with no live process or host reservation.
     fn from_source(source: ServerSource, models: Arc<crate::transport::rpc::ModelCatalog>) -> Self {
         Self {
             source,
             models,
-            server: Mutex::new(None),
+            server: Arc::default(),
+            loss_reporter: InstanceLossReporter::default(),
+            monitor: Mutex::new(None),
             closed: watch::channel(false).0,
             process_owner: None,
         }
     }
 
-    /// Bind this conversation's process startup to its retained host reservation.
-    pub fn owner_bind(mut self, owner: Option<Arc<dyn process::ProcessOwner>>) -> Self {
-        self.process_owner = owner;
+    /// Attach instance-owned process containment and death reporting before startup.
+    pub(super) fn with_resources(
+        mut self,
+        resources: &forge_provider_api::registration::ProviderResources,
+    ) -> Self {
+        self.process_owner = resources.process_owner();
+        self.loss_reporter = resources.loss_reporter();
         self
+    }
+
+    /// Check whether the registry owns the server behind this connection.
+    pub(super) fn manages_process(&self) -> bool {
+        matches!(self.source, ServerSource::Managed(_))
+    }
+
+    /// Report a process-wide failure independently of its per-binding sockets.
+    pub(super) async fn report_exit(&self) -> bool {
+        if *self.closed.borrow() && self.manages_process() {
+            return true;
+        }
+        let mut slot = self.server.lock().await;
+        if slot.as_mut().is_some_and(|server| {
+            process::root_exited(server.child.as_mut()).is_ok_and(|exited| exited)
+        }) {
+            self.loss_reporter.report();
+            self.closed.send_replace(true);
+            return true;
+        }
+        false
+    }
+
+    /// Resolve socket EOF before publishing a binding fault. The OS can close all
+    /// sockets before it signals the process handle, particularly on Windows.
+    pub(super) async fn check_disconnect(&self) {
+        if !self.manages_process() || self.report_exit().await {
+            return;
+        }
+        let address = {
+            let slot = self.server.lock().await;
+            let Some(server) = slot.as_ref() else { return };
+            server.address
+        };
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            _ = closed.wait_for(|closed| *closed) => {}
+            probe = tokio::net::TcpStream::connect(address) => {
+                // A single broken socket is local while the managed listener still accepts work.
+                if probe.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused) {
+                    self.loss_reporter.report();
+                    self.closed.send_replace(true);
+                }
+            }
+        }
+    }
+
+    fn monitor_exit(&self) -> JoinHandle<()> {
+        let server = Arc::downgrade(&self.server);
+        let mut closed = self.closed.subscribe();
+        let stopped = self.closed.clone();
+        let report = self.loss_reporter.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = closed.wait_for(|closed| *closed) => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                let Some(server) = server.upgrade() else {
+                    break;
+                };
+                let mut slot = server.lock().await;
+                if slot.as_mut().is_some_and(|server| {
+                    process::root_exited(server.child.as_mut()).is_ok_and(|exited| exited)
+                }) {
+                    report.report();
+                    stopped.send_replace(true);
+                    break;
+                }
+            }
+        })
     }
 
     /// Check whether the app-server that owns this socket can still hold native threads.
@@ -182,7 +260,7 @@ impl CodexRuntime {
         let mut server = self.server.lock().await;
         match server.as_mut() {
             Some(server) if rpc.belongs_to(&server.id) => {
-                Ok(server.child.try_wait()?.is_none())
+                Ok(!process::root_exited(server.child.as_mut())?)
             }
             _ => Ok(false),
         }
@@ -204,7 +282,7 @@ impl CodexRuntime {
             let Some(server) = server.as_mut() else {
                 return Ok(None);
             };
-            if !rpc.belongs_to(&server.id) || server.child.try_wait()?.is_some() {
+            if !rpc.belongs_to(&server.id) || process::root_exited(server.child.as_mut())? {
                 return Ok(None);
             }
             (server.endpoint.clone(), Arc::clone(&server.id))
@@ -226,7 +304,6 @@ impl CodexRuntime {
     }
 
     async fn connect_open(&self) -> Result<CodexConnection> {
-        let mut server = self.server.lock().await;
         let command = match &self.source {
             ServerSource::Managed(command) => command,
             ServerSource::Local { port, id } => {
@@ -237,41 +314,40 @@ impl CodexRuntime {
                 return Ok(connection);
             }
         };
-        let running = match server.as_mut() {
-            Some(server) => server.child.try_wait()?.is_none(),
-            None => false,
-        };
-        if !running {
-            if let Some(previous) = server.as_mut() {
-                previous.collect().await?;
+        let (endpoint, id) = {
+            let mut server = self.server.lock().await;
+            if *self.closed.borrow() {
+                return Err(CodexError::RuntimeClosed);
             }
-            let result = self.start(command);
-            *server = Some(result?);
-        }
-        let endpoint = server
-            .as_ref()
-            .map(|server| server.endpoint.clone())
-            .ok_or(CodexError::MissingEndpoint)?;
+            if server.is_none() {
+                *server = Some(self.start(command)?);
+            }
+            let server = server.as_ref().ok_or(CodexError::MissingEndpoint)?;
+            (server.endpoint.clone(), server.id.clone())
+        };
         loop {
             crate::operation::check()?;
             let result = CodexConnection::connect(&endpoint).await;
             match result {
                 Ok(mut connection) => {
-                    connection.runtime_id = server
-                        .as_ref()
-                        .expect("connected app-server owns its runtime identity")
-                        .id
-                        .clone();
+                    connection.runtime_id = id;
+                    let mut monitor = self.monitor.lock().await;
+                    if *self.closed.borrow() {
+                        return Err(CodexError::RuntimeClosed);
+                    }
+                    monitor.get_or_insert_with(|| self.monitor_exit());
                     connection.models = Arc::clone(&self.models);
                     return Ok(connection);
                 }
                 Err(error) => {
+                    let mut server = self.server.lock().await;
                     if let Some(running) = server.as_mut()
                         && let Some(status) = running
                             .child
                             .try_wait()
                             .map_err(CodexError::StartupCollection)?
                     {
+                        self.loss_reporter.report();
                         return Err(CodexError::StartupExit {
                             status,
                             error,
@@ -289,6 +365,10 @@ impl CodexRuntime {
     /// Terminate and collect the shared provider after session work has drained.
     pub async fn shutdown(&self) -> Result<()> {
         self.closed.send_replace(true);
+        if let Some(monitor) = self.monitor.lock().await.take() {
+            monitor.abort();
+            let _ = monitor.await;
+        }
         let mut server = self.server.lock().await;
         if let Some(running) = server.as_mut() {
             running.collect().await?;
@@ -335,6 +415,7 @@ impl CodexRuntime {
         Ok(CodexAppServer {
             id: Arc::new(()),
             child,
+            address,
             endpoint,
             diagnostics: DiagnosticReader::start(stderr_pipe),
         })

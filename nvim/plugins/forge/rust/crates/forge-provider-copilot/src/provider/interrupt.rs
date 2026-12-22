@@ -85,18 +85,15 @@ impl CopilotProvider {
         }
         crate::operation::dispatch_for(ProviderOperation::TurnInterrupt)?;
         let stop = state.interrupt_with_policy(request.input).await;
-        let collected = match state.collect_execution().await {
-            Ok(None | Some(Ok(()))) => Ok(()),
-            Ok(Some(Err(error))) | Err(error) => Err(error),
+        // A failed stop does not prove the worker can join. Keep its handle for
+        // the affected binding's close and report the bounded interrupt result.
+        let result = match stop {
+            Ok(()) => match state.collect_execution().await {
+                Ok(None | Some(Ok(()))) => Ok(state.turn.withdrawal()),
+                Ok(Some(Err(error))) | Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
         };
-        let result = match (stop, collected) {
-            (Ok(()), result) | (result, Ok(())) => result,
-            (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
-        };
-        let result = result.map(|()| state.turn.withdrawal());
         state
             .cancellations
             .lock()
@@ -188,7 +185,7 @@ impl BindingState {
             Ok(())
         };
         // Bound native settlement, not host callbacks: an abort receipt alone proves no terminal state.
-        let result = match tokio::time::timeout(std::time::Duration::from_secs(10), interrupt).await
+        match tokio::time::timeout(std::time::Duration::from_secs(10), interrupt).await
         {
             Ok(result) => result,
             Err(error) => Err(ProviderError::from(
@@ -202,12 +199,6 @@ impl BindingState {
                 ),
             )
             .with_source(error)),
-        };
-        if result.is_err() && self.turn.is_active() {
-            session
-                .generation
-                .fail(forge_provider_api::ExecutionFault::CompletionUnconfirmed);
         }
-        result
     }
 }

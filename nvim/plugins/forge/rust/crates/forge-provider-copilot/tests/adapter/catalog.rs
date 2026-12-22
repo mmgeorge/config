@@ -23,7 +23,7 @@ async fn catalog_peer(
         handler(request)
     });
     provider
-        .attach_streams(None, reader, writer, root.path().to_owned(), None)
+        .attach_streams(reader, writer, root.path().to_owned(), None)
         .await
         .unwrap();
     let query = QueryContext::Workspace(WorkspaceContext {
@@ -230,7 +230,7 @@ async fn session_overrides_target_only_named_native_resources() {
     request.configuration.resources.mcp_overrides = [("tides".into(), false)].into();
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     provider
-        .attach_streams(Some(&request.thread_id), reader, writer, root.path().to_owned(), None)
+        .attach_streams(reader, writer, root.path().to_owned(), None)
         .await
         .unwrap();
     let mut configured = request.configuration.clone();

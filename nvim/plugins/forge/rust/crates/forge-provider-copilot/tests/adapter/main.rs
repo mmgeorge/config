@@ -57,7 +57,6 @@ async fn startup_diagnostic_copilot_sdk_rejection() {
     let request = support::session_request(root.path());
     provider
         .attach_streams(
-            Some(&request.thread_id),
             reader,
             writer,
             root.path().to_owned(),
@@ -660,29 +659,6 @@ fn inherited_target(root: &std::path::Path) -> forge_provider_api::ForkTarget {
     }
 }
 
-async fn attach_persisted_history(
-    provider: &CopilotProvider,
-    root: &std::path::Path,
-) -> Result<test_peer::SdkPeer> {
-    let (reader, writer, persisted_peer) = test_peer::streams(|request| {
-        let reply = match request.method.as_str() {
-            "status.get" => test_peer::response(request, test_peer::status()),
-            "sessions.readPersistedEvents" => {
-                test_peer::response(request, fork_history_page(request))
-            }
-            "sessions.fork" => {
-                test_peer::response(request, test_peer::fork("retried-copilot-history"))
-            }
-            method => panic!("unexpected checkpoint retry request: {method}"),
-        };
-        vec![reply]
-    });
-    provider
-        .attach_streams(None, reader, writer, root.to_owned(), None)
-        .await?;
-    Ok(persisted_peer)
-}
-
 /// Both attempts translate the selected native event to the same exclusive successor.
 #[tokio::test]
 async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> Result<()> {
@@ -715,12 +691,11 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
     let requests = peer.requests();
     assert_fork_requests(&requests, "session.eventLog.read", history.as_str(), 2);
 
-    let persisted_peer = attach_persisted_history(&provider, root.path()).await?;
     provider
         .thread_close(context("inherited-source-close"), binding)
         .await?;
 
-    let retry_start = persisted_peer.requests().len();
+    let retry_start = peer.requests().len();
     let retry = provider
         .thread_fork(
             context("inherited-fork-retry"),
@@ -738,7 +713,7 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
         "retried-copilot-history"
     );
     assert_fork_requests(
-        &persisted_peer.requests()[retry_start..],
+        &peer.requests()[retry_start..],
         "sessions.readPersistedEvents",
         history.as_str(),
         2,
@@ -758,7 +733,6 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
         .provider_session_id
         .as_ref()
         .ok_or("fixture has no history")?;
-    let persisted_peer = attach_persisted_history(&provider, root.path()).await?;
     let tip = SessionForkRequest {
         source: ForkSource::Checkpoint {
             provider_session_id: history.clone(),
@@ -785,12 +759,12 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
         if error.kind() == ProviderFailureKind::Rejected)
     );
     assert_eq!(
-        persisted_peer
+        peer
             .requests()
             .iter()
             .filter(|row| row.method == "sessions.fork")
             .count(),
-        0
+        1
     );
     provider.shutdown(context("tip-shutdown")).await?;
     Ok(())
@@ -898,155 +872,43 @@ async fn terminating_an_active_turn_allows_adapter_shutdown() {
     provider.shutdown(context("shutdown")).await.unwrap();
 }
 
-/// An acknowledged abort without terminal evidence must fence the runtime rather than hang
-/// collection, and closing its binding must collect the failed client so the same
-/// thread opens again on a replacement client.
+/// Fail the affected interrupt without invalidating the client or claiming completion.
 #[tokio::test(start_paused = true)]
-async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
+async fn acknowledged_abort_without_terminal_evidence_leaves_client_available() {
     let (provider, mut opened, root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
     let scope = start_stalled_turn(&provider, &mut opened).await;
-    let binding = opened.binding.id;
-    let mut events = opened.events;
     let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
     let operation = OperationContext::unbounded(
         forge_provider_api::OperationId::new("stalled-interrupt").unwrap(),
         cancellation,
     );
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(11),
-        provider.turn_interrupt(
+    let result = provider
+        .turn_interrupt(
             operation,
-            &binding,
+            &opened.binding.id,
             CancelRequest {
                 scope,
                 input: forge_provider_api::operations::InterruptInput::Retain,
             },
-        ),
-    )
-    .await
-    .expect("acknowledged abort left native collection waiting indefinitely");
-    assert!(
-        result.is_err(),
-        "missing terminal evidence became successful cancellation"
-    );
-    assert!(
-        provider
-            .model_list(
-                context("failed-runtime"),
-                forge_provider_api::QueryContext::Binding(binding.clone())
-            )
-            .await
-            .is_err()
-    );
-    loop {
-        match events.try_next() {
-            Ok(Some(event)) => assert!(
-                !matches!(
-                    &event.event,
-                    ProviderEvent::Turn {
-                        event: forge_provider_api::TurnEvent::Completed(_),
-                        ..
-                    }
-                ),
-                "missing terminal evidence manufactured a completion"
-            ),
-            Err(forge_provider_api::events::EventDeliveryError::Execution(failure))
-                if failure == forge_provider_api::ExecutionFault::CompletionUnconfirmed =>
-            {
-                break;
+        )
+        .await;
+    assert!(result.is_err());
+    let mut sibling = support::session_request(root.path());
+    sibling.thread_id = forge_provider_api::testing::root_thread("sprout");
+    let sibling = provider
+        .thread_open(context("open-sibling"), sibling)
+        .await
+        .unwrap();
+    assert_ne!(sibling.binding.id, opened.binding.id);
+    while let Ok(Some(event)) = opened.events.try_next() {
+        assert!(!matches!(
+            event.event,
+            ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(_),
+                ..
             }
-            other => panic!("missing explicit lifecycle failure: {other:?}"),
-        }
+        ));
     }
-    // Host restart retires the owner through `thread_close` before it opens a replacement.
-    let closed = provider
-        .thread_close(context("stalled-close"), &binding)
-        .await;
-    assert!(
-        closed.is_ok(),
-        "closing a binding of the failed client failed: {closed:?}"
-    );
-    assert!(
-        provider
-            .terminal_list(context("retired-runtime"), &binding)
-            .await
-            .is_err()
-    );
-    // The restarted provider opens the same thread on a replacement client.
-    let (reader, writer, _replacement) = test_peer::streams(|request| {
-        let result = match request.method.as_str() {
-            "status.get" => test_peer::response(request, test_peer::status()),
-            "models.list" => test_peer::response(request, test_peer::models()),
-            "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
-                request,
-                copilot_sdk::rpc::McpDiscoverResult::default(),
-            ),
-            "session.skills.list" => test_peer::response(
-                request,
-                copilot_sdk::rpc::SessionSkillsListResult::default(),
-            ),
-            "session.create" | "session.resume" => test_peer::response(
-                request,
-                crate::test_peer::opened(request, Some(std::env::temp_dir())),
-            ),
-            "session.skills.reload"
-            | "session.queue.setDrainPaused"
-            | "session.tasks.refresh"
-            | "session.delete" => test_peer::response(request, test_peer::Empty {}),
-            "session.options.update" | "session.detach" | "session.abort" => {
-                test_peer::response(request, crate::test_peer::success())
-            }
-            "session.tasks.list" => test_peer::response(
-                request,
-                copilot_sdk::rpc::SessionTasksListResult::default(),
-            ),
-            method => panic!("unexpected replacement method: {method}"),
-        };
-        vec![result]
-    });
-    provider
-        .attach_streams(
-            Some(&opened.binding.thread_id),
-            reader,
-            writer,
-            root.path().to_owned(),
-            None,
-        )
-        .await
-        .unwrap();
-    let reopened = provider
-        .thread_open(
-            context("reopen"),
-            SessionRequest {
-                thread_id: forge_provider_api::testing::root_thread("lifecycle-fixture"),
-                mode: forge_provider_api::SessionMode::Interactive,
-                workspace: root.path().to_string_lossy().into_owned(),
-                history: SessionHistory::Durable { resume: None },
-                configuration: SessionConfiguration {
-                    model: ModelSelection::default(),
-                    access: forge_provider_api::access::AccessPolicy {
-                        sandbox: false,
-                        ..Default::default()
-                    },
-                    approval: forge_provider_api::approval::ApprovalMode::Deny,
-                    resources: forge_provider_api::ResourceOverrides::default(),
-                },
-                resource_lease: None,
-                tools: Vec::new(),
-                tool_endpoint: None,
-                system_instructions: String::new(),
-            },
-        )
-        .await;
-    assert!(
-        reopened.is_ok(),
-        "the thread did not reopen after its failed client was collected: {:?}",
-        reopened.err()
-    );
-    provider
-        .shutdown(context("stalled-shutdown"))
-        .await
-        .unwrap();
 }
 
 /// Build the notifications with which Copilot starts the turn of the accepted message.
@@ -1402,6 +1264,7 @@ async fn opened_fixture(
         .replace('\\', "/");
     let mut send_count = 0_usize;
     let mut compaction_count = 0_usize;
+    let mut persisted_history_read = false;
 
     let spill_directory = matches!(helper_behavior, HelperBehavior::CreatedFileWithSpill)
         .then(|| SpillDirectory::new().unwrap());
@@ -1554,6 +1417,12 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
                     ));
                 return frames;
             }
+            "sessions.readPersistedEvents"
+                if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
+            {
+                persisted_history_read = true;
+                test_peer::response(request, fork_history_page(request))
+            }
             "session.eventLog.read"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
             {
@@ -1564,7 +1433,12 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
             "sessions.fork"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint | HelperBehavior::StalledTurn) =>
             {
-                test_peer::response(request, test_peer::fork("forked-copilot-history"))
+                let history = if request.params::<Fork>().to_event_id.is_some() && persisted_history_read {
+                    "retried-copilot-history"
+                } else {
+                    "forked-copilot-history"
+                };
+                test_peer::response(request, test_peer::fork(history))
             }
             // The first manual compaction succeeds with the CLI's notifications; the CLI
             // declines the second because nothing new remains to compact.
@@ -1671,50 +1545,13 @@ async fn closing_a_binding_preserves_the_sibling_client_until_instance_terminati
     let root = tempfile::tempdir().unwrap();
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     let mut opened = Vec::new();
-    let mut peers = Vec::new();
+    let (reader, writer, peer) = test_peer::streams(support::session_reply);
+    provider
+        .attach_streams(reader, writer, root.path().to_owned(), None)
+        .await
+        .unwrap();
     for name in ["stopped", "sibling", "survey"] {
-        let (reader, writer, peer) = test_peer::streams(|request| {
-            let result = match request.method.as_str() {
-                "status.get" => test_peer::response(request, test_peer::status()),
-                "models.list" => test_peer::response(request, test_peer::models()),
-                "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
-                    request,
-                    copilot_sdk::rpc::McpDiscoverResult::default(),
-                ),
-                "session.skills.list" => test_peer::response(
-                    request,
-                    copilot_sdk::rpc::SessionSkillsListResult::default(),
-                ),
-                "session.create" => test_peer::response(
-                    request,
-                    crate::test_peer::opened(request, Some(std::env::temp_dir())),
-                ),
-                "session.tasks.list" => test_peer::response(
-                    request,
-                    copilot_sdk::rpc::SessionTasksListResult::default(),
-                ),
-                "session.skills.reload"
-                | "session.queue.setDrainPaused"
-                | "session.tasks.refresh" => test_peer::response(request, test_peer::Empty {}),
-                "session.detach" | "session.options.update" => {
-                    test_peer::response(request, crate::test_peer::success())
-                }
-                method => panic!("unexpected binding request: {method}"),
-            };
-            vec![result]
-        });
-        peers.push(peer);
         let thread_id = forge_provider_api::testing::root_thread(name);
-        provider
-            .attach_streams(
-                Some(&thread_id),
-                reader,
-                writer,
-                root.path().to_owned(),
-                None,
-            )
-            .await
-            .unwrap();
         let binding = provider
             .thread_open(
                 context(name),
@@ -1745,6 +1582,22 @@ async fn closing_a_binding_preserves_the_sibling_client_until_instance_terminati
     let [stopped, siblings @ ..] = opened.as_slice() else {
         unreachable!("fixture opens three bindings");
     };
+    let mut duplicate = support::session_request(root.path());
+    duplicate.thread_id = forge_provider_api::testing::root_thread("duplicate");
+    duplicate.history = SessionHistory::Durable {
+        resume: stopped.binding.provider_session_id.clone(),
+    };
+    assert!(
+        provider
+            .thread_open(context("duplicate"), duplicate)
+            .await
+            .is_err()
+    );
+    assert!(
+        peer.requests()
+            .iter()
+            .all(|request| request.method != "session.detach")
+    );
     provider
         .thread_close(context("stop-first"), &stopped.binding.id)
         .await
@@ -1762,6 +1615,15 @@ async fn closing_a_binding_preserves_the_sibling_client_until_instance_terminati
             .unwrap();
         assert!(terminals.complete);
     }
+    let detached: Vec<_> = peer
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "session.detach")
+        .collect();
+    let history = stopped.binding.provider_session_id.as_ref().unwrap();
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].session_id(), history.as_str());
+
     provider.terminate(context("terminate")).await.unwrap();
     for (index, sibling) in siblings.iter().enumerate() {
         assert!(
@@ -1774,5 +1636,5 @@ async fn closing_a_binding_preserves_the_sibling_client_until_instance_terminati
                 .is_err()
         );
     }
-    drop(peers);
+    drop(peer);
 }

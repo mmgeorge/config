@@ -82,6 +82,15 @@ the selected chat. `/new` starts a fresh provider session, and `/fork` starts
 the child's session once its history is ready. This sends no prompt and starts
 no model turn.
 
+Codex and Copilot conversations in the same Forge host and workspace share a CLI
+when their launch command and state directory match. Each keeps its own history,
+permissions and approvals. Stopping one session leaves the others running.
+If the CLI exits unexpectedly, several turns can be interrupted together. Forge
+tries to reopen eligible conversations and send queued or confirmed unconsumed
+input. It never automatically repeats a prompt whose delivery is uncertain.
+Check the transcript and workspace before retrying. If automatic recovery fails,
+select the conversation in `/sessions` and press Enter to retry after cleanup.
+
 Use `/skills` and `/mcp` to inspect the current provider's resources. Install
 or update resources in the provider's own configuration. If you generate those
 files, run your generator before opening a new conversation. Forge asks the

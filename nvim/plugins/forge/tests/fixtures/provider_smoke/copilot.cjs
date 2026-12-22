@@ -1,9 +1,10 @@
-// Offline Copilot SDK peer for the live Forge host smoke test.
+// Offline Copilot SDK peer for Forge integration tests.
+const { promptAction, record, releaseSiblingTurns } = require("./conversation.cjs");
 const version = "1.0.129";
 const protocolVersion = 4;
 const timestamp = "2026-11-02T00:00:00Z";
-const sessionIds = new Set();
-let submitted = false;
+const sessions = new Map();
+const held = new Map();
 let pending = Buffer.alloc(0);
 
 function writeFrame(message) {
@@ -11,21 +12,27 @@ function writeFrame(message) {
   process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
 }
 
-function publishTurn(sessionId) {
+function publishTurn(sessionId, turnId, phase) {
   // Copilot binds the accepted message to a native turn through its user event.
   const events = [
-    ["user", "user.message", { messageId: "input", turnId: "0" }],
-    ["start", "assistant.turn_start", { turnId: "0" }],
+    ["user", "user.message", { messageId: `input-${turnId}`, turnId }],
+    ["start", "assistant.turn_start", { turnId }],
     ["answer", "assistant.message", {
-      messageId: "reply",
+      messageId: `reply-${turnId}`,
       content: "FORGE_SMOKE_REPLY_copilot",
       phase: "final_answer",
     }],
-    ["end", "assistant.turn_end", { turnId: "0" }],
+    ["end", "assistant.turn_end", { turnId }],
     ["idle", "session.idle", {}],
   ];
   let parentId;
-  for (const [id, type, data] of events) {
+  for (const [name, type, data] of events) {
+    const id = `${process.pid}-${name}-${turnId}`;
+    const opening = name === "user" || name === "start";
+    if (opening !== (phase === "opening")) {
+      parentId = id;
+      continue;
+    }
     writeFrame({
       method: "session.event",
       params: { sessionId, event: { id, timestamp, parentId, type, data } },
@@ -35,6 +42,7 @@ function publishTurn(sessionId) {
 }
 
 function handleRequest({ id, method, params = {} }) {
+  record("request", method);
   // JSON-RPC notifications do not receive responses.
   if (id === undefined) return;
   const reply = (result) => writeFrame({ id, result });
@@ -55,11 +63,15 @@ function handleRequest({ id, method, params = {} }) {
     case "session.mcp.listConfigured":
       return reply({ servers: [] });
     case "session.create":
+    case "session.resume":
       if (typeof params.sessionId !== "string" || !params.sessionId) {
         return reject(-32602, "Expected the session ID supplied by Forge");
       }
-      sessionIds.add(params.sessionId);
-      return reply({ sessionId: params.sessionId, workspacePath: process.cwd() });
+      if (sessions.has(params.sessionId)) return reject(-32602, "Session already registered");
+      sessions.set(params.sessionId, 0);
+      reply({ sessionId: params.sessionId, workspacePath: process.cwd() });
+      record(method === "session.resume" ? "resume" : "open", params.sessionId);
+      return;
     case "session.instructions.getSources":
       return reply({ sources: [] });
     case "session.skills.list":
@@ -74,8 +86,11 @@ function handleRequest({ id, method, params = {} }) {
       return reply({ rows: [], dependencies: [] });
     case "session.detach":
     case "session.destroy":
-      sessionIds.delete(params.sessionId);
-      return reply({ success: true });
+      sessions.delete(params.sessionId);
+      reply({ success: true });
+      record("close", params.sessionId);
+      releaseSiblingTurns(held, params.sessionId);
+      return;
     case "session.model.switchTo":
       return reply({ status: "applied", deferred: false, modelId: params.modelId });
     case "session.options.update":
@@ -86,14 +101,30 @@ function handleRequest({ id, method, params = {} }) {
     case "session.tasks.refresh":
     case "session.queue.setDrainPaused":
       return reply({});
-    case "session.send":
-      if (submitted || !sessionIds.has(params.sessionId)
+    case "session.send": {
+      const { sessionId } = params;
+      if (!sessions.has(sessionId)
           || typeof params.prompt !== "string" || !params.prompt.includes("FORGE_SMOKE_PROMPT")) {
-        return reject(-32602, "Expected one smoke prompt for the opened Copilot session");
+        return reject(-32602, "Expected a smoke prompt for the opened Copilot session");
       }
-      submitted = true;
-      reply({ messageId: "input" });
-      return publishTurn(params.sessionId);
+      const sequence = sessions.get(sessionId) + 1;
+      sessions.set(sessionId, sequence);
+      const turnId = String(sequence);
+      const action = promptAction(params.prompt);
+      if (action === "crash") {
+        record("crash", sessionId);
+        process.exit(89);
+      }
+      reply({ messageId: `input-${turnId}` });
+      publishTurn(sessionId, turnId, "opening");
+      record("turn", sessionId);
+      const complete = () => publishTurn(sessionId, turnId, "completion");
+      if (action === "hold") {
+        held.set(sessionId, complete);
+        return;
+      }
+      return complete();
+    }
     default:
       return reject(-32601, `Unexpected Copilot smoke method ${method}`);
   }

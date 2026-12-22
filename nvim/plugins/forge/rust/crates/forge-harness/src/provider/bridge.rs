@@ -523,9 +523,15 @@ impl ProviderBridge {
     ) -> Result<Arc<Self>, ProviderError> {
         let root = dunce::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
-        let lease = instances.replacement(
-            &self.instance, launch, crate::storage::state::directory(&root), &workspace,
-        )?;
+        let scope_root = root.clone();
+        let lease = instances
+            .with_process_scope(move || super::process_scope::ProcessScope::new(&scope_root))
+            .replacement(
+                &self.instance,
+                launch,
+                crate::storage::state::directory(&root),
+                &workspace,
+            )?;
         Ok(Arc::new(Self::from_lease(
             self.providers, lease, self.permissions.clone(), self.root.clone(),
         )))
@@ -543,12 +549,15 @@ impl ProviderBridge {
         let canonical_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let canonical_workspace =
             dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
-        let instance = instances.acquire(
-            launch,
-            crate::storage::state::directory(&canonical_root),
-            &canonical_workspace,
-            purpose,
-        )?;
+        let scope_root = canonical_root.clone();
+        let instance = instances
+            .with_process_scope(move || super::process_scope::ProcessScope::new(&scope_root))
+            .acquire(
+                launch,
+                crate::storage::state::directory(&canonical_root),
+                &canonical_workspace,
+                purpose,
+            )?;
         Ok(Arc::new(Self::from_lease(
             instances.catalog(),
             instance,

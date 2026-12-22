@@ -186,9 +186,9 @@ async fn workspace_models_reuse_the_initialized_catalog_without_opening_a_socket
     provider.shutdown(context()).await.unwrap();
 }
 
-/// A new registry lease can read the catalog after its dedicated predecessor shuts down.
+/// Discovery and interactive leases share the same app-server and model catalog.
 #[tokio::test]
-async fn dedicated_registry_leases_reuse_the_same_catalog() {
+async fn interactive_and_discovery_leases_share_the_model_catalog() {
     use forge_provider_api::{
         ProviderLaunch, QueryContext,
         catalog::WorkspaceContext,
@@ -222,20 +222,20 @@ async fn dedicated_registry_leases_reuse_the_same_catalog() {
             listener.local_addr().unwrap().port().to_string(),
         ],
     };
-    let acquire = || {
+    let acquire = |purpose| {
         registry
             .acquire(
                 launch.clone(),
                 directory.path().join("runtime"),
                 directory.path(),
-                ProviderPurpose::Discovery,
+                purpose,
             )
             .unwrap()
     };
     let query = QueryContext::Workspace(WorkspaceContext {
         workspace: directory.path().to_string_lossy().into_owned(),
     });
-    let first = acquire();
+    let first = acquire(ProviderPurpose::Discovery);
     let peer = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -254,16 +254,14 @@ async fn dedicated_registry_leases_reuse_the_same_catalog() {
     let (models, _socket) = tokio::join!(first.adapter().model_list(context(), query.clone()), peer);
     let models = models.unwrap();
     assert_eq!(models[0].id, "native-model");
-    first.adapter().shutdown(context()).await.unwrap();
-
-    let second = acquire();
-    assert!(!Arc::ptr_eq(first.adapter(), second.adapter()));
+    let second = acquire(ProviderPurpose::Session);
+    assert!(Arc::ptr_eq(first.adapter(), second.adapter()));
     let cached = tokio::select! {
         result = second.adapter().model_list(context(), query) => result.unwrap(),
         _ = listener.accept() => panic!("second lease reopened the discovery connection"),
     };
     assert_eq!(cached[0].id, models[0].id);
-    second.adapter().shutdown(context()).await.unwrap();
+    registry.shutdown(context()).await.unwrap();
 }
 
 /// Ordinary resume and opening a durable fork both rebuild overrides from the original file.

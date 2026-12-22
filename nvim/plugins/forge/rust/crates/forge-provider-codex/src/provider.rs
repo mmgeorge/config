@@ -45,11 +45,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
-type BindingOperation = (
-    BindingId,
-    Arc<forge_provider_runtime::retained_task::RetainedTask>,
-);
-
 /// Own Codex app-server conversations, execution correlation, and native cleanup.
 #[derive(Clone)]
 pub struct CodexProvider {
@@ -64,7 +59,6 @@ pub struct CodexProvider {
     closed: Arc<AtomicBool>,
     closed_bindings: Arc<Mutex<std::collections::HashSet<BindingId>>>,
     opening: Arc<Mutex<()>>,
-    operations: Arc<Mutex<Vec<BindingOperation>>>,
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,
     pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
@@ -86,10 +80,10 @@ pub fn local_app_server(
 }
 
 impl CodexProvider {
-    /// Keep discovery and conversation sockets on the launch's shared catalog.
-    pub(super) fn with_model_catalog(
+    /// Build the adapter with its generation resources and shared catalog.
+    pub(super) fn with_resources(
         command: Vec<String>,
-        models: Arc<crate::transport::rpc::ModelCatalog>,
+        resources: forge_provider_api::registration::ProviderResources,
     ) -> Result<Self, ProviderError> {
         if command.is_empty() {
             return Err(failure(
@@ -97,7 +91,8 @@ impl CodexProvider {
                 ProviderFailureKind::Rejected,
             ));
         }
-        let runtime = CodexRuntime::new(command.clone(), models);
+        let runtime = CodexRuntime::new(command.clone(), resources.model_catalog())
+            .with_resources(&resources);
         Ok(Self::from_runtime(command, runtime))
     }
 
@@ -115,7 +110,6 @@ impl CodexProvider {
             closed: Arc::new(AtomicBool::new(false)),
             closed_bindings: Arc::new(Mutex::new(std::collections::HashSet::new())),
             opening: Arc::new(Mutex::new(())),
-            operations: Arc::new(Mutex::new(Vec::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             fork_targets: Arc::new(Mutex::new(HashMap::new())),
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
@@ -593,16 +587,6 @@ impl Provider for CodexProvider {
             )
             .await?;
         if let Some(binding) = operations.binding {
-            let collector = {
-                let mut tasks = self.operations.lock().await;
-                tasks
-                    .iter()
-                    .position(|(id, _)| id == &binding)
-                    .map(|index| tasks.swap_remove(index).1)
-            };
-            if let Some(collector) = collector {
-                collector.join().await?;
-            }
             self.closed_bindings.lock().await.remove(&binding);
         }
         Ok(())

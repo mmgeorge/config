@@ -3,6 +3,8 @@
 use super::CodexProvider;
 use super::background::stop_background_reader;
 use super::catalog::CatalogConnection;
+use super::session::CodexBinding;
+use super::terminal::stop_background_commands_using;
 use super::turn::collect_retired;
 use crate::error::{combine_errors, failure};
 use crate::transport::requests;
@@ -16,14 +18,14 @@ use serde::Deserialize;
 use std::sync::atomic::Ordering;
 
 impl CodexProvider {
-    /// Revoke all binding callback admission before collecting jobs, exclusive runtimes, and shared discovery.
+    /// Revoke all binding callback admission before collecting jobs, binding sockets and shared discovery.
     pub(super) async fn shutdown_native(&self) -> Result<(), ProviderError> {
         self.closed.store(true, Ordering::Release);
         self.records.registry.close_admission();
         crate::operation::mark_changed();
         let _shutdown = self.shutdown_lock.lock().await;
         let mut errors = Vec::new();
-        if let Err(error) = self.collect_fork_targets().await {
+        if let Err(error) = self.collect_fork_targets(None).await {
             errors.push(error);
         }
         let mut catalog = self.catalog.lock().await;
@@ -64,12 +66,6 @@ impl CodexProvider {
                 errors.push(error);
             }
         }
-        let operations = self.operations.lock().await.clone();
-        for (_, operation) in operations {
-            if let Err(error) = operation.join().await {
-                errors.push(error);
-            }
-        }
         // A pending open can complete after the first binding inventory.
         let bindings = self
             .bindings
@@ -93,7 +89,7 @@ impl CodexProvider {
         if let Err(error) = self.records.collect_except(&operation).await {
             errors.push(error);
         }
-        if let Err(error) = self.collect_fork_targets().await {
+        if let Err(error) = self.collect_fork_targets(None).await {
             errors.push(error);
         }
         // Admitted opens may finish while the first inventories are being collected.
@@ -160,6 +156,9 @@ impl CodexProvider {
         session.fenced.store(true, Ordering::Release);
         self.pending_inputs.cancel_binding(binding).await;
         let _close = session.close_lock.lock().await;
+        if self.closed_bindings.lock().await.contains(binding) {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         if let Some(observer) = session.terminal_observer.lock().await.take() {
             observer.abort();
@@ -188,41 +187,40 @@ impl CodexProvider {
                 .as_ref()
                 .map(|execution| execution.scope.clone()),
         };
-        if let Some(scope) = scope
+        let rpc = session.rpc.lock().await.shared();
+        if !rpc.transport_lost()
+            && let Some(scope) = scope
             && let Err(error) = self.cancel_invocation(binding, &scope).await
             && !matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::WrongInvocation && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+            && !(matches!(error.outcome(), ProviderError::Interrupted)
+                && (rpc.transport_lost() || self.runtime.report_exit().await))
         {
             errors.push(error);
         }
         let _admission = session.admission.lock().await;
+        let rpc = session.rpc.lock().await.shared();
+        if let Err(error) = self.collect_fork_targets(Some(binding)).await {
+            errors.push(error);
+        }
         if let Err(error) = stop_background_reader(&session).await {
             errors.push(error);
         }
         if let Err(error) = collect_retired(&session).await {
             errors.push(error);
         }
-        if let Err(error) = session.rpc.lock().await.close().await {
+        if let Err(error) = self.collect_binding_native(&session, &rpc).await {
+            errors.push(error);
+        }
+        if let Err(error) = rpc.close().await {
             errors.push(error);
         }
         *session.observations.write().await = true;
-        if let Err(error) = session.runtime.lock().await.shutdown().await {
-            errors.push(crate::error::shutdown_runtime_failure(
-                error,
-                ProviderOperation::Shutdown,
-                ProviderFailureKind::Transport,
-            ));
-        }
-        let worker = session
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|execution| execution.task.clone());
-        if let Some(worker) = worker
-            && let Err(error) = worker.join().await
-        {
-            errors.push(error);
-        }
+        collect_turn_workers(
+            &session,
+            rpc.transport_lost() || self.runtime.report_exit().await,
+            &mut errors,
+        )
+        .await;
         if let Err(error) = combine_errors(errors) {
             let mut cause = session.close_failure.lock().await;
             return match cause.as_ref() {
@@ -236,13 +234,59 @@ impl CodexProvider {
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
         self.bindings.lock_unpoisoned().remove(binding);
-        self.fork_targets
-            .lock()
-            .await
-            .retain(|_, target| target.source_binding.as_ref() != Some(binding));
         let mut owners = self.owners.lock().await;
         if owners.get(&session.owner) == Some(binding) {
             owners.remove(&session.owner);
+        }
+        Ok(())
+    }
+
+    /// Collect only work owned by this binding, using an independent socket after EOF.
+    async fn collect_binding_native(
+        &self,
+        session: &CodexBinding,
+        rpc: &NativeRpc,
+    ) -> Result<(), ProviderError> {
+        if self.runtime.report_exit().await {
+            return Ok(());
+        }
+        let history = session.history_id();
+        if rpc.transport_lost() {
+            rpc.disconnect().await?;
+            let control = self.catalog_connection().await?;
+            let turn = session
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .map(|active| active.native_turn_id.clone());
+            if let Some(turn) = turn
+                && !turn.is_empty()
+                && let Err(error) = control
+                    .acknowledge(
+                        "turn/interrupt",
+                        requests::Interrupt {
+                            thread_id: history.as_str(),
+                            turn_id: &turn,
+                        },
+                        ProviderOperation::TurnInterrupt,
+                    )
+                    .await
+                && !super::interrupt::interrupt_found_no_active_turn(&error)
+            {
+                return Err(error);
+            }
+            stop_background_commands_using(session, &control).await?;
+            return release_native_thread_writer(
+                &control,
+                &history,
+                ProviderOperation::ThreadClose,
+            )
+            .await;
+        }
+        if self.runtime.manages_process() {
+            stop_background_commands_using(session, rpc).await?;
+            release_native_thread_writer(rpc, &history, ProviderOperation::ThreadClose).await?;
         }
         Ok(())
     }
@@ -272,24 +316,38 @@ impl CodexProvider {
         }
 
         let mut errors = Vec::new();
+        if let Err(error) = self.runtime.shutdown().await {
+            errors.push(crate::error::shutdown_runtime_failure(
+                error,
+                ProviderOperation::Shutdown,
+                ProviderFailureKind::Runtime,
+            ));
+        }
+        let process_collected = errors.is_empty();
         for opening in openings {
             let rpc = opening.rpc.lock().await.clone();
-            Self::end_runtime(&opening.runtime, rpc, &mut errors).await;
+            if let Some(rpc) = rpc
+                && let Err(error) = rpc.disconnect().await
+            {
+                errors.push(error);
+            }
         }
         for session in bindings {
             let binding = &session.binding.id;
             drop(self.pending_inputs.fence_binding(binding));
-            let runtime = session.runtime.lock().await.clone();
             let rpc = session.rpc.lock().await.shared();
             let previous = errors.len();
-            Self::end_runtime(&runtime, Some(rpc), &mut errors).await;
+            if let Err(error) = rpc.disconnect().await {
+                errors.push(error);
+            }
             let retired = session.retired_rpcs.lock().await.clone();
             for retired in retired {
                 if let Err(error) = retired.disconnect().await {
                     errors.push(error);
                 }
             }
-            if errors.len() == previous {
+            collect_turn_workers(&session, process_collected, &mut errors).await;
+            if process_collected && errors.len() == previous {
                 self.closed_bindings.lock().await.insert(binding.clone());
                 self.bindings.lock_unpoisoned().remove(binding);
                 let mut owners = self.owners.lock().await;
@@ -298,7 +356,6 @@ impl CodexProvider {
                 }
             }
         }
-        Self::end_runtime(&self.runtime, None, &mut errors).await;
         let discovery = self.discovery.lock().await.clone();
         for rpc in discovery {
             if let Err(error) = rpc.disconnect().await {
@@ -311,20 +368,36 @@ impl CodexProvider {
         Ok(())
     }
 
-    async fn end_runtime(
-        runtime: &crate::runtime::CodexRuntime,
-        rpc: Option<std::sync::Arc<NativeRpc>>,
-        errors: &mut Vec<ProviderError>,
-    ) {
-        if let Err(error) = runtime.shutdown().await {
-            errors.push(crate::error::shutdown_runtime_failure(
-                error,
-                ProviderOperation::Shutdown,
-                ProviderFailureKind::Runtime,
-            ));
+    /// Prove the thread no longer holds a writer after its connection retires.
+    pub(super) async fn release_binding_writer(
+        &self,
+        rpc: &NativeRpc,
+        history: &forge_provider_api::ProviderSessionId,
+        operation: ProviderOperation,
+    ) -> Result<(), ProviderError> {
+        if self.runtime.report_exit().await {
+            return Ok(());
         }
-        if let Some(rpc) = rpc
-            && let Err(error) = rpc.disconnect().await
+        if rpc.is_connected().await {
+            return release_native_thread_writer(rpc, history, operation).await;
+        }
+        rpc.disconnect().await?;
+        let control = self.catalog_connection().await?;
+        release_native_thread_writer(&control, history, operation).await
+    }
+}
+
+/// Join retained turn workers with their own binding. An interrupted stream has
+/// already reported its outcome to the owner and does not imply failed cleanup.
+async fn collect_turn_workers(
+    session: &CodexBinding,
+    disconnected: bool,
+    errors: &mut Vec<ProviderError>,
+) {
+    let collectors = session.collectors.lock().await;
+    for task in collectors.iter() {
+        if let Err(error) = task.join().await
+            && !(disconnected && matches!(error.outcome(), ProviderError::Interrupted))
         {
             errors.push(error);
         }
@@ -344,8 +417,8 @@ pub(super) async fn release_native_thread_writer(
         ))
     };
     let release = async {
-        let mut closed = rpc.closed_threads();
-        let prior_close = closed.borrow_and_update().get(target).copied();
+        let signal = rpc.watch_thread_close(target);
+        let mut closed = signal.subscribe();
         let response = rpc
             .request::<UnsubscribeReply>(
                 "thread/unsubscribe",
@@ -410,15 +483,11 @@ pub(super) async fn release_native_thread_writer(
         if !loaded {
             return Ok(());
         }
-        loop {
-            if closed.borrow_and_update().get(target).copied() != prior_close {
-                return Ok(());
-            }
-            closed
-                .changed()
-                .await
-                .map_err(|source| uncertain(ProviderFailureKind::Transport).with_source(source))?;
-        }
+        closed
+            .wait_for(|closed| *closed)
+            .await
+            .map_err(|source| uncertain(ProviderFailureKind::Transport).with_source(source))?;
+        Ok(())
     };
     match crate::operation::current() {
         Some(context) => tokio::select! {

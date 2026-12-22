@@ -1,11 +1,12 @@
 //! Admit steering on the active invocation and track its immediate delivery.
 
-use super::{CopilotProvider, NativeCallbackRouter};
+use super::CopilotProvider;
+use super::callbacks::NativeCallbackRouter;
 use crate::{handle::CopilotSession, input, operation, turn};
+use copilot_sdk::DeliveryMode;
 use forge_provider_api::session::{BindingId, SteeringAcceptance, SteeringRequest};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
-use copilot_sdk::DeliveryMode;
 use std::sync::{Arc, atomic::Ordering};
 
 impl CopilotProvider {

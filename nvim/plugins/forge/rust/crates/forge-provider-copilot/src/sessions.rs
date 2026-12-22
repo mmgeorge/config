@@ -1,6 +1,3 @@
-use super::client_generation::{
-    ClientGeneration, CollectedClient, CollectedSessions, FailedGeneration,
-};
 use super::compaction::{CompactionMonitor, CompactionSubscription};
 use super::handle::{CopilotClient, CopilotSession};
 use super::history_repair::{self, HistoryRepair};
@@ -73,24 +70,6 @@ pub struct CopilotSessions {
     terminals: Mutex<HashMap<ThreadId, CopilotTerminalMonitor>>,
     subscriptions: Mutex<HashMap<ThreadId, CompactionSubscription>>,
     turns: Mutex<HashMap<ThreadId, Arc<CopilotTurnEvent>>>,
-    generations: Mutex<HashMap<ThreadId, GenerationBinding>>,
-    collections: Mutex<Vec<SessionCollection>>,
-}
-
-struct GenerationBinding {
-    owner: forge_provider_api::ThreadId,
-    generation: ClientGeneration,
-    observer: Option<tokio::task::JoinHandle<()>>,
-}
-
-struct SessionCollection {
-    failed: FailedGeneration,
-    state: SessionCollectionState,
-}
-
-enum SessionCollectionState {
-    Running(tokio::task::JoinHandle<Result<(), Arc<ProviderError>>>),
-    Complete(Result<(), Arc<ProviderError>>),
 }
 
 enum SessionHistory {
@@ -152,8 +131,6 @@ impl CopilotSessions {
             terminals: Mutex::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
-            generations: Mutex::new(HashMap::new()),
-            collections: Mutex::new(Vec::new()),
         }
     }
 
@@ -248,12 +225,6 @@ impl CopilotSessions {
         };
         let (client, reasoning_effort) = client.await?;
         client.ensure_healthy()?;
-        self.bind_generation(
-            &selection.execution_owner,
-            client.generation.clone(),
-            selection.execution_owner.clone(),
-        )
-        .await?;
         let mut prepared = prepare().await?;
         prepared.options.reasoning_effort = reasoning_effort;
         prepared.options.session_id = retained_id.clone();
@@ -452,321 +423,6 @@ impl CopilotSessions {
             .lock()
             .await
             .insert(key.clone(), CompactionSubscription::new(sink));
-        let generation = self
-            .generations
-            .lock()
-            .await
-            .get(&key)
-            .map(|binding| (binding.generation.clone(), binding.owner.clone()));
-        // Existing bindings normally subscribe before acquisition. A later
-        // observer must still receive a previously established client loss.
-        if let Some((generation, owner)) = generation
-            && let Err(error) = self.bind_generation(&key, generation, owner).await
-            && let Some(subscription) = self.subscriptions.lock().await.get(&key)
-        {
-            subscription
-                .sink
-                .fail(forge_provider_api::events::EventDeliveryError::transport(
-                    error,
-                ));
-        }
-    }
-
-    /// Fail every source observer sharing this client before callbacks or readers are retired.
-    pub async fn fail_generation(
-        &self,
-        failed: &FailedGeneration,
-    ) -> Result<Vec<forge_provider_api::ThreadId>, ProviderError> {
-        let keys = self
-            .generations
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, binding)| failed.matches(&binding.generation))
-            .map(|(key, binding)| (key.clone(), binding.owner.clone()))
-            .collect::<Vec<_>>();
-        let targets = {
-            let subscriptions = self.subscriptions.lock().await;
-            keys.into_iter()
-                .map(|(key, owner)| {
-                    (
-                        owner,
-                        subscriptions
-                            .get(&key)
-                            .map(|subscription| subscription.sink.clone()),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut owners = Vec::new();
-        for (owner, sink) in targets {
-            if let Some(sink) = sink {
-                sink.observation_unavailable(failed.failure()).await;
-            }
-            owners.push(owner);
-        }
-        Ok(owners)
-    }
-
-    /// Join failed-session cleanup without transferring its worker to a cancellable waiter.
-    pub async fn collect_failed_generation(
-        self: &Arc<Self>,
-        client: &CollectedClient,
-    ) -> Result<CollectedSessions, ProviderError> {
-        let mut collections = self.collections.lock().await;
-        let index = match collections
-            .iter()
-            .position(|entry| entry.failed.same(client.failed_generation()))
-        {
-            Some(index) => index,
-            None => {
-                let owner = self.clone();
-                let proof = client.clone();
-                collections.push(SessionCollection {
-                    failed: client.failed_generation().clone(),
-                    state: SessionCollectionState::Running(tokio::spawn(async move {
-                        owner.collect_failed_work(&proof).await.map_err(Arc::new)
-                    })),
-                });
-                collections.len() - 1
-            }
-        };
-        let entry = &mut collections[index];
-        if let SessionCollectionState::Running(task) = &mut entry.state {
-            let joined = super::operation::wait(task).await.map_err(|_| {
-                ProviderError::Cleanup(Arc::new(
-                    forge_provider_api::error::ObservationCleanup::new(
-                        client.failed_generation().failure(),
-                        None,
-                        None,
-                        Some(forge_provider_api::error::CleanupFailure::TimedOut),
-                    ),
-                ))
-            })?;
-            entry.state = SessionCollectionState::Complete(joined.unwrap_or_else(|_error| {
-                Err(Arc::new(super::error::native_failure(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Protocol,
-                )))
-            }));
-        }
-        match &entry.state {
-            SessionCollectionState::Complete(Ok(())) => {
-                collections.remove(index);
-                Ok(CollectedSessions::new(client))
-            }
-            SessionCollectionState::Complete(Err(cleanup)) => {
-                Err(ProviderError::PreparationCleanup {
-                    cause: Box::new(ProviderError::Execution(
-                        client.failed_generation().failure(),
-                    )),
-                    cleanup: Box::new(cleanup.as_ref().clone()),
-                })
-            }
-            SessionCollectionState::Running(_) => {
-                unreachable!("joined session collection has a retained result")
-            }
-        }
-    }
-
-    /// Preserve idle failure delivery independently of active invocation contexts or queue capacity.
-    async fn bind_generation(
-        &self,
-        key: &ThreadId,
-        generation: ClientGeneration,
-        owner: forge_provider_api::ThreadId,
-    ) -> Result<(), ProviderError> {
-        if &owner != key {
-            return Err(super::error::native_failure(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Rejected,
-            ));
-        }
-        let sink = self
-            .subscriptions
-            .lock()
-            .await
-            .get(key)
-            .map(|subscription| subscription.sink.clone());
-        if let (Some(sink), Some(failure)) = (&sink, generation.failure()) {
-            sink.observation_unavailable(failure).await;
-        }
-        let mut generations = self.generations.lock().await;
-        // Serialize admission with the collector's key snapshot. A stopped
-        // generation must never acquire a late binding after its collection proof.
-        generation.ensure_healthy()?;
-        if let Some(previous) = generations.get(key) {
-            if !previous.generation.same(&generation) {
-                return Err(super::error::native_failure(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Rejected,
-                ));
-            }
-            if previous.observer.is_some() {
-                return Ok(());
-            }
-        }
-        let observer = sink.map(|sink| {
-            let mut failure = generation.failures();
-            tokio::spawn(async move {
-                loop {
-                    let reason = failure.borrow().clone();
-                    if let Some(reason) = reason {
-                        sink.observation_unavailable(reason).await;
-                        break;
-                    }
-                    if failure.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-        });
-        generations.insert(
-            key.to_owned(),
-            GenerationBinding {
-                owner,
-                generation,
-                observer,
-            },
-        );
-        Ok(())
-    }
-
-    /// Collect only this failed client's local work; never issue detach over its stopped transport.
-    async fn collect_failed_work(&self, proof: &CollectedClient) -> Result<(), ProviderError> {
-        self.fail_generation(proof.failed_generation()).await?;
-        let keys = self
-            .generations
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, binding)| proof.failed_generation().matches(&binding.generation))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            let startup = self
-                .startups
-                .lock()
-                .map_err(|_| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?
-                .get(&key)
-                .cloned();
-            if let Some(startup) = startup {
-                let mut retained = startup.lock().await;
-                if let Some(task) = retained.as_mut() {
-                    match task.await {
-                        Ok(Ok(session)) => session.local_collect_after_client_stop(proof).await?,
-                        Ok(Err(ProviderError::PreparationCleanup { cause, cleanup })) => {
-                            return Err(ProviderError::PreparationCleanup { cause, cleanup });
-                        }
-                        Ok(Err(_)) => {}
-                        Err(_error) => {
-                            return Err(super::error::native_failure(
-                                forge_provider_api::ProviderOperation::TurnStart,
-                                forge_provider_api::ProviderFailureKind::Protocol,
-                            ));
-                        }
-                    }
-                    retained.take();
-                }
-                self.startups
-                    .lock()
-                    .map_err(|_| {
-                        super::error::native_failure(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Protocol,
-                        )
-                    })?
-                    .remove(&key);
-            }
-            if let Some(mut monitor) = self.terminals.lock().await.remove(&key) {
-                monitor.shutdown().await?;
-            }
-            let slot = self.slots.lock().await.get(&key).cloned();
-            if let Some(slot) = slot {
-                let mut active = slot.lock().await;
-                if let Some(binding) = active.as_mut() {
-                    if !binding.session.belongs_to(proof.failed_generation()) {
-                        return Err(super::error::native_failure(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Rejected,
-                        ));
-                    }
-                    if let Some(monitor) = binding.compaction.as_mut() {
-                        monitor.shutdown().await?;
-                    }
-                    binding
-                        .session
-                        .local_collect_after_client_stop(proof)
-                        .await?;
-                }
-                active.take();
-            }
-            let provisional = self
-                .provisional
-                .lock()
-                .map_err(|_| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?
-                .get(&key)
-                .cloned();
-            if let Some(session) = provisional {
-                session.local_collect_after_client_stop(proof).await?;
-            }
-            self.provisional
-                .lock()
-                .map_err(|_| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?
-                .remove(&key);
-            self.leases
-                .lock()
-                .map_err(|_| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?
-                .remove(&key);
-            self.failed_startups
-                .lock()
-                .map_err(|_| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?
-                .remove(&key);
-            let observer = self
-                .generations
-                .lock()
-                .await
-                .get_mut(&key)
-                .and_then(|binding| binding.observer.take());
-            if let Some(observer) = observer {
-                // Sticky failure is already published; this owned worker joins its failure relay.
-                observer.await.map_err(|_error| {
-                    super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?;
-            }
-            self.generations.lock().await.remove(&key);
-            self.subscriptions.lock().await.remove(&key);
-            self.turns.lock().await.remove(&key);
-        }
-        Ok(())
     }
 
     /// Correlate one manual compaction with native notifications around its RPC.
@@ -971,35 +627,12 @@ impl CopilotSessions {
             .remove(key);
         self.subscriptions.lock().await.remove(key);
         self.turns.lock().await.remove(key);
-        self.retire_generation_observer(key).await?;
         Ok(())
     }
 
     /// Temporary owners release their slot permanently after native retirement.
     pub(super) async fn clear_retired_temporary_slot(&self, key: &ThreadId) {
         self.slots.lock().await.remove(key);
-    }
-
-    /// Join a healthy owner's failure relay before removing its generation registration.
-    async fn retire_generation_observer(&self, key: &ThreadId) -> Result<(), ProviderError> {
-        let mut generations = self.generations.lock().await;
-        if let Some(binding) = generations.get_mut(key)
-            && let Some(observer) = binding.observer.as_mut()
-        {
-            observer.abort();
-            match observer.await {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {}
-                Err(_error) => {
-                    return Err(super::error::native_failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    ));
-                }
-            }
-        }
-        generations.remove(key);
-        Ok(())
     }
 
     /// Release bindings after the owning SDK client has fully stopped.
@@ -1116,18 +749,6 @@ impl CopilotSessions {
             }
             retained.take();
             self.slots.lock().await.remove(&key);
-        }
-        let keys = self
-            .generations
-            .lock()
-            .await
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Err(error) = self.retire_generation_observer(&key).await {
-                failures.push(error);
-            }
         }
         self.turns.lock().await.clear();
         if matches!(client_stopped, ClientShutdown::Collected)

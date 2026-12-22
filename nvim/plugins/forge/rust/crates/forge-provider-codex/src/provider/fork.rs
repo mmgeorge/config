@@ -1,7 +1,6 @@
 //! Copy native history and collect temporary fork writers.
 
 use super::CodexProvider;
-use super::close::release_native_thread_writer;
 use super::configure::{resolve_model, validate_model_selection};
 use super::session::ThreadReply;
 use super::turn::collect_settled_execution;
@@ -166,19 +165,23 @@ impl CodexProvider {
         {
             return Ok(());
         }
-        release_native_thread_writer(&target.rpc, &target.target, ProviderOperation::ThreadFork)
+        self.release_binding_writer(&target.rpc, &target.target, ProviderOperation::ThreadFork)
             .await?;
         self.fork_targets.lock().await.remove(&target.operation);
         Ok(())
     }
 
     /// Collect all known fork targets while their source native owners are still available.
-    pub(super) async fn collect_fork_targets(&self) -> Result<(), ProviderError> {
+    pub(super) async fn collect_fork_targets(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<(), ProviderError> {
         let targets = self
             .fork_targets
             .lock()
             .await
             .values()
+            .filter(|target| binding.is_none_or(|binding| target.source_binding.as_ref() == Some(binding)))
             .cloned()
             .collect::<Vec<_>>();
         let mut errors = Vec::new();

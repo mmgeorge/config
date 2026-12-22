@@ -192,7 +192,9 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
             CapabilityId::ProviderMultiplexing,
             CapabilityId::LiveForkAdoption,
         ] {
-            assert_eq!(report.supports(id), !entry.selectable);
+            let supported = !entry.selectable || (id == CapabilityId::ProviderMultiplexing
+                && matches!(entry.id.as_str(), "codex" | "copilot"));
+            assert_eq!(report.supports(id), supported);
             assert!(report.support(id).is_some());
         }
         assert!(matches!(
@@ -241,7 +243,6 @@ fn compatible_purposes_share_one_start_and_failed_starts_retry() {
         let generation = acquire(ProviderPurpose::Generation).unwrap();
         (session.join().unwrap(), generation)
     });
-    assert!(session.shared());
     assert!(Arc::ptr_eq(session.adapter(), generation.adapter()));
     assert_eq!(starts.load(Ordering::Relaxed), 2);
 }
@@ -271,15 +272,16 @@ fn incompatible_launches_keep_independent_owners() {
     ] {
         assert!(!Arc::ptr_eq(reference.adapter(), sibling.adapter()));
     }
-    let codex = self::launch(
-        &catalog()
-            .resolve(&ProviderId::new("codex").unwrap())
-            .unwrap(),
-    );
-    let session = acquire(codex.clone(), root, root);
-    let sibling = acquire(codex, root, root);
-    assert!(!session.shared());
-    assert!(!Arc::ptr_eq(session.adapter(), sibling.adapter()));
+    for name in ["codex", "copilot", "claude", "antigravity"] {
+        let launch = self::launch(&catalog().resolve(&ProviderId::new(name).unwrap()).unwrap());
+        let session = acquire(launch.clone(), root, root);
+        let sibling = acquire(launch, root, root);
+        assert_eq!(
+            Arc::ptr_eq(session.adapter(), sibling.adapter()),
+            matches!(name, "codex" | "copilot"),
+            "{name}",
+        );
+    }
 }
 
 /// A linked worktree's .git file bounds discovery even when a parent also holds config.

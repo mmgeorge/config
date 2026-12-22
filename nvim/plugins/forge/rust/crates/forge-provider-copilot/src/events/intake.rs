@@ -82,8 +82,7 @@ pub(crate) struct TurnReceiver {
 impl SessionIntake {
     pub(crate) fn new(mut stream: SessionEventStream, client: ClientGeneration) -> Self {
         let (commands, mut receive) = mpsc::unbounded_channel();
-        let failure = client.failures();
-        let mut failures = failure.clone();
+        let (failed, failure) = watch::channel(None);
         let native = client.clone();
         let observation_times = stream.observation_times();
         let observations = observation_times.clone();
@@ -97,12 +96,7 @@ impl SessionIntake {
             let mut session_diagnostics = HashMap::new();
             let result: Result<(), ProviderError> = async {
                 loop {
-                    if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Execution(failure)); }
                     tokio::select! {
-                        changed = failures.changed() => {
-                            if changed.is_err() { return Ok(()); }
-                            if let Some(failure) = failures.borrow().clone() { return Err(ProviderError::Execution(failure)); }
-                        },
                         command = receive.recv() => match command {
                             Some(Command::Bind { writer, reply }) => {
                                 if let IntakeState::Unbound(pending) = &mut state {
@@ -209,30 +203,16 @@ impl SessionIntake {
                 .close()
                 .await
                 .map_err(crate::error::subscription_cleanup_failure);
-            let current = match state {
-                IntakeState::Active {
-                    context, sender, ..
-                } => {
-                    drop(sender);
-                    Some(context)
-                }
-                IntakeState::Retained(context) => Some(context),
-                IntakeState::Unbound(_) => None,
-            };
             if let Some(error) = result.as_ref().err().or_else(|| cleanup.as_ref().err()) {
-                let stage = if result.is_err() {
-                    "Copilot SDK event intake"
-                } else {
-                    "Copilot SDK subscription cleanup"
+                let reason = match error {
+                    ProviderError::Execution(failure) => failure.clone(),
+                    _ => ExecutionFault::InvalidRequiredEvent.at_provider_stage(
+                        "Copilot SDK event intake", error,
+                    ),
                 };
-                native.fail(ExecutionFault::InvalidRequiredEvent.at_provider_stage(stage, error));
-                let reason = native
-                    .failure()
-                    .expect("generation failure is sticky after publication");
-                if let Some(context) = &current {
-                    context.lock().await.sink.fail(
-                        forge_provider_api::events::EventDeliveryError::Execution(reason),
-                    );
+                failed.send_replace(Some(reason.clone()));
+                if !native.disconnected() && let Some(writer) = &binding_writer {
+                    writer.fail(forge_provider_api::events::EventDeliveryError::Execution(reason));
                 }
             }
             if let Some(reply) = closing {
@@ -791,15 +771,14 @@ mod tests {
         Ok(())
     }
 
-    /// Preserve both observation loss and an independent subscription reader failure.
+    /// Preserve the subscription reader failure when the session closes.
     #[tokio::test]
-    async fn close_retains_observation_and_subscription_collection_failures() {
+    async fn close_retains_subscription_collection_failure() {
         let (read, _read_peer) = tokio::io::duplex(4096);
         let (write, _write_peer) = tokio::io::duplex(4096);
         let client = Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir()).unwrap();
         let generation = ClientGeneration::new(client, None);
-        generation.fail(ExecutionFault::EventStreamClosed);
-        let (_events, receiver) = mpsc::channel(1);
+        let (events, receiver) = mpsc::channel(1);
         let (finished, completed) = oneshot::channel();
         let producer = tokio::spawn(async move {
             finished.send(()).unwrap();
@@ -810,17 +789,9 @@ mod tests {
             SessionIntake::new(SessionEventStream::fixture(receiver, producer), generation);
 
         let error = intake.close().await.unwrap_err();
-        let ProviderError::Combined { primary, secondary } = error else {
-            panic!("close lost the subscription collection failure");
-        };
-        assert!(matches!(
-            *primary,
-            ProviderError::Execution(ref failure)
-                if failure.kind() == forge_provider_api::lifecycle::ExecutionFaultKind::EventStreamClosed
-        ));
-        assert_eq!(secondary.len(), 1);
+        drop(events);
         assert_eq!(
-            secondary[0].message(),
+            error.message(),
             Some("the Copilot subscription reader panicked during collection"),
         );
     }

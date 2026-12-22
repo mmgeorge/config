@@ -32,11 +32,7 @@ pub fn capability_report(
         binding,
         "Copilot SDK",
         [
-            Capability::unavailable(
-                Id::ProviderMultiplexing,
-                Reason::Unsupported,
-                "Each conversation runs with its own SDK runtime.",
-            ),
+            Capability::native(Id::ProviderMultiplexing, Application::Immediate),
             Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
@@ -122,7 +118,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
-        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
+        allocation: forge_provider_api::registration::ProviderAllocation::Shared,
         create,
         mcp_launch_incompatibility: |_| None,
     }

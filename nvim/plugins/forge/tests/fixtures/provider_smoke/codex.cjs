@@ -1,19 +1,20 @@
-// Offline Codex app-server peer for one Forge smoke turn.
+// Offline Codex app-server peer for Forge integration tests.
 const { createHash } = require("node:crypto");
 const { createServer } = require("node:http");
+const { promptAction, record, releaseSiblingTurns } = require("./conversation.cjs");
 
 const endpoint = new URL(process.argv[process.argv.indexOf("--listen") + 1]);
 if (endpoint.protocol !== "ws:" || endpoint.hostname !== "127.0.0.1" || !endpoint.port) {
   throw new Error("Expected a Codex WebSocket listener on IPv4 loopback");
 }
 
-const threadId = "forge-smoke-thread";
-const turnId = "forge-smoke-turn";
-let submitted = false;
+let nextThread = 0;
+const threads = new Map();
+const held = new Map();
 
 function handle(socket, { id, method, params }) {
+  record("request", method);
   const reply = (result) => writeFrame(socket, 1, JSON.stringify({ id, result }));
-  const notify = (method, fields) => writeFrame(socket, 1, JSON.stringify({ method, params: { threadId, ...fields } }));
   switch (method) {
     case "initialize":
       return reply({ userAgent: "codex/0.167.0" });
@@ -26,8 +27,9 @@ function handle(socket, { id, method, params }) {
       return reply({});
     case "skills/list":
     case "thread/backgroundTerminals/list":
-    case "thread/loaded/list":
       return reply({ data: [] });
+    case "thread/loaded/list":
+      return reply({ data: [...threads.keys()] });
     case "model/list":
       return reply({
         data: [{
@@ -38,23 +40,57 @@ function handle(socket, { id, method, params }) {
         }],
       });
     case "thread/start":
-      return reply({ thread: { id: threadId } });
-    case "thread/unsubscribe":
-      return reply({ status: "unsubscribed" });
-    case "turn/start": {
-      if (submitted || params.threadId !== threadId ||
-          !params.input.some((entry) => entry.type === "text" && entry.text.includes("FORGE_SMOKE_PROMPT"))) {
-        throw new Error("Expected one smoke prompt on the opened Codex thread");
+    case "thread/resume": {
+      const threadId = method === "thread/resume" ? params.threadId : `fixture-${process.pid}-${++nextThread}`;
+      if (threads.has(threadId)) throw new Error("A thread already owns a socket");
+      threads.set(threadId, { socket, turnCount: 0 });
+      reply({ thread: { id: threadId } });
+      record(method === "thread/resume" ? "resume" : "open", threadId);
+      if (method === "thread/start") {
+        const event = JSON.stringify({ method: "thread/started", params: { thread: { id: threadId } } });
+        for (const { socket: subscriber } of threads.values()) writeFrame(subscriber, 1, event);
       }
-      submitted = true;
+      return;
+    }
+    case "thread/unsubscribe": {
+      const { threadId } = params;
+      const thread = threads.get(threadId);
+      if (thread?.socket !== socket) return reply({ status: thread ? "notSubscribed" : "notLoaded" });
+      threads.delete(threadId);
+      reply({ status: "unsubscribed" });
+      record("close", threadId);
+      releaseSiblingTurns(held, threadId);
+      return;
+    }
+    case "turn/start": {
+      const { threadId } = params;
+      const thread = threads.get(threadId);
+      const input = params.input.find((entry) => entry.type === "text" && entry.text.includes("FORGE_SMOKE_PROMPT"));
+      if (thread?.socket !== socket || !input) {
+        throw new Error("Expected a smoke prompt on its Codex thread socket");
+      }
+      const turnId = `turn-${++thread.turnCount}`;
+      const notify = (method, fields) => writeFrame(socket, 1, JSON.stringify({ method, params: { threadId, ...fields } }));
+      const action = promptAction(input.text);
+      if (action === "crash") {
+        record("crash", threadId);
+        process.exit(89);
+      }
       reply({ turn: { id: turnId } });
       notify("turn/started", { turn: { id: turnId, status: "inProgress" } });
-      notify("item/completed", {
-        turnId,
-        item: { id: "forge-smoke-answer", type: "agentMessage", phase: "final_answer", text: "FORGE_SMOKE_REPLY_codex" },
-      });
-      notify("turn/completed", { turn: { id: turnId, status: "completed" } });
-      return;
+      record("turn", threadId);
+      const complete = () => {
+        notify("item/completed", {
+          turnId,
+          item: { id: `answer-${turnId}`, type: "agentMessage", phase: "final_answer", text: "FORGE_SMOKE_REPLY_codex" },
+        });
+        notify("turn/completed", { turn: { id: turnId, status: "completed" } });
+      };
+      if (action === "hold") {
+        held.set(threadId, complete);
+        return;
+      }
+      return complete();
     }
     default:
       throw new Error(`Unexpected Codex method: ${method}`);

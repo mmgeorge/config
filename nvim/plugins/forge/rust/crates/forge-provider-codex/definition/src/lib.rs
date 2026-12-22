@@ -8,7 +8,7 @@ use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
     capability::{
-        CapabilityApplication::{Idle, ReopenSession},
+        CapabilityApplication::{Idle, Immediate, ReopenSession},
         CapabilityId, CapabilityRestriction, FeatureLimitation, Support,
     },
     catalog::CatalogCapability,
@@ -42,11 +42,7 @@ pub fn capability_report(
         binding,
         "App Server V2",
         [
-            Capability::unavailable(
-                Id::ProviderMultiplexing,
-                Reason::Unsupported,
-                "Forge opens a separate app-server process for each conversation.",
-            ),
+            Capability::native(Id::ProviderMultiplexing, Immediate),
             Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
@@ -183,7 +179,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
-        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
+        allocation: forge_provider_api::registration::ProviderAllocation::Shared,
         create,
         mcp_launch_incompatibility: |_| None,
     }

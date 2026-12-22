@@ -17,9 +17,9 @@ fn create(
 ) -> Result<ProviderInstance, ProviderError> {
     Ok(ProviderInstance {
         test_control: None,
-        adapter: Arc::new(super::provider::CodexProvider::with_model_catalog(
+        adapter: Arc::new(super::provider::CodexProvider::with_resources(
             launch.command,
-            resources.model_catalog(),
+            resources,
         )?),
     })
 }

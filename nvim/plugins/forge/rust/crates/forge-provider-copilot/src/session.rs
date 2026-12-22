@@ -246,7 +246,6 @@ pub async fn open(
             |_| true,
             correlation_id.to_owned(),
             crate::events::stream::StartupState::Pending,
-            generation.clone(),
         );
         let start = || crate::transport::request::typed(method, prepared.start());
         let started = async {
@@ -274,10 +273,7 @@ pub async fn open(
             Ok(session) => session,
             Err(error) => {
                 let cause = error.into_provider().unwrap_or_else(|error| {
-                    generation
-                        .failure()
-                        .map(ProviderError::Execution)
-                        .unwrap_or_else(|| startup_failure(error))
+                    generation.ensure_healthy().err().unwrap_or_else(|| startup_failure(error))
                 });
                 if let Err(cleanup) = events.close().await {
                     return Err(ProviderError::PreparationCleanup {

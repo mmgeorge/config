@@ -8,7 +8,7 @@
 //!
 //! # Connection and session state
 //!
-//! Normal interactive sessions get a dedicated app-server process per binding.
+//! Compatible sessions share one managed app-server and keep separate binding sockets.
 //! [`local_app_server`] instead connects to a caller-owned server on IPv4 loopback.
 //! The caller must keep it running through adapter shutdown. Both paths use
 //! WebSocket RPC in `transport/`. On connection, `provider/open.rs` sends

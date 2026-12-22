@@ -216,15 +216,16 @@ async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catal
     socket.close(None).await.unwrap();
     drop(socket);
     loop {
-        match events.recv().await {
-            Err(forge_provider_api::events::EventDeliveryError::Execution(observation)) => {
-                assert_eq!(observation.kind(), forge_provider_api::ExecutionFaultKind::TransportDisconnected);
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Unavailable(loss),
+            } => {
+                assert_eq!(loss.failure.kind(), ProviderFailureKind::Transport);
                 break;
             }
-            Ok(Some(event)) => assert!(!matches!(event.event, ProviderEvent::Turn {
+            event => assert!(!matches!(event, ProviderEvent::Turn {
                 event: forge_provider_api::TurnEvent::Completed(_), ..
             })),
-            event => panic!("expected loss of observation: {event:?}"),
         }
     }
 
@@ -265,18 +266,7 @@ async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catal
         "new-survey-history"
     );
     provider.terminate(context()).await.unwrap();
-    // Shutdown joins the original interrupted turn and reports its retained failure.
-    let error = provider.shutdown(context()).await.unwrap_err();
-    let ProviderError::Combined { primary, secondary } = error else {
-        panic!("expected both transport failures: {error:?}");
-    };
-    let shutdown = primary.primary_failure().unwrap();
-    assert_eq!(shutdown.operation(), ProviderOperation::Shutdown);
-    assert_eq!(shutdown.kind(), ProviderFailureKind::Transport);
-    assert_eq!(secondary.len(), 1);
-    let turn = secondary[0].primary_failure().unwrap();
-    assert_eq!(turn.operation(), ProviderOperation::TurnStart);
-    assert_eq!(turn.kind(), ProviderFailureKind::Transport);
+    provider.shutdown(context()).await.unwrap();
 }
 
 #[tokio::test]

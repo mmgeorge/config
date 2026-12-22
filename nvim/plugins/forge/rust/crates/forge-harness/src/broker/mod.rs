@@ -1695,7 +1695,7 @@ pub struct BrokerRuntime {
     pub(crate) settings_cache: crate::settings::SettingsCache,
     provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
     provider_runtimes: std::sync::Mutex<HashMap<ProviderRuntimeKey, Arc<ProviderRuntimeStart>>>,
-    retired_runtimes: std::sync::Mutex<Vec<Arc<RootProviderRuntime>>>,
+    retired_runtimes: Arc<std::sync::Mutex<Vec<Arc<RootProviderRuntime>>>>,
     data_root: PathBuf,
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
     permission_coordinator: Arc<PermissionCoordinator>,
@@ -1738,6 +1738,7 @@ enum SessionStartup<'source> {
 struct RootProviderRuntime {
     provider: Arc<Provider>,
     execution: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
+    collected: tokio::sync::OnceCell<()>,
 }
 
 impl RootProviderRuntime {
@@ -1751,10 +1752,18 @@ impl RootProviderRuntime {
         Self {
             provider,
             execution,
+            collected: Default::default(),
         }
     }
 
     async fn shutdown(&self) -> Result<()> {
+        self.collected
+            .get_or_try_init(|| self.collect())
+            .await
+            .copied()
+    }
+
+    async fn collect(&self) -> Result<()> {
         let fence = self.execution.begin_orderly_shutdown().await;
         let native = self.provider.shutdown().await;
         let execution = self.execution.close().await;
@@ -1926,6 +1935,18 @@ impl BrokerRuntime {
             command: configured.command.clone(),
             owner,
         };
+        if let Some(previous) = previous {
+            let retired = self
+                .retired_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(runtime) = retired
+                .iter()
+                .find(|old| std::ptr::eq(old.provider.as_ref(), previous))
+            {
+                self.collect_drained_runtime(runtime);
+            }
+        }
         let reservation = {
             let mut runtimes = self
                 .provider_runtimes
@@ -1935,10 +1956,7 @@ impl BrokerRuntime {
             if let Some(Ok(runtime)) = slot.get()
                 && !runtime.provider.accepts_new_bindings()
             {
-                self.retired_runtimes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(runtime.clone());
+                self.retire_runtime(runtime.clone());
                 *slot = Default::default();
             }
             slot.clone()
@@ -1976,6 +1994,32 @@ impl BrokerRuntime {
                 Err(error.clone().into())
             }
         }
+    }
+
+    /// Keep the old execution registry available until each sibling has drained its own inbox.
+    fn retire_runtime(&self, runtime: Arc<RootProviderRuntime>) {
+        self.retired_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(runtime.clone());
+        self.collect_drained_runtime(&runtime);
+    }
+
+    fn collect_drained_runtime(&self, runtime: &Arc<RootProviderRuntime>) {
+        if runtime.execution.has_owners() || !runtime.provider.session_lost() {
+            return;
+        }
+        let retained = self.retired_runtimes.clone();
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            // Host shutdown joins the same collection and retries failed cleanup.
+            if runtime.shutdown().await.is_ok() {
+                retained
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|old| !Arc::ptr_eq(old, &runtime));
+            }
+        });
     }
 
     /// Apply the process switches captured during host initialization.

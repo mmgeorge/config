@@ -154,7 +154,7 @@ impl CopilotProvider {
         next_request.configuration = configuration.clone();
 
         let lease = next_request.resource_lease.clone();
-        let client_runtime = state.runtime.clone();
+        let client_runtime = self.runtime.clone();
         let workspace = next_request.workspace.clone();
         let model_selection = next_request.configuration.model.clone();
         let capability = self.descriptor().capability;
@@ -314,7 +314,7 @@ impl CopilotProvider {
     ) -> Result<ConfiguredSession, ProviderError> {
         let previous = &request.configuration;
         let model = if previous.model != configuration.model {
-            let client = state.runtime.client(&request.workspace).await?;
+            let client = self.runtime.client(&request.workspace).await?;
             let models = self.model_catalog.get_or_load(client.models()).await?;
             let model = resolve_model_selection(
                 &configuration.model,

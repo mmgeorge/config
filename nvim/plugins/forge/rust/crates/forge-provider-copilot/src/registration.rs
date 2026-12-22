@@ -16,6 +16,9 @@ fn create(
     resources: ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
     let mut provider = super::provider::CopilotProvider::new(launch.command, runtime_root)?;
+    Arc::get_mut(&mut provider.runtime)
+        .expect("the factory owns the new runtime")
+        .supervise(&resources);
     provider.model_catalog = resources.model_catalog();
     Ok(ProviderInstance {
         test_control: None,

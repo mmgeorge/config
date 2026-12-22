@@ -307,6 +307,15 @@ pub(super) fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::tas
 
 /// Terminate only the exact Codex background commands admitted by this session.
 pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(), ProviderError> {
+    let rpc = session.rpc.lock().await.shared();
+    stop_background_commands_using(session, &rpc).await
+}
+
+/// Collect a binding's terminals through an initialized socket on the same server.
+pub(super) async fn stop_background_commands_using(
+    session: &CodexBinding,
+    rpc: &crate::transport::rpc::NativeRpc,
+) -> Result<(), ProviderError> {
     let addresses = session
         .normalization
         .lock()
@@ -328,7 +337,7 @@ pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(
         owned.entry(thread).or_default().insert(item);
     }
     for (thread_id, item_ids) in &owned {
-        let rows = terminal_inventory(session, thread_id).await?;
+        let rows = terminal_inventory_rpc(rpc, thread_id).await?;
         for row in rows.into_iter().filter(|row| {
             row.item_id
                 .as_deref()
@@ -340,10 +349,7 @@ pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(
                     ProviderFailureKind::Protocol,
                 )
             })?;
-            let result = session
-                .rpc
-                .lock()
-                .await
+            let result = rpc
                 .request::<TerminalTermination>(
                     "thread/backgroundTerminals/terminate",
                     requests::Terminate {
@@ -360,7 +366,7 @@ pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(
                 ));
             }
         }
-        let remaining = terminal_inventory(session, thread_id).await?;
+        let remaining = terminal_inventory_rpc(rpc, thread_id).await?;
         if remaining.iter().any(|row| {
             row.item_id
                 .as_deref()
@@ -371,6 +377,10 @@ pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(
                 ProviderFailureKind::Runtime,
             ));
         }
+    }
+    // Losing the binding socket has already closed its observation stream.
+    if session.rpc.lock().await.transport_lost() {
+        return Ok(());
     }
     for address in addresses {
         if let Some(event) = session
@@ -389,14 +399,19 @@ pub(super) async fn terminal_inventory(
     session: &CodexBinding,
     thread_id: &str,
 ) -> Result<Vec<CodexTerminal>, ProviderError> {
+    let rpc = session.rpc.lock().await.shared();
+    terminal_inventory_rpc(&rpc, thread_id).await
+}
+
+async fn terminal_inventory_rpc(
+    rpc: &crate::transport::rpc::NativeRpc,
+    thread_id: &str,
+) -> Result<Vec<CodexTerminal>, ProviderError> {
     let mut cursor = None::<String>;
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     loop {
-        let page = session
-            .rpc
-            .lock()
-            .await
+        let page = rpc
             .request::<TerminalPage>(
                 "thread/backgroundTerminals/list",
                 requests::Terminals {

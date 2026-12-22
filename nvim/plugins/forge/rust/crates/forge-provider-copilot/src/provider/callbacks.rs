@@ -1268,7 +1268,15 @@ mod retained_recovery_tests {
             assert!(futures_util::poll!(collecting.as_mut()).is_pending());
             state.interrupt().await.unwrap();
             tokio::time::advance(std::time::Duration::from_secs(11)).await;
-            assert!(state.session.read().await.generation.failed().is_none());
+            assert!(
+                state
+                    .session
+                    .read()
+                    .await
+                    .generation
+                    .ensure_healthy()
+                    .is_ok()
+            );
             assert!(futures_util::poll!(collecting.as_mut()).is_pending());
             drop(admitted_callback);
             assert!(matches!(collecting.await.unwrap(), Some(Ok(()))));

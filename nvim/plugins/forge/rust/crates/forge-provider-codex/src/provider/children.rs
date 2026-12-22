@@ -58,11 +58,19 @@ impl Children {
     pub(super) async fn thread_started(
         &mut self,
         message: &NativeMessage,
+        root: &str,
     ) -> Result<(), ProviderError> {
         let Ok(Started { thread }) = Started::deserialize(&message.params) else {
             return Ok(());
         };
-        if self.threads.parents.get(&thread.id).is_some_and(|parent| *parent != thread.parent_thread_id) {
+        if (thread.parent_thread_id != root
+            && !self.threads.parents.contains_key(&thread.parent_thread_id))
+            || self
+                .threads
+                .parents
+                .get(&thread.id)
+                .is_some_and(|parent| *parent != thread.parent_thread_id)
+        {
             return Ok(());
         }
         if let Some(child) = self.running.get_mut(&thread.id)

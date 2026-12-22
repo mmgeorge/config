@@ -110,7 +110,7 @@ impl CodexProvider {
                         .connect()
                         .await
                         .map_err(|error| connection_failure(ProviderOperation::Inspect, error))?;
-                    let rpc = Arc::new(NativeRpc::new(connection));
+                    let rpc = Arc::new(NativeRpc::control(connection));
                     {
                         let mut discovery = discovery.lock().await;
                         if closed.load(Ordering::Acquire) {

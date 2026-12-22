@@ -9,8 +9,8 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -198,6 +198,10 @@ pub(crate) struct PendingRequest {
     pub(crate) id: u64,
 }
 
+type ThreadCloseSignal = tokio::sync::watch::Sender<bool>;
+type ThreadCloseWatches =
+    Arc<std::sync::Mutex<HashMap<forge_provider_api::ProviderSessionId, Weak<ThreadCloseSignal>>>>;
+
 /// Own request correlation and continuously dispatch replies away from session notifications.
 pub(crate) struct NativeRpc {
     mcp: Arc<Mutex<HashMap<String, Arc<McpStatuses>>>>,
@@ -209,13 +213,17 @@ pub(crate) struct NativeRpc {
     methods: Mutex<HashMap<u64, String>>,
     notifications: Mutex<mpsc::UnboundedReceiver<Result<ReceivedMessage, ProviderError>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
+    transport_lost: Arc<AtomicBool>,
     terminal_changes: tokio::sync::watch::Sender<()>,
-    closed_threads: tokio::sync::watch::Sender<
-        std::collections::HashMap<forge_provider_api::ProviderSessionId, uuid::Uuid>,
-    >,
+    thread_closures: ThreadCloseWatches,
 }
 
 impl NativeRpc {
+    /// Get whether the reader observed a transport failure before publishing it to callers.
+    pub(crate) fn transport_lost(&self) -> bool {
+        self.transport_lost.load(Ordering::Acquire)
+    }
+
     pub(crate) fn belongs_to(&self, runtime_id: &Arc<()>) -> bool {
         Arc::ptr_eq(&self.connection.runtime_id, runtime_id)
     }
@@ -229,7 +237,23 @@ impl NativeRpc {
     }
 
     /// Create a response dispatcher that keeps native request waiters independent of its reader.
-    pub(crate) fn new(connection: CodexConnection) -> Self {
+    pub(crate) fn new(
+        connection: CodexConnection,
+        runtime: Arc<crate::runtime::CodexRuntime>,
+    ) -> Self {
+        Self::dispatch(connection, Some(runtime))
+    }
+
+    /// Keep native replies and bounded closure watches without accumulating broadcast observations.
+    pub(crate) fn control(connection: CodexConnection) -> Self {
+        Self::dispatch(connection, None)
+    }
+
+    fn dispatch(
+        connection: CodexConnection,
+        runtime: Option<Arc<crate::runtime::CodexRuntime>>,
+    ) -> Self {
+        let notify = runtime.is_some();
         let models = connection.models.clone();
         let connection = Arc::new(connection);
         let waiters = Arc::new(Mutex::new(HashMap::<
@@ -241,18 +265,30 @@ impl NativeRpc {
         let reader_waiters = waiters.clone();
         let (terminal_changes, _) = tokio::sync::watch::channel(());
         let terminal_updates = terminal_changes.clone();
-        let (closed_threads, _) = tokio::sync::watch::channel(std::collections::HashMap::new());
-        let thread_updates = closed_threads.clone();
+        let thread_closures = ThreadCloseWatches::default();
+        let thread_updates = thread_closures.clone();
         let mcp = Arc::new(Mutex::new(HashMap::new()));
         let mcp_updates = mcp.clone();
         let model_updates = models.clone();
+        let transport_lost = Arc::new(AtomicBool::new(false));
+        let reader_lost = transport_lost.clone();
         let reader = tokio::spawn(async move {
             loop {
                 let received = match reader_connection.receive().await {
                     Ok(received) => received,
                     Err(error) => {
                         if !matches!(error, super::connection::CodexConnectionError::Released) {
+                            if matches!(
+                                error,
+                                super::connection::CodexConnectionError::Transport { .. }
+                                    | super::connection::CodexConnectionError::Closed(_)
+                            ) {
+                                reader_lost.store(true, Ordering::Release);
+                            }
                             model_updates.invalidate();
+                            if let Some(runtime) = &runtime {
+                                runtime.check_disconnect().await;
+                            }
                         }
                         let error = crate::error::codex(error, ProviderOperation::TurnStart);
                         let pending = std::mem::take(&mut *reader_waiters.lock().await);
@@ -308,7 +344,7 @@ impl NativeRpc {
                     model_updates.invalidate();
                 }
                 if method == Some("mcpServer/startupStatus/updated") {
-                    if let Ok(update) =
+                    if notify && let Ok(update) =
                         Notification::<McpStartup>::deserialize(value).map(|notice| notice.params)
                     {
                         update.apply(&mut *mcp_updates.lock().await);
@@ -322,12 +358,17 @@ impl NativeRpc {
                     && let Ok(id) = forge_provider_api::ProviderSessionId::try_from(id)
                 {
                     mcp_updates.lock().await.remove(id.as_str());
-                    thread_updates.send_modify(|closed| {
-                        closed.insert(id, uuid::Uuid::new_v4());
-                    });
+                    if let Some(signal) = thread_updates
+                        .lock()
+                        .expect("thread closure registry is not poisoned")
+                        .remove(&id)
+                        .and_then(|watch| watch.upgrade())
+                    {
+                        signal.send_replace(true);
+                    }
                 }
                 // RPC responses stay dispatchable while notification consumption is paused.
-                if notification_tx.send(Ok(received)).is_err() {
+                if notify && notification_tx.send(Ok(received)).is_err() {
                     break;
                 }
             }
@@ -342,8 +383,9 @@ impl NativeRpc {
             methods: Mutex::new(HashMap::new()),
             notifications: Mutex::new(notifications),
             reader: Mutex::new(Some(reader)),
+            transport_lost,
             terminal_changes,
-            closed_threads,
+            thread_closures,
         }
     }
 
@@ -397,12 +439,21 @@ impl NativeRpc {
     }
 
     /// Subscribe before unsubscribe so an immediate native close cannot be missed.
-    pub(crate) fn closed_threads(
+    pub(crate) fn watch_thread_close(
         &self,
-    ) -> tokio::sync::watch::Receiver<
-        std::collections::HashMap<forge_provider_api::ProviderSessionId, uuid::Uuid>,
-    > {
-        self.closed_threads.subscribe()
+        thread: &forge_provider_api::ProviderSessionId,
+    ) -> Arc<ThreadCloseSignal> {
+        let mut watchers = self
+            .thread_closures
+            .lock()
+            .expect("thread closure registry is not poisoned");
+        watchers.retain(|_, watch| watch.strong_count() != 0);
+        if let Some(active) = watchers.get(thread).and_then(Weak::upgrade) {
+            return active;
+        }
+        let signal = Arc::new(tokio::sync::watch::channel(false).0);
+        watchers.insert(thread.clone(), Arc::downgrade(&signal));
+        signal
     }
 
     /// Decode a correlated reply against the method's response contract.

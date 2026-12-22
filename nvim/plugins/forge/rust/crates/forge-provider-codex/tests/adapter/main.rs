@@ -190,12 +190,34 @@ async fn open_version(
 
 #[tokio::test]
 async fn closing_a_binding_preserves_the_sibling_app_server_connection() {
-    use forge_provider_api::provider::Provider;
+    sibling_survives_binding_close(CloseRoute::Requested).await;
+}
 
-    let (provider, stopped, _events, _stopped_socket) = open_durable().await;
-    let listener = stopped.listener;
-    let sibling_peer = async move {
-        let (stream, _) = listener.accept().await.unwrap();
+#[tokio::test]
+async fn closing_a_disconnected_binding_verifies_release_before_the_sibling_continues() {
+    sibling_survives_binding_close(CloseRoute::SocketLost).await;
+}
+
+enum CloseRoute {
+    Requested,
+    SocketLost,
+}
+
+async fn sibling_survives_binding_close(route: CloseRoute) {
+    #[derive(Serialize)]
+    struct Subscription {
+        status: &'static str,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReleasedThread {
+        thread_id: String,
+    }
+
+    let (provider, stopped, mut stopped_events, stopped_socket) = open_durable().await;
+    let sibling_peer = async {
+        let (stream, _) = stopped.listener.accept().await.unwrap();
         stream.set_nodelay(true).unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         answer_native_request(
@@ -230,19 +252,85 @@ async fn closing_a_binding_preserves_the_sibling_app_server_connection() {
     );
     let sibling = sibling.unwrap();
 
-    provider
-        .thread_close(context(), &stopped.binding.id)
-        .await
-        .unwrap();
-    let (terminals, _) = tokio::join!(
-        provider.terminal_list(context(), &sibling.binding.id),
-        answer_native_request(
-            &mut sibling_socket,
-            "thread/backgroundTerminals/list",
-            empty_page()
-        )
+    let close = provider.thread_close(context(), &stopped.binding.id);
+    let _control = match route {
+        CloseRoute::Requested => {
+            close.await.unwrap();
+            None
+        }
+        CloseRoute::SocketLost => {
+            drop(stopped_socket);
+            loop {
+                let event = stopped_events.recv().await.unwrap().unwrap().event;
+                if matches!(
+                    event,
+                    ProviderEvent::Provider {
+                        event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
+                    }
+                ) {
+                    break;
+                }
+            }
+            let control = async {
+                let (stream, _) = stopped.listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                answer_native_request(
+                    &mut socket,
+                    "initialize",
+                    Reply::Result(peer::Initialize {
+                        user_agent: Some("codex/0.167.0"),
+                    }),
+                )
+                .await;
+                assert_eq!(receive(&mut socket).await.method, "initialized");
+                let unsubscribe = answer_native_request(
+                    &mut socket,
+                    "thread/unsubscribe",
+                    Reply::Result(Subscription {
+                        status: "notLoaded",
+                    }),
+                )
+                .await;
+                let thread = unsubscribe.parameters::<ReleasedThread>();
+                assert_eq!(thread.thread_id, peer::THREAD);
+                answer_native_request(&mut socket, "thread/loaded/list", empty_page()).await;
+                socket
+            };
+            let (closed, socket) = tokio::join!(close, control);
+            closed.unwrap();
+            Some(socket)
+        }
+    };
+    let mut events = sibling.events;
+    let sibling = Session {
+        binding: sibling.binding,
+        workspace: stopped.workspace,
+        configuration: stopped.configuration,
+        _directory: stopped._directory,
+        listener: stopped.listener,
+    };
+    let peer = async {
+        if matches!(route, CloseRoute::SocketLost) {
+            answer_native_request(&mut sibling_socket, "model/list", peer::models()).await;
+        }
+        answer_native_request(&mut sibling_socket, "thread/inject_items", ACK).await;
+        answer_native_request(&mut sibling_socket, "turn/start", admitted("survey")).await;
+    };
+    let (accepted, ()) = tokio::join!(
+        provider.turn_start(context(), &sibling.binding.id, request(&sibling)),
+        peer
     );
-    assert!(terminals.unwrap().complete);
+    accepted.unwrap();
+
+    // The other socket's turn can reuse the same request-local identity.
+    send(&mut sibling_socket, completed("survey", "failed")).await;
+    let mut own_completion = completed("survey", "completed");
+    own_completion.params.thread_id = "sibling-thread";
+    send(&mut sibling_socket, own_completion).await;
+    assert!(matches!(
+        completion(&mut events).await.outcome(),
+        TurnOutcome::Completed { .. }
+    ));
     provider.shutdown(context()).await.unwrap();
 }
 

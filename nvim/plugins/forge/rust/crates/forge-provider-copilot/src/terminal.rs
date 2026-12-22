@@ -74,6 +74,14 @@ impl TerminalPublisher {
         }
     }
 
+    /// Notify the owning binding when one of its terminal readers loses authority.
+    pub(super) fn fail(&self, fault: forge_provider_api::ExecutionFault) {
+        self.sink
+            .fail(forge_provider_api::events::EventDeliveryError::Execution(
+                fault,
+            ));
+    }
+
     /// Get the same combined inventory published to the binding event stream.
     pub(super) fn snapshot(&self) -> forge_provider_api::terminal::TerminalInventory {
         self.state

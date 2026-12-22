@@ -196,6 +196,9 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             return Err(error);
         }
         combine_errors(std::mem::take(&mut *self.cleanup_errors.lock().await))?;
+        if self.session.rpc.lock().await.transport_lost() {
+            return Ok(());
+        }
         if let Some(start) = start_background_reader(&self.session).await? {
             let _ = start.send(());
         }
@@ -244,6 +247,11 @@ pub(super) async fn collect_invocation(
         .lock()
         .await
         .insert(scope.clone(), result.clone());
+    // The control socket needs the exact native turn ID until it can interrupt
+    // the writer that survived a disconnected foreground reader.
+    if result.is_err() && session.rpc.lock().await.transport_lost() {
+        return collection_result(&session, result.map(|_| ()));
+    }
     let mut active = session.active.lock().await;
     if active
         .as_ref()
@@ -466,6 +474,12 @@ async fn observe_execution(
         let mut message = match native {
             Ok(message) => message,
             Err(error) => {
+                if session.runtime.report_exit().await {
+                    return Err(ProviderError::Interrupted);
+                }
+                if session.rpc.lock().await.transport_lost() {
+                    return Err(close_lost_socket(&session, error).await);
+                }
                 return Err(lose_observation(
                     &session,
                     "Codex app-server receive during active turn",
@@ -491,10 +505,11 @@ async fn observe_execution(
             continue;
         }
         if native_agents && method == Some("thread/started") && id.is_none() {
-            children.thread_started(&message).await?;
+            children.thread_started(&message, &native_address.thread_id).await?;
+            continue;
         }
         if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
-            && (!native_agents || params.thread_id.is_none_or(|id| id == native_address.thread_id))
+            && params.thread_id.is_none_or(|id| id == native_address.thread_id)
         {
             let result = async {
                 let events = session
@@ -889,6 +904,18 @@ async fn observe_execution(
     .map_err(|source| {
         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
     })
+}
+
+async fn close_lost_socket(session: &CodexBinding, cause: ProviderError) -> ProviderError {
+    if let Some(execution) = session.active.lock().await.as_ref() {
+        execution.turn_updates.send_replace(None);
+    }
+    let failure = forge_provider_api::ExecutionFault::new(
+        forge_provider_api::ExecutionFaultKind::TransportDisconnected,
+    )
+    .at_provider_stage("Codex binding socket disconnected", &cause);
+    let error = super::background::invalidate_background_observer(session, cause, failure).await;
+    ProviderError::Interrupted.with_source(error)
 }
 
 async fn lose_observation(

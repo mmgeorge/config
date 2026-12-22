@@ -2,7 +2,7 @@
 
 use super::callbacks::{CallbackRouter, NativeCallbackRouter};
 use super::configure::resolve_model_selection;
-use super::{BindingState, CopilotProvider, InterruptedResource};
+use super::{BindingState, CopilotProvider, InterruptedResource, OpeningSessions};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
 use forge_provider_api::control::ProviderTools;
 use forge_provider_api::events;
@@ -17,6 +17,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, RwLock};
+
+struct OpeningReservation {
+    opening: Arc<OpeningSessions>,
+    owner: forge_provider_api::ThreadId,
+    cleanup_confirmed: bool,
+}
+
+impl Drop for OpeningReservation {
+    fn drop(&mut self) {
+        if self.cleanup_confirmed {
+            self.opening
+                .lock()
+                .expect("opening registry is not poisoned")
+                .remove(&self.owner);
+        }
+    }
+}
 
 impl CopilotProvider {
     pub(super) async fn open_thread(
@@ -37,35 +54,7 @@ impl CopilotProvider {
         let payload = request.identity();
         let (finished, mut completed) = tokio::sync::watch::channel(false);
         let work = async move {
-            let result = admission
-                .scope(async move {
-                    let owner = request.thread_id.clone();
-                    match provider.open_binding(request).await {
-                        Ok(opened) => Ok(opened),
-                        Err(error) => match provider.retire_unbound_runtime(&owner).await {
-                            Ok(()) => Err(match error {
-                                ProviderError::Failure {
-                                    failure,
-                                    message,
-                                    source,
-                                } => ProviderError::Failure {
-                                    failure: failure.at_phase(
-                                        forge_provider_api::ProviderPhase::Collection,
-                                        forge_provider_api::FailureDisposition::Closed,
-                                    ),
-                                    message,
-                                    source,
-                                },
-                                error => error,
-                            }),
-                            Err(cleanup) => Err(ProviderError::Combined {
-                                primary: Box::new(error),
-                                secondary: vec![cleanup],
-                            }),
-                        },
-                    }
-                })
-                .await;
+            let result = admission.scope(provider.open_binding(request)).await;
             finished.send_replace(true);
             result
         };
@@ -119,7 +108,6 @@ impl CopilotProvider {
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
         crate::operation::check()?;
-        let _initialization = self.initialization_lock.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -149,8 +137,7 @@ impl CopilotProvider {
             .capability
             .validate_access(&request.configuration.access)
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
-        let runtime = self.binding_runtime(&request.thread_id).await?;
-        self.collect_failed_runtime(&runtime).await?;
+        let mut reservation = self.reserve_opening(&request)?;
         if self.owners.lock().await.contains_key(&request.thread_id) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -174,6 +161,52 @@ impl CopilotProvider {
                 }
             }
         }
+        let owner = request.thread_id.clone();
+        match self.prepare_binding(request).await {
+            Ok(opened) => Ok(opened),
+            Err(primary) => match self.retire_failed_open(&owner).await {
+                Ok(()) => Err(primary),
+                Err(cleanup) => {
+                    reservation.cleanup_confirmed = false;
+                    Err(crate::error::combine(primary, cleanup))
+                }
+            },
+        }
+    }
+
+    /// Reserve the owner and requested history without serializing sibling SDK opens.
+    fn reserve_opening(
+        &self,
+        request: &SessionRequest,
+    ) -> Result<OpeningReservation, ProviderError> {
+        let mut opening = self
+            .opening
+            .lock()
+            .expect("opening registry is not poisoned");
+        let history = request.history.resume_id().cloned();
+        if opening.contains_key(&request.thread_id)
+            || history
+                .as_ref()
+                .is_some_and(|history| opening.values().any(|id| id.as_ref() == Some(history)))
+        {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::ResourceConflict,
+            ));
+        }
+        opening.insert(request.thread_id.clone(), history);
+        Ok(OpeningReservation {
+            opening: self.opening.clone(),
+            owner: request.thread_id.clone(),
+            cleanup_confirmed: true,
+        })
+    }
+
+    /// Prepare the native session after reserving its Harness owner and native history.
+    async fn prepare_binding(
+        &self,
+        request: SessionRequest,
+    ) -> Result<OpenedSession, ProviderError> {
         let runtime_key = request.thread_id.clone();
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown))?;
@@ -195,18 +228,14 @@ impl CopilotProvider {
             shell.set_cleanup_runtime(self.runtime.cleanup_runtime());
             let _ = callbacks.shell.set(shell);
         }
-        let client_runtime = runtime.clone();
+        let client_runtime = self.runtime.clone();
         let workspace = request.workspace.clone();
-        let process_owner = request
-            .resource_lease
-            .as_ref()
-            .and_then(|lease| lease.process_owner());
         let model_selection = request.configuration.model.clone();
         let capability = self.descriptor().capability;
         let model_catalog = self.model_catalog.clone();
         let client = async move {
             let client = client_runtime
-                .client_with_process_owner(&workspace, process_owner.as_deref())
+                .client(&workspace)
                 .await?;
             let models = model_catalog.get_or_load(client.models()).await?;
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
@@ -266,7 +295,6 @@ impl CopilotProvider {
             name: forge_provider_runtime::thread_name::ThreadName::new(),
             open_operation: crate::operation::id()?,
             owner: request.thread_id.clone(),
-            runtime,
             session: RwLock::new(session),
             request: Mutex::new(request),
             reported_event_types: Default::default(),
@@ -290,12 +318,17 @@ impl CopilotProvider {
             terminals: Arc::new(Mutex::new(crate::terminal::TerminalRegistry::default())),
             terminals_collected: std::sync::atomic::AtomicBool::new(false),
             native_retired: std::sync::atomic::AtomicBool::new(false),
-            history_deleted: std::sync::atomic::AtomicBool::new(false),
+            history_cleanup: Default::default(),
+            retirement: Mutex::new(()),
         });
         self.bindings
             .lock()
             .await
             .insert(binding_id.clone(), state.clone());
+        self.owners
+            .lock()
+            .await
+            .insert(state.owner.clone(), binding_id);
         self.sessions
             .observe_terminals(crate::terminal::TerminalPublication {
                 owner: state.owner.clone(),
@@ -305,10 +338,6 @@ impl CopilotProvider {
             })
             .await
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime))?;
-        self.owners
-            .lock()
-            .await
-            .insert(state.owner.clone(), binding_id);
         if self.closed.load(Ordering::Acquire) {
             self.close_binding(&binding.id).await?;
             return Err(ProviderError::from(

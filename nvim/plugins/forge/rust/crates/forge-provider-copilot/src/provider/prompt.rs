@@ -171,7 +171,7 @@ impl CopilotProvider {
                 super::profile::delegation_enabled(&binding),
             )
         };
-        let client = state.runtime.client(&workspace).await?;
+        let client = self.runtime.client(&workspace).await?;
         let models = tokio::select! {
             biased;
             _ = pending.cancelled() => {

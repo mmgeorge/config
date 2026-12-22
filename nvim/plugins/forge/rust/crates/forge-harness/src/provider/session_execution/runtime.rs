@@ -82,6 +82,15 @@ impl OwnerExecution {
 }
 
 impl SessionExecutionRegistry {
+    /// Check whether every execution owner has finished draining this generation.
+    pub(crate) fn has_owners(&self) -> bool {
+        !self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Get an already installed owner without creating a binding or observer generation.
     pub(crate) fn existing_owner(
         &self,
@@ -383,6 +392,13 @@ impl SessionExecutionRegistry {
                 return Err(protocol("old execution observations have not been consumed").into());
             }
             old.observer.retire()?;
+            if self.provider.session_lost() {
+                self.owners
+                    .lock()
+                    .map_err(|_| protocol("execution registry poisoned"))?
+                    .remove(&owner);
+                return Ok(old.observer.clone());
+            }
             let observer = Arc::new(super::SessionObservationInbox::default());
             self.owners
                 .lock()
