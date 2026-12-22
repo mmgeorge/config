@@ -44,12 +44,36 @@ Setup shows three phases and elapsed time.
 Each parallel step reports when it starts and finishes. If a step fails, the
 others finish before setup lists the failures and exits with an error.
 Setup installs missing `tui-test` with the upstream PowerShell installer.
-Start setup in a regular terminal. Setup lists missing machine packages and
-requests administrator approval once for those packages, MSVC and the Windows SDK.
+Start setup in a regular terminal. Setup lists the administrator tasks and
+requests administrator approval once for missing machine packages, MSVC, the
+Windows SDK and the machine settings below.
 The elevated process reports elapsed time every 15 seconds. Cancelling the prompt
-stops setup before installation. Dry runs, runs with no missing machine prerequisites
+stops setup before installation. Dry runs, runs with no administrator tasks
 and already elevated terminals skip the prompt. Setup runs the remaining steps
 in the original terminal so they use the original account.
+
+Setup applies four machine settings for development. `setup/windows/machine_settings.nu`
+checks each without elevation and skips the ones already applied. The first two
+lower Windows protections that slow local builds.
+
+- **Smart App Control:** setup turns it off from evaluation or enforcement mode.
+  Smart App Control hashes every new unsigned executable and queries its cloud
+  reputation before the first launch, which delays each freshly built binary by
+  seconds. Windows documents no exemption for local builds. Setup writes
+  `VerifiedAndReputablePolicyState = 0` under
+  `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy` and runs `CiTool --refresh`.
+  Some Windows builds cannot turn it back on without a reset.
+- **Dev Drive antivirus:** setup runs `fsutil devdrv enable /disallowAv`, which
+  stops antivirus filters, including Microsoft Defender, from attaching to any
+  Dev Drive. The policy applies when each volume next mounts, so restart Windows
+  afterward. Restore the default with `fsutil devdrv enable /allowAv`.
+- **Developer Mode:** setup writes `AllowDevelopmentWithoutDevLicense = 1` under
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`. This lets
+  the current user create symbolic links without elevation. It does not install
+  the optional Developer Mode package for Device Portal or SSH.
+- **Sudo:** setup runs `sudo config --enable forceNewWindow` when sudo is
+  disabled, so `sudo` opens each elevated command in a new window. An existing
+  sudo mode is kept. Sudo requires Windows 11 version 24H2 or later.
 
 WinGet requests silent installation and accepts package agreements. Setup does not request an
 automatic reboot. Unless `--desktop` is specified, Kanata setup runs on every setup invocation and preserves an

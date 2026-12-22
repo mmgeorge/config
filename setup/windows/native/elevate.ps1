@@ -21,6 +21,6 @@ try {
 }
 $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
 while (-not $process.WaitForExit(15000)) {
-    Write-Host "  Installing machine prerequisites · $([int]$elapsed.Elapsed.TotalSeconds)s elapsed"
+    Write-Host "  Running administrator tasks · $([int]$elapsed.Elapsed.TotalSeconds)s elapsed"
 }
 exit $process.ExitCode

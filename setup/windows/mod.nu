@@ -5,6 +5,7 @@ use rust.nu [windows-target has-build-tools install-windows-rust]
 use fonts.nu install-fonts
 use powertoys.nu setup-powertoys
 use native.nu [windows-info set-user-variable]
+use machine_settings.nu pending-machine-settings
 
 const root = path self ../..
 
@@ -77,7 +78,7 @@ def missing-windows-apps [] {
   let missing = $packages | each {|package|
     let command = $package.Command?
     if $command != null and (which $command | is-not-empty) {
-      print $'($package.Name): installed (skip)'
+      print $"($package.Name): installed \(skip)"
       return null
     }
     if $package.Id == 'OpenJS.NodeJS.LTS' and (which node.exe | is-not-empty) {
@@ -98,17 +99,21 @@ def --env install-prerequisites [packages: list<string>, target: record, --dry-r
   const machine_ids = [Nushell.Nushell OpenJS.NodeJS.LTS Valve.Steam DigitalScholar.Zotero wez.wezterm.nightly Neovim.Neovim GoLang.Go]
   let machine = $packages | where {|id| $id in $machine_ids }
   let user = $packages | where {|id| $id not-in $machine_ids }
-  let tasks = if not (has-build-tools $target) {
+  let installs = if not (has-build-tools $target) {
     $machine | append 'BuildTools'
   } else {
     print 'MSVC and Windows SDK: installed (skip)'
     $machine
   }
+  let tasks = $installs | append (pending-machine-settings)
   if ($tasks | is-not-empty) {
-    print $"Administrator install: ($tasks | str join ', ')"
+    print $"Administrator tasks: ($tasks | str join ', ')"
     if not $dry_run { install-machine $tasks }
   }
   if $dry_run { return }
+  if 'DevDriveAntivirus' in $tasks {
+    print 'Dev Drive antivirus: restart Windows to detach filters from mounted Dev Drives.'
+  }
   install-batch $user --scope user
   refresh-windows-path
 }
@@ -121,15 +126,16 @@ def install-machine [tasks: list<string>] {
     ^$executable --no-config-file $worker ...$tasks
     $env.LAST_EXIT_CODE
   } else {
-    print 'Approve the Windows administrator prompt to install machine prerequisites.'
+    print 'Approve the Windows administrator prompt to run the administrator tasks.'
     ^pwsh -NoProfile -NonInteractive -File $launcher $executable $worker ...$tasks | print -n
     $env.LAST_EXIT_CODE
   }
   match $code {
-    0 => { print '✓  Machine prerequisites installed' }
+    0 => { print '✓  Administrator tasks completed' }
     2 => { error make {msg: 'Machine package installation failed. Check WinGet logs and rerun setup.'} }
     3 => { error make {msg: 'MSVC or Windows SDK setup failed. Check Visual Studio Installer and rerun setup.'} }
-    1223 => { error make {msg: 'Administrator approval cancelled. Rerun setup to install machine prerequisites.'} }
+    4 => { error make {msg: 'Machine settings failed. Rerun setup from an elevated terminal to see the error.'} }
+    1223 => { error make {msg: 'Administrator approval cancelled. Rerun setup to run the administrator tasks.'} }
     _ => { error make {msg: $"Machine setup failed with exit code ($code)."} }
   }
 }
