@@ -41,8 +41,8 @@ using `filter`, look up the check with `check_definition_list` or
 One check might match paths while another matches test names. Forge rejects an
 unsupported combination without widening it. Only a declared `fix` operation can
 apply format or lint fixes. There is no change-triggered scheduling, discovery
-tool, or automatic retry. Saved automatic-check and timing preferences are
-accepted but ignored.
+tool, or automatic retry. Forge ignores `automatic_checks` and `check_timing`
+in scoped settings and omits them when saving that scope.
 
 ### Checks in another workspace
 
@@ -161,8 +161,7 @@ Press `Space` on a `/checks` row to hide or restore a check in the agent
 catalog, plan selection, and execution. Forge saves the preference for this
 worktree in Forge’s private preferences. This toggle is available with
 `/checks edit off` and leaves `.forge/checks.toml` intact. The picker still lists
-ignored checks. Already-admitted runs retain their definitions. Legacy `ignore` fields in check definitions have
-no effect.
+ignored checks. Already-admitted runs retain their definitions.
 
 The status area shows all running checks in the session, followed by checks
 waiting to start. Each row shows the check name and selector, including `all`
@@ -378,5 +377,4 @@ running because Vitest starts its own test server.
 Enable check editing before using `check_definition_edit`. Submit the complete
 new `config` list and the revision returned by `check_definition_list`. Preserve
 unrelated visible definitions. Forge preserves ignored definitions automatically
-and reserves their names. Editing does not execute a check. On a legacy map,
-explicitly recreate the list before using any checks tool.
+and reserves their names. Editing does not execute a check.

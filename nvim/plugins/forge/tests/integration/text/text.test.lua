@@ -52,8 +52,17 @@ T["harper_rules"] = function()
   local root = temp.directory("harper-rules")
   vim.fn.mkdir(root .. "/first", "p")
   vim.fn.mkdir(root .. "/second", "p")
-  local path = root .. "/rules.json"
-  vim.fn.writefile({ "{}" }, path)
+  stub(vim.env, "XDG_CONFIG_HOME", root)
+  local config = require("forge.infra.user_config")
+  local path = config.settings
+  local disabled = {}
+  local host = mock_client.new()
+  host:handle(require("forge.rpc").harper_settings, function(request)
+    local params = request.spec.params
+    eq(params.directory, config.root)
+    if params.disable then disabled[params.disable] = false end
+    request:reply(vim.deepcopy(disabled))
+  end)
   local notices = notify.capture()
   local rule_buffers = {}
   MiniTest.finally(stop_harper)
@@ -62,7 +71,7 @@ T["harper_rules"] = function()
     local previous
     previous = stub(vim.fn, "stdpath", function(kind) return kind == "cache" and root or previous(kind) end)
     require("forge").setup({ text_correction = { enabled = false }, harper = {
-      enabled = true, cmd = { vim.v.progpath }, disabled_rules = path,
+      enabled = true, cmd = { vim.v.progpath },
       settings = { linters = { SpellCheck = true } },
     } })
     for _, project in ipairs({ "first", "second" }) do
@@ -131,7 +140,7 @@ T["harper_rules"] = function()
       end
       return vim.inspect(result)
     end })
-  assert(vim.json.decode(table.concat(vim.fn.readfile(path), "\n")).RepeatedWords == false)
+  eq(disabled.RepeatedWords, false)
   do
     local buffer = rule_buffers[1]
     local harper = require("forge.text.harper")
@@ -145,7 +154,7 @@ T["harper_rules"] = function()
     return client and client.initialized and client.settings["harper-ls"].linters.RepeatedWords == false
   end, "A new Harper client did not load persisted rules", { timeout_ms = 4000 })
   do
-    vim.fn.writefile({ "{}" }, path)
+    disabled = {}
     vim.api.nvim_exec_autocmds("BufWritePost", { pattern = path })
   end
   wait_until(function()

@@ -94,22 +94,9 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
     init_repository(directory.path());
     set_identity(directory.path());
     commit_index(directory.path(), "feat: exact subject");
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Config<Issues> {
-        issues: Issues,
-        branch_prefix: String,
-        preserved: Preserved,
-    }
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Preserved {
-        enabled: bool,
-    }
-    let source = serde_json::to_vec(&Config {
-        issues: ("12", 3, 3, 0),
-        branch_prefix: "work/".into(),
-        preserved: Preserved { enabled: true },
-    })?;
-    std::fs::write(directory.path().join(".forge.json"), &source)?;
+    let source = b"issues = [12, 3, 3] # tracked\n[worktree]\nbranch_prefix = 'work/'\n";
+    std::fs::create_dir(directory.path().join(".forge"))?;
+    std::fs::write(directory.path().join(".forge/config.toml"), source)?;
     let service = StatusContextService::new(Arc::new(RepositoryStore::default()));
     let context = service.collect(directory.path().to_owned()).await?;
     assert_eq!(context.issues, vec![3, 12]);
@@ -141,10 +128,9 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
         Some(ContextAction::Commit { .. })
     ));
     assert!(context.action(&TargetId("unknown".into())).is_none());
-    let replacement: Config<Vec<u64>> =
-        serde_json::from_slice(&context.issues_replacement("Issues: #9 #4 #9")?)?;
-    assert_eq!(replacement.issues, [4, 9]);
-    assert!(replacement.preserved.enabled);
-    assert_eq!(replacement.branch_prefix, "work/");
+    assert_eq!(
+        context.issues_replacement("Issues: #9 #4 #9")?,
+        b"issues = [4, 9] # tracked\n[worktree]\nbranch_prefix = 'work/'\n"
+    );
     Ok(())
 }

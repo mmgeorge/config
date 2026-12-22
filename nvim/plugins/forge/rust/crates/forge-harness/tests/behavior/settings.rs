@@ -85,6 +85,28 @@ fn scope_precedence_and_unset_preserve_sibling_tables() -> Result<()> {
 }
 
 #[test]
+fn scoped_settings_drop_retired_check_preferences() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = SettingsStore::open(root.path())?;
+    let file = root.path().join("config.toml");
+    std::fs::write(
+        &file,
+        "[settings]\nautomatic_checks = true\ncheck_timing = 'between_work'\nstatus_thoughts = true\n",
+    )?;
+    let mut layer = store.layer_settings(SettingScope::Global, "", "")?;
+    assert_eq!(layer.automatic_checks, None);
+    assert_eq!(layer.check_timing, None);
+    assert_eq!(layer.status_thoughts, Some(true));
+    layer.status_thoughts = Some(false);
+    store.update(0, SettingScope::Global, "", "", &layer)?;
+    let saved = std::fs::read_to_string(file)?;
+    assert!(!saved.contains("automatic_checks"));
+    assert!(!saved.contains("check_timing"));
+    assert!(saved.contains("status_thoughts = false"));
+    Ok(())
+}
+
+#[test]
 fn clearing_access_keeps_legacy_restrictions_and_follows_lower_scope_changes() -> Result<()> {
     use forge_harness::session::{AccessPolicy, ApprovalMode, WriteScope};
 

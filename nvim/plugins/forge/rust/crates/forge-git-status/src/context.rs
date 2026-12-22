@@ -12,57 +12,24 @@ use forge_git::read_pool::ReadCancellation;
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Deserialize)]
-struct RepositoryConfig {
-    #[serde(default, deserialize_with = "issue_numbers")]
-    issues: Vec<u64>,
-}
-
-impl RepositoryConfig {
-    fn read(source: Option<&[u8]>, diagnostic: &'static str) -> Result<Self> {
-        let Some(bytes) = source.filter(|source| !source.iter().all(u8::is_ascii_whitespace))
-        else {
-            return Ok(Self::default());
-        };
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Document {
-            Repository(RepositoryConfig),
-            Other(serde::de::IgnoredAny),
-        }
-        match serde_json::from_slice(bytes).context(diagnostic)? {
-            Document::Repository(config) => Ok(config),
-            Document::Other(_) => crate::error::bail!(".forge.json must contain an object"),
-        }
-    }
-}
-
-fn issue_numbers<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<u64>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Issue {
-        Number(u64),
-        Text(String),
-        Other(serde::de::IgnoredAny),
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Issues {
-        List(Vec<Issue>),
-        Other(serde::de::IgnoredAny),
-    }
-    let Issues::List(values) = Issues::deserialize(input)? else {
+fn read_issues(source: Option<&[u8]>) -> Result<Vec<u64>> {
+    let document = std::str::from_utf8(source.unwrap_or_default())?
+        .parse::<toml_edit::DocumentMut>()
+        .context("invalid .forge/config.toml")?;
+    let Some(item) = document.get("issues") else {
         return Ok(Vec::new());
     };
-    let mut issues: Vec<_> = values
-        .into_iter()
-        .filter_map(|value| match value {
-            Issue::Number(number) => Some(number),
-            Issue::Text(text) => text.parse().ok(),
-            Issue::Other(_) => None,
-        })
-        .filter(|number| *number > 0 && *number <= forge_buffer::MAX_COUNTER)
-        .collect();
+    let values = item.as_array().context("issues must be an array")?;
+    let mut issues = Vec::with_capacity(values.len());
+    for value in values {
+        let number = value.as_integer().context("issue numbers must be integers")?;
+        let number = u64::try_from(number)?;
+        ensure!(
+            number > 0 && number <= forge_buffer::MAX_COUNTER,
+            "issue number outside the editor range"
+        );
+        issues.push(number);
+    }
     issues.sort_unstable();
     issues.dedup();
     Ok(issues)
@@ -214,33 +181,17 @@ impl StatusContext {
         numbers.dedup();
         // Edit the syntax tree so unrelated values retain their original spelling.
         let source = std::str::from_utf8(self.config_source.as_deref().unwrap_or_default())?;
-        let options = jsonc_parser::ParseOptions {
-            allow_comments: false,
-            allow_loose_object_property_names: false,
-            allow_trailing_commas: false,
-            allow_missing_commas: false,
-            allow_single_quoted_strings: false,
-            allow_hexadecimal_numbers: false,
-            allow_unary_plus_numbers: false,
-            allow_bare_decimal_point_numbers: false,
-            allow_non_finite_numbers: false,
-            allow_extended_string_escapes: false,
-        };
-        let document = jsonc_parser::cst::CstRootNode::parse(source, &options)
-            .context("invalid saved .forge.json")?;
-        let config = document
-            .object_value_or_create()
-            .context(".forge.json must contain an object")?;
-        if let Some(issues) = config.get("issues") {
-            issues.set_value(numbers.into());
-        } else {
-            config.append("issues", numbers.into());
+        let mut document = source.parse::<toml_edit::DocumentMut>()?;
+        let issues = document
+            .entry("issues")
+            .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+            .as_array_mut()
+            .context("issues must be an array")?;
+        issues.clear();
+        for number in numbers {
+            issues.push(i64::try_from(number)?);
         }
-        let mut replacement = document.to_string().into_bytes();
-        if !replacement.ends_with(b"\n") {
-            replacement.push(b'\n');
-        }
-        Ok(replacement)
+        Ok(document.to_string().into_bytes())
     }
 
     pub fn action(&self, target: &TargetId) -> Option<ContextAction> {
@@ -348,8 +299,7 @@ fn collect_native(
     }
     cancellation.check()?;
     let config_source = read_config(workspace)?;
-    let RepositoryConfig { issues } =
-        RepositoryConfig::read(config_source.as_deref(), "invalid .forge.json")?;
+    let issues = read_issues(config_source.as_deref())?;
     Ok(StatusContext {
         workspace: workspace.to_owned(),
         merge: merge_context(repository, cancellation)?,
@@ -491,15 +441,15 @@ fn relative_time(seconds: i64) -> String {
 }
 
 fn read_config(workspace: &Path) -> Result<Option<Vec<u8>>> {
-    let path = workspace.join(".forge.json");
+    let path = workspace.join(".forge/config.toml");
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect .forge.json"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect .forge/config.toml"),
     };
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
-        ".forge.json must be a regular file"
+        ".forge/config.toml must be a regular file"
     );
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;

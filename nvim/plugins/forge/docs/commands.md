@@ -2940,6 +2940,11 @@ The editable scopes are listed from lowest to highest priority.
 - **User** uses `~/.forge/config.toml`.
 - **Workspace** uses `.forge/config.toml` in the workspace root.
 
+Two workspace values go at the top of `.forge/config.toml`, before any table
+heading. Status reads and updates linked issue numbers in `issues = [12, 34]`.
+Set `declaration_line_width = 100` to format captured declarations in new
+plan drafts at 100 columns. The default is 80. Forge ignores `.forge.json`.
+
 Put scoped preferences under `[settings]` in each file. For example, add
 `show_context_growth = true` to show context growth for the scope. Forge starts
 with built-in defaults and applies each configured value in priority order.

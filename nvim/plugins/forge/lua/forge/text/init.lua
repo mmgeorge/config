@@ -62,8 +62,9 @@ function M.setup()
         if package.loaded["forge.text.input"] then require("forge.text.input").invalidate_all() end
         require("forge.text.harper").refresh_settings()
       end
-      local rules=require("forge.infra.config").options.harper.disabled_rules
-      if rules and vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(event.file,":p")))
+      local rules=require("forge.text.harper_rules").default_path
+      if require("forge.infra.config").options.harper.disabled_rules
+        and vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(event.file,":p")))
         == vim.fs.normalize(vim.fn.resolve(vim.fn.fnamemodify(rules,":p"))) then
         require("forge.text.harper").refresh_settings()
       end

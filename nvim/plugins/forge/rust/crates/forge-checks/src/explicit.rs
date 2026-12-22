@@ -101,9 +101,6 @@ struct RawDefinition {
     directory: Option<String>,
     #[serde(default)]
     before: Vec<BeforeCommand>,
-    #[serde(rename = "ignore", default)]
-    #[schemars(skip)]
-    _legacy_ignore: Option<serde::de::IgnoredAny>,
     command: Option<Command>,
     builtin: Option<Builtin>,
     cargo: Option<SavedCargoOptions>,
@@ -258,7 +255,6 @@ impl TryFrom<RawDefinition> for Definition {
             serial_group,
             directory,
             before,
-            _legacy_ignore: _,
             cargo,
             command,
             builtin,
@@ -499,7 +495,6 @@ impl Definition {
             serial_group: None,
             directory: None,
             before: Vec::new(),
-            _legacy_ignore: None,
             builtin: None,
             cargo: None,
             command: Some(command),
@@ -513,7 +508,6 @@ impl Definition {
             serial_group: None,
             directory: None,
             before: Vec::new(),
-            _legacy_ignore: None,
             command: None,
             cargo: None,
             builtin: Some(builtin),

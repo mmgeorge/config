@@ -56,6 +56,27 @@ fn check_document_reads_only_toml() -> forge_checks::error::Result<()> {
     Ok(())
 }
 
+#[test]
+fn check_document_rejects_legacy_definitions_in_toml() -> forge_checks::error::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    std::fs::create_dir(root.join(".forge"))?;
+    let path = root.join(forge_checks::config::CHECK_CONFIG_PATH);
+    for (source, diagnostic) in [
+        ("[checks.cargo]\nbuiltin = 'rust-build'\n", "checks must be a list"),
+        (
+            "[[checks]]\nname = 'unit'\nbuiltin = 'rust-nextest'\nignore = true\n",
+            "unknown field `ignore`",
+        ),
+    ] {
+        std::fs::write(&path, source)?;
+        let document = forge_checks::config::read_document(root)?;
+        let message = definitions(&document).unwrap_err().to_string();
+        assert!(message.contains(diagnostic), "{message}");
+    }
+    Ok(())
+}
+
 /// Read shared definitions and helper digests through `.forge`, but not through nested links.
 #[cfg(unix)]
 #[test]

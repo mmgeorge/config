@@ -2532,7 +2532,7 @@ mod owned_tests {
         std::fs::create_dir(&lock)?;
         let preparation = broker.prepare_configuration(SettingsFields {
             approval_mode: Some(crate::session::ApprovalMode::Allow),
-            automatic_checks: Some(true),
+            show_context_growth: Some(true),
             ..Default::default()
         })?;
         let candidate = broker.build_configuration_candidate(preparation, &[])?;
@@ -2565,7 +2565,7 @@ mod owned_tests {
             &broker.session.id,
             &broker.session.provider,
         )?;
-        assert_eq!(snapshot.desired.automatic_checks, Some(true));
+        assert_eq!(snapshot.desired.show_context_growth, Some(true));
         assert!(
             broker
                 .store

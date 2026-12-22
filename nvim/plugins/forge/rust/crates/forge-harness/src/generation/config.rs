@@ -4,7 +4,6 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextGenerationConfig {
-    #[serde(alias = "backend")]
     pub provider: crate::provider::ProviderLaunch,
     pub model: String,
     /// Explicit effort for the isolated request, independent of the active conversation.

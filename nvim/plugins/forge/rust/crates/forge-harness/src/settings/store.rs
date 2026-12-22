@@ -318,7 +318,7 @@ pub struct PortableSettings {
     pub auto_compaction: Option<crate::session::AutoCompaction>,
     /// Controls reported file authorization and requested OS isolation independently of approval mode.
     pub access: Option<crate::session::AccessPolicy>,
-    /// Legacy restriction retained when the editable access group is unset.
+    /// Write restriction preserved across resets of the editable access group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_access: Option<WriteRestriction>,
     /// Explicit sandbox choice for this session.
@@ -1051,7 +1051,6 @@ fn unapproved_controls(
     blocked.write_access = unconfirmed(&mut layer.write_access, &approved.write_access);
     blocked.approval_mode = unconfirmed(&mut layer.approval_mode, &approved.approval_mode);
     blocked.shell = unconfirmed(&mut layer.shell, &approved.shell);
-    blocked.automatic_checks = unconfirmed_grant(&mut layer.automatic_checks, approved.automatic_checks);
     blocked.check_editing = unconfirmed_grant(&mut layer.check_editing, approved.check_editing);
     blocked.tui_test = unconfirmed_grant(&mut layer.tui_test, approved.tui_test);
     blocked.session_tools = unconfirmed_grant(&mut layer.session_tools, approved.session_tools);
@@ -1100,6 +1099,8 @@ pub(super) fn read_layer(root: &Path, scope: &str, identity: &str) -> Result<Por
 
 fn prepare_file_edit(setting: &mut PortableSettings, previous: &PortableSettings) -> Result<()> {
     use crate::session::{DirectoryScope, WriteScope};
+    setting.automatic_checks = None;
+    setting.check_timing = None;
     ensure!(
         setting.approval_mode.is_none() || setting.approval_mode == previous.approval_mode,
         "change approval mode through /permissions"

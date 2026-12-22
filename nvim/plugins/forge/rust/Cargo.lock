@@ -1308,7 +1308,6 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "gix",
- "jsonc-parser",
  "notify",
  "serde",
  "serde_json",
@@ -1316,6 +1315,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml_edit",
  "tracing",
  "uuid",
 ]

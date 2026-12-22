@@ -113,9 +113,8 @@ and save the file in Neovim to restore the rule's configured behavior. Running
 Harper clients receive the updated rules and recheck unsaved text. New clients
 load the same configuration.
 
-Set `harper.disabled_rules` to a custom JSON file path, or to `false` to disable
-persistence and hide the global rule action. Create the parent directory for a
-custom path before saving rules. Forge creates the global directory on first
-write. It reports malformed files, unsaved buffer edits and write failures
+Set `harper.disabled_rules = false` to skip global overrides and hide the
+global rule action. Forge creates the global directory on first write.
+It reports malformed files, unsaved buffer edits and write failures
 without applying new rules. It serializes edits under a file lock and publishes
 each write by renaming a temporary file.

@@ -40,32 +40,12 @@ impl WorkspaceDesign for DeclarationDesign {
     /// Initialize plan settings without discovering or extracting workspace files.
     fn open(workspace: &Path) -> Result<Self> {
         let mut design = Self::default();
-        match std::fs::read_to_string(workspace.join(".forge.json")) {
-            Ok(config) => {
-                #[derive(serde::Deserialize)]
-                struct WorkspaceOptions {
-                    #[serde(default, deserialize_with = "width")]
-                    declaration_line_width: Option<usize>,
-                }
-                fn width<'de, D: serde::Deserializer<'de>>(
-                    input: D,
-                ) -> Result<Option<usize>, D::Error> {
-                    <usize as serde::Deserialize>::deserialize(input)
-                        .map(Some)
-                        .map_err(|_| {
-                            serde::de::Error::custom(
-                                ".forge.json declaration_line_width must be an integer",
-                            )
-                        })
-                }
-                let options: WorkspaceOptions =
-                    serde_json::from_str(&config).context("decode .forge.json")?;
-                if let Some(width) = options.declaration_line_width {
-                    design.line_width = width;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("read .forge.json"),
+        let path = workspace.join(".forge/config.toml");
+        if let Some(width) = forge_harness_storage::config_file::section::<Option<usize>>(
+            &path,
+            "declaration_line_width",
+        )? {
+            design.line_width = width;
         }
         design.validate()?;
         Ok(design)
@@ -223,4 +203,26 @@ pub fn validate_workspace_references(
         std::fs::read_to_string(workspace.join(path))
     })
     .map_err(crate::error::HarnessError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_width_uses_only_workspace_toml() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        std::fs::write(root.join(".forge.json"), r#"{"declaration_line_width":110}"#)?;
+        let draft = DeclarationDesign::open_draft(root)?;
+        assert_eq!(draft.line_width, DeclarationDesign::default().line_width);
+
+        std::fs::create_dir(root.join(".forge"))?;
+        let config = root.join(".forge/config.toml");
+        std::fs::write(&config, "declaration_line_width = 100\n[settings]\nlogging = 'warn'\n")?;
+        assert_eq!(DeclarationDesign::open_draft(root)?.line_width, 100);
+        std::fs::write(config, "declaration_line_width = 'wide'")?;
+        assert!(DeclarationDesign::open_draft(root).is_err());
+        Ok(())
+    }
 }

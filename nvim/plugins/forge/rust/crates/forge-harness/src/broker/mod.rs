@@ -157,11 +157,9 @@ pub struct InitializeRequest {
     pub permission_file: Option<String>,
     pub workspace: String,
     pub client_id: String,
-    #[serde(alias = "backend")]
     pub provider: ProviderLaunch,
     #[serde(default)]
     /// Supplies launch descriptors for root sessions.
-    #[serde(alias = "backend_launch_by_provider")]
     pub provider_launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     #[serde(default = "default_model")]
     pub model: String,

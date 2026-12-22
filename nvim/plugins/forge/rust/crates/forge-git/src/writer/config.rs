@@ -20,8 +20,8 @@ pub(super) fn validate(
         .as_ref()
         .context("repository config requires a worktree")?;
     ensure!(
-        &read(&root.join(".forge.json"))? == expected,
-        ".forge.json changed since the edit began"
+        &read(&root.join(".forge/config.toml"))? == expected,
+        ".forge/config.toml changed since the edit began"
     );
     check()
 }
@@ -39,12 +39,23 @@ pub(super) fn replace(
         .worktree_root
         .as_ref()
         .context("repository config requires a worktree")?;
-    let destination = root.join(".forge.json");
-    let prefix = format!(".forge.json.{}-{}.", std::process::id(), operation.value());
+    let directory = root.join(".forge");
+    std::fs::create_dir_all(&directory)?;
+    let destination = directory.join("config.toml");
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(destination.with_added_extension("lock"))?;
+    lock.try_lock()
+        .map_err(std::io::Error::from)
+        .context("acquire configuration lock")?;
+    let prefix = format!(".config.toml.{}-{}.", std::process::id(), operation.value());
     let mut temporary = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(".tmp")
-        .tempfile_in(root)
+        .tempfile_in(&directory)
         .context("create repository config temporary")?;
     let prepared = (|| -> Result<()> {
         let output = temporary.as_file_mut();
@@ -75,7 +86,7 @@ pub(super) fn replace(
     })?;
     drop(published);
     #[cfg(unix)]
-    File::open(root)?
+    File::open(&directory)?
         .sync_all()
         .context("persist repository config directory")?;
     #[cfg(unix)]
@@ -146,9 +157,10 @@ mod tests {
         crate::test_support::init_repository(directory.path());
         let store = RepositoryStore::default();
         let repository = store.open(directory.path().to_owned()).await?.unwrap();
-        let destination = directory.path().join(".forge.json");
+        let config = directory.path().join(".forge");
+        let destination = config.join("config.toml");
         let expected = Some(b"original".to_vec());
-        std::fs::write(&destination, expected.as_ref().unwrap())?;
+        replace(&repository, &None, b"original", OperationId(0), &mut || Ok(()))?;
         assert!(
             replace(
                 &repository,
@@ -174,7 +186,7 @@ mod tests {
         );
         assert!(cancelled.is_err());
         assert_eq!(std::fs::read(&destination)?, b"original");
-        for entry in std::fs::read_dir(directory.path())? {
+        for entry in std::fs::read_dir(&config)? {
             assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
         }
         let output = replace(
@@ -186,7 +198,7 @@ mod tests {
         )?;
         assert!(output.status.success());
         assert_eq!(std::fs::read(&destination)?, b"replacement");
-        for entry in std::fs::read_dir(directory.path())? {
+        for entry in std::fs::read_dir(&config)? {
             assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
         }
         Ok(())

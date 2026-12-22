@@ -20,7 +20,7 @@ end
 ---@param owner {root: string}
 ---@param callback fun(settings?: table, failure?: string)
 local function settings_for(owner,callback)
-  require('forge.text.harper_rules').load(configuration().disabled_rules or false,function(disabled,failure)
+  require('forge.text.harper_rules').load(configuration().disabled_rules,function(disabled,failure)
     if failure then callback(nil,failure) return end
     require('forge.text.wordlist').harper_dictionary(owner,function(path,dictionary_failure)
       if dictionary_failure then callback(nil,dictionary_failure) return end
@@ -101,11 +101,11 @@ local function apply(command)
   end
   require('forge.text').invalidate(state.buffer)
   if record.rule then
-    if configuration().disabled_rules~=record.rule_path then
+    if not configuration().disabled_rules then
       require('forge.infra.notifications').error('Harper rule settings changed; request the action again','Harper')
       return
     end
-    require('forge.text.harper_rules').disable(record.rule_path,record.rule,function(failure)
+    require('forge.text.harper_rules').disable(record.rule,function(failure)
       if failure then require('forge.infra.notifications').error(failure,'Harper rules') return end
       M.refresh_settings()
     end)
@@ -203,11 +203,10 @@ local function transport(command,directory)
         local rule_actions={}
         local added_word={}
         if valid(state,generation,tick) then
-          local rule_path=configuration().disabled_rules
           local added_rule={}
           local requested=params.context and params.context.only
           local rule_requested=not requested or vim.tbl_contains(requested,'') or vim.tbl_contains(requested,'quickfix')
-          if rule_path and rule_requested and state.diagnostic_tick==tick then
+          if configuration().disabled_rules and rule_requested and state.diagnostic_tick==tick then
             for _,diagnostic in ipairs(state.diagnostics or {}) do
               local rule=diagnostic.code
               if diagnostic.source=='Harper' and require('forge.text.harper_rules').valid_rule(rule)
@@ -216,7 +215,7 @@ local function transport(command,directory)
                 local title='Disable Harper rule "'..rule..'" globally'
                 action_sequence=action_sequence+1
                 action_by_id[action_sequence]={state=state,generation=generation,tick=tick,action={},
-                  rule=rule,rule_path=rule_path,range=diagnostic.range}
+                  rule=rule,range=diagnostic.range}
                 rule_actions[#rule_actions+1]={title=title,kind='quickfix',diagnostics={diagnostic},
                   command={title=title,command=command_name,arguments={action_sequence}}}
               end

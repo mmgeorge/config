@@ -6,6 +6,10 @@ A plan separates the design under discussion from the work approved for implemen
 
 Harness captures original files and manages the draft outside the workspace. For supported source files, the proposal describes declarations and intended behavior. Configuration proposals retain the complete file. New files have no captured predecessor, and a deletion retains the original source as evidence.
 
+Harness reads `declaration_line_width` from the workspace’s `.forge/config.toml`
+when it opens a draft. The draft keeps that width so later captures use the
+same formatting even if the workspace configuration changes.
+
 `forge-plan` combines the proposed files with the design overview, flows, planned tests, check selections and walkthrough into a reviewable document. Harness owns the transition between drafting, review and execution. If required project checks have yet to be configured, the request waits for that setup before planning starts.
 
 ## Reference validation

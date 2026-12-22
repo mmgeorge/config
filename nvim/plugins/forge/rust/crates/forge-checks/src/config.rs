@@ -528,8 +528,8 @@ impl ConfigSnapshot {
     }
 }
 
-/// The editable document contains only supported definitions. Its revision covers the source
-/// before decoding drops obsolete fields, so a concurrent edit still invalidates an approval.
+/// The editable document contains only check definitions. Its revision covers the entire source
+/// so any concurrent edit invalidates an approval.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CheckDocument {
     #[serde(skip)]

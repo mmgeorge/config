@@ -965,6 +965,9 @@ fn package_configuration(directory: &str, source: &SourceText<'_>) -> Vec<String
 }
 
 fn is_configuration(path: &str) -> bool {
+    if path == ".forge/config.toml" || path == ".forge/checks.toml" {
+        return true;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     matches!(
         name,
@@ -973,7 +976,6 @@ fn is_configuration(path: &str) -> bool {
             | "pnpm-workspace.yaml"
             | "tsconfig.json"
             | "jsconfig.json"
-            | ".forge.json"
             | ".gitignore"
     ) || name.starts_with("tsconfig.") && name.ends_with(".json")
 }

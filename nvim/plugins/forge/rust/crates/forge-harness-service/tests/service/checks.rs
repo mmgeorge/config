@@ -821,7 +821,6 @@ argv = ['unused']
 [[checks]]
 name = 'tests'
 builtin = 'rust-nextest'
-ignore = true
 "#;
     std::fs::create_dir(fixture.path().join(".forge"))?;
     std::fs::write(&path, source)?;

@@ -7,7 +7,6 @@
 ---@field debug_notifications boolean
 ---@field diff_logging boolean
 ---@field log_level "none"|"error"|"warn"|"info"|"trace"
----@field harness_logging? boolean Legacy configuration migrated to log_level.
 ---@field diff_log_path string?
 ---@field harness_log_path string?
 ---@field perf_slow_threshold_ms number
@@ -260,8 +259,6 @@
 ---@field goal_max_turns integer
 ---@field non_git_write_confirm boolean
 ---@field providers table<string, ForgeHarnessProviderConfig>
----@field backend? string Legacy provider selection migrated by setup.
----@field backends? table<string, ForgeHarnessProviderConfig> Legacy provider settings migrated by setup.
 
 ---@class ForgePickerConfig
 ---@field choice_keys string[]
@@ -287,12 +284,12 @@ local M = {}
 ---@field enabled boolean
 ---@field cmd string[]
 ---@field settings table
----@field disabled_rules string|false
+---@field disabled_rules boolean Load and persist global rule overrides.
 
 ---@type ForgeConfig
 M.defaults = {
   harper = { enabled = true, cmd = { 'harper-ls', '--stdio' },
-    disabled_rules = require("forge.infra.user_config").settings, settings = {
+    disabled_rules = true, settings = {
     dialect = 'American', diagnosticSeverity = 'hint',
     -- Largest exact JSON integer avoids Harper's small default document cutoff.
     maxFileLength = 9007199254740991,
@@ -427,19 +424,6 @@ end
 ---@param opts? ForgeConfig
 ---@return ForgeConfig
 function M.setup(opts)
-  if opts and opts.harness_logging ~= nil then
-    opts = vim.deepcopy(opts)
-    if type(opts.harness_logging) ~= "boolean" then error("harness_logging must be a boolean; use log_level instead") end
-    if opts.log_level == nil then opts.log_level = opts.harness_logging and "trace" or "none" end
-    opts.harness_logging = nil
-  end
-  if opts and type(opts.harness) == "table" then
-    opts = vim.deepcopy(opts)
-    opts.harness.provider = opts.harness.provider or opts.harness.backend
-    opts.harness.providers = opts.harness.providers or opts.harness.backends
-    opts.harness.backend = nil
-    opts.harness.backends = nil
-  end
   local function merge(default, override)
     if override == nil then return vim.deepcopy(default) end
     if type(default) ~= "table" or type(override) ~= "table" then return vim.deepcopy(override) end
@@ -460,9 +444,8 @@ function M.setup(opts)
   for _,argument in ipairs(options.harper.cmd) do
     if type(argument)~='string' or argument=='' then error('harper cmd must contain nonempty strings') end
   end
-  if options.harper.disabled_rules ~= false and
-    (type(options.harper.disabled_rules) ~= "string" or options.harper.disabled_rules == "") then
-    error("harper.disabled_rules must be a file path or false")
+  if type(options.harper.disabled_rules) ~= "boolean" then
+    error("harper.disabled_rules must be a boolean")
   end
   if type(correction) ~= "table" or type(correction.enabled) ~= "boolean" or correction.language ~= "en-US" then
     error("text_correction requires enabled boolean and language en-US")

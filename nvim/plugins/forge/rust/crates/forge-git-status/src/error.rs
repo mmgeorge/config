@@ -73,7 +73,7 @@ pub enum StatusError {
     TrackingReference(#[source] Box<gix::repository::branch_remote_tracking_ref_name::Error>),
     /// The saved configuration could not be parsed.
     #[error("{0}")]
-    ConfigParse(#[from] jsonc_parser::errors::ParseError),
+    ConfigParse(#[from] toml_edit::TomlError),
     /// A private path store could not be locked.
     #[error("{0}")]
     FileLock(#[from] std::fs::TryLockError),

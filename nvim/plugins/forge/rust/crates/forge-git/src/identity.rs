@@ -38,7 +38,7 @@ impl RepositoryPath {
     /// Returns the fixed repository-relative Forge project configuration path.
     pub fn project_config() -> Self {
         Self {
-            raw: Arc::from(b".forge.json".as_slice()),
+            raw: Arc::from(b".forge/config.toml".as_slice()),
         }
     }
 

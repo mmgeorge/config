@@ -9,7 +9,7 @@ pub(crate) enum SessionOrigin {
     Resume,
 }
 
-/// Files can retain a historical write restriction independently of an access group.
+/// Keep writes disabled when the rest of the access group inherits its defaults.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteRestriction {
@@ -38,6 +38,8 @@ impl FileDefaults {
             .approval_mode
             .filter(|mode| *mode == ApprovalMode::Deny);
         layer.check_editing = None;
+        layer.automatic_checks = None;
+        layer.check_timing = None;
         layer.tui_test = None;
         layer.sandbox_override = None;
         layer.clear_sandbox_override = false;
