@@ -4354,6 +4354,24 @@ local function session_broker()
   return broker, session
 end
 
+T["the artifact shortcut opens pending review before status renders and after pause"] = function()
+  local state = session_broker().open()
+  local opened = {}
+  stub(require("forge.rpc").session, "plan_get", function(session_id, params, reply)
+    eq(session_id, state.session.id)
+    eq(params, { plan_id = "harvest" })
+    reply({ id = params.plan_id })
+  end)
+  stub(require("forge.views.plan_review"), "open", function(plan) table.insert(opened, plan.id) end)
+  state.status = { kind = "awaiting_plan_review", plan_id = "harvest", revision = 2 }
+  keymap.invoke("<leader>p", { window = state.transcript_win })
+  eq(opened, { "harvest" })
+  state.status = { kind = "paused" }
+  state.active_plan = { id = "harvest", state = "awaiting_review" }
+  keymap.invoke("<leader>p", { window = state.composer_win })
+  eq(opened, { "harvest", "harvest" })
+end
+
 T["new"] = function()
   local broker = session_broker()
   local first = broker.open()

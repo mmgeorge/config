@@ -380,7 +380,6 @@ local M = {}
 ---| {operation:"input"|"diff_input", input:ForgeDocumentInput}
 ---| {operation:"navigate_prompt", input:ForgeDocumentInput, previous:boolean}
 ---| {operation:"select_agent", document:string, sequence:integer, run_id?:string, exchange_id?:string}
----| {operation:"status_action", document:string, status:string, revision:integer, view:string, sequence:integer, target:string}
 
 ---@class ForgeRepoPresentation
 ---@field can_interrupt_steering? boolean

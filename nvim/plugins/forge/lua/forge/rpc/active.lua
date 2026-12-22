@@ -282,7 +282,6 @@ local M = {}
 
 ---@alias ForgeActiveDocument
 ---| {operation:"diff_input"|"plan_action"|"input", input:ForgeDocumentInput, selected_blocks?:string[]}
----| {operation:"status_action", document:string, status:string, revision:integer, view:string, sequence:integer, target:string}
 ---| {operation:"node", document:string, view:string, sequence:integer, node:string, generation:integer, action:"set_expansion"|"load_more"|"retry_loading", expanded?:boolean, rows:integer, width:ForgeSessionRpcWidth}
 ---| {operation:"background_terminals"}
 ---| {operation:"recap", model:string}

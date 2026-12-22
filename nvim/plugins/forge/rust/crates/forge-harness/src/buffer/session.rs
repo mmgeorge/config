@@ -3,9 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
-use forge_buffer::identity::{
-    BlockId, DocumentId, DocumentRevision, FoldId, InputSequence, TargetId, ViewId,
-};
+use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, TargetId, ViewId};
 use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
@@ -303,14 +301,6 @@ impl PresentationSync<&BufferPatch> {
 pub enum PresentationRequest {
     DiffInput {
         input: DocumentInput,
-    },
-    StatusAction {
-        document: DocumentId,
-        status: DocumentId,
-        revision: DocumentRevision,
-        view: ViewId,
-        sequence: InputSequence,
-        target: TargetId,
     },
     Node {
         #[serde(flatten)]
@@ -1134,20 +1124,6 @@ impl SessionPresentation {
             }
             PresentationRequest::DiffInput { .. } => {
                 crate::error::bail!("timeline diff controls require the asynchronous service owner")
-            }
-            PresentationRequest::StatusAction {
-                document,
-                status,
-                revision,
-                view,
-                sequence,
-                target,
-            } => {
-                let open = OpenSession::document_mut(&mut self.open, &document)?;
-                let action = open.view.status_action(&view, sequence, || {
-                    open.status.action(&status, revision, &target)
-                })?;
-                Ok(PresentationReply::Action(Box::new(action)))
             }
             PresentationRequest::Node { request } => {
                 use super::nodes::NodeAction;
@@ -2643,7 +2619,7 @@ impl SessionPresentation {
             self.clock.now_ms(),
             Some(exchange.tool_counter.into()),
         )?;
-        Ok(rendered.block.map(|block| InlineThreadStatus {
+        Ok(rendered.map(|block| InlineThreadStatus {
             exchange_id: exchange.id.clone(),
             block,
             response: exchange.response().map(|(_, message)| InlineResponse {
@@ -7006,6 +6982,7 @@ impl forge_protocol::HostRequest for PresentationRequest {
 mod tests {
     use super::*;
     use crate::exchange::{ExchangeChange, ExchangeObservation as _, ToolEdit, fixture};
+    use forge_buffer::identity::InputSequence;
 
     /// Presentation time the test sets explicitly.
     struct ManualClock(std::sync::atomic::AtomicI64);

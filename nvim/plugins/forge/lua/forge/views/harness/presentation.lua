@@ -1213,28 +1213,6 @@ function M.open(options, callback)
     send_width()
   end
 
-  function owner.status_action(callback)
-    if not alive() or not owner.ready then return end
-    local view = action_view()
-    local snapshot = owner.status_view.snapshot
-    if not view or not snapshot then return end
-    local target
-    for _, block in ipairs(snapshot.block) do
-      local status = block.metadata.status
-      if type(status) == "table" and status.hint == "review" then
-        local candidate = block.metadata.target and block.metadata.target[1]
-        if candidate then target = candidate.id end
-      end
-    end
-    if not target then return end
-    view.sequence = view.sequence + 1
-    request({ operation = "status_action", document = identity, status = snapshot.document,
-      revision = snapshot.revision, target = target, view = view.id, sequence = view.sequence }, function(action, failure)
-      if failure then notice(failure) return end
-      callback(action)
-    end)
-  end
-
   function owner.open_output(action, previous_input, workspace)
     if not alive() or not owner.ready or (action.kind ~= "tool" and action.kind ~= "diff") then return false end
     local view = action_view(previous_input)

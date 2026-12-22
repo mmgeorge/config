@@ -2822,8 +2822,9 @@ Use the composer to submit, edit, or retry queued prompts. Use the timeline for
 diff visibility, diff presentation, and context compaction.
 Normal mode also supports session commands, including `<leader>e` to reopen a pending
 question or approval, `<leader>p` for artifacts, `<leader>g` to rename the session, `Space m` or `om` to select a model, help,
-and closing Harness. Submit `/artifacts` in the composer to browse the current session's
-artifacts, including plans, even while a plan awaits review.
+and closing Harness. While a plan awaits review, `<leader>p` opens it directly, including
+after a paused restart. Submit `/artifacts` in the composer to browse all session
+artifacts even while a plan awaits review.
 
 A question popup closed on any of its pages, by its close key or the
 interrupt key, leaves the question pending with its answers, and `<leader>e` reopens it; earlier

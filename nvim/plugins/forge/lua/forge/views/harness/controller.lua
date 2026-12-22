@@ -1871,22 +1871,14 @@ end
 
 function M.open_artifact_picker(target_state)
   local state = target_state or harness_state()
-  -- A plan awaiting review opens directly, also while its task is paused after a restart.
-  local active = state.active_plan
-  if active and active.state == "awaiting_review"
-    and not (state.status and state.status.kind == "awaiting_plan_review") then
-    M.open_artifact(state, active)
+  local status = state.status
+  if status and status.kind == "awaiting_plan_review" then
+    M.open_artifact(state, { id = status.plan_id })
     return
   end
-  if state.presentation and state.status and state.status.kind == "awaiting_plan_review" then
-    local session_id, generation = state.session.id, client.host_get_generation()
-    state.presentation.status_action(function(action)
-      rpc.session.plan_get(session_id, { plan_id = action.plan_id, revision = action.revision }, function(plan, failure)
-        if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
-        if failure then notifications.error(failure, "Harness artifact") return end
-        require("forge.views.plan_review").open(plan)
-      end)
-    end)
+  local active = state.active_plan
+  if active and active.state == "awaiting_review" then
+    M.open_artifact(state, active)
     return
   end
   browse_artifacts(state)
@@ -3949,7 +3941,7 @@ function M.command_set(pane)
     vim.api.nvim_win_set_cursor(window, { vim.api.nvim_buf_line_count(buffer), 0 })
     vim.cmd.startinsert({ bang = true })
   end)
-  command_set.register(set, "open_artifact", M.open_artifact_picker)
+  command_set.register(set, "open_artifact", function() M.open_artifact_picker() end)
   command_set.register(set, "compact", function()
     local state = harness_state()
     if admit_composer_input(state) and admit_execution(state) then M.compact() end
@@ -3958,11 +3950,11 @@ function M.command_set(pane)
     local presentation = harness_state().presentation
     if presentation then presentation.status_view:open_details() end
   end)
-  command_set.register(set, "agent", M.open_agent_picker)
+  command_set.register(set, "agent", function() M.open_agent_picker() end)
   command_set.register(set, "rename_session", M.open_rename_session)
-  command_set.register(set, "sessions", M.open_session_picker)
+  command_set.register(set, "sessions", function() M.open_session_picker() end)
   command_set.register(set, "last_session", M.open_last_session)
-  command_set.register(set, "info", M.open_info_picker)
+  command_set.register(set, "info", function() M.open_info_picker() end)
   command_set.register(set, "background", M.open_background_picker)
   command_set.register(set, "open_timeline", function(context)
     local presentation = harness_state().presentation
@@ -3986,7 +3978,7 @@ function M.command_set(pane)
       if presentation then presentation.toggle_diff(action) end
     end)
   end
-  command_set.register(set, "reopen_question", M.reopen_question)
+  command_set.register(set, "reopen_question", function() M.reopen_question() end)
   command_set.register(set, "model", M.select_model)
   command_set.register(set, "effort_down", function() M.change_effort(-1) end)
   command_set.register(set, "effort_up", function() M.change_effort(1) end)

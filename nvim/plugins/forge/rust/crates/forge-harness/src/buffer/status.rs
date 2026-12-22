@@ -11,7 +11,6 @@ use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_markdown::markdown::MarkdownRenderer;
 
 use super::check_display::file_bullet;
-use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
 use crate::checks::{CheckState, CheckStatus};
 use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
@@ -25,7 +24,7 @@ pub(super) enum StatusProjection {
     Unchanged,
     Replace {
         source: String,
-        rendered: Box<RenderedStatus>,
+        rendered: Option<Box<BufferBlock>>,
     },
     Remove {
         source: String,
@@ -41,7 +40,7 @@ impl StatusProjection {
         let view = StatusView::from_status(state);
         Ok(Self::Replace {
             source: view.id.to_owned(),
-            rendered: Box::new(view.render(width, now_ms)?),
+            rendered: view.render(width, now_ms)?.map(Box::new),
         })
     }
 }
@@ -56,13 +55,12 @@ struct StatusSlots {
     phase: Option<BufferBlock>,
 }
 
-/// Native status and action targets retired with their parent presentation.
+/// Status sections retired with their parent presentation.
 pub(super) struct StatusDocument {
     id: DocumentId,
     document: BufferDocument,
     slots: StatusSlots,
     source: Option<String>,
-    action: Option<(TargetId, TranscriptAction)>,
 }
 
 impl StatusDocument {
@@ -73,7 +71,6 @@ impl StatusDocument {
             id,
             slots: StatusSlots::default(),
             source: None,
-            action: None,
         })
     }
 
@@ -95,16 +92,14 @@ impl StatusDocument {
             StatusProjection::Remove { source } => return self.remove(&source),
             StatusProjection::Replace { source, rendered } => (source, rendered),
         };
-        self.set_phase(rendered.block)?;
+        self.set_phase(rendered.map(|block| *block))?;
         self.source = Some(source);
-        self.action = rendered.action;
         Ok(())
     }
 
     pub fn clear(&mut self) -> Result<()> {
         self.set_phase(None)?;
         self.source = None;
-        self.action = None;
         Ok(())
     }
 
@@ -202,23 +197,6 @@ impl StatusDocument {
         }
         Ok(())
     }
-
-    pub fn action(
-        &self,
-        document: &DocumentId,
-        revision: DocumentRevision,
-        target: &TargetId,
-    ) -> Result<TranscriptAction> {
-        ensure!(
-            *document == self.id && revision == self.document.revision(),
-            "status document revision changed"
-        );
-        let (current, action) = self.action.as_ref().ok_or_else(|| {
-            crate::error::HarnessError::Rejected("status is not actionable".to_owned())
-        })?;
-        ensure!(current == target, "status action changed");
-        Ok(action.clone())
-    }
 }
 
 /// Main workflow status and independent check progress for one live session.
@@ -247,7 +225,7 @@ impl<'source> StatusView<'source> {
     }
 
     /// Render status and side activity in one block so timers and layout commit atomically.
-    pub fn render(&self, width: &WidthProfile, now_ms: i64) -> Result<RenderedStatus> {
+    pub fn render(&self, width: &WidthProfile, now_ms: i64) -> Result<Option<BufferBlock>> {
         self.render_rows(width, now_ms, None)
     }
 
@@ -257,7 +235,7 @@ impl<'source> StatusView<'source> {
         width: &WidthProfile,
         now_ms: i64,
         inline_tools: Option<forge_transcript::heading::ToolTally>,
-    ) -> Result<RenderedStatus> {
+    ) -> Result<Option<BufferBlock>> {
         let Self {
             id,
             status,
@@ -267,10 +245,7 @@ impl<'source> StatusView<'source> {
         } = *self;
         let idle = matches!(status, SessionPhase::Idle);
         if idle && checks.is_none() && agents.is_empty() {
-            return Ok(RenderedStatus {
-                block: None,
-                action: None,
-            });
+            return Ok(None);
         }
         let live_clocks = inline_tools.is_none();
         let standalone_checks = checks.filter(|_| idle);
@@ -361,7 +336,7 @@ impl<'source> StatusView<'source> {
                 }
             },
         });
-        let action = bind_action(&mut block, id, status);
+        decorate_phase(&mut block, id, status);
         if let Some(checks) = checks {
             append_checks(
                 &mut block,
@@ -390,10 +365,7 @@ impl<'source> StatusView<'source> {
         {
             append_reasoning_preview(&mut block, summary, width, inline_tools.is_some())?;
         }
-        Ok(RenderedStatus {
-            block: Some(block),
-            action,
-        })
+        Ok(Some(block))
     }
 }
 
@@ -417,14 +389,6 @@ fn map_wrapped_offset(rows: &[&str], continuation_indent: usize, byte_offset: us
     }
     let last = rows.len().saturating_sub(1);
     (last, rows.get(last).map_or(0, |row| row.len()))
-}
-
-/// Status rows and their optional plan-review action.
-pub(super) struct RenderedStatus {
-    /// Complete status block, including independent check progress.
-    pub block: Option<BufferBlock>,
-    /// Action owned by the primary status line.
-    pub action: Option<(TargetId, TranscriptAction)>,
 }
 
 /// Mark a running status glyph for the editor's animated overlay.
@@ -621,13 +585,8 @@ fn primary_text_with_clock(
     }
 }
 
-fn bind_action(
-    block: &mut BufferBlock,
-    id: &str,
-    status: &SessionPhase,
-) -> Option<(TargetId, TranscriptAction)> {
-    let mut action = None;
-    if let SessionPhase::AwaitingPlanReview { plan_id, .. } = status {
+fn decorate_phase(block: &mut BufferBlock, id: &str, status: &SessionPhase) {
+    if matches!(status, SessionPhase::AwaitingPlanReview { .. }) {
         block.metadata.decoration.push(Decoration {
             range: TextRange {
                 start: TextPosition { row: 0, column: 0 },
@@ -639,24 +598,6 @@ fn bind_action(
             capture: "ForgeTimelineStatus".into(),
             priority: 100,
         });
-        let target = TargetId(format!("{id}:review-plan"));
-        block.metadata.target.push(TargetRange {
-            id: target.clone(),
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-        });
-        action = Some((
-            target,
-            TranscriptAction::Plan {
-                plan_id: plan_id.clone(),
-                revision: None,
-            },
-        ));
     } else if matches!(
         status,
         SessionPhase::Working { .. } | SessionPhase::AwaitingInput { .. }
@@ -677,7 +618,6 @@ fn bind_action(
             },
         });
     }
-    action
 }
 
 /// Render selected commands with live progress and failure causes on their heading rows.
@@ -1648,7 +1588,7 @@ mod tests {
             columns: 80,
             ..WidthProfile::default()
         };
-        let block = view.render_rows(&width, 2_000, Some(tools))?.block.unwrap();
+        let block = view.render_rows(&width, 2_000, Some(tools))?.unwrap();
         assert_eq!(
             block.text.wire_rows(),
             ["Working · 2s · 1/2 tools · Thinking through the problem"]
@@ -1664,7 +1604,6 @@ mod tests {
         };
         let clipped = view
             .render_rows(&narrow, 2_000, Some(tools))?
-            .block
             .unwrap();
         assert_eq!(
             clipped.text.wire_rows(),
@@ -1786,7 +1725,6 @@ mod tests {
             },
             18_000,
         )?
-        .block
         .unwrap();
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
@@ -1826,7 +1764,6 @@ mod tests {
             checks: Some(&checks.clone().into()),
         }
         .render(&WidthProfile::default(), 18_000)?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         let text = rows.join("\n");
@@ -1883,7 +1820,6 @@ mod tests {
             checks: Some(&checks.clone().into()),
         }
         .render(&WidthProfile::default(), 18_000)?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         assert!(rows.contains(&"├ ⠋ tests · Checking · forge-protocol ·  1 ·  2"));
@@ -2007,7 +1943,6 @@ mod tests {
             },
             44_000,
         )?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         assert!(
@@ -2064,7 +1999,6 @@ mod tests {
             checks: None,
         }
         .render(&WidthProfile::default(), 44_000)?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         assert_eq!(rows.len(), 7, "{rows:?}");
@@ -2102,7 +2036,6 @@ mod tests {
             checks: None,
         }
         .render(&WidthProfile::default(), 44_000)?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         assert_eq!(rows.len(), 2, "{rows:#?}");
@@ -2165,7 +2098,6 @@ mod tests {
                 checks: None,
             }
             .render(&width, 44_000)?
-            .block
             .unwrap();
             let rows = block.text.wire_rows();
             assert_eq!(rows.len(), 11, "{rows:?}");
@@ -2211,7 +2143,6 @@ mod tests {
             checks: None,
         }
         .render(&width, 44_000)?
-        .block
         .unwrap();
         let rows = block.text.wire_rows();
         assert_eq!(
@@ -2255,7 +2186,6 @@ mod tests {
                 checks: None,
             }
             .render(&WidthProfile::default(), 3_000)?
-            .block
             .unwrap())
         };
         let waiting = render(&SessionPhase::WaitingForAgent { agent_count: 2 })?;
