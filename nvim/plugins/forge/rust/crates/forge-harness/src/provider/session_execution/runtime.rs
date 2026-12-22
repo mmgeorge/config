@@ -5038,7 +5038,7 @@ mod tests {
                     command: Vec::new(),
                 },
                 crate::provider::approval::PermissionCoordinator::load(
-                    directory.path().join("permissions.json"),
+                    directory.path().join("permissions.toml"),
                     directory.path(),
                 )?,
                 directory.path().into(),

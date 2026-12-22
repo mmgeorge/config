@@ -299,7 +299,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     } else {
         tempfile::tempdir()?
     };
-    std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&workspace)?;
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let (interrupting, mut interrupts) = tokio::sync::mpsc::unbounded_channel();
     let (replacement_pending, mut pending_starts) = tokio::sync::mpsc::unbounded_channel();

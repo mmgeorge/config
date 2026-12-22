@@ -235,11 +235,10 @@ function M.producer_handlers(options)
       if not options.is_alive() then return end
       local info = type(options.context_info) == "function" and options.context_info() or options.context_info
       if not info then notifications.error("Repository context is still loading") return end
-      local prefix = info.branch_prefix or ""
-      require("forge.views.status.dialogs").branch_name(prefix, function(name)
+      require("forge.views.status.dialogs").branch_name("", function(name)
         if not name or not options.is_alive() then return end
         name = vim.trim(name)
-        if name ~= "" and name ~= prefix then write({ kind = "create_branch", name = name }) end
+        if name ~= "" then write({ kind = "create_branch", name = name }) end
       end)
     end,
   }

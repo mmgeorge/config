@@ -25,7 +25,7 @@
 ---@field background_generation table<string, ForgeBackgroundSelection> Per-provider settings for Background generation.
 ---@field background_provider? string Provider for Background generation until `/config` saves another; nil uses the registry default.
 ---@field walkthrough_inventory "sem"|false compute inventory with Sem or disable it
----@field branch_prefix string default prefix for branches created with `bc`; a repo's .forge.json may override it
+---@field branch_prefix string default prefix for new worktree branches
 ---@field worktree {repositories: table<string, ForgeWorktreeConfig>}
 ---@field harness ForgeHarnessConfig
 ---@field picker ForgePickerConfig
@@ -43,11 +43,6 @@
 ---@class ForgeWorktreeTab
 ---@field title? string
 ---@field panes? {direction: "Left"|"Right"|"Top"|"Bottom", size: number}[]
-
---- Per-repository config read from `<repo root>/.forge.json`.
----@class ForgeRepoConfig
----@field branch_prefix? string
----@field declaration_line_width? integer preferred declaration formatting width, default 80; zero uses one column
 
 ---@class ForgeKeyBinding
 ---@field [1] string Left-hand side of the mapping.

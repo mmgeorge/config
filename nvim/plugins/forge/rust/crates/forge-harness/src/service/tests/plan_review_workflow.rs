@@ -522,7 +522,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     };
 
     let fixture = ReviewFixture::open(true).await?;
-    let config_path = fixture.root.path().join(".forge/checks.json");
+    let config_path = fixture.root.path().join(".forge/checks.toml");
     use forge_checks::explicit::{Command, Definition, Mapping, Mappings, SelectorType};
     use forge_protocol::checks::{Invocation, Operation, Selector};
     #[derive(serde::Serialize)]
@@ -547,7 +547,8 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     let config = Project {
         checks: vec![Definition::for_command(check, Command::Test { run })?],
     };
-    std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let source = toml::to_string(&config).map_err(std::io::Error::other)?;
+    std::fs::write(&config_path, source)?;
     crate::checks::ConfigSnapshot::load(fixture.root.path())?;
     let plan = fixture.plan_in_review().await?;
     fixture

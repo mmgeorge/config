@@ -29,8 +29,8 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     crate::storage::layout::prepare(data.path())?;
     let link = workspace.path().join(".forge");
     std::os::unix::fs::symlink(shared.path(), &link)?;
-    let config = shared.path().join("checks.json");
-    let original = r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#;
+    let config = shared.path().join("checks.toml");
+    let original = "[[checks]]\nname = 'shared'\nbuiltin = 'rust-nextest'\n";
     std::fs::write(&config, original)?;
     let runner = make_runner(workspace.path(), data.path());
     let revision = runner.catalog(None)?.revision;
@@ -47,7 +47,7 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
 
     // Identical config bytes at a different destination do not authorize a retargeted link.
     let other = tempfile::tempdir()?;
-    std::fs::write(other.path().join("checks.json"), original)?;
+    std::fs::write(other.path().join("checks.toml"), original)?;
     std::fs::remove_file(&link)?;
     std::os::unix::fs::symlink(other.path(), &link)?;
     let owner = || crate::timeline::TimelineOwner::session("checks-test");
@@ -68,7 +68,7 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
             .contains("directory changed")
     );
     assert_eq!(
-        std::fs::read_to_string(other.path().join("checks.json"))?,
+        std::fs::read_to_string(other.path().join("checks.toml"))?,
         original
     );
     assert!(!other.path().join("checks").exists());

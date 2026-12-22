@@ -15,7 +15,7 @@ local function fixture(settings, key)
   local checkout = { path = root .. "/team/topic", branch = "team/topic", commit = "a" }
   local flow = {
     host = mock_client.new(), errors = notify.capture({ min_level = vim.log.levels.WARN }),
-    info = { workspace = source, branch_prefix = "project/" },
+    info = { workspace = source },
     repository = {
       root = root, source = source, checkouts = { checkout, { path = root .. "/other", commit = "b" } },
       revisions = {
@@ -35,6 +35,9 @@ local function fixture(settings, key)
   local options = vim.deepcopy(config.defaults)
   options.worktree.repositories[key or "~/code/ferrous/"] = settings
   config.setup(options)
+  stub(require("forge.shared.diff_preferences"), "load", function(_, ready)
+    ready({ branch_prefix = "project/" })
+  end)
   flow.host:defer(method)
   stub(require("forge.views.status.worktree_sync"), "refresh", function() end)
   stub(require("forge.integrations.gh"), "open_pulls_async", function() end)

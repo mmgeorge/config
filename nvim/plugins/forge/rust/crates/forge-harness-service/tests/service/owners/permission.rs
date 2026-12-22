@@ -50,7 +50,7 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
     let root = tempfile::tempdir()?;
     forge_test::checks::empty_config(&root)?;
     let mut initialization = super::super::initialize(&root)?;
-    let path = root.path().join("policy.json");
+    let path = root.path().join("policy.toml");
     initialization.permission_file = Some(path.display().to_string());
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());

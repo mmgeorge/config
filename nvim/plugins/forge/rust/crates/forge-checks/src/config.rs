@@ -544,8 +544,6 @@ pub enum SavedChecks {
     List(Vec<super::explicit::Definition>),
     Missing,
     #[serde(skip)]
-    Obsolete,
-    #[serde(skip)]
     Invalid(String),
 }
 
@@ -558,102 +556,49 @@ impl SavedChecks {
         match self {
             Self::List(entries) => Ok(entries),
             Self::Missing => Ok(&[]),
-            Self::Obsolete => Err(super::explicit::OutdatedChecksFormat.into()),
             Self::Invalid(diagnostic) => crate::error::bail!("{diagnostic}"),
         }
     }
 
-    fn decode(checks: &serde_json::value::RawValue) -> Self {
-        #[derive(Deserialize)]
-        struct Label {
-            name: String,
-        }
-        let Ok(entries) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(checks.get())
-        else {
-            return if serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(checks.get())
-                .is_ok()
-            {
-                Self::Obsolete
-            } else {
-                Self::Invalid("checks must be a list".into())
-            };
+    fn decode(checks: toml::Value) -> Self {
+        let toml::Value::Array(entries) = checks else {
+            return Self::Invalid("checks must be a list".into());
         };
         let mut definitions = Vec::with_capacity(entries.len());
         for (index, entry) in entries.into_iter().enumerate() {
-            match serde_json::from_str(entry.get()) {
+            let label = entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
+            match entry.try_into() {
                 Ok(definition) => definitions.push(definition),
-                Err(error) => {
-                    let label = serde_json::from_str::<Label>(entry.get())
-                        .ok()
-                        .map(|label| label.name);
-                    return Self::Invalid(format!("checks[{index}] ({label:?}): {error}"));
-                }
+                Err(error) => return Self::Invalid(format!("checks[{index}] ({label:?}): {error}")),
             }
         }
         Self::List(definitions)
     }
 }
 
-/// Borrow only the legacy checks section. Explicit null must fail validation like other non-lists.
-#[derive(Default, Deserialize, Serialize)]
-struct CheckSource<'a> {
-    #[serde(
-        borrow,
-        default,
-        deserialize_with = "present_checks",
-        skip_serializing_if = "Option::is_none"
-    )]
-    checks: Option<&'a serde_json::value::RawValue>,
-}
-
-fn present_checks<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
-    <&serde_json::value::RawValue>::deserialize(input).map(Some)
-}
-
-/// Load the dedicated checks document, or project just the legacy checks when it is absent.
-///
-/// Invalid or unreadable files fail instead of enabling a fallback.
+/// Load the workspace's dedicated checks document.
 pub fn read_document(workspace: &Path) -> Result<CheckDocument> {
-    let directory = checks_directory(workspace)?;
-    read_document_at(workspace, &directory)
+    read_document_at(&checks_directory(workspace)?)
 }
 
-/// Load checks from a selected configuration directory, falling back to workspace settings.
-pub fn read_document_at(workspace: &Path, directory: &Path) -> Result<CheckDocument> {
-    if let Some(bytes) = read_source(directory, "checks.toml")? {
-        let table: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)
-            .context("invalid .forge/checks.toml")?;
-        // Keep the same per-definition validation and diagnostics for both formats.
-        let encoded = serde_json::to_vec(&table)?;
-        let source: CheckSource = serde_json::from_slice(&encoded)?;
+/// Load checks from a selected configuration directory.
+pub fn read_document_at(directory: &Path) -> Result<CheckDocument> {
+    let Some(bytes) = read_source(directory, "checks.toml")? else {
         return Ok(CheckDocument {
-            source_revision: digest(&bytes),
-            checks: source.checks.map_or(SavedChecks::Missing, SavedChecks::decode),
+            // Keep the absence revision distinct from every valid TOML document.
+            source_revision: digest(b"{}"),
+            checks: SavedChecks::Missing,
         });
-    }
-    let dedicated = read_json_document(directory, "checks.json")
-        .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?;
-    let legacy = if dedicated.is_none() {
-        read_json_document(workspace, ".forge.json")?
-    } else {
-        None
     };
-    let source = dedicated
-        .as_deref()
-        .or(legacy.as_deref())
-        .map(serde_json::from_slice::<CheckSource>)
-        .transpose()?
-        .unwrap_or_default();
-    let source_revision = match dedicated.as_ref() {
-        Some(bytes) => digest(bytes),
-        None => digest_serialized(&source)?,
-    };
+    let mut table: toml::Table =
+        toml::from_str(std::str::from_utf8(&bytes)?).context("invalid .forge/checks.toml")?;
     Ok(CheckDocument {
-        source_revision,
-        checks: source
-            .checks
+        source_revision: digest(&bytes),
+        checks: table
+            .remove("checks")
             .map_or(SavedChecks::Missing, SavedChecks::decode),
     })
 }
@@ -694,16 +639,6 @@ pub fn helper_destination(directory: &Path, name: &str) -> Result<PathBuf> {
     let destination = directory.join(relative.strip_prefix(".forge")?);
     reject_links(directory, &destination)?;
     Ok(destination)
-}
-
-/// Read a JSON object from a regular file, treating only a missing file as absent.
-fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
-    let Some(source) = read_source(workspace, relative)? else {
-        return Ok(None);
-    };
-    serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(&source)
-        .with_context(|| format!("invalid {relative}: must contain an object"))?;
-    Ok(Some(source))
 }
 
 fn read_source(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {

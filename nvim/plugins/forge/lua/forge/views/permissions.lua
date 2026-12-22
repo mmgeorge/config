@@ -21,7 +21,7 @@ local function edit(result, window)
   vim.bo[buffer].buftype = "acwrite"
   vim.bo[buffer].bufhidden = "hide"
   vim.bo[buffer].swapfile = false
-  vim.bo[buffer].filetype = result.path:match("%.toml$") and "toml" or "json"
+  vim.bo[buffer].filetype = "toml"
   if not vim.bo[buffer].modified then
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, vim.split(result.source or "", "\n", { plain = true }))
     vim.bo[buffer].modified = false

@@ -446,7 +446,7 @@ impl CheckToolScope {
                 let ignored = self.runner.ignored_checks()?;
                 let directory = super::config::checks_directory(workspace)?;
                 let review = request.review(workspace, &directory, &ignored)?;
-                let original = super::config::read_document_at(workspace, &directory)?;
+                let original = super::config::read_document_at(&directory)?;
                 let visible = visible_checks(&original.checks, &ignored)?;
                 let before: BTreeMap<_, _> = visible
                     .iter()
@@ -717,19 +717,11 @@ impl CheckToolScope {
             return Ok((document, self.runner.ignored_checks()?));
         };
         let directory = super::config::checks_directory(workspace)?;
-        let sources = [
-            workspace.join(CHECK_CONFIG_PATH),
-            workspace.join(".forge/checks.json"),
-            workspace.join(".forge.json"),
-        ];
         self.authorize(
             self.approval_mode()?,
-            sources
-                .into_iter()
-                .map(|path| PermissionTarget::Read {
-                    path: path.display().to_string(),
-                })
-                .collect(),
+            vec![PermissionTarget::Read {
+                path: workspace.join(CHECK_CONFIG_PATH).display().to_string(),
+            }],
             &self.authorization,
         )
         .await?;
@@ -737,7 +729,7 @@ impl CheckToolScope {
             directory == super::config::checks_directory(workspace)?,
             "check configuration directory changed during authorization"
         );
-        let document = super::config::read_document_at(workspace, &directory)?;
+        let document = super::config::read_document_at(&directory)?;
         super::explicit::validate_definitions(document.checks.entries()?)?;
         Ok((
             document,
@@ -878,7 +870,7 @@ impl ConfigurationEdit for ConfigureChecks {
         directory: &Path,
         ignored: &std::collections::BTreeSet<String>,
     ) -> Result<String> {
-        let document = super::config::read_document_at(workspace, directory)?;
+        let document = super::config::read_document_at(directory)?;
         ensure!(
             document.source_revision == self.expected_revision,
             "{CHECK_CONFIG_PATH} configuration changed since setup began"
@@ -1338,7 +1330,7 @@ impl CheckSupervisor {
         let config_lock = crate::workspace_lock::lock_check_config(&directory)?;
         validate_directory()?;
         let destination = directory.join("checks.toml");
-        let original = super::config::read_document_at(&self.workspace, &directory)?;
+        let original = super::config::read_document_at(&directory)?;
         let expected_revision = match &edit {
             DefinitionEdit::Replace { request, .. } => &request.expected_revision,
             DefinitionEdit::EditOne {
@@ -1404,7 +1396,7 @@ impl CheckSupervisor {
             document.checks.entries()?,
         )?.into_bytes();
         ensure!(
-            super::config::read_document_at(&self.workspace, &directory)? == original,
+            super::config::read_document_at(&directory)? == original,
             "{CHECK_CONFIG_PATH} configuration changed during validation"
         );
         for (path, previous, _) in &helpers {
@@ -1425,7 +1417,7 @@ impl CheckSupervisor {
                 "Check editing was disabled before configuration publication"
             );
             ensure!(
-                super::config::read_document_at(&self.workspace, &directory)? == original,
+                super::config::read_document_at(&directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             for (path, previous, _) in &helpers {
@@ -1447,7 +1439,7 @@ impl CheckSupervisor {
             }
             validate_directory()?;
             ensure!(
-                super::config::read_document_at(&self.workspace, &directory)? == original,
+                super::config::read_document_at(&directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             temporary

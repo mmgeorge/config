@@ -368,11 +368,6 @@ local function with_preferences(workspace, ready)
   end)
 end
 
-local function initial_prefix(repository, settings)
-  local prefix = require("forge.git.repo_config").read(repository.source).branch_prefix
-  return branch_prefix(settings, type(prefix) == "string" and prefix ~= "" and prefix or nil)
-end
-
 ---@param workspace string
 ---@param number integer
 ---@param title string
@@ -397,7 +392,7 @@ function M.for_issue(workspace, number, title, prompt)
       end
     end
     if checkout then return verify(repository, checkout, launch) end
-    local stem = initial_prefix(repository, settings) .. number
+    local stem = branch_prefix(settings) .. number
     local branch, existing
     for _, base in ipairs(repository.bases) do
       local name = base.reference:match("^refs/heads/(.+)$")
@@ -429,7 +424,7 @@ function M.from_current(workspace, start)
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
     if not settings then return end
-    local initial = initial_prefix(repository, settings)
+    local initial = branch_prefix(settings)
     for _, checkout in ipairs(repository.checkouts) do
       if checkout.path == repository.source and checkout.branch then
         local base = { reference = "refs/heads/" .. checkout.branch, commit = checkout.commit }
@@ -556,7 +551,7 @@ local function choose_checkout(repository, window, alive, workspaces, started)
 end
 
 ---@param action "new"|"open"|"branch"
----@param info {workspace: string, branch_prefix?: string}
+---@param info {workspace: string}
 ---@param window integer
 ---@param alive? fun():boolean
 function M.pick(action, info, window, alive)
@@ -566,7 +561,6 @@ function M.pick(action, info, window, alive)
   alive = alive or function()
     return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
   end
-  local prefix = info.branch_prefix
   local operation = action == "open" and "worktree_list" or "worktree_branches"
   local workspaces = action == "open" and discover() or nil
   rpc.repository_status_context({ operation = operation, workspace = info.workspace }, function(repository, failure)
@@ -575,7 +569,7 @@ function M.pick(action, info, window, alive)
     ---@cast repository ForgeWorktreeList
     if action == "new" then
       require("forge.shared.diff_preferences").load(info.workspace, function(preferences)
-        if alive() then choose_base(repository, preferences.branch_prefix or prefix, window, alive) end
+        if alive() then choose_base(repository, preferences.branch_prefix, window, alive) end
       end)
     elseif action == "branch" then choose_branch(repository, window, alive)
     else

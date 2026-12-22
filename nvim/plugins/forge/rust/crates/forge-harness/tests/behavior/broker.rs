@@ -462,7 +462,6 @@ fn request(workspace: &Path, data: &Path) -> InitializeRequest {
         config_dir: None,
         data_root: data.to_string_lossy().into_owned(),
         permission_file: None,
-        legacy_permission_file: None,
         workspace: workspace.to_string_lossy().into_owned(),
         client_id: "source-client".into(),
         provider: ProviderLaunch {

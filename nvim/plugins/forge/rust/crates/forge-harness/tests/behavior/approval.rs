@@ -15,7 +15,7 @@ use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, Perm
 #[tokio::test]
 async fn shared_grant_is_visible_before_requesting_approval() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("permissions.json");
+    let path = directory.path().join("permissions.toml");
     let coordinator = PermissionCoordinator::load(&path, directory.path())?;
     let mut other = PermissionStore::load(&path, directory.path())?;
     other.set_rule_list(&[(
@@ -47,7 +47,7 @@ async fn shared_grant_is_visible_before_requesting_approval() -> Result<()> {
 async fn approval_respects_concurrent_denials_and_merges_unrelated_rules() -> Result<()> {
     for deny_request in [true, false] {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("permissions.json");
+        let path = directory.path().join("permissions.toml");
         let coordinator = PermissionCoordinator::load(&path, directory.path())?;
         let mut other = PermissionStore::load(&path, directory.path())?;
         let owner = ThreadOwner::root("approval");
@@ -126,9 +126,9 @@ async fn approval_respects_concurrent_denials_and_merges_unrelated_rules() -> Re
 #[test]
 fn malformed_permissions_block_a_rule_merge() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("permissions.json");
+    let path = directory.path().join("permissions.toml");
     let mut store = PermissionStore::load(&path, directory.path())?;
-    std::fs::write(&path, "{ not json")?;
+    std::fs::write(&path, "[permission")?;
     let error = store
         .set_rule_list(&[(
             CATEGORY_MCP.into(),
@@ -140,7 +140,7 @@ fn malformed_permissions_block_a_rule_merge() -> Result<()> {
         forge_harness::storage::distinct_cause_message(&error)
             .contains("validate permission document")
     );
-    assert_eq!(std::fs::read_to_string(path)?, "{ not json");
+    assert_eq!(std::fs::read_to_string(path)?, "[permission");
     Ok(())
 }
 
@@ -148,8 +148,8 @@ fn malformed_permissions_block_a_rule_merge() -> Result<()> {
 #[tokio::test]
 async fn invalid_shell_syntax_cannot_bypass_analysis_or_change_saved_rules() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("permissions.json");
-    let policy = r#"{"permission":{"bash":{"*":"allow"}}}"#;
+    let path = directory.path().join("permissions.toml");
+    let policy = r#"permission.bash = { "*" = "allow" }"#;
     std::fs::write(&path, policy)?;
     let coordinator = PermissionCoordinator::load(&path, directory.path())?;
     let command = |text: &str| PermissionRequest {

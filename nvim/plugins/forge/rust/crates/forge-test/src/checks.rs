@@ -1,5 +1,5 @@
 //! Intercept check commands before the supervisor can start a process.
-use forge_checks::explicit::Definition;
+use forge_checks::{config::CHECK_CONFIG_PATH, explicit::Definition};
 use forge_harness::checks::{
     CheckCommandExecutor,
     adapter::{AdapterError, AdapterProcesses, ProcessSpec, RunExit},
@@ -8,23 +8,12 @@ use forge_harness::error::{Context, Result};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(serde::Serialize)]
-struct CheckFile {
-    checks: Vec<Definition>,
-}
-
-fn definitions(names: &[String]) -> Result<Vec<u8>> {
-    let checks = names
-        .iter()
-        .map(|name| Definition::build(name, vec![name.clone()]))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(serde_json::to_vec(&CheckFile { checks })?)
-}
-
-/// Configure a workspace without runnable checks.
+/// Configure an empty check catalog if the workspace has no saved configuration.
 pub fn empty_config(root: &tempfile::TempDir) -> Result<()> {
-    std::fs::write(root.path().join(".forge.json"), definitions(&[])?)?;
-    Ok(())
+    if root.path().join(CHECK_CONFIG_PATH).try_exists()? {
+        return Ok(());
+    }
+    write_config(root.path(), Vec::new())
 }
 
 /// Hold only command execution so the real owner admits, collects, and delivers each run.
@@ -140,23 +129,14 @@ pub(crate) fn check_service(
     root: &tempfile::TempDir,
     names: Vec<String>,
 ) -> Result<(Arc<forge_harness_service::HarnessService>, Checks)> {
-    if !names.is_empty() {
-        std::fs::create_dir_all(root.path().join(".forge"))?;
-        std::fs::write(
-            root.path().join(".forge/checks.json"),
-            definitions(&names)?,
-        )?;
+    if names.is_empty() {
+        empty_config(root)?;
     } else {
-        let legacy = root.path().join(".forge.json");
-        if !legacy.try_exists()?
-            && !root.path().join(".forge/checks.json").try_exists()?
-            && !root
-                .path()
-                .join(forge_checks::config::CHECK_CONFIG_PATH)
-                .try_exists()?
-        {
-            empty_config(root)?;
-        }
+        let definitions = names
+            .iter()
+            .map(|name| Definition::build(name, vec![name.clone()]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        write_config(root.path(), definitions)?;
     }
     let names: Arc<[String]> = names.into();
     let (commands, receiver) = mpsc::unbounded_channel();
@@ -173,4 +153,15 @@ pub(crate) fn check_service(
             pending: Default::default(),
         },
     ))
+}
+
+fn write_config(workspace: &std::path::Path, checks: Vec<Definition>) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct CheckFile {
+        checks: Vec<Definition>,
+    }
+    let source = toml::to_string(&CheckFile { checks }).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(workspace.join(".forge"))?;
+    std::fs::write(workspace.join(CHECK_CONFIG_PATH), source)?;
+    Ok(())
 }

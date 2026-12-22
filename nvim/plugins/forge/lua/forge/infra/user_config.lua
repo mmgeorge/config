@@ -14,12 +14,6 @@ function M.permission_file()
   return vim.fs.joinpath(M.root, "permissions.toml")
 end
 
---- Locate the policy used before Forge adopted a shared config directory.
----@return string
-function M.legacy_permission_file()
-  return vim.fs.joinpath(vim.fn.stdpath("config"), "forge", "permissions.json")
-end
-
 --- Create only Forge's own spelling directory on the first write.
 ---@param path string
 ---@param default_path string

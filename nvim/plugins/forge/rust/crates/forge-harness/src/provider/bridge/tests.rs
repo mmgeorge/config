@@ -613,7 +613,7 @@ async fn bridge(
     Ok(ProviderBridge::new(
         forge_test::provider::catalog(),
         forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
-        PermissionCoordinator::load(root.join("permissions.json"), root)?,
+        PermissionCoordinator::load(root.join("permissions.toml"), root)?,
         root.to_owned(),
     ))
 }

@@ -1,6 +1,6 @@
 use super::document::{
     PermissionDecision, PermissionDocument, default_permission_document, parse_permission_document,
-    serialize_permission_document, set_permission_rule, validate_permission_document,
+    serialize_permission_document, set_permission_rule,
 };
 use super::matcher::CompiledPermissionDocument;
 use crate::error::{Context, Result};
@@ -18,22 +18,15 @@ use std::sync::Arc;
 pub struct PermissionStore {
     path: PathBuf,
     workspace: PathBuf,
-    legacy: Option<PathBuf>,
     source: String,
     compiled: Arc<CompiledPermissionDocument>,
 }
 
 impl PermissionStore {
+    /// Open the TOML policy, creating the default policy if the file is missing.
     pub fn load(path: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
-        Self::load_with_legacy(path.into(), workspace.into(), None)
-    }
-
-    /// Open the selected policy, importing the legacy JSON document only on first use.
-    pub(crate) fn load_with_legacy(
-        path: PathBuf,
-        workspace: PathBuf,
-        legacy: Option<PathBuf>,
-    ) -> Result<Self> {
+        let path = path.into();
+        let workspace = workspace.into();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create permission directory {}", parent.display()))?;
@@ -43,8 +36,8 @@ impl PermissionStore {
             match read_policy(&path)? {
                 Some(policy) => policy,
                 None => {
-                    let document = initial_policy(&path, legacy.as_deref())?;
-                    let source = encode_policy(&path, &document)?;
+                    let document = default_permission_document();
+                    let source = serialize_permission_document(&document)?;
                     atomic_write(&path, &source)?;
                     (document, source)
                 }
@@ -54,7 +47,6 @@ impl PermissionStore {
         Ok(Self {
             path,
             workspace,
-            legacy,
             source,
             compiled,
         })
@@ -71,7 +63,7 @@ impl PermissionStore {
     ///
     /// A replacement is the user's complete intended policy, so it does not merge with disk.
     pub fn save(&mut self, source: &str) -> Result<()> {
-        let document = decode_policy(&self.path, source)?;
+        let document = parse_permission_document(source)?;
         let _writer = permission_writer_lock(&self.path)?;
         read_policy(&self.path)?;
         atomic_write(&self.path, source)?;
@@ -84,7 +76,7 @@ impl PermissionStore {
         let source = fs::read_to_string(&self.path)
             .with_context(|| format!("read permission document {}", self.path.display()))?;
         if source != self.source {
-            let document = decode_policy(&self.path, &source)?;
+            let document = parse_permission_document(&source)?;
             self.install(document, source);
         }
         Ok(())
@@ -108,11 +100,7 @@ impl PermissionStore {
         for (category, pattern, decision) in rules {
             set_permission_rule(&mut document, category, pattern, *decision)?;
         }
-        let source = if is_toml(&self.path) {
-            patch_toml_rules(&original, rules)?
-        } else {
-            serialize_permission_document(&document)?
-        };
+        let source = patch_toml_rules(&original, rules)?;
         if source != original || !self.path.try_exists()? {
             atomic_write(&self.path, &source)?;
         }
@@ -176,10 +164,7 @@ impl PermissionStore {
 
     pub fn protects(&self, path: &Path) -> bool {
         let key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let candidate = key(path);
-        candidate == key(&self.path)
-            || (is_toml(&self.path) && candidate == key(&self.path.with_extension("json")))
-            || self.legacy.as_deref().is_some_and(|legacy| candidate == key(legacy))
+        key(path) == key(&self.path)
     }
 
     pub fn protects_command_in(&self, command: &str, shell: super::shell::CommandShell) -> bool {
@@ -229,7 +214,7 @@ fn read_policy(path: &Path) -> Result<Option<(PermissionDocument, String)>> {
                 .with_context(|| format!("read permission document {}", path.display()));
         }
     };
-    decode_policy(path, &source)
+    parse_permission_document(&source)
         .map(|document| Some((document, source)))
         .with_context(|| format!("validate permission document {}", path.display()))
 }
@@ -258,38 +243,6 @@ fn atomic_write(path: &Path, source: &str) -> Result<()> {
             .with_context(|| format!("replace permission document {}", path.display()));
     }
     Ok(())
-}
-
-fn initial_policy(path: &Path, legacy: Option<&Path>) -> Result<PermissionDocument> {
-    if !is_toml(path) {
-        return Ok(default_permission_document());
-    }
-    let sibling = path.with_extension("json");
-    for legacy in std::iter::once(sibling.as_path()).chain(legacy) {
-        if let Some((document, _)) = read_policy(legacy)? {
-            return Ok(document);
-        }
-    }
-    Ok(default_permission_document())
-}
-
-fn is_toml(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "toml")
-}
-
-fn decode_policy(path: &Path, source: &str) -> Result<PermissionDocument> {
-    if is_toml(path) {
-        let document = toml_edit::de::from_str(source).map_err(toml_failure)?;
-        return Ok(validate_permission_document(document)?);
-    }
-    Ok(parse_permission_document(source)?)
-}
-
-fn encode_policy(path: &Path, document: &PermissionDocument) -> Result<String> {
-    if is_toml(path) {
-        return toml_edit::ser::to_string_pretty(document).map_err(toml_failure);
-    }
-    Ok(serialize_permission_document(document)?)
 }
 
 fn patch_toml_rules(

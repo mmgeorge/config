@@ -616,7 +616,7 @@ require("forge").setup({
 `default_branch` accepts a branch name or a full ref such as
 `refs/remotes/origin/main`. If a configured name is missing or ambiguous,
 choose a base explicitly. Without `branch_prefix`, the prompt uses the
-legacy repository prefix from `.forge.json`, then your **Worktree** preference.
+branch prefix from your **Worktree** preference.
 
 `copy_paths` is optional. **Forge copies nothing by default.** After Git
 creates the checkout, `wn` or `wb` copies the listed files and directories to the
@@ -1415,7 +1415,7 @@ file list but have no excerpts, including license files with Markdown or text ex
 
 ## Harness and permissions
 
-Forge stores global permission rules in `$XDG_CONFIG_HOME/forge/permissions.toml`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside Neovim's config directory. On first use it imports an existing sibling `permissions.json`, or the legacy `forge/permissions.json` inside Neovim’s config directory. Forge reports an invalid source policy before writing the new document.
+Forge stores global permission rules in `$XDG_CONFIG_HOME/forge/permissions.toml`. If `XDG_CONFIG_HOME` is unset, Forge places `forge/` beside Neovim's config directory. If `permissions.toml` is missing, Forge creates it with the default rules.
 
 `Alt+,` and `Alt+.` preview each thinking-level step immediately in the winbar.
 Harness applies the final selection after 400 ms without another step, so stepping
@@ -3213,7 +3213,7 @@ it does not automatically duplicate an uncertain send.
 selected check and saves the worktree preference in Forge’s private preferences. `●` means available and
 `○` means ignored. `Tab` expands or collapses details, and `J` asks before
 deleting the selected check. These keys appear in the quick-help footer.
-Press `Enter` on a check to open its saved JSON definition.
+Press `Enter` on a check to open its definition in `.forge/checks.toml`.
 `/checks edit on`, `/checks edit off`, and **Check editing** in `/permissions`
 change the current session's permission to edit check definitions.
 If the agent is working, Harness resumes the same request with the updated

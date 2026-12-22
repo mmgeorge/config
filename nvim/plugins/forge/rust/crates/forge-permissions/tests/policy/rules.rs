@@ -35,7 +35,10 @@ fn long_descendant_keeps_directory_grant() {
 fn invalid_permission_pattern_preserves_token_error() {
     use forge_permissions::matcher::PermissionEvaluationError;
     use forge_shell::command::CommandTokenError;
-    let rules = compiled(r#"{"permission":{"bash":{"*":"allow","git 'push":"deny"}}}"#);
+    let rules = compiled(r#"[permission.bash]
+"*" = "allow"
+"git 'push" = "deny"
+"#);
     assert!(matches!(
         rules.evaluate(&command_request("git push", CommandShell::Zsh)),
         Err(PermissionEvaluationError::Pattern(
@@ -48,7 +51,13 @@ fn invalid_permission_pattern_preserves_token_error() {
 #[test]
 fn exact_shell_rules_match_only_the_full_invocation() {
     let policy = compiled(
-        r#"{"permission":{"bash":{"= copilot --version":"allow","copilot --version":"ask","= copilot '*'":"deny","git ls-files":"allow","= git branch --list":"allow"}}}"#,
+        r#"[permission.bash]
+"= copilot --version" = "allow"
+"copilot --version" = "ask"
+"= copilot '*'" = "deny"
+"git ls-files" = "allow"
+"= git branch --list" = "allow"
+"#,
     );
     for (command, expected) in [
         ("copilot --version", PermissionDecision::Allow),
@@ -66,7 +75,10 @@ fn exact_shell_rules_match_only_the_full_invocation() {
     }
 
     let policy = compiled(
-        r#"{"permission":{"bash":{"= copilot --version":"allow","copilot --version":"deny"}}}"#,
+        r#"[permission.bash]
+"= copilot --version" = "allow"
+"copilot --version" = "deny"
+"#,
     );
     let result = policy
         .evaluate(&command_request("copilot --version", CommandShell::Zsh))
@@ -78,7 +90,10 @@ fn exact_shell_rules_match_only_the_full_invocation() {
 #[test]
 fn git_adapter_matches_supported_prefixes_and_preserves_source() {
     let policy =
-        compiled(r#"{"permission":{"bash":{"git ls-files":"allow","git commit":"deny"}}}"#);
+        compiled(r#"[permission.bash]
+"git ls-files" = "allow"
+"git commit" = "deny"
+"#);
     for shell in [
         CommandShell::PowerShell,
         CommandShell::Bash,
@@ -133,7 +148,11 @@ fn git_adapter_matches_supported_prefixes_and_preserves_source() {
 #[test]
 fn git_adapter_does_not_strip_unrecognized_or_subcommand_options() {
     let policy = compiled(
-        r#"{"permission":{"bash":{"git ls-files":"allow","git branch --list":"allow","git -c color.ui=false ls-files":"allow"}}}"#,
+        r#"[permission.bash]
+"git ls-files" = "allow"
+"git branch --list" = "allow"
+"git -c color.ui=false ls-files" = "allow"
+"#,
     );
     for (command, expected) in [
         ("git -c color.ui=false ls-files", PermissionDecision::Allow),
@@ -174,7 +193,13 @@ fn git_adapter_does_not_strip_unrecognized_or_subcommand_options() {
 #[test]
 fn git_adapter_preserves_explicit_context_rules() {
     let policy = compiled(
-        r#"{"permission":{"bash":{"git ls-files":"allow","git -C secret ls-files":"deny","git --no-pager diff":"deny","git diff":"allow","git -C root -C child ls-files":"deny"}}}"#,
+        r#"[permission.bash]
+"git ls-files" = "allow"
+"git -C secret ls-files" = "deny"
+"git --no-pager diff" = "deny"
+"git diff" = "allow"
+"git -C root -C child ls-files" = "deny"
+"#,
     );
     for (command, expected) in [
         (
@@ -199,7 +224,7 @@ fn git_adapter_preserves_explicit_context_rules() {
 
 #[test]
 fn built_in_tools_default_to_allow_without_prompting() {
-    let defaults = compiled(r#"{"permission":{}}"#);
+    let defaults = compiled("permission = {}");
     for name in [
         "lsp_status",
         "lsp_rename_symbol",
@@ -218,7 +243,7 @@ fn built_in_tools_default_to_allow_without_prompting() {
 
 #[test]
 fn built_in_defaults_do_not_grant_external_or_file_access() {
-    let defaults = compiled(r#"{"permission":{}}"#);
+    let defaults = compiled("permission = {}");
     for target in [
         PermissionTarget::Tool {
             target: "external_tool".into(),
@@ -239,7 +264,10 @@ fn built_in_defaults_do_not_grant_external_or_file_access() {
 
 #[test]
 fn explicit_rules_override_built_in_tool_defaults() {
-    let explicit = compiled(r#"{"permission":{"tool":{"lsp_*":"deny","harness_config":"ask"}}}"#);
+    let explicit = compiled(r#"[permission.tool]
+"lsp_*" = "deny"
+"harness_config" = "ask"
+"#);
     for (name, decision) in [
         ("lsp_status", PermissionDecision::Deny),
         ("harness_config", PermissionDecision::Ask),
@@ -260,7 +288,15 @@ fn explicit_rules_override_built_in_tool_defaults() {
 #[test]
 fn unknown_operations_cannot_match_a_wildcard_allow() {
     let permission = compiled(
-        r#"{"permission":{"tool":{"*":"allow"},"mcp":{"*":"allow"},"bash":{"*":"allow"}}}"#,
+        r#"[permission.tool]
+"*" = "allow"
+
+[permission.mcp]
+"*" = "allow"
+
+[permission.bash]
+"*" = "allow"
+"#,
     );
     let request = target_request(PermissionTarget::Unknown);
     assert_eq!(
@@ -272,7 +308,11 @@ fn unknown_operations_cannot_match_a_wildcard_allow() {
 #[test]
 fn nushell_script_files_retain_exact_rules_and_pipeline_denials() {
     let permission = compiled(
-        r#"{"permission":{"bash":{"nu *":"allow","nu --no-config-file forbidden.nu":"deny","git reset *":"deny"}}}"#,
+        r#"[permission.bash]
+"nu *" = "allow"
+"nu --no-config-file forbidden.nu" = "deny"
+"git reset *" = "deny"
+"#,
     );
     for (command, expected) in [
         ("nu --no-config-file checks.nu", PermissionDecision::Allow),
@@ -294,7 +334,11 @@ fn nushell_script_files_retain_exact_rules_and_pipeline_denials() {
 #[test]
 fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
     let permission =
-        compiled(r#"{"permission":{"bash":{"*":"deny","git":"allow","git push":"ask"}}}"#);
+        compiled(r#"[permission.bash]
+"*" = "deny"
+"git" = "allow"
+"git push" = "ask"
+"#);
     let command_request = |command: &str| {
         target_request(PermissionTarget::Command {
             command: command.into(),
@@ -316,7 +360,10 @@ fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
     }
     let request = command_request("git status");
     assert_eq!(
-        compiled(r#"{"permission":{"bash":{"*":"allow","git status":"deny"}}}"#)
+        compiled(r#"[permission.bash]
+"*" = "allow"
+"git status" = "deny"
+"#)
             .evaluate(&request)
             .unwrap()
             .decision,

@@ -12,7 +12,14 @@ const MARKER: &str = "{\"layout\":\"harness-settings-and-versioned-state\"}\n";
 const RESET_NOTICE: &str = "Forge cleared the retired Harness history.";
 const RETAINED_RESET_NOTICE: &str = "Forge cleared the retired Harness history. Older settings formats were retained in retired-settings under the Harness data directory. Review those files to restore their choices.";
 const RETIRED_SETTINGS_DIRECTORY: &str = "retired-settings";
-const CURRENT_SETTING_FILES: &[&str] = &["permissions.json", "permissions.toml", "config.toml", "config-paths.json", "resources.json"];
+// Keep older user-authored policies when clearing unrelated history.
+const PRESERVED_SETTING_FILES: &[&str] = &[
+    "permissions.json",
+    "permissions.toml",
+    "config.toml",
+    "config-paths.json",
+    "resources.json",
+];
 const SETTINGS_DATABASE_FILES: &[&str] = &[
     "settings.db",
     "settings.db-wal",
@@ -153,7 +160,7 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
         // Resolve every ownership boundary before deleting the first dependent file.
         let retained = root.join(RETIRED_SETTINGS_DIRECTORY);
         check_retained_directory(&retained)?;
-        for name in CURRENT_SETTING_FILES.iter().chain(SETTINGS_DATABASE_FILES) {
+        for name in PRESERVED_SETTING_FILES.iter().chain(SETTINGS_DATABASE_FILES) {
             plain_settings_file(&root.join(name))?;
         }
         let retired = (journals.preflight)()?;
@@ -174,7 +181,7 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
             let name = entry.file_name();
             if name.to_str().is_some_and(|name| {
                 file_name_matches(name, RETIRED_SETTINGS_DIRECTORY)
-                    || CURRENT_SETTING_FILES
+                    || PRESERVED_SETTING_FILES
                         .iter()
                         .chain(SETTINGS_DATABASE_FILES)
                         .any(|file| file_name_matches(name, file))

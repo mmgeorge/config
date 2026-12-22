@@ -193,7 +193,6 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
         background: false,
         config_dir: None,
         permission_file: None,
-        legacy_permission_file: None,
         workspace: root.display().to_string(),
         data_root: root.join("data").display().to_string(),
         client_id: client_id.to_owned(),

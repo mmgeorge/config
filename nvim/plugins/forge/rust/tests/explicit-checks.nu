@@ -22,28 +22,12 @@ def main [] {
   let scratch = mktemp -d | path expand
   let workspace = $scratch | path join workspace
   mkdir $workspace
-  let legacy = $workspace | path join '.forge.json'
-  {checks: {}, other: 'keep'} | to json | save $legacy
   let executable = $repo | path join nvim rust forge target debug (if $nu.os-info.name == windows { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   try {
     host_initialize
     let session = host_request session.initialize {workspace: $workspace, data_root: ($scratch | path join data), client_id: 'explicit-checks', provider: {kind: 'mock', command: ['mock']}}
     $env.FORGE_ADAPTER_HOST.session = $session.session.id
-    let old_text = open --raw $legacy
-    for request in [
-      [tool, arguments];
-      [check_definition_list {}]
-      [check_definition_details {check: missing}]
-      [check_run {check: missing, operation: run, select: {type: all}}]
-      [check_status {run_id: missing}]
-      [check_detail {run_id: missing}]
-      [check_cancel {run_id: missing}]
-    ] {
-      let old = invoke $request.tool $request.arguments
-      assert ($old.output | str contains 'checks_format_outdated') $old.output
-    }
-    assert equal (open --raw $legacy) $old_text
 
     let definitions = open ($repo | path join '.forge' 'checks.toml') | get checks
     mkdir ($workspace | path join '.forge')
@@ -118,7 +102,7 @@ def main [] {
     let missing = {name: unavailable, command: {type: custom, run: {select: [
       {type: all, argv: ['forge-explicit-fixture-missing-executable']}
     ]}}}
-    {checks: ($definitions | append $wait | append $missing)} | to json | save --force $config
+    {checks: ($definitions | append $wait | append $missing)} | to toml | save --force $config
     let unavailable = run_check unavailable run {type: all}
     let missing_detail = invoke_ok check_detail {run_id: $unavailable.id}
     assert equal $missing_detail.command.outcome.type launch_failed
@@ -138,7 +122,6 @@ def main [] {
     let timed_out = invoke_ok check_detail {run_id: $expired.id}
     assert equal $timed_out.command.outcome.type timed_out
     assert ($timed_out.text | str contains started)
-    assert equal (open --raw $legacy) $old_text
     host_request host.shutdown | ignore
     touch ($env.FORGE_ADAPTER_HOST.input | path join eof)
     host_stopped

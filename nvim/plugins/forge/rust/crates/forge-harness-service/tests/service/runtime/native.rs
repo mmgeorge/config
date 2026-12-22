@@ -694,7 +694,7 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let mut options = initialize(&root)?;
-    let policy = root.path().join("permissions.json");
+    let policy = root.path().join("permissions.toml");
     use PermissionDecision::{Allow, Deny};
     write_policy(
         &policy,
@@ -979,7 +979,7 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let mut options = initialize(root)?;
-    let policy = root.path().join("permissions.json");
+    let policy = root.path().join("permissions.toml");
     use PermissionDecision::{Allow, Deny};
     write_policy(
         &policy,

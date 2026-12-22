@@ -132,7 +132,7 @@ impl Fixture {
         let (scope, lease) = HarnessInspectionScope::open(
             session,
             root.path().into(),
-            "permissions.json".into(),
+            "permissions.toml".into(),
             policy,
             Arc::new(AtomicBool::new(false)),
             None,

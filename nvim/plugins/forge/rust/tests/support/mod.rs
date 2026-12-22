@@ -72,7 +72,6 @@ pub fn initialize(workspace: &Path, data_root: &Path, client_id: &str) -> Initia
             background: false,
             config_dir: None,
             permission_file: None,
-            legacy_permission_file: None,
             session_id: None,
             new_session_name: None,
         },

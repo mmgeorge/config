@@ -16,20 +16,6 @@ use serde::{Deserialize, Serialize};
 struct RepositoryConfig {
     #[serde(default, deserialize_with = "issue_numbers")]
     issues: Vec<u64>,
-    #[serde(flatten)]
-    settings: StatusSettings,
-}
-
-#[derive(Default, Deserialize)]
-struct StatusSettings {
-    branch_prefix: Option<BranchPrefix>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum BranchPrefix {
-    Text(String),
-    Other(serde::de::IgnoredAny),
 }
 
 impl RepositoryConfig {
@@ -124,7 +110,6 @@ pub struct StatusContext {
     pub push: Option<StatusReference>,
     pub recent: Vec<ContextCommit>,
     pub issues: Vec<u64>,
-    pub branch_prefix: Option<String>,
     #[serde(skip)]
     pub config_source: Option<Vec<u8>>,
 }
@@ -228,7 +213,6 @@ impl StatusContext {
         numbers.sort_unstable();
         numbers.dedup();
         // Edit the syntax tree so unrelated values retain their original spelling.
-        // In particular, legacy check revisions depend on the source of the checks array.
         let source = std::str::from_utf8(self.config_source.as_deref().unwrap_or_default())?;
         let options = jsonc_parser::ParseOptions {
             allow_comments: false,
@@ -364,14 +348,8 @@ fn collect_native(
     }
     cancellation.check()?;
     let config_source = read_config(workspace)?;
-    let RepositoryConfig {
-        issues,
-        settings: StatusSettings { branch_prefix },
-    } = RepositoryConfig::read(config_source.as_deref(), "invalid .forge.json")?;
-    let branch_prefix = match branch_prefix {
-        Some(BranchPrefix::Text(value)) if !value.is_empty() => Some(value),
-        _ => None,
-    };
+    let RepositoryConfig { issues } =
+        RepositoryConfig::read(config_source.as_deref(), "invalid .forge.json")?;
     Ok(StatusContext {
         workspace: workspace.to_owned(),
         merge: merge_context(repository, cancellation)?,
@@ -381,7 +359,6 @@ fn collect_native(
         push,
         recent,
         issues,
-        branch_prefix,
         config_source,
     })
 }

@@ -10,5 +10,5 @@ dunce = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-shell = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
+toml_edit = { version = "0.23", features = ["serde"] }

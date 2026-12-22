@@ -4,7 +4,7 @@ A check belongs to the exchange that requested it. The supervisor owns admission
 
 ## Configuration and process ownership
 
-A workspace's [check definitions](../../docs/checks.md) describe operations, selectors and the commands or built-in adapters that implement them. The catalog reads `.forge/checks.toml`. If the file is absent, it tries `.forge/checks.json`, then the workspace’s `.forge.json`. An admitted run retains its definition across later edits.
+A workspace's [check definitions](../../docs/checks.md) describe operations, selectors and the commands or built-in adapters that implement them. The catalog reads `.forge/checks.toml`. An admitted run retains its definition across later edits.
 
 Configuration updates validate the saved revision under a workspace lock. This prevents one editor from silently overwriting another's changes. [Check editing permissions](permissions.md#check-editing) also cover managed helpers. Saving a definition starts no process.
 

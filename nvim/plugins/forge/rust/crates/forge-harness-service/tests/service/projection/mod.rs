@@ -21,7 +21,7 @@ fn transcript_repository() -> Result<tempfile::TempDir> {
     std::fs::create_dir_all(root.path().join(".git/info"))?;
     std::fs::write(
         root.path().join(".git/info/exclude"),
-        "/data/\n/.forge.json\n/.mock/\n",
+        "/data/\n/.forge/checks.toml\n/.mock/\n",
     )?;
     Ok(root)
 }

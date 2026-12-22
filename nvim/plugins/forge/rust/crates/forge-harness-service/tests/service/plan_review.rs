@@ -35,19 +35,13 @@ async fn submit_plan_for(
 
 #[tokio::test]
 async fn plan_submission_preserves_cargo_check_scopes() -> Result<()> {
-    use forge_checks::explicit::{Builtin, Definition};
-
     let state = forge_test::TestState::new()?;
-    let mut document = forge_checks::config::read_document(state.path())?;
-    document.checks = forge_checks::config::SavedChecks::List(vec![
-        Definition::for_builtin("build", Builtin::RustBuild)?,
-        Definition::for_builtin("lint", Builtin::RustClippy)?,
-        Definition::for_builtin("typecheck", Builtin::RustCheck)?,
-    ]);
     std::fs::create_dir_all(state.path().join(".forge"))?;
     std::fs::write(
-        state.path().join(".forge/checks.json"),
-        serde_json::to_vec(&document)?,
+        state.path().join(".forge/checks.toml"),
+        "[[checks]]\nname = 'build'\nbuiltin = 'rust-build'\n\
+         [[checks]]\nname = 'lint'\nbuiltin = 'rust-clippy'\n\
+         [[checks]]\nname = 'typecheck'\nbuiltin = 'rust-check'\n",
     )?;
     let mut test = forge_test::Test::new().state(state).await?;
     submit_plan(&mut test).await?;
@@ -463,7 +457,7 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
 
     let storage = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let mut options = super::initialize(&root)?;
     options.data_root = storage.path().display().to_string();
     let host = super::service();

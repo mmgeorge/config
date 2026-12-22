@@ -55,14 +55,12 @@ local builtin_category = {
 ---@return boolean
 local function present(value) return type(value) == "table" or type(value) == "string" end
 
----Get the source location of a saved check without requiring a JSON parser installation.
+---Get the source location of a saved check.
 ---@param workspace string
 ---@param name string
 ---@return {path: string, line: integer, column: integer}?
 local function definition_location(workspace, name)
   local path = ".forge/checks.toml"
-  if vim.fn.filereadable(vim.fs.joinpath(workspace, path)) ~= 1 then path = ".forge/checks.json" end
-  if vim.fn.filereadable(vim.fs.joinpath(workspace, path)) ~= 1 then path = ".forge.json" end
   local filename = vim.fs.joinpath(workspace, path)
   local buffer = vim.fn.bufnr(filename)
   local ok, lines
@@ -76,52 +74,9 @@ local function definition_location(workspace, name)
     return nil
   end
 
-  if path == ".forge/checks.toml" then
-    for row, line in ipairs(lines) do
-      local column, value = line:match([=[^%s*name%s*=%s*()["']([^"']+)["']]=])
-      if value == name then return { path = path, line = row, column = column } end
-    end
-    notifications.warn(("Check %q was not found in %s."):format(name, path), "Harness checks")
-    return nil
-  end
-  local text = table.concat(lines, "\n")
-  local strings = vim.regex([[\v"([^"\\]|\\.)*"]])
-  local offset = 0
-  local stack = {}
-  local previous_key
-  while offset < #text do
-    local byte = text:sub(offset + 1, offset + 1)
-    if byte == '"' then
-      local start, finish = strings:match_str(text:sub(offset + 1))
-      if start ~= 0 then break end
-      local value, failure = require("forge.json").decode(text:sub(offset + 1, offset + finish))
-      if failure then
-        notifications.error(failure, "Harness checks")
-        return nil
-      end
-      local next_token = text:match("^%s*(.)", offset + finish + 1)
-      if next_token == ":" then
-        previous_key = value
-      elseif #stack == 3 and stack[2] == "checks" and stack[3] == "{" and previous_key == "name" and value == name then
-        local prefix = text:sub(1, offset)
-        local line = select(2, prefix:gsub("\n", "")) + 1
-        return { path = path, line = line, column = #(prefix:match("[^\n]*$") or "") + 1 }
-      else
-        previous_key = nil
-      end
-      offset = offset + finish
-    else
-      if byte == "{" or byte == "[" then
-        stack[#stack + 1] = #stack == 1 and byte == "[" and previous_key == "checks" and "checks" or byte
-        previous_key = nil
-      elseif byte == "}" or byte == "]" then
-        stack[#stack] = nil
-        previous_key = nil
-      elseif byte == "," then
-        previous_key = nil
-      end
-      offset = offset + 1
-    end
+  for row, line in ipairs(lines) do
+    local column, value = line:match([=[^%s*name%s*=%s*()["']([^"']+)["']]=])
+    if value == name then return { path = path, line = row, column = column } end
   end
   notifications.warn(("Check %q was not found in %s."):format(name, path), "Harness checks")
   return nil

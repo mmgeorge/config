@@ -113,7 +113,6 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
     let service = StatusContextService::new(Arc::new(RepositoryStore::default()));
     let context = service.collect(directory.path().to_owned()).await?;
     assert_eq!(context.issues, vec![3, 12]);
-    assert_eq!(context.branch_prefix.as_deref(), Some("work/"));
     assert_eq!(context.config_source.as_deref(), Some(source.as_slice()));
     let Some(ContextAction::Commit { oid }) =
         context.action(&TargetId("status:context:head".into()))

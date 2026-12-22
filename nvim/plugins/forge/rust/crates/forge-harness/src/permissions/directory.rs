@@ -346,7 +346,12 @@ mod test {
         };
         let compiled = CompiledPermissionDocument::compile(
             parse_permission_document(
-                r#"{"permission":{"read":{"*":"allow"},"edit":{"*":"allow"}}}"#,
+                r#"[permission.read]
+"*" = "allow"
+
+[permission.edit]
+"*" = "allow"
+"#,
             )?,
             &workspace,
         );
@@ -400,7 +405,7 @@ mod test {
             settings_root: None,
         };
         let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
+            parse_permission_document(r#"permission.read = { "*" = "allow" }"#)?,
             &workspace,
         );
         let mut request = permission(PermissionTarget::Read {
@@ -425,7 +430,7 @@ mod test {
             path: "alias/new/file".into(),
         }];
         let write_compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(r#"{"permission":{"edit":{".":"allow"}}}"#)?,
+            parse_permission_document(r#"permission.edit = { "." = "allow" }"#)?,
             &workspace,
         );
         assert_eq!(

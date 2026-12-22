@@ -174,7 +174,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     let mut client = Client::new(&host);
     let mut options = initialize(&data)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
-    std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&workspace)?;
     let (session, store) = client.open_with(options).await?;
     client.submit(&session, "earlier", "Catalog the sketches").await?;
     assert!(settled(&store, &session, 1).await?[0].checkpoint_after.is_some());

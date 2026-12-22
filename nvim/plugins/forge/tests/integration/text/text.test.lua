@@ -41,17 +41,11 @@ T["personal spelling files share the user directory and start empty"] = function
   eq(vim.trim(table.concat(vim.fn.readfile(words.default_path), "\n")), "seagrass")
 end
 
-T["global permissions and legacy import paths are separate"] = function()
+T["global permissions use the shared config directory"] = function()
   local home = temp.directory("policy")
-  local editor = vim.fs.joinpath(home, "editor")
   stub(vim.env, "XDG_CONFIG_HOME", home)
-  local stdpath = vim.fn.stdpath
-  stub(vim.fn, "stdpath", function(kind) return kind == "config" and editor or stdpath(kind) end)
   local config = require("forge.infra.user_config")
-  local current = vim.fs.joinpath(home, "forge", "permissions.toml")
-  local previous = vim.fs.joinpath(editor, "forge", "permissions.json")
-  eq(config.permission_file(), current)
-  eq(config.legacy_permission_file(), previous)
+  eq(config.permission_file(), vim.fs.joinpath(home, "forge", "permissions.toml"))
 end
 
 T["harper_rules"] = function()

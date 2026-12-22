@@ -267,7 +267,7 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
     std::fs::create_dir_all(root.path().join(".git/info"))?;
     std::fs::write(
         root.path().join(".git/info/exclude"),
-        "/data/\n/.forge.json\n",
+        "/data/\n/.forge/checks.toml\n",
     )?;
     let path = root.path().join("notes.txt");
     std::fs::write(&path, "Shelf label: Cedar\n")?;

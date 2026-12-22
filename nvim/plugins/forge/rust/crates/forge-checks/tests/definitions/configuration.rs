@@ -1,7 +1,7 @@
 use forge_checks::{
-    CheckCategory, CheckConfig, ConfigSnapshot,
+    CheckCategory, CheckConfig,
     adapter::{AdapterConfig, ScriptAdapterConfig},
-    explicit::{Builtin, Definition, definitions},
+    explicit::{Definition, definitions},
     spec::{Action, Check, Command},
 };
 use std::collections::BTreeMap;
@@ -11,7 +11,8 @@ fn check_file<T: serde::Serialize>(checks: Vec<T>) -> forge_checks::error::Resul
     struct Project<T> {
         checks: Vec<T>,
     }
-    Ok(serde_json::to_vec(&Project { checks })?)
+    let source = toml::to_string(&Project { checks }).map_err(std::io::Error::other)?;
+    Ok(source.into_bytes())
 }
 
 /// Exercise the saved configuration reader, including validation of each named entry.
@@ -22,36 +23,36 @@ pub(super) fn read_definition(
     let root = workspace.path();
     std::fs::create_dir(root.join(".forge"))?;
     std::fs::write(
-        root.join(".forge/checks.json"),
+        root.join(forge_checks::config::CHECK_CONFIG_PATH),
         check_file(vec![check])?,
     )?;
     let document = forge_checks::config::read_document(root)?;
     Ok(definitions(&document)?.remove(0))
 }
 
-/// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
+/// Ignore old JSON files and report errors in the supported document.
 #[test]
-fn check_document_prefers_dedicated_file_over_legacy_settings() -> forge_checks::error::Result<()> {
+fn check_document_reads_only_toml() -> forge_checks::error::Result<()> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
-    let unit = Definition::for_builtin("unit", Builtin::RustNextest)?;
-    std::fs::write(root.join(".forge.json"), check_file(vec![unit.clone()])?)?;
-    let load = || forge_checks::config::read_document(root).and_then(|doc| definitions(&doc));
-    assert_eq!(load()?, [unit]);
-
     std::fs::create_dir(root.join(".forge"))?;
+    let legacy = root.join(".forge.json");
+    let dedicated_json = root.join(".forge/checks.json");
+    let old = r#"{"checks":[{"name":"old","builtin":"rust-nextest"}]}"#;
+    std::fs::write(&legacy, old)?;
+    std::fs::write(&dedicated_json, old)?;
+    let load = || forge_checks::config::read_document(root).and_then(|doc| definitions(&doc));
+    assert!(load()?.is_empty());
+
     let path = root.join(forge_checks::config::CHECK_CONFIG_PATH);
     std::fs::write(&path, "[[checks]]\nname='unit'\nbuiltin='rust-nextest'")?;
     assert_eq!(load()?[0].name(), "unit");
     std::fs::write(&path, "checks = []")?;
     assert!(load()?.is_empty());
     std::fs::write(&path, "{")?;
-    assert!(
-        load()
-            .unwrap_err()
-            .to_string()
-            .contains(".forge/checks.toml")
-    );
+    assert!(load().unwrap_err().to_string().contains(".forge/checks.toml"));
+    assert_eq!(std::fs::read_to_string(legacy)?, old);
+    assert_eq!(std::fs::read_to_string(dedicated_json)?, old);
     Ok(())
 }
 
@@ -59,9 +60,11 @@ fn check_document_prefers_dedicated_file_over_legacy_settings() -> forge_checks:
 #[cfg(unix)]
 #[test]
 fn check_document_reads_a_linked_forge_directory() -> forge_checks::error::Result<()> {
+    use forge_checks::{ConfigSnapshot, explicit::Builtin};
+
     let workspace = tempfile::tempdir()?;
     let shared = tempfile::tempdir()?;
-    let config = shared.path().join("checks.json");
+    let config = shared.path().join("checks.toml");
     std::fs::write(
         &config,
         check_file(vec![Definition::for_builtin(
@@ -140,27 +143,6 @@ fn adapter_configuration_errors_name_the_check_and_original_cause() {
         assert!(message.contains(cause), "{message}");
         assert!(message.contains("check_definition_list"), "{message}");
     }
-}
-
-/// Preserve legacy configuration when reporting the required upgrade.
-#[test]
-fn legacy_checks_are_rejected_without_rewriting_the_file() -> forge_checks::error::Result<()> {
-    #[derive(serde::Serialize)]
-    struct LegacyProject {
-        checks: BTreeMap<String, Check>,
-    }
-    let root = tempfile::tempdir()?;
-    let path = root.path().join(".forge.json");
-    let original = serde_json::to_vec(&LegacyProject {
-        checks: BTreeMap::from([("unit".into(), adapter(CheckCategory::Test, script()))]),
-    })?;
-    std::fs::write(&path, &original)?;
-    let error = ConfigSnapshot::load(root.path()).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains("checks_format_outdated"), "{message}");
-    assert!(message.contains("Recreate"), "{message}");
-    assert_eq!(std::fs::read(path)?, original);
-    Ok(())
 }
 
 #[test]

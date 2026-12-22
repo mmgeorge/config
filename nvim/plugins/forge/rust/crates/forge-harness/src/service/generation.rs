@@ -227,7 +227,7 @@ impl GenerationRuntime {
     ) -> Result<Self> {
         let permission_directory = tempfile::tempdir()?;
         let permission_store = PermissionStore::load(
-            permission_directory.path().join("permissions.json"),
+            permission_directory.path().join("permissions.toml"),
             &key.workspace,
         )?;
         let permission = Arc::new(provider::approval::PermissionCoordinator::new(Arc::new(

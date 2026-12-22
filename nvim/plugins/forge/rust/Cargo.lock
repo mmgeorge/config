@@ -1502,8 +1502,8 @@ dependencies = [
  "forge-provider-api",
  "forge-shell",
  "serde",
- "serde_json",
  "thiserror",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1959,6 +1959,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
 ]
 

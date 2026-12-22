@@ -1,6 +1,6 @@
 # Harness permissions
 
-The Neovim client passes the global `permissions.toml` path during initialization. When that file is absent, the host checks the sibling `permissions.json`, then the legacy path under Neovim’s config directory. It validates the source rules before publishing TOML. Policy reads and edits share the host’s permission store, which applies each edit under a file lock.
+The Neovim client passes the global `permissions.toml` path during initialization. Policy reads and edits share the host’s permission store, which applies each edit under a file lock.
 
 The provider reports an operation, Harness evaluates it against the invoking session's authority, and Neovim presents any unresolved decision. The host owns the decision even when several editors share the same permission document.
 

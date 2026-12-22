@@ -24,7 +24,7 @@ use forge_test::{
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
 };
-use forge_checks::explicit::{Builtin, Definition};
+use forge_checks::explicit::Definition;
 use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use forge_harness::protocol::{
     session::SessionSnapshot,
@@ -183,14 +183,10 @@ struct CheckQuery<'a> {
 fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
     let target = tempfile::tempdir()?;
     std::fs::create_dir(target.path().join(".forge"))?;
-    let definition = Definition::build("target-build", vec!["target-build".into()])?;
-    let config = forge_checks::config::CheckDocument {
-        source_revision: String::new(),
-        checks: forge_checks::config::SavedChecks::List(vec![definition]),
-    };
     std::fs::write(
-        target.path().join(".forge/checks.json"),
-        serde_json::to_vec(&config)?,
+        target.path().join(".forge/checks.toml"),
+        "[[checks]]\nname = 'target-build'\n[checks.command]\ntype = 'build'\n\
+         [[checks.command.run.select]]\ntype = 'all'\nargv = ['target-build']\n",
     )?;
     Ok(target)
 }
@@ -743,47 +739,6 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
     test.shutdown().await
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct CheckFile {
-    checks: Vec<LegacyCheck>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    other: Option<OtherSettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    branch_prefix: Option<String>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct OtherSettings {
-    setting: bool,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-struct LegacyCheck {
-    #[serde(flatten)]
-    definition: Definition,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ignore: Option<bool>,
-}
-
-impl CheckFile {
-    fn new(first: Definition, second: &str) -> Result<Self> {
-        Ok(Self {
-            checks: vec![
-                LegacyCheck {
-                    definition: first,
-                    ignore: None,
-                },
-                LegacyCheck {
-                    definition: Definition::for_builtin(second, Builtin::RustNextest)?,
-                    ignore: Some(true),
-                },
-            ],
-            other: None,
-            branch_prefix: None,
-        })
-    }
-}
-
 /// Delete only the named check at the revision the editor confirmed.
 #[tokio::test]
 async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests() -> Result<()> {
@@ -854,19 +809,28 @@ setting = true
 #[tokio::test]
 async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let legacy = fixture.path().join(".forge.json");
     let path = fixture.path().join(forge_checks::config::CHECK_CONFIG_PATH);
-    let mut file = CheckFile::new(Definition::build("build", vec!["unused".into()])?, "tests")?;
-    let shared_config = serde_json::to_vec(&file)?;
-    file.branch_prefix = Some("work/".into());
-    let legacy_source = serde_json::to_vec(&file)?;
-    std::fs::write(&legacy, &legacy_source)?;
+    let source = br#"[[checks]]
+name = 'build'
+[checks.command]
+type = 'build'
+[[checks.command.run.select]]
+type = 'all'
+argv = ['unused']
+
+[[checks]]
+name = 'tests'
+builtin = 'rust-nextest'
+ignore = true
+"#;
+    std::fs::create_dir(fixture.path().join(".forge"))?;
+    std::fs::write(&path, source)?;
     let service = service();
     let mut client = Client::new(&service);
     let (session, _) = client.open_with(initialize(&fixture)?).await?;
     let session = session.as_str();
     let hold = client.hold_turn(session).await?;
-    let revision = forge_plan::digest(&shared_config);
+    let revision = forge_plan::digest(source);
     let toggle = |ignore| SetCheckIgnored {
         check_id: "build".into(),
         expected_revision: revision.clone(),
@@ -881,17 +845,21 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
             if ignore { 1 } else { 2 }
         );
         assert_eq!(catalog.revision, revision);
-        assert!(!path.exists());
-        assert_eq!(std::fs::read(&legacy)?, legacy_source);
+        assert_eq!(std::fs::read(&path)?, source.as_slice());
     }
     #[cfg(unix)]
     {
         let shared = tempfile::tempdir()?;
-        std::fs::write(shared.path().join("checks.json"), &shared_config)?;
-        std::os::unix::fs::symlink(shared.path(), fixture.path().join(".forge"))?;
+        let directory = fixture.path().join(".forge");
+        let shared_directory = shared.path().join(".forge");
+        std::fs::rename(&directory, &shared_directory)?;
+        std::os::unix::fs::symlink(&shared_directory, &directory)?;
         let catalog = client.rpc(Some(session), toggle(false)).await?;
         assert!(!catalog.definitions[0].ignore);
-        assert_eq!(std::fs::read(shared.path().join("checks.json"))?, shared_config);
+        assert_eq!(
+            std::fs::read(shared_directory.join("checks.toml"))?,
+            source.as_slice()
+        );
     }
     client.release(session, &hold).await?;
     service.sessions.shutdown(Duration::from_secs(5)).await

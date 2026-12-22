@@ -79,7 +79,7 @@ fn workspace() -> Result<tempfile::TempDir> {
     std::fs::create_dir_all(root.path().join(".git/info"))?;
     std::fs::write(
         root.path().join(".git/info/exclude"),
-        "/data/\n/.forge.json\n",
+        "/data/\n/.forge/checks.toml\n",
     )?;
     Ok(root)
 }

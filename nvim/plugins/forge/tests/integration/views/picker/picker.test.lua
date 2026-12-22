@@ -1613,7 +1613,7 @@ T["popup_parity"] = function()
   assert(branch_count == 2)
   local replica = renderer.open("issues", {})
   vim.api.nvim_buf_set_name(replica.buffer, "Status://issues-test")
-  local snapshot = fixture.snapshot("issues", { context = { workspace = "fixture", branch = "main", recent = {}, issues = { 12 }, branch_prefix = "" } })
+  local snapshot = fixture.snapshot("issues", { context = { workspace = "fixture", branch = "main", recent = {}, issues = { 12 } } })
   assert(renderer.apply_snapshot(replica, snapshot).kind == "Applied")
   vim.api.nvim_win_set_buf(origin, replica.buffer)
   local saved, complete

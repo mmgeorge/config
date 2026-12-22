@@ -3621,7 +3621,7 @@ T["new checkout links shared directories before running repository setup"] = fun
   vim.fn.mkdir(root .. "/plants")
   flow.repository.root = root
   stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
-  require("forge.views.status.worktree").pick("new", { workspace = root, branch_prefix = "old/" }, vim.api.nvim_get_current_win())
+  require("forge.views.status.worktree").pick("new", { workspace = root }, vim.api.nvim_get_current_win())
   flow.request():reply(flow.repository)
   keymap.invoke("<CR>")
   eq(vim.api.nvim_get_current_line(), "garden/")

@@ -91,7 +91,7 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
         PermissionDecision::Deny,
     )?;
     fs::write(
-        root.path().join("permissions.json"),
+        root.path().join("permissions.toml"),
         serialize_permission_document(&permissions)?,
     )?;
     drop(store);
@@ -108,7 +108,7 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
         Some(forge_trace::LogLevel::Warn)
     );
     assert_eq!(
-        parse_permission_document(&fs::read_to_string(root.path().join("permissions.json"))?)?,
+        parse_permission_document(&fs::read_to_string(root.path().join("permissions.toml"))?)?,
         permissions
     );
     assert!(pins.load("mock")?.is_empty());

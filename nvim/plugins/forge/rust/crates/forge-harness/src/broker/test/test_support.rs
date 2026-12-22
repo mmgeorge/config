@@ -45,7 +45,6 @@ pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> 
             config_dir: None,
             data_root: data_root.to_string_lossy().into_owned(),
             permission_file: None,
-            legacy_permission_file: None,
             workspace: repository.to_string_lossy().into_owned(),
             client_id: "planning-question-client".into(),
             provider: ProviderLaunch {

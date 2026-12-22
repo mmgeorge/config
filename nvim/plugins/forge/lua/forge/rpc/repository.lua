@@ -206,7 +206,6 @@ local M = {}
 ---@field push? ForgeRepoStatusReference
 ---@field recent ForgeRepoCommit[]
 ---@field issues integer[]
----@field branch_prefix? string
 
 ---@alias ForgeRepoStatistics {state:"unknown"|"lfs"}|{state:"exact", added:integer, deleted:integer}
 ---@alias ForgeRepoFileCount {target:ForgeRepoCountTarget, stats:ForgeRepoStatistics, suffix?:ForgeGithubTextChunk[]}

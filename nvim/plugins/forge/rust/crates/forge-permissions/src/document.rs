@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Report malformed permission documents while preserving JSON decoding causes.
-/// Classify invalid permission documents and retain JSON parser failures.
+/// Classify invalid permission documents and retain TOML parser failures.
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionDocumentError {
-    #[error("decode permissions JSON")]
-    Decode(#[source] serde_json::Error),
+    #[error("decode permissions TOML")]
+    Decode(#[source] toml_edit::de::Error),
+    #[error("encode permissions TOML")]
+    Encode(#[source] toml_edit::ser::Error),
     #[error("unsupported permission category: {0}")]
     UnsupportedCategory(String),
     #[error("permission category {category} contains an empty pattern")]
@@ -51,43 +52,20 @@ pub struct PermissionDocument {
     pub permission: BTreeMap<String, BTreeMap<String, PermissionDecision>>,
 }
 
-/// Parse and validate one Harness permission document from JSON.
+/// Parse and validate one Harness permission document from TOML.
 pub fn parse_permission_document(
     source: &str,
 ) -> Result<PermissionDocument, PermissionDocumentError> {
     let document: PermissionDocument =
-        serde_json::from_str(source).map_err(PermissionDocumentError::Decode)?;
+        toml_edit::de::from_str(source).map_err(PermissionDocumentError::Decode)?;
     validate_permission_document(document)
 }
 
-/// Validate decoded policy categories and patterns before compiling them.
-pub fn validate_permission_document(
-    document: PermissionDocument,
-) -> Result<PermissionDocument, PermissionDocumentError> {
-    for (category, rule_map) in &document.permission {
-        if !CATEGORY_LIST.contains(&category.as_str()) {
-            return Err(PermissionDocumentError::UnsupportedCategory(
-                category.clone(),
-            ));
-        }
-        for pattern in rule_map.keys() {
-            if pattern.trim().is_empty() {
-                return Err(PermissionDocumentError::EmptyDocumentPattern {
-                    category: category.clone(),
-                });
-            }
-        }
-    }
-    Ok(document)
-}
-
-/// Serialize one validated permission document into stable pretty JSON.
+/// Serialize one permission document as TOML.
 pub fn serialize_permission_document(
     document: &PermissionDocument,
-) -> Result<String, serde_json::Error> {
-    let mut source = serde_json::to_string_pretty(document)?;
-    source.push('\n');
-    Ok(source)
+) -> Result<String, PermissionDocumentError> {
+    toml_edit::ser::to_string_pretty(document).map_err(PermissionDocumentError::Encode)
 }
 
 /// Replace one exact permission rule in the document.
@@ -137,4 +115,24 @@ pub fn default_permission_document() -> PermissionDocument {
             ),
         ]),
     }
+}
+
+fn validate_permission_document(
+    document: PermissionDocument,
+) -> Result<PermissionDocument, PermissionDocumentError> {
+    for (category, rule_map) in &document.permission {
+        if !CATEGORY_LIST.contains(&category.as_str()) {
+            return Err(PermissionDocumentError::UnsupportedCategory(
+                category.clone(),
+            ));
+        }
+        for pattern in rule_map.keys() {
+            if pattern.trim().is_empty() {
+                return Err(PermissionDocumentError::EmptyDocumentPattern {
+                    category: category.clone(),
+                });
+            }
+        }
+    }
+    Ok(document)
 }

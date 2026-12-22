@@ -664,12 +664,10 @@ mod tests {
             ],
         };
         let format = Definition::for_command("format", Command::Format { check, fix: None })?;
-        std::fs::write(
-            workspace.path().join(".forge.json"),
-            serde_json::to_vec(&ProjectChecks {
-                checks: vec![format],
-            })?,
-        )?;
+        std::fs::create_dir(workspace.path().join(".forge"))?;
+        let source = toml::to_string(&ProjectChecks { checks: vec![format] })
+            .map_err(std::io::Error::other)?;
+        std::fs::write(workspace.path().join(".forge/checks.toml"), source)?;
         let mut broker = HarnessBroker::initialize(
             forge_test::provider::catalog(),
             crate::broker::test::initialize_request(

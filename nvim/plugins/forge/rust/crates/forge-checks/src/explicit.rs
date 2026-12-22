@@ -248,12 +248,6 @@ pub struct Mapping {
     pub argv: Vec<String>,
 }
 
-/// Distinguish an unsupported historical configuration from a malformed new one.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "checks_format_outdated: Recreate \"checks\" in .forge/checks.toml as a list of command or builtin definitions."
-)]
-pub struct OutdatedChecksFormat;
 
 impl TryFrom<RawDefinition> for Definition {
     type Error = crate::CheckError;

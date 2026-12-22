@@ -509,7 +509,6 @@ pub(crate) fn initialize_request(
         config_dir: None,
         data_root: data_root.to_string_lossy().into_owned(),
         permission_file: None,
-        legacy_permission_file: None,
         workspace: workspace.to_string_lossy().into_owned(),
         client_id: client.into(),
         provider: ProviderLaunch {

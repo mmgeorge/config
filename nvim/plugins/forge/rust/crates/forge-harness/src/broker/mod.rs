@@ -155,8 +155,6 @@ pub struct InitializeRequest {
     pub data_root: String,
     #[serde(default)]
     pub permission_file: Option<String>,
-    #[serde(default)]
-    pub legacy_permission_file: Option<String>,
     pub workspace: String,
     pub client_id: String,
     #[serde(alias = "backend")]
@@ -1849,11 +1847,10 @@ impl BrokerRuntime {
             .permission_file
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| data_root.join("permissions.json"));
-        let permission_store = Arc::new(RwLock::new(PermissionStore::load_with_legacy(
+            .unwrap_or_else(|| data_root.join("permissions.toml"));
+        let permission_store = Arc::new(RwLock::new(PermissionStore::load(
             permission_file,
             PathBuf::from(&workspace),
-            request.legacy_permission_file.as_deref().map(PathBuf::from),
         )?));
         let permission_coordinator =
             Arc::new(PermissionCoordinator::new(Arc::clone(&permission_store)));

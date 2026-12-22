@@ -194,7 +194,7 @@ async fn resumed_goal_keeps_its_original_checkpoint_owner() -> Result<()> {
     let mut client = Client::new(&host);
     let mut options = initialize(&data)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
-    std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&workspace)?;
     let (session, store) = client.open_with(options).await?;
     let owner = Some(session.as_str());
     let first = client.hold(&session).await?;

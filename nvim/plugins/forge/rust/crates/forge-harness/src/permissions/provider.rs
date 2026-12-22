@@ -982,7 +982,7 @@ mod tests {
     async fn terminal_seal_permission_case(approval_wait: bool) -> crate::error::Result<()> {
         let (root, _store, controller) = crate::task::SessionTaskController::test_goal();
         let coordinator =
-            PermissionCoordinator::load(root.path().join("permissions.json"), root.path())?;
+            PermissionCoordinator::load(root.path().join("permissions.toml"), root.path())?;
         {
             let store = coordinator.store();
             let mut store = store.write().unwrap();

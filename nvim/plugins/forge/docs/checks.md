@@ -93,11 +93,8 @@ command outcome. `docs/checks.md` uses one invocation JSON object per line, in
 execution order. Submission validates configuration and selector shape without
 starting commands.
 
-Forge reads `.forge/checks.toml` first. If it is absent, Forge tries
-`.forge/checks.json`, then the `checks` key in the root `.forge.json`.
-An explicit empty list in the first available file takes precedence over
-later files. Forge reports invalid configuration at the selected file.
-Saving a check edit writes the TOML file and leaves the JSON sources intact.
+Forge reads and writes check definitions in `.forge/checks.toml`.
+If the file is missing, Forge has no saved checks for the workspace.
 
 Worktrees can link a shared `.forge` directory. `check_definition_edit` can
 publish definitions and managed helpers to that directory when the resolved
@@ -108,10 +105,6 @@ before writing. The edit affects every worktree that uses the directory.
 For WebGIS, place the shared `.forge` directory beside the bare Git directory,
 in the same parent as `screenshots`. WezTerm links both directories when it
 creates a worktree. It does not add links to existing worktrees.
-
-An old `checks` object does not prevent the session from opening. Checks tools
-report `checks_format_outdated` until you recreate the definitions as a list
-in `.forge/checks.toml`.
 
 ## Checks during Implement
 

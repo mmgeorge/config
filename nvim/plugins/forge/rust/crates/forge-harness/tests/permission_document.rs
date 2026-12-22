@@ -27,11 +27,10 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
             provider_launch_by_provider: Default::default(),
             config_dir: None,
             data_root: temporary.path().join("data").to_string_lossy().into_owned(),
-            legacy_permission_file: None,
             permission_file: Some(
                 temporary
                     .path()
-                    .join("permissions.json")
+                    .join("permissions.toml")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -83,10 +82,15 @@ async fn opens_validates_and_atomically_replaces_the_permission_document()
     assert!(saved.response.error().is_none());
 
     let invalid = broker
-        .dispatch(SavePermissions { source: "not json" }.into_request(3)?)
+        .dispatch(
+            SavePermissions {
+                source: r#"{"permission":{"read":{"*":"deny"}}}"#,
+            }
+            .into_request(3)?,
+        )
         .await;
     assert!(invalid.response.error().is_some());
-    let persisted = std::fs::read_to_string(temporary.path().join("permissions.json")).unwrap();
+    let persisted = std::fs::read_to_string(temporary.path().join("permissions.toml")).unwrap();
     assert_eq!(
         forge_harness::permissions::document::parse_permission_document(&persisted)?,
         document
@@ -95,37 +99,36 @@ async fn opens_validates_and_atomically_replaces_the_permission_document()
 }
 
 #[test]
-fn imports_json_policy_and_preserves_toml_comments_on_rule_edits() -> forge_harness::error::Result<()> {
+fn preserves_toml_comments_on_rule_edits() -> forge_harness::error::Result<()> {
     use forge_harness::permissions::store::PermissionStore;
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("permissions.toml");
-    let legacy = path.with_extension("json");
-    let json = r#"{"permission":{"read":{"fixture.txt":"deny"}}}"#;
-    std::fs::write(&legacy, json)?;
+    std::fs::write(
+        &path,
+        "# Fixture policy\n[permission.read]\n\"fixture.txt\" = \"deny\"\n",
+    )?;
 
     let mut store = PermissionStore::load(&path, root.path())?;
-    let (_, source) = store.open();
-    assert!(source.contains("deny"));
-    assert!(store.protects(&legacy));
-    store.save(&format!("# Fixture policy\n{source}"))?;
     store.set_rule_list(&[("read".into(), "notes.txt".into(), PermissionDecision::Ask)])?;
     let persisted = std::fs::read_to_string(path)?;
     assert!(persisted.starts_with("# Fixture policy\n"));
     assert!(persisted.contains("fixture.txt"));
     assert!(persisted.contains("notes.txt"));
-    assert_eq!(std::fs::read_to_string(legacy)?, json);
     Ok(())
 }
 
 #[test]
-fn invalid_legacy_policy_prevents_creating_an_empty_toml_policy() -> forge_harness::error::Result<()> {
+fn ignores_the_legacy_json_policy() -> forge_harness::error::Result<()> {
     use forge_harness::permissions::store::PermissionStore;
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("permissions.toml");
-    std::fs::write(path.with_extension("json"), "{")?;
-    assert!(PermissionStore::load(&path, root.path()).is_err());
-    assert!(!path.exists());
+    let legacy = path.with_extension("json");
+    let source = r#"{"permission":{"read":{"*":"deny"}}}"#;
+    std::fs::write(&legacy, source)?;
+    let store = PermissionStore::load(&path, root.path())?;
+    assert_eq!(store.compiled().document, default_permission_document());
+    assert_eq!(std::fs::read_to_string(legacy)?, source);
     Ok(())
 }

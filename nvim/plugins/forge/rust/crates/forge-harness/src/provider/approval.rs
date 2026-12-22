@@ -2361,7 +2361,7 @@ mod test {
         let original = session("approval", &workspace.to_string_lossy());
         SqliteStore::open(&settings_root)?.save_session(&original)?;
         let coordinator =
-            PermissionCoordinator::load(workspace.join("permissions.json"), &workspace)?;
+            PermissionCoordinator::load(workspace.join("permissions.toml"), &workspace)?;
         coordinator.store().write().unwrap().set_rule_list(&[
             (
                 CATEGORY_BASH.into(),
@@ -2536,7 +2536,7 @@ mod test {
         let root = tempfile::tempdir()?;
         let (request, address) = directory_request(root.path())?;
         let coordinator =
-            PermissionCoordinator::load(root.path().join("permissions.json"), root.path())?;
+            PermissionCoordinator::load(root.path().join("permissions.toml"), root.path())?;
         let _active = coordinator.directories(None, &request, &address.scope)?;
         let later_scope = InvocationScope::new(request.owner()?, "later-policy");
         let mut later = request.clone();
@@ -2605,7 +2605,7 @@ mod test {
         forge_git::test_support::init_repository(&external);
         let settings_root = root.path().join("settings");
         let coordinator =
-            PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
+            PermissionCoordinator::load(root.path().join("permissions.toml"), &workspace)?;
         coordinator.store().write().unwrap().set_rule_list(&[(
             CATEGORY_EDIT.into(),
             ".".into(),
@@ -2806,7 +2806,7 @@ mod test {
     async fn approval_mode_cannot_allow_an_expired_request() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let coordinator = PermissionCoordinator::load(
-            directory.path().join("permissions.json"),
+            directory.path().join("permissions.toml"),
             directory.path(),
         )?;
         let (sink, mut stream) = crate::provider::events::channel(scope());
