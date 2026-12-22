@@ -8,7 +8,7 @@ description: >-
 forge:
   write_access: read
 claudecode:
-  model: haiku
+  model: claude-opus-5-6
   effort: medium
   disallowedTools: ["Edit", "Write", "NotebookEdit"]
 codexcli:

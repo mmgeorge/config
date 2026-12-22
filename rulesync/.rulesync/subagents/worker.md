@@ -9,7 +9,7 @@ description: >-
 forge:
   write_access: write
 claudecode:
-  model: claude-sonnet-5-5
+  model: claude-opus-5-6
   effort: medium
 codexcli:
   model: gpt-6.2-sol

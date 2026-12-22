@@ -9,15 +9,15 @@ description: >-
 forge:
   write_access: read
 claudecode:
-  model: claude-opus-5-5
-  effort: high
+  model: claude-opus-5-6
+  effort: medium
   disallowedTools: ["Edit", "Write", "NotebookEdit"]
 codexcli:
-  model: astra
-  model_reasoning_effort: high
+  model: gpt-6.3-astra
+  model_reasoning_effort: medium
 copilotcli:
-  model: astra
-  reasoningEffort: high
+  model: gpt-6.3-astra
+  reasoningEffort: medium
 antigravity-cli:
   model: pro
 ---
