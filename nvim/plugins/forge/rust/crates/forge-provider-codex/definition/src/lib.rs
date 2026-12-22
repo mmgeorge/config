@@ -179,7 +179,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
-        allocation: forge_provider_api::registration::ProviderAllocation::Shared,
+        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
         mcp_launch_incompatibility: |_| None,
     }
