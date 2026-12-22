@@ -64,7 +64,6 @@ impl SessionOpening {
     /// Resolve retained opening work before the owner can report its session collected.
     pub(super) async fn collect(
         &self,
-        provider: &dyn forge_provider_api::provider::Provider,
         core: &crate::exchange::core_log::CoreEventLog,
         collection: Arc<super::bridge::BindingCollection>,
     ) -> Result<Option<OpenedSession>, ProviderError> {
@@ -83,7 +82,7 @@ impl SessionOpening {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
         {
-            self.collect_failed_output(provider, &collection).await?;
+            self.collect_failed_output(&collection).await?;
             return Ok(None);
         }
         let pending = {
@@ -115,7 +114,7 @@ impl SessionOpening {
                 },
                 binding: None,
             },
-            provider.thread_open(operation.clone(), request),
+            collection.opener()?.thread_open(operation.clone(), request),
         )
         .await;
         // Provider-wide shutdown ends every native process that could have applied the open, so
@@ -130,7 +129,7 @@ impl SessionOpening {
             collected
         };
         let result = self
-            .resolve_observation(provider, core, &operation, result, &collection, None)
+            .resolve_observation(core, &operation, result, &collection, None)
             .await;
         match result {
             Ok(opened) => Ok(Some(opened)),
@@ -151,7 +150,6 @@ impl SessionOpening {
     /// Observe one retained transaction and commit its disposition before returning to the caller.
     pub(super) async fn open(
         &self,
-        provider: &dyn forge_provider_api::provider::Provider,
         core: &crate::exchange::core_log::CoreEventLog,
         request: SessionRequest,
         resources: Arc<crate::settings::SessionResources>,
@@ -169,11 +167,11 @@ impl SessionOpening {
                 },
                 binding: None,
             },
-            provider.thread_open(operation.clone(), request),
+            collection.opener()?.thread_open(operation.clone(), request),
         )
         .await;
         let result = self
-            .resolve_observation(provider, core, &operation, result, &collection, None)
+            .resolve_observation(core, &operation, result, &collection, None)
             .await;
         self.complete(&operation, result.as_ref().err());
         result.map(|opened| (opened, resources))
@@ -182,7 +180,6 @@ impl SessionOpening {
     /// Adopt a live fork through the same exact-generation registration and cleanup as open.
     pub(super) async fn adopt_fork(
         &self,
-        provider: &dyn forge_provider_api::provider::Provider,
         core: &crate::exchange::core_log::CoreEventLog,
         operation: &OperationContext,
         opened: OpenedSession,
@@ -190,7 +187,6 @@ impl SessionOpening {
         history: &forge_provider_api::ProviderSessionId,
     ) -> Result<OpenedSession, ProviderError> {
         self.resolve_observation(
-            provider,
             core,
             operation,
             Ok(opened),
@@ -203,7 +199,6 @@ impl SessionOpening {
     /// Retain and collect an opened binding if the operation registry cannot bind its identity.
     async fn resolve_observation(
         &self,
-        provider: &dyn forge_provider_api::provider::Provider,
         core: &crate::exchange::core_log::CoreEventLog,
         operation: &OperationContext,
         observed: Result<OpenedSession, ProviderError>,
@@ -257,7 +252,7 @@ impl SessionOpening {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
-            return match self.collect_failed_output(provider, collection).await {
+            return match self.collect_failed_output(collection).await {
                 Ok(()) => Err(primary),
                 Err(secondary) => Err(ProviderError::Combined {
                     primary: Box::new(primary),
@@ -271,7 +266,6 @@ impl SessionOpening {
     /// Drain the retained stream while closing its exact binding; explicit retries allocate a new cleanup attempt.
     async fn collect_failed_output(
         &self,
-        provider: &dyn forge_provider_api::provider::Provider,
         collection: &super::bridge::BindingCollection,
     ) -> Result<(), ProviderError> {
         let target = {
@@ -311,7 +305,7 @@ impl SessionOpening {
                     forge_provider_api::ExecutionFault::ownership_conflict(),
                 ));
             }
-            let closing = provider.thread_close(context.clone(), &binding);
+            let closing = collection.session(&binding).thread_close(context.clone());
             tokio::pin!(closing);
             let drain = async {
                 let mut events = events.lock().await;
@@ -327,6 +321,7 @@ impl SessionOpening {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match result {
                 Ok(()) => {
+                    collection.retire(&binding);
                     failed.take();
                 }
                 Err(error) => {

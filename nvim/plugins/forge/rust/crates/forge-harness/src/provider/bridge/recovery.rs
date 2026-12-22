@@ -36,6 +36,9 @@ impl ProviderBridge {
         &self,
         owner: &ThreadOwner,
     ) -> Result<Option<BindingId>, ProviderError> {
+        if self.session_lost() {
+            self.await_disposal().await?;
+        }
         tokio::time::timeout(SESSION_CLOSE_DEADLINE, self.session_close_owner(owner))
             .await
             .map_err(|_| {
@@ -152,6 +155,9 @@ impl ProviderBridge {
 pub(in crate::provider) async fn shutdown_instance(
     instance: &forge_provider_api::registry::ProviderLease,
 ) -> Result<(), ProviderError> {
+    if instance.invalidated() {
+        return instance.confirm_recovery().await;
+    }
     let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
     trace(ProviderOperation::Shutdown, instance.shutdown_instance(context)).await
 }

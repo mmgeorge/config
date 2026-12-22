@@ -137,6 +137,16 @@ impl Recovery {
 
     fn provider(error: &ProviderError) -> Self {
         use ProviderError as Error;
+        use crate::provider::session_execution::HostEffectsUnconfirmed;
+        if error.attached_sources().iter().any(|source| source.is::<HostEffectsUnconfirmed>()) {
+            return if error.primary_failure()
+                .is_some_and(|failure| failure.kind() == ProviderFailureKind::Persistence)
+            {
+                Self::Block(BlockReason::Storage)
+            } else {
+                Self::Block(BlockReason::Host)
+            };
+        }
         match error.outcome() {
             Error::NotConsumed | Error::Unsupported(_) => Self::Keep,
             Error::PreparationFailed(cause) => Self::provider(cause),
@@ -146,6 +156,8 @@ impl Recovery {
             Error::PreparationCleanup { cause, cleanup } => {
                 Self::collection_failed(cause, std::slice::from_ref(cleanup.as_ref()))
             }
+            Error::Cleanup(report) => report.origin()
+                .map_or(Self::ReplaceSession, |origin| Self::provider(origin).merge(Self::ReplaceSession)),
             Error::Failure { failure, .. } => Self::disposition(*failure),
             Error::Retryable(retry) => match retry.result().failure_error() {
                 Some(failure) => Self::provider(&failure),
@@ -156,12 +168,10 @@ impl Recovery {
     }
 
     fn collection_failed(primary: &ProviderError, secondary: &[ProviderError]) -> Self {
-        if Self::provider(primary) == Self::Block(BlockReason::Storage)
-            || secondary.iter().any(|error| Self::provider(error) == Self::Block(BlockReason::Storage))
-        {
-            return Self::Block(BlockReason::Storage);
-        }
-        Self::ReplaceSession
+        secondary.iter().fold(
+            Self::provider(primary).merge(Self::ReplaceSession),
+            |recovery, error| recovery.merge(Self::provider(error)),
+        )
     }
 
     fn disposition(failure: ProviderFailure) -> Self {

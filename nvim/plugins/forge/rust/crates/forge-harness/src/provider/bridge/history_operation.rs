@@ -99,7 +99,7 @@ impl HistoryOperations {
     /// Observe the original fork; retries never reload resources or substitute later settings.
     pub(super) async fn fork(
         &self,
-        native: &dyn forge_provider_api::provider::Provider,
+        collection: &super::BindingCollection,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<SessionForkRequest, ProviderError>>,
@@ -121,7 +121,7 @@ impl HistoryOperations {
                     operation_id: context.id().clone(),
                 },
                 None,
-                native.thread_fork(context.clone(), request.clone()),
+                collection.fork_source(&request.source)?.thread_fork(context.clone(), request.clone()),
             )
             .await
         };
@@ -140,7 +140,7 @@ impl HistoryOperations {
     /// Observe compaction and consume its original reader through the returned watermark.
     pub(super) async fn compact(
         &self,
-        native: &dyn forge_provider_api::provider::Provider,
+        collection: &super::BindingCollection,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<CompactionTarget, ProviderError>>,
@@ -171,9 +171,8 @@ impl HistoryOperations {
             &context,
             prepared.request.scope.clone(),
             Some(prepared.target.binding.clone()),
-            native.thread_compact(
+            collection.session(&prepared.target.binding).thread_compact(
                 context.clone(),
-                &prepared.target.binding,
                 prepared.request.clone(),
             ),
         )

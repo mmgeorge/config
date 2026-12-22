@@ -238,6 +238,14 @@ impl ForegroundFinalization {
         );
         self.settlement.validate_effects_settled()?;
         self.events.extend(broker.retire_foreground_observations(&exchange.id)?);
+        if outcome == crate::exchange::ExchangeOutcome::Interrupted
+            && broker.provider.session_lost()
+        {
+            broker.retire_stopped_questions(Some(&exchange.id))?;
+            exchange.settle_running_turns(outcome, broker.clock.now_ms())?;
+            let (_, events) = broker.owner_cancel_local(None)?;
+            self.events.extend(events);
+        }
         if outcome == crate::exchange::ExchangeOutcome::Cancelled
             && self.collection == Some(ForegroundCollection::Restart)
         {
@@ -1731,6 +1739,7 @@ impl HarnessBroker {
         let (checks, action) = if admission.automatic_check_owner.is_some()
             || finalization.collection.is_some()
             || transaction.pending_execution_phase.is_some()
+            || self.provider.session_lost()
             || self.requires_explicit_continuation(interaction)?
             || matches!(
                 finalization.outcome,
@@ -1801,6 +1810,11 @@ impl HarnessBroker {
                             SettlementRequirement::Native
                         }
                     };
+                }
+                if matches!(finalization.outcome, Err(ProviderError::Interrupted | ProviderError::Cancelled))
+                    && self.provider.session_lost()
+                {
+                    requirement = SettlementRequirement::LostBinding(self.provider.clone());
                 }
                 // Retention preserves event ownership, never a pending input reply.
                 // End admission before draining so no command can enter the retired lane.
@@ -1956,6 +1970,7 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         if finalization.mode != PromptMode::Background
             && finalization.collection.is_none()
+            && !self.provider.session_lost()
             && finalization.closing_outcome
                 != Some(crate::exchange::ExchangeOutcome::Unknown)
             && !matches!(
@@ -1995,10 +2010,15 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         self.refresh_input_schedule()?;
         let response = if matches!(finalization.outcome, Err(ProviderError::Interrupted)) {
+            let (code, message) = if self.provider.session_lost() {
+                ("provider_session_lost", "Provider session binding was lost")
+            } else {
+                ("turn_interrupted", "Provider turn interrupted")
+            };
             PreparedResponse::Failure(Response::failure(
                 request_id,
-                "turn_interrupted",
-                "Provider turn interrupted",
+                code,
+                message,
             ))
         } else if matches!(finalization.outcome, Err(ProviderError::Cancelled)) {
             let message = if finalization.collection == Some(ForegroundCollection::Restart) {

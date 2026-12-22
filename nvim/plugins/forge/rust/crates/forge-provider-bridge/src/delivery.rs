@@ -23,7 +23,7 @@ impl BindingCollection {
         request: PromptRequest,
     ) -> Result<DeliveryReceipt, ProviderError> {
         let expected = request.submission_id.clone();
-        let accepted = self.adapter().turn_start(context, binding, request).await?;
+        let accepted = self.session(binding).turn_start(context, request).await?;
         Ok(if accepted.submission_id == expected {
             DeliveryReceipt::Confirmed
         } else {
@@ -39,7 +39,7 @@ impl BindingCollection {
         request: SteeringRequest,
     ) -> Result<DeliveryReceipt, ProviderError> {
         let expected = request.delivery.submission_id().cloned();
-        let accepted = self.adapter().turn_steer(context, binding, request).await?;
+        let accepted = self.session(binding).turn_steer(context, request).await?;
         let actual = match accepted {
             forge_provider_api::SteeringAcceptance::Tracked { submission_id } => {
                 Some(submission_id)

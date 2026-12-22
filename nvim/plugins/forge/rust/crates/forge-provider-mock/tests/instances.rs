@@ -308,7 +308,9 @@ async fn fail_close_falls_back_to_termination_and_fences_every_lease() {
             .await
             .is_err()
     );
-    let next = acquire();
+    let next = registry.replacement(&first, launch(), root.clone(), &root).unwrap();
+    let joined = registry.replacement(&sibling, launch(), root.clone(), &root).unwrap();
+    assert!(Arc::ptr_eq(next.adapter(), joined.adapter()));
     assert!(next.healthy());
     sibling
         .shutdown_instance(context("late"))
@@ -316,6 +318,51 @@ async fn fail_close_falls_back_to_termination_and_fences_every_lease() {
         .unwrap();
     assert!(next.healthy());
     registry.shutdown(context("shutdown")).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_replacement_is_shared_until_an_explicit_new_acquisition() {
+    use forge_provider_api::registry::ProviderSource;
+    use std::sync::atomic::AtomicUsize;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let registry = ProviderInstanceRegistry::new(ProviderSource::new(
+        ProviderCatalog::new(&[REGISTRATION]).unwrap(),
+        move |launch, root, _| {
+            if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Err(ProviderError::failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::Initialization,
+                ));
+            }
+            (REGISTRATION.create)(launch, root, Default::default())
+        },
+    ));
+    let root = runtime_root();
+    let acquire = || registry.acquire(launch(), root.clone(), &root, ProviderPurpose::Session).unwrap();
+    let first = acquire();
+    let sibling = acquire();
+    first.shutdown_instance(context("recover")).await.unwrap();
+    for previous in [&first, &sibling] {
+        assert!(registry.replacement(previous, launch(), root.clone(), &root).is_err());
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!(acquire().healthy());
+    registry.shutdown(context("shutdown")).await.unwrap();
+}
+
+#[tokio::test]
+async fn retired_session_cannot_reach_the_adapter_or_reclaim_its_binding() {
+    let (lease, _) = shutdown_lease(ShutdownScenario::Graceful);
+    let binding = BindingId::new("sapling").unwrap();
+    assert!(lease.claim(&binding));
+    let prepared = lease.session(&binding).thread_close(context("close"));
+    lease.session(&binding).retire();
+    let failure = prepared.await.unwrap_err();
+    assert_eq!(failure.primary_failure().unwrap().kind(), ProviderFailureKind::BindingClosed);
+    assert!(!lease.claim(&binding));
+    assert!(lease.session(&binding).ambiguous());
 }
 
 #[tokio::test]

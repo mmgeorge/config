@@ -659,8 +659,8 @@ impl BackgroundManager {
                     } else {
                         let observer = registry.replace(owner).await?;
                         let provider = broker.provider_handle();
-                        if provider.instance().invalidated() {
-                            provider.instance().confirm_recovery().await?;
+                        if provider.session_lost() {
+                            provider.await_disposal().await?;
                             broker.replace_invalidated_instance()?
                         } else {
                             observer

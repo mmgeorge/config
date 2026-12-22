@@ -111,7 +111,6 @@ pub struct ProviderInstanceRegistry {
 /// Retain the adapter until its caller collects every binding it established.
 #[derive(Clone)]
 pub struct ProviderLease {
-    registered: RegisteredProvider,
     instance: Arc<Instance>,
     shared: bool,
 }
@@ -135,7 +134,20 @@ pub trait InstanceProcesses: Send + Sync {
     fn stop_remaining(&self) -> Result<(), ProviderError>;
 }
 
+/// Opaque key for retaining the execution driver associated with a launch.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct SessionRuntimeKey(Option<String>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum BindingState {
+    Active,
+    Retired,
+    Ambiguous,
+}
+
 struct Instance {
+    replacement: OnceLock<Result<std::sync::Weak<Instance>, ProviderError>>,
+    bindings: Mutex<HashMap<crate::BindingId, BindingState>>,
     shutdown: Mutex<Option<ShutdownResult>>,
     processes: Mutex<Vec<std::sync::Weak<dyn InstanceProcesses>>>,
     started: OnceLock<Result<RegisteredProvider, ProviderError>>,
@@ -146,6 +158,8 @@ struct Instance {
 impl Default for Instance {
     fn default() -> Self {
         Self {
+            replacement: OnceLock::new(),
+            bindings: Mutex::default(),
             shutdown: Mutex::default(),
             processes: Mutex::default(),
             started: OnceLock::new(),
@@ -168,11 +182,10 @@ impl ProviderLease {
     /// Wrap an already constructed adapter owned exclusively by one bridge.
     pub fn dedicated(registered: RegisteredProvider) -> Self {
         let instance = Arc::new(Instance {
-            started: OnceLock::from(Ok(registered.clone())),
+            started: OnceLock::from(Ok(registered)),
             ..Instance::default()
         });
         Self {
-            registered,
             instance,
             shared: false,
         }
@@ -212,31 +225,81 @@ impl ProviderLease {
 
     /// Get metadata and fixture controls for the acquired generation.
     pub fn registered(&self) -> &RegisteredProvider {
-        &self.registered
+        self.instance.started.get().and_then(|start| start.as_ref().ok())
+            .expect("only a started instance can issue leases")
     }
 
     /// Get the adapter while keeping its instance registered with the owning host.
     pub fn adapter(&self) -> &Arc<dyn crate::provider::Provider> {
-        self.registered.adapter()
+        self.registered().adapter()
     }
 
-    /// Whether the host registry owns final shutdown of this adapter.
-    pub fn shared(&self) -> bool {
+    /// Allow a native fork to move between owners only within one runtime.
+    pub fn supports_fork_handoff(&self) -> bool {
         self.shared
+    }
+
+    /// Reserve each native identifier once, even across independent clients of this instance.
+    pub fn claim(&self, binding: &crate::BindingId) -> bool {
+        let mut bindings = self.instance.bindings.lock().unwrap();
+        match bindings.entry(binding.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(BindingState::Active);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(BindingState::Ambiguous);
+                false
+            }
+        }
+    }
+
+    /// Check admission at dispatch, including reads that may target a workspace or a session.
+    pub fn admit(
+        &self,
+        operation: ProviderOperation,
+        binding: Option<&crate::BindingId>,
+    ) -> Result<&dyn crate::provider::Provider, ProviderError> {
+        if self.invalidated() || binding.is_some_and(|id| {
+            self.instance.bindings.lock().unwrap().get(id) != Some(&BindingState::Active)
+        }) {
+            return Err(ProviderError::failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        Ok(self.adapter().as_ref())
+    }
+
+    /// Pin dispatch to this generation. The handle rechecks admission on first poll.
+    pub fn session(&self, binding: &crate::BindingId) -> ProviderSession {
+        ProviderSession { lease: self.clone(), binding: binding.clone() }
+    }
+
+    /// Release the runtime and report whether the adapter was collected.
+    pub async fn release(&self, context: OperationContext) -> Result<bool, ProviderError> {
+        if !self.shared {
+            self.shutdown_instance(context).await?;
+        } else if self.invalidated() {
+            self.confirm_recovery().await?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Whether this exact instance still admits new work.
     pub fn healthy(&self) -> bool {
         !self.collected() && !self.invalidated()
-            && self.registered.adapter().instance_healthy()
+            && self.registered().adapter().instance_healthy()
     }
 
     /// Dispose of this exact generation, including every binding that shares it.
     /// Call after draining admission or when an isolated session cannot be closed.
     pub async fn shutdown_instance(&self, context: OperationContext) -> Result<(), ProviderError> {
-        ProviderInstanceRegistry::shutdown_instance(&self.instance, &self.registered, context).await
+        ProviderInstanceRegistry::shutdown_instance(&self.instance, self.registered(), context).await
     }
 }
+
+mod session;
+pub use session::ProviderSession;
 
 impl ProviderInstanceRegistry {
     /// Create a host registry without starting any adapters.
@@ -253,12 +316,36 @@ impl ProviderInstanceRegistry {
         self.source.catalog()
     }
 
-    /// Report the allocation that compatible interactive requests use for this provider.
-    pub fn shares_sessions(&self, provider: &ProviderId) -> bool {
-        self.source
+    /// Get the driver cache key without exposing allocation policy to sessions.
+    pub fn runtime_key(&self, provider: &ProviderId, session: &str) -> SessionRuntimeKey {
+        let shared = self.source
             .catalog()
             .lookup(provider.as_str())
-            .is_some_and(|definition| definition.allocation == ProviderAllocation::Shared)
+            .is_some_and(|definition| definition.allocation == ProviderAllocation::Shared);
+        SessionRuntimeKey((!shared).then(|| session.to_owned()))
+    }
+
+    /// Join the one automatic replacement attempt for a collected generation.
+    /// Keep failures for late siblings. Explicit new sessions can still acquire independently.
+    pub fn replacement(
+        &self,
+        previous: &ProviderLease,
+        launch: ProviderLaunch,
+        runtime_root: PathBuf,
+        workspace: &Path,
+    ) -> Result<ProviderLease, ProviderError> {
+        if !previous.collected() {
+            return Err(ProviderError::MutationUnconfirmed);
+        }
+        let next = previous.instance.replacement.get_or_init(|| {
+            self.acquire(launch, runtime_root, workspace, ProviderPurpose::Session)
+                .map(|lease| Arc::downgrade(&lease.instance))
+        });
+        let instance = next.as_ref().map_err(Clone::clone)?.upgrade().ok_or_else(registry_closed)?;
+        if self.state.lock().unwrap().closed || *instance.invalidated.borrow() {
+            return Err(registry_closed());
+        }
+        Ok(ProviderLease { instance, shared: previous.shared })
     }
 
     /// Lease a compatible shared owner or create a dedicated owner.
@@ -333,7 +420,7 @@ impl ProviderInstanceRegistry {
         let start = instance
             .started
             .get_or_init(|| self.source.create(launch, runtime_root, purpose, resources));
-        let registered = start
+        start
             .as_ref()
             .map_err(|error| {
                 if let Some(key) = key {
@@ -351,13 +438,11 @@ impl ProviderInstanceRegistry {
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
                 error.clone()
-            })?
-            .clone();
+            })?;
         if self.state.lock().unwrap().closed || *instance.invalidated.borrow() {
             return Err(registry_closed());
         }
         Ok(ProviderLease {
-            registered,
             instance,
             shared: key.is_some(),
         })

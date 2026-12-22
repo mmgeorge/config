@@ -54,6 +54,14 @@ pub(crate) struct OwnerServices {
 }
 
 impl OwnerServices {
+    /// Check whether the current binding has lost native admission.
+    pub(super) fn binding_lost(&self) -> bool {
+        self.provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_lost()
+    }
+
     /// Publish changed settled task notices independently of the command's durable result.
     pub(super) fn publish_settled_task_notices(&self, mut exchange_ids: Vec<String>) {
         if exchange_ids.is_empty() {

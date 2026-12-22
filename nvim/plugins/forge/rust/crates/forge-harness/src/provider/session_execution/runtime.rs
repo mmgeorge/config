@@ -405,7 +405,7 @@ impl SessionExecutionRegistry {
             .close_owner_before_shutdown(&owner)
             .await
             .map_err(RegistryError::Retirement)?;
-        if self.provider.instance().invalidated() {
+        if self.provider.session_lost() {
             self.owners
                 .lock()
                 .map_err(|_| protocol("execution registry poisoned"))?
@@ -1662,7 +1662,7 @@ impl SessionExecution {
     }
     /// Check whether the retained driver can still accept work.
     pub(crate) async fn is_healthy(&self) -> bool {
-        if !self.healthy.load(Ordering::Acquire) {
+        if self.provider.session_lost() || !self.healthy.load(Ordering::Acquire) {
             return false;
         }
         match &*self.task.lock().await {
@@ -1680,6 +1680,18 @@ impl SessionExecution {
     ) -> Result<Self, ProviderError> {
         let mut events = provider.session_events(owner.clone()).await?;
         let stream_stop = events.owner_stop();
+        let loss_stop = stream_stop.clone();
+        let mut binding_loss = events.binding_loss();
+        let binding_loss_provider = provider.clone();
+        let binding_loss_owner = owner.clone();
+        let disposal = async move {
+            binding_loss
+                .wait_for(|lost| *lost)
+                .await
+                .map_err(|_| ProviderError::MutationUnconfirmed)?;
+            loss_stop.announce();
+            binding_loss_provider.collect_lost_observations(&binding_loss_owner).await
+        };
         let (commands, mut receive) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
         let (delivery, output) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
         let mut deliveries = JoinSet::new();
@@ -1726,9 +1738,36 @@ impl SessionExecution {
             submission_exits: Default::default(),
         };
         let task = tokio::spawn(async move {
+            tokio::pin!(disposal);
             let mut events_closed = false;
+            let mut disposed = false;
+            let mut binding_lost = false;
             loop {
                 if driver_stop.is_cancelled() {
+                    break;
+                }
+                if disposed && driver.pending_delivery.is_empty() {
+                    // Disposal ends the native producer. Apply the remaining accepted prefix
+                    // before releasing an invocation without a terminal result.
+                    match events.try_recv() {
+                        Ok(event) => {
+                            driver.native_event(event).await;
+                            continue;
+                        }
+                        Err(crate::provider::events::EventDeliveryError::Empty
+                            | crate::provider::events::EventDeliveryError::Closed) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "discarded stream error during instance disposal");
+                            continue;
+                        }
+                    }
+                    if !binding_lost {
+                        binding_lost = true;
+                        driver.begin_binding_loss();
+                    }
+                    driver.finish_interrupted_invocations();
+                }
+                if binding_lost && driver.invocations.is_empty() && driver.cleanup.is_empty() {
                     break;
                 }
                 // Stop native intake at the first blocked frame, but keep control and collection selectable.
@@ -1738,6 +1777,14 @@ impl SessionExecution {
                     .expect("intake retains its delivery sender");
                 tokio::select! {
                     _ = driver_stop.cancelled() => break,
+                    result = &mut disposal, if !disposed => {
+                        disposed = true;
+                        // Host callbacks can finish after the native relay has closed.
+                        events_closed = false;
+                        if let Err(error) = result {
+                            tracing::warn!(owner = %driver.owner.session_id(), %error, "provider instance disposal failed");
+                        }
+                    },
                     capacity = delivery_capacity.reserve_owned(), if !driver.pending_delivery.is_empty() => {
                         match capacity {
                             Ok(permit) => {
@@ -1755,6 +1802,12 @@ impl SessionExecution {
                     },
                     command = receive.recv() => match command {
                         Some(Command::Close(reason)) => {
+                            if driver.provider.session_lost() && !binding_lost {
+                                continue;
+                            }
+                            if binding_lost {
+                                break;
+                            }
                             while driver.pending_delivery.is_empty() {
                                 match events.try_recv() {
                                     Ok(event) => {
@@ -1814,6 +1867,7 @@ impl SessionExecution {
                     event = events.recv(), if !events_closed && driver.pending_delivery.is_empty() => match event {
                         _ if driver_stop.is_cancelled() => break,
                         Ok(Some(event)) => driver.native_event(event).await,
+                        _ if driver.provider.session_lost() => events_closed = true,
                         Ok(None) => {
                             if !driver_shutdown.load(Ordering::Acquire) {
                                 driver.fail_execution(ExecutionFault::EventStreamClosed);
@@ -1858,7 +1912,8 @@ impl SessionExecution {
                     result = driver.cleanup.join_next(), if !driver.cleanup.is_empty() => { driver.cleanup_finished(result); },
                 }
                 driver.publish_activity();
-                if driver.retiring.is_some()
+                if !driver.provider.session_lost()
+                    && driver.retiring.is_some()
                     && driver.cleanup.is_empty()
                     && !driver.failed
                     && driver.pending_delivery.is_empty()
@@ -1923,7 +1978,8 @@ impl SessionExecution {
                         driver.fail_execution(ExecutionFault::CompletionUnconfirmed);
                     }
                 }
-                let retirement_collected = driver.retiring.is_some()
+                let retirement_collected = !driver.provider.session_lost()
+                    && driver.retiring.is_some()
                     && driver.pending_delivery.is_empty()
                     && driver.submissions.is_empty()
                     && driver.invocations.values().all(|invocation| {
@@ -1945,6 +2001,7 @@ impl SessionExecution {
                 }
             }
             if !forced
+                && !binding_lost
                 && !driver.failed
                 && driver.retiring.is_none()
                 && (!driver.invocations.is_empty() || driver.state.active_scope().is_some())
@@ -2010,11 +2067,17 @@ impl SessionExecution {
             // of dropping the reply, which would surface as a lost-reply protocol error.
             receive.close();
             while let Ok(command) = receive.try_recv() {
-                if let Command::CancellationFinished { result, reply, .. } = command {
-                    reply.complete_with_withdrawal(result);
+                match command {
+                    Command::CancellationFinished { result, reply, .. } => {
+                        reply.complete_with_withdrawal(result);
+                    }
+                    Command::Execute { reply, .. } if binding_lost => {
+                        let _ = reply.send(Err(ProviderError::NotConsumed));
+                    }
+                    _ => {}
                 }
             }
-            if driver.failed {
+            if binding_lost || driver.failed {
                 driver.idle.close();
             } else {
                 driver
@@ -2902,6 +2965,11 @@ impl Driver {
                     Ok(()) => invocation.host_collection = HostCollection::Settled,
                     Err(error) => {
                         tracing::warn!(?operation_id, %error, "host effect collection failed");
+                        let error = if self.provider.session_lost() {
+                            error.with_source(super::HostEffectsUnconfirmed)
+                        } else {
+                            error
+                        };
                         self.fail_execution_with_origin(
                             ExecutionFault::CompletionUnconfirmed,
                             FailureOrigin::Error(error),
@@ -3191,6 +3259,10 @@ impl Driver {
             } => {
                 let mut request = *request;
                 let completion = *completion;
+                if self.provider.session_lost() {
+                    let _ = reply.send(Err(ProviderError::NotConsumed));
+                    return;
+                }
                 if self.failed {
                     let _ = reply.send(Err(protocol("execution owner is unavailable")));
                     return;
@@ -3797,6 +3869,10 @@ impl Driver {
                 event: ProviderConnectionEvent::Unavailable(unavailable),
             } = boxed_native_event.as_ref()
         {
+            if self.provider.session_lost() {
+                self.idle_event(event);
+                return;
+            }
             let failure = unavailable.cause.as_deref().cloned().unwrap_or_else(|| {
                 ProviderError::from_failure(
                     unavailable.failure,
@@ -4460,6 +4536,52 @@ impl Driver {
         );
     }
 
+    /// Fence the lost binding and collect host effects before releasing interrupted work.
+    fn begin_binding_loss(&mut self) {
+        self.healthy.store(false, Ordering::Release);
+        self.idle.mark_binding_lost();
+        while let Some(Ok((id, outcome))) = self.submissions.try_join_next_with_id() {
+            self.submission_finished(id);
+            self.acceptance(outcome);
+        }
+        let scopes = self
+            .invocations
+            .values()
+            .map(|invocation| invocation.scope.clone())
+            .collect::<Vec<_>>();
+        for scope in scopes {
+            self.begin_host_collection(&scope);
+        }
+    }
+
+    /// Let complete invocations commit their terminal evidence before closing the actor.
+    fn finish_interrupted_invocations(&mut self) {
+        let interrupted = self
+            .invocations
+            .iter()
+            .filter(|(_, invocation)| {
+                matches!(invocation.host_collection, HostCollection::Settled)
+                    && (invocation.terminal.is_none()
+                        || !matches!(
+                            self.state.readiness(&invocation.scope),
+                            Ok(ExecutionReadiness::Complete)
+                        ))
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in interrupted {
+            let mut invocation = self.invocations.remove(&id).expect("retained invocation");
+            self.attempts.remove(&invocation.scope);
+            if let Some(reply) = invocation.reply.take() {
+                self.enqueue(Delivery::Complete {
+                    reply,
+                    result: Box::new(Err(ProviderError::Interrupted)),
+                });
+            }
+            self.answer_abandoned(&invocation.scope.exchange_id);
+        }
+    }
+
     fn fail_with_source<E>(&mut self, diagnostic: &'static str, source: E)
     where
         E: std::error::Error + Send + Sync + 'static,
@@ -4657,15 +4779,16 @@ async fn collect_failed_execution(
 ) -> forge_provider_api::error::ObservationCleanup {
     use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
 
-    let collection = provider
-        .close_owner_before_shutdown(owner)
-        .await
-        .and_then(|binding| {
+    let collection = if provider.session_lost() {
+        provider.await_disposal().await
+    } else {
+        provider.close_owner_before_shutdown(owner).await.and_then(|binding| {
             if let (Some(observer), Some(binding)) = (observer, binding) {
                 observer.record_retired_binding(binding)?;
             }
             Ok(())
-        });
+        })
+    };
     let classify = |result: Result<(), ProviderError>| match result {
         Ok(()) => None,
         Err(error) => Some(CleanupFailure::Failed(Box::new(error))),

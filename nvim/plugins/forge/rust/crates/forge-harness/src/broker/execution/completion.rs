@@ -305,11 +305,17 @@ impl HarnessBroker {
         let (mut output, question_override) = match outcome {
             ForegroundOutcome::NativeReady(Ok(output)) => (output, None),
             ForegroundOutcome::NativeReady(Err(error))
-                if error.is_clean_cancellation() || matches!(error, ProviderError::Interrupted) =>
+                if error.is_clean_cancellation()
+                    || matches!(error, ProviderError::Interrupted)
+                    || (self.provider.session_lost()
+                        && matches!(error.outcome(), ProviderError::NotConsumed)) =>
             {
                 let stopped = if transaction.collection.is_some() || error.is_clean_cancellation() {
                     ProviderError::Cancelled
                 } else {
+                    if self.provider.session_lost() {
+                        self.reject_terminal_requests(transaction, "provider session binding was lost")?;
+                    }
                     ProviderError::Interrupted
                 };
                 if matches!(stopped, ProviderError::Cancelled)

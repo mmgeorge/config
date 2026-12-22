@@ -20,54 +20,66 @@ pub enum NativeBindingStatus {
 
 /// Retain ambiguous native generations until provider-wide collection proves all resources closed.
 pub struct BindingCollection {
-    native: Arc<dyn NativeProvider>,
-    descriptor: ProviderDescriptor,
-    test_control: Option<Arc<dyn ProviderTestControl>>,
+    lease: forge_provider_api::registry::ProviderLease,
     retired_bindings: std::sync::Mutex<HashMap<ThreadOwner, Option<BindingId>>>,
     ownership: std::sync::Mutex<HashMap<BindingId, Arc<std::sync::Mutex<OwnershipRegistry>>>>,
     owner_admission: std::sync::Mutex<HashMap<ThreadOwner, Arc<tokio::sync::RwLock<()>>>>,
-    returned: std::sync::Mutex<std::collections::HashSet<BindingId>>,
+
     fence: Arc<std::sync::atomic::AtomicBool>,
-    ambiguous: std::sync::Mutex<std::collections::HashSet<BindingId>>,
+
     collected: std::sync::atomic::AtomicBool,
     changed: tokio::sync::Notify,
 }
 impl BindingCollection {
     /// Bind the resolved provider, its descriptor and optional test control to one admission fence.
     pub fn new(
-        native: Arc<dyn NativeProvider>,
-        descriptor: ProviderDescriptor,
-        test_control: Option<Arc<dyn ProviderTestControl>>,
+        lease: forge_provider_api::registry::ProviderLease,
         fence: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
-            native,
-            descriptor,
-            test_control,
+            lease,
             fence,
             retired_bindings: Default::default(),
             ownership: Default::default(),
             owner_admission: Default::default(),
-            returned: Default::default(),
-            ambiguous: Default::default(),
+
+
             collected: Default::default(),
             changed: Default::default(),
         }
     }
 
+    /// Validate the original binding after any asynchronous fork preparation.
+    pub fn fork_source(
+        &self,
+        source: &forge_provider_api::ForkSource,
+    ) -> Result<&dyn NativeProvider, ProviderError> {
+        use forge_provider_api::ForkSource;
+        let binding = match source {
+            ForkSource::Binding(id) | ForkSource::BindingCheckpoint { binding: id, .. } => Some(id),
+            ForkSource::Checkpoint { .. } => None,
+        };
+        self.lease.admit(ProviderOperation::ThreadFork, binding)
+    }
+
+    /// Reject late opens once instance disposal has started.
+    pub fn opener(&self) -> Result<&dyn NativeProvider, ProviderError> {
+        self.lease.admit(ProviderOperation::ThreadOpen, None)
+    }
+
     /// Borrow the selected adapter for a prepared native request.
     pub fn adapter(&self) -> &Arc<dyn NativeProvider> {
-        &self.native
+        self.lease.adapter()
     }
 
     /// Borrow the identity and baseline capabilities supplied at registration.
     pub fn descriptor(&self) -> &ProviderDescriptor {
-        &self.descriptor
+        self.lease.registered().descriptor()
     }
 
     /// Get deterministic controls only when supplied by the resolved registration.
     pub fn test_control(&self) -> Option<Arc<dyn ProviderTestControl>> {
-        self.test_control.clone()
+        self.lease.registered().test_control().cloned()
     }
 
     /// Wake each retained relay after successful provider-wide collection.
@@ -135,7 +147,8 @@ impl BindingCollection {
             }
         };
         if !admitted {
-            self.reject(binding);
+            self.session(binding).quarantine();
+            self.reject();
             return None;
         }
         Some(ownership)
@@ -160,6 +173,7 @@ impl BindingCollection {
 
     /// Disable mutable metadata updates for a retired generation.
     pub fn retire(&self, binding: &BindingId) {
+        self.session(binding).retire();
         if let Some(registry) = self
             .ownership
             .lock()
@@ -239,23 +253,14 @@ impl BindingCollection {
 
     /// Reserve one returned native generation before completion bookkeeping may attempt cleanup.
     pub fn observe_returned(&self, binding: &BindingId) -> bool {
-        if self
-            .returned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(binding.clone())
-        {
+        if self.lease.claim(binding) {
             return true;
         }
-        self.reject(binding);
+        self.reject();
         false
     }
     /// Fence all per-binding authority once an identifier no longer selects one native resource.
-    fn reject(&self, binding: &BindingId) {
-        self.ambiguous
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(binding.clone());
+    fn reject(&self) {
         self.fence.store(true, std::sync::atomic::Ordering::Release);
         self.changed.notify_waiters();
     }
@@ -265,10 +270,15 @@ impl BindingCollection {
     }
     /// Get whether this identifier no longer uniquely identifies native cleanup authority.
     pub fn ambiguous(&self, binding: &BindingId) -> bool {
-        self.ambiguous
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(binding)
+        self.session(binding).ambiguous()
+    }
+
+    pub fn session(&self, binding: &BindingId) -> forge_provider_api::registry::ProviderSession {
+        self.lease.session(binding)
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lease.invalidated()
     }
     /// Wait for confirmed provider-wide collection while retaining the sole stream.
     async fn wait(&self) {
@@ -319,7 +329,7 @@ pub async fn retire_failed_observer(
     collection: &BindingCollection,
     primary: ProviderError,
 ) -> Result<(), ProviderError> {
-    if collection.collected() {
+    if collection.collected() || collection.lost() {
         return Ok(());
     }
     if collection.ambiguous(binding) {
@@ -329,12 +339,11 @@ pub async fn retire_failed_observer(
     retiring.store(true, std::sync::atomic::Ordering::Release);
     let mut errors = Vec::new();
     let mut retired = retired.lock().await;
-    if !*retired {
+    if !*retired && !collection.lost() {
         match collection
-            .native
+            .session(binding)
             .thread_close(
                 OperationControl::fresh(ProviderOperation::ThreadClose)?.context(),
-                binding,
             )
             .await
         {

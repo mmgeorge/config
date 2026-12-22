@@ -370,6 +370,9 @@ async fn release_generation(
     instance: &api::registry::ProviderLease,
     operations: api::provider::TemporaryGenerationOperations,
 ) -> Result<(), ProviderError> {
+    if instance.invalidated() {
+        return instance.confirm_recovery().await;
+    }
     let release = instance.adapter().release_temporary_generation(operations);
     let primary = match tokio::time::timeout(std::time::Duration::from_secs(10), release).await {
         Ok(Ok(())) => return Ok(()),
@@ -421,7 +424,7 @@ async fn generate(
     let scope = api::InvocationScope::new(owner.clone(), uuid::Uuid::new_v4().to_string());
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
     operations.open = Some(open_operation.context().id().clone());
-    let provider = instance.adapter();
+    let provider = instance.admit(ProviderOperation::ThreadOpen, None)?;
     let opened = observe_operation(
         &open_operation,
         &cancellation,
@@ -457,13 +460,18 @@ async fn generate(
     let opened = opened?;
 
     let binding = opened.binding.id;
+    if !instance.claim(&binding) {
+        let conflict = ProviderError::Execution(api::ExecutionFault::ownership_conflict());
+        shutdown_after_cleanup_failure(instance, conflict.clone()).await?;
+        return Err(conflict);
+    }
     operations.binding = Some(binding.clone());
     let mut events = opened.events;
     let result = async {
         let catalog_operation = OperationControl::fresh(ProviderOperation::ModelList)?;
         operations.models = Some(catalog_operation.context().id().clone());
         let model = resolve_model(
-            provider.as_ref(),
+            instance.admit(ProviderOperation::ModelList, Some(&binding))?,
             &catalog_operation,
             &cancellation,
             &binding,
@@ -479,7 +487,7 @@ async fn generate(
             api::ProviderPhase::Observation,
             api::FailureDisposition::Uncertain,
             invoke(
-                provider.as_ref(),
+                instance.session(&binding),
                 &submit_operation,
                 &binding,
                 &mut events,
@@ -520,8 +528,11 @@ async fn generate(
     // The retained worker collects the binding even when its spare is dropped unused.
     let close_operation = OperationControl::fresh(ProviderOperation::ThreadClose)?;
     operations.close = Some(close_operation.context().id().clone());
-    let closed = match close(provider.as_ref(), &close_operation, &binding, &mut events).await {
-        Ok(()) => Ok(()),
+    let closed = match close(instance.session(&binding), &close_operation, &mut events).await {
+        Ok(()) => {
+            instance.session(&binding).retire();
+            Ok(())
+        }
         Err(primary) => shutdown_after_cleanup_failure(instance, primary).await,
     };
     match (result, closed) {
@@ -590,7 +601,7 @@ async fn wait_for_input(
     reason = "the invocation borrows its active operation, event stream, and validator independently"
 )]
 async fn invoke(
-    provider: &dyn api::provider::Provider,
+    session: api::registry::ProviderSession,
     operation: &OperationControl,
     binding: &api::BindingId,
     events: &mut api::events::ProviderEventStream,
@@ -644,7 +655,7 @@ async fn invoke(
         host_effects: callbacks,
     };
     let (accepted, text) = tokio::try_join!(
-        provider.turn_start(operation.context(), binding, prompt),
+        session.turn_start(operation.context(), prompt),
         collect(events, binding, &scope, &submission_id, &attempt_id)
     )?;
     if accepted.submission_id != submission_id {
@@ -738,13 +749,12 @@ async fn observe_operation<T>(
 
 /// Drain the sole stream through collection so cancellation cannot block native publishers.
 async fn close(
-    provider: &dyn api::provider::Provider,
+    session: api::registry::ProviderSession,
     control: &OperationControl,
-    binding: &api::BindingId,
     events: &mut api::ProviderEventStream,
 ) -> Result<(), ProviderError> {
     let context = control.context();
-    let collection = provider.thread_close(context.clone(), binding);
+    let collection = session.thread_close(context.clone());
     tokio::pin!(collection);
     let mut stream_open = true;
     loop {

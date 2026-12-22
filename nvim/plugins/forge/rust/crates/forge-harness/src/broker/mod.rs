@@ -866,12 +866,13 @@ impl ForegroundSignal {
 }
 
 /// Specify whether native settlement exists for the collected invocation.
-#[derive(Clone, Copy)]
 pub(crate) enum SettlementRequirement {
     /// A dispatched invocation must provide its native settlement ticket.
     Native,
     /// Positive receipt retirement proved collection completed before dispatch.
     CollectedUndispatched,
+    /// Instance disposal can prove collection when an interrupted turn has no native ticket.
+    LostBinding(Arc<Provider>),
 }
 
 /// Describe the next service action after a short broker state transition.
@@ -1349,6 +1350,8 @@ impl ForegroundJob {
                     None => match requirement {
                         SettlementRequirement::Native => Err(SettlementError::Unavailable),
                         SettlementRequirement::CollectedUndispatched => Ok(()),
+                        SettlementRequirement::LostBinding(provider) => provider
+                            .await_disposal().await.map_err(SettlementError::Provider),
                     },
                 };
                 if result.is_ok() {
@@ -1712,8 +1715,7 @@ struct ProviderRuntimeKey {
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ProviderRuntimeOwner {
     Discovery(PathBuf),
-    SharedSessions,
-    Session(String),
+    Session(forge_provider_api::registry::SessionRuntimeKey),
 }
 
 /// Select the creation policy that differs from normal conversation startup.
@@ -1894,17 +1896,16 @@ impl BrokerRuntime {
         &self,
         launch: &ProviderLaunch,
         session_id: &str,
+        previous: Option<&Provider>,
     ) -> Result<Arc<RootProviderRuntime>> {
         let workspace = match &self.workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => path,
         };
         let configured = self.configured_provider_launch(launch.clone());
-        let owner = if self.provider_instances.shares_sessions(&configured.kind) {
-            ProviderRuntimeOwner::SharedSessions
-        } else {
-            ProviderRuntimeOwner::Session(session_id.to_owned())
-        };
-        self.acquire_runtime(configured, owner, workspace)
+        let owner = ProviderRuntimeOwner::Session(
+            self.provider_instances.runtime_key(&configured.kind, session_id),
+        );
+        self.acquire_runtime(configured, owner, workspace, previous)
     }
 
     fn acquire_runtime(
@@ -1912,10 +1913,11 @@ impl BrokerRuntime {
         configured: ProviderLaunch,
         owner: ProviderRuntimeOwner,
         workspace: &std::path::Path,
+        previous: Option<&Provider>,
     ) -> Result<Arc<RootProviderRuntime>> {
         let purpose = match &owner {
             ProviderRuntimeOwner::Discovery(_) => forge_provider_api::registry::ProviderPurpose::Discovery,
-            ProviderRuntimeOwner::Session(_) | ProviderRuntimeOwner::SharedSessions => {
+            ProviderRuntimeOwner::Session(_) => {
                 forge_provider_api::registry::ProviderPurpose::Session
             }
         };
@@ -1942,14 +1944,17 @@ impl BrokerRuntime {
             slot.clone()
         };
         let result = reservation.get_or_init(|| {
-            let provider = Provider::acquire(
-                &self.provider_instances,
-                purpose,
-                configured,
-                self.permission_coordinator.clone(),
-                self.data_root.clone(),
-                workspace,
-            )?;
+            let provider = match previous {
+                Some(provider) => provider.replacement(&self.provider_instances, configured, workspace),
+                None => Provider::acquire(
+                    &self.provider_instances,
+                    purpose,
+                    configured,
+                    self.permission_coordinator.clone(),
+                    self.data_root.clone(),
+                    workspace,
+                ),
+            }?;
             Ok(Arc::new(RootProviderRuntime::new(
                 provider,
                 self.trace.clone(),
@@ -2002,7 +2007,7 @@ impl BrokerRuntime {
     pub(crate) fn discovery_provider(&self, provider: &str, workspace: &str) -> Result<Arc<Provider>> {
         let launch = self.configured_provider_launch_for_workspace(self.provider_launch(provider)?, workspace)?;
         let owner = ProviderRuntimeOwner::Discovery(PathBuf::from(workspace));
-        Ok(self.acquire_runtime(launch, owner, Path::new(workspace))?.provider.clone())
+        Ok(self.acquire_runtime(launch, owner, Path::new(workspace), None)?.provider.clone())
     }
 
     /// Locate the interactive bridge a saved session acquires when it opens.
@@ -2013,7 +2018,7 @@ impl BrokerRuntime {
     ) -> Result<Arc<Provider>> {
         let launch = self.provider_launch(provider)?;
         Ok(self
-            .provider_runtime(&launch, session_id)?
+            .provider_runtime(&launch, session_id, None)?
             .provider
             .clone())
     }
@@ -2560,7 +2565,7 @@ impl HarnessBroker {
         &mut self,
     ) -> Result<Arc<crate::provider::session_execution::SessionObservationInbox>> {
         let launch = self.runtime.provider_launch(&self.session.provider)?;
-        let runtime = self.runtime.provider_runtime(&launch, &self.session.id)?;
+        let runtime = self.runtime.provider_runtime(&launch, &self.session.id, Some(&self.provider))?;
         let inbox = runtime
             .execution
             .observer(crate::provider::ThreadOwner::root(&self.session.id))?;
@@ -3127,7 +3132,7 @@ impl HarnessBroker {
                 &preference_for_session(&session, None),
             )?;
         }
-        let provider_runtime = runtime.provider_runtime(&request.provider, &session.id)?;
+        let provider_runtime = runtime.provider_runtime(&request.provider, &session.id, None)?;
         let provider = provider_runtime.provider.clone();
         // Only an attached editor starts its binding immediately. Deferred owners
         // resolve resources at first use, after any intervening configuration changes.

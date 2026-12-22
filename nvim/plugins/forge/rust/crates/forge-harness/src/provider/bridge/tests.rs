@@ -851,11 +851,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         provider.shutdown().await?;
         assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
-        assert!(matches!(
-            observer.await?,
-            Err(ProviderError::Execution(failure))
-                if failure == forge_provider_api::ExecutionFault::CompletionUnconfirmed
-        ));
+        observer.await??;
         native.shutdown_failed.store(false, Ordering::Release);
         *stage.lock().unwrap() = "second shutdown";
         provider.shutdown().await?;

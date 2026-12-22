@@ -52,8 +52,8 @@ pub(crate) enum InputAbandonment {
     /// Host admission retracted the input before native dispatch, or the provider confirmed
     /// retraction of its output-free native history.
     Retracted,
-    /// Configuration collection stopped admission before native dispatch.
-    Reconfigured,
+    /// Session replacement leaves the input eligible after a proven non-dispatch.
+    ReturnToQueue,
     /// The owner closed while this input still had preparation left.
     Shutdown,
 }
@@ -446,7 +446,7 @@ impl InputReceipts {
                 let retirement = match reason {
                     InputAbandonment::FollowUp
                     | InputAbandonment::Paused
-                    | InputAbandonment::Reconfigured
+                    | InputAbandonment::ReturnToQueue
                     | InputAbandonment::Shutdown => tracked.submission.retire_prepared_for_queue(),
                     InputAbandonment::Cancelled
                     | InputAbandonment::Superseded
@@ -465,7 +465,7 @@ impl InputReceipts {
                         | InputAbandonment::Retracted => None,
                         InputAbandonment::FollowUp
                         | InputAbandonment::Paused
-                        | InputAbandonment::Reconfigured
+                        | InputAbandonment::ReturnToQueue
                         | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
                     },
                 };
@@ -479,7 +479,7 @@ impl InputReceipts {
                     ),
                     InputAbandonment::FollowUp
                     | InputAbandonment::Paused
-                    | InputAbandonment::Reconfigured
+                    | InputAbandonment::ReturnToQueue
                     | InputAbandonment::Shutdown
                     | InputAbandonment::Superseded => false,
                 };
@@ -555,7 +555,7 @@ impl InputReceipts {
             }
             InputReceiptFact::Abandoned {
                 reason:
-                    InputAbandonment::Reconfigured
+                    InputAbandonment::ReturnToQueue
                     | InputAbandonment::Shutdown
                     | InputAbandonment::FollowUp
                     | InputAbandonment::Paused,

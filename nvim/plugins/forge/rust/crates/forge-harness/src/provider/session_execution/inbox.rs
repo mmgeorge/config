@@ -22,6 +22,7 @@ pub(crate) struct SessionObservationInbox {
     /// Wakes the session-wide intake when events arrive or the last foreground claim ends.
     unclaimed_ready: Notify,
     closed: AtomicBool,
+    binding_lost: AtomicBool,
     receipts: InboxReceipts,
     // One inbox belongs to one binding. Its validated descendants and continuations
     // share the parent exchange fence, while individual grants retain the full turn.
@@ -29,6 +30,16 @@ pub(crate) struct SessionObservationInbox {
 }
 
 impl SessionObservationInbox {
+    /// Determine whether native instance disposal retired the binding.
+    pub(crate) fn binding_lost(&self) -> bool {
+        self.binding_lost.load(Ordering::Acquire)
+    }
+
+    /// Record retirement before waking the foreground waiter or closing the inbox.
+    pub(super) fn mark_binding_lost(&self) {
+        self.binding_lost.store(true, Ordering::Release);
+    }
+
     /// Match only the native loss already owned by this generation's observer.
     pub(crate) fn is_terminal_failure(&self, error: &crate::error::HarnessError) -> bool {
         let Some(ObservationEnd::Lost { failure }) = self.end() else {

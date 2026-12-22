@@ -60,7 +60,7 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&id);
         let supports_adoption = !retained
-            && self.instance.shared()
+            && self.instance.supports_fork_handoff()
             && self
                 .capability_report(&source)
                 .await
@@ -125,7 +125,6 @@ impl ProviderBridge {
         request: super::super::ProviderForkRequest,
         operation: &OperationControl,
     ) -> Result<ProviderForkResult, ProviderError> {
-        let native = self.binding_collection.adapter();
 
         // Build an independent owner and configure everything the new binding will expose.
         let _admission = self.provider_shared().await;
@@ -164,7 +163,7 @@ impl ProviderBridge {
                 },
                 binding: None,
             },
-            native.thread_fork_open(
+            self.binding_collection.fork_source(&source)?.thread_fork_open(
                 context.clone(),
                 ForkOpenRequest {
                     source,
@@ -183,7 +182,6 @@ impl ProviderBridge {
         let opened = host
             .open_operation
             .adopt_fork(
-                native.as_ref(),
                 &self.core_events,
                 &context,
                 *opened,

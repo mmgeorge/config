@@ -76,6 +76,7 @@ pub(super) struct AdmissionFacts {
     pub(super) restart_active: bool,
     /// The provider's observation stream has closed.
     pub(super) observation_closed: bool,
+    pub(super) binding_lost: bool,
     /// A command is active.
     pub(super) command_active: bool,
     /// The active command closes tool admission.
@@ -178,10 +179,11 @@ impl Admission {
         // nowhere on screen for the length of the restart.
         let queue_during_cleanup = !facts.command_active
             && !facts.storage_failed
-            && matches!(
-                facts.execution,
-                ExecutionState::Stopping | ExecutionState::Retiring | ExecutionState::Restarting
-            )
+            && (facts.binding_lost
+                || matches!(
+                    facts.execution,
+                    ExecutionState::Stopping | ExecutionState::Retiring | ExecutionState::Restarting
+                ))
             && matches!(
                 facts.next_command,
                 Some(NextCommand::QueueOnly | NextCommand::Cancel)
@@ -191,6 +193,7 @@ impl Admission {
             || (!facts.command_active
                 && !facts.restart_active
                 && !facts.observation_closed
+                && !facts.binding_lost
                 && !matches!(
                     facts.execution,
                     ExecutionState::Stopping | ExecutionState::Retiring
@@ -216,12 +219,15 @@ impl Admission {
             && !facts.automatic_repair_active;
         let restart_idle = !facts.command_active
             && facts.turn.is_none()
-            && !facts.turn_queued
+            && (!facts.turn_queued || facts.binding_lost)
             && !facts.input_delivery_active
             && !facts.steering_active
             && background_idle;
-        let foreground_free =
-            facts.turn.is_none() && !facts.failed_turn_collecting && !facts.storage_failed && ready;
+        let foreground_free = facts.turn.is_none()
+            && !facts.failed_turn_collecting
+            && !facts.storage_failed
+            && !facts.binding_lost
+            && ready;
         // A task's input waits while a stop still settles the work it replaces: admitted then, it
         // found the old exchange still owing collected results and failed at once. A queued
         // prompt does not wait, because a prompt sent after Stop starts while the interrupt may
@@ -235,6 +241,7 @@ impl Admission {
             && !facts.input_delivery_active
             && !facts.steering_active
             && !facts.storage_failed
+            && !facts.binding_lost
             && ready;
         Self {
             bypass_stop: None,
@@ -250,6 +257,7 @@ impl Admission {
                 && !facts.inbox_closed
                 && !facts.storage_failed
                 && !facts.restart_active
+                && !facts.binding_lost
                 && ready
                 && !facts.command_closes_tools,
             cancel_automatic_checks: !ready
@@ -261,10 +269,12 @@ impl Admission {
                 && !facts.check_tools_queued,
             open_check_tools: !facts.owner_closed
                 && !facts.storage_failed
+                && !facts.binding_lost
                 && ready
                 && !facts.command_closes_tools,
             retry_deferred_configuration: !facts.owner_closed
                 && !facts.command_active
+                && !facts.binding_lost
                 && !commands_waiting,
             task_delivery: if facts.execution == ExecutionState::Failed {
                 TaskDeliveryGate::Unavailable
@@ -340,6 +350,7 @@ impl ExchangeDriver {
             storage_failed: self.commands.storage_unavailable(),
             restart_active: self.observation_recovery.active(),
             observation_closed: services.observer.session_events().is_closed(),
+            binding_lost: services.binding_lost(),
             command_active: command.is_some(),
             command_closes_tools: command.is_some_and(ActiveCommand::closes_tool_admission),
             command_preserves_checks: matches!(command, Some(ActiveCommand::NativeCommand(run)) if run.preserves_checks()),

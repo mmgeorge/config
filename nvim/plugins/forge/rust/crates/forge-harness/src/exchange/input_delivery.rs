@@ -977,36 +977,32 @@ impl InputDeliveryRun {
                     return Err(OperationFailure::StorageUncommitted);
                 }
                 let (execution, events) = match result {
-                    Ok(result)
-                        if result.response.error().is_some_and(|error| {
-                            matches!(error.code.as_str(), "turn_retracted" | "turn_reconfigured")
-                        }) =>
-                    {
-                        let input = receipts
-                            .apply(
-                                InputReceiptFact::Abandoned {
-                                    submission: submission.receipt_id().clone(),
-                                    reason: if result
-                                        .response
-                                        .error()
-                                        .is_some_and(|error| error.code == "turn_reconfigured")
-                                    {
-                                        InputAbandonment::Reconfigured
-                                    } else {
-                                        InputAbandonment::Retracted
+                    Ok(result) => {
+                        let error = result.response.error();
+                        let reason = match error.map(|error| error.code.as_str()) {
+                            Some("turn_retracted") => Some(InputAbandonment::Retracted),
+                            Some("turn_reconfigured" | "provider_session_lost") => {
+                                Some(InputAbandonment::ReturnToQueue)
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = reason {
+                            let input = receipts
+                                .apply(
+                                    InputReceiptFact::Abandoned {
+                                        submission: submission.receipt_id().clone(),
+                                        reason,
                                     },
-                                },
-                                services,
-                            )
-                            .map_err(|error| OperationFailure::Domain(error.into()))?;
-                        return Ok(InputDeliveryProgress::Finished {
-                            events: result.event,
-                            input,
-                            completion: None,
-                        });
-                    }
-                    Ok(result) => (
-                        match result.response.error() {
+                                    services,
+                                )
+                                .map_err(|error| OperationFailure::Domain(error.into()))?;
+                            return Ok(InputDeliveryProgress::Finished {
+                                events: result.event,
+                                input,
+                                completion: None,
+                            });
+                        }
+                        let execution = match error {
                             None => InputExecutionResult::Completed,
                             Some(error) if error.code == "turn_cancelled" => {
                                 InputExecutionResult::Cancelled
@@ -1015,9 +1011,9 @@ impl InputDeliveryRun {
                                 InputExecutionResult::Refused(error.message.clone())
                             }
                             Some(error) => InputExecutionResult::Failed(error.message.clone()),
-                        },
-                        result.event,
-                    ),
+                        };
+                        (execution, result.event)
+                    }
                     Err(error)
                         if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) =>
                     {
@@ -1379,7 +1375,7 @@ impl InputDeliveryRun {
             InputAbandonment::FollowUp
             | InputAbandonment::Paused
             | InputAbandonment::Retracted
-            | InputAbandonment::Reconfigured
+            | InputAbandonment::ReturnToQueue
             | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
             InputAbandonment::Cancelled | InputAbandonment::Superseded => None,
         };
@@ -1436,7 +1432,7 @@ impl InputDeliveryRun {
                     store.follow_up_if_current(self.input.id.as_str(), guard)
                 }
                 InputAbandonment::Paused
-                | InputAbandonment::Reconfigured
+                | InputAbandonment::ReturnToQueue
                 | InputAbandonment::Shutdown => store.delivery_if_current(
                     self.input.id.as_str(),
                     guard,

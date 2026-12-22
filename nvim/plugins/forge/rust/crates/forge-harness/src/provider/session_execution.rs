@@ -21,6 +21,11 @@ pub(crate) use forge_provider_bridge::session_execution::{
     DeliveryState, ExecutionReadiness, ExecutionState,
 };
 
+/// Losing the binding did not confirm that its host effects stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("host effect collection could not be confirmed after binding loss")]
+pub(crate) struct HostEffectsUnconfirmed;
+
 /// Deliver original-owner activity or an actually committed input receipt to the session owner.
 #[derive(Clone, Debug)]
 pub enum OwnerObservation {

@@ -561,6 +561,7 @@ impl ExchangeDriver {
             || matches!(steering_admission, SteeringAdmission::Closed)
             || self.receiver.is_closed()
             || self.commands.has_pending()
+            || services.binding_lost()
             || services.tasks.configuration_is_uncertain()
             || self.commands.storage_unavailable()
             || self

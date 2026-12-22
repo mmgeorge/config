@@ -1737,6 +1737,18 @@ before any tool or model output, up to five times with delays of 1, 5, 30, 60, a
 waiting. If recovery fails, Forge shows the last attempt's error. Authentication, quota, tool,
 unknown, and potentially partially executed failures do not trigger this retry.
 
+If the provider instance stops during a session, Forge tries to reconnect to the
+same conversation after collecting the old instance. The session history keeps
+partial output, tool results and recorded workspace effects. Forge keeps a known
+terminal result and marks unfinished work `Interrupted`. A confirmed end whose
+result is unavailable shows `Unknown`.
+
+After reconnecting, Forge can send queued prompts and input it knows the
+provider did not consume. Review the saved exchange before asking Forge to
+repeat work it may have started. An explicitly closed or blocked session stays
+closed to new work. If reconnection fails, Forge reports the error and keeps the
+saved conversation available in `/sessions`.
+
 Failed prompt delivery preserves your input and attachments. Your next prompt
 includes earlier input only when Forge knows it was never delivered. Your newest
 instruction can amend or cancel that earlier context. If delivery is uncertain,

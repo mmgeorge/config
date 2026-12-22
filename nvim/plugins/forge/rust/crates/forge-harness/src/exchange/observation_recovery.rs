@@ -34,7 +34,8 @@ pub(super) struct ObservationRecovery {
     replies: Vec<Reply>,
     stage: Stage,
     deadline: Option<tokio::time::Instant>,
-    storage_failed: bool,
+    blocked: bool,
+    closing: bool,
     uncommitted: Option<RecoveryEvidence>,
     demand: RestartDemand,
 }
@@ -108,7 +109,11 @@ impl ObservationRecovery {
         current: &Arc<SessionObservationInbox>,
         reply: Reply,
     ) {
-        if self.storage_failed {
+        if self.closing {
+            let _ = reply.send(Err(ProviderLifecycleFailure::ControllerClosed));
+            return;
+        }
+        if self.blocked {
             let _ = reply.send(Err(ProviderLifecycleFailure::StateUnavailable));
             return;
         }
@@ -164,6 +169,11 @@ impl ObservationRecovery {
         !matches!(self.stage, Stage::Idle | Stage::Failed)
     }
 
+    /// Keep recovery closed once the session owner begins shutdown.
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing
+    }
+
     /// Start resource collection only after prior owner work has settled.
     pub(super) fn advance(
         &mut self,
@@ -171,7 +181,7 @@ impl ObservationRecovery {
         broker: &mut HarnessBroker,
         services: &OwnerServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
-        if self.storage_failed {
+        if self.blocked {
             return Ok(false);
         }
         if matches!(self.stage, Stage::Requested) && quiescent {
@@ -301,8 +311,8 @@ impl ObservationRecovery {
                         }
                         Err(error) => return Err(classify(error)),
                     };
-                    if lease.provider.instance().invalidated() {
-                        lease.provider.instance().confirm_recovery().await
+                    if lease.provider.session_lost() {
+                        lease.provider.await_disposal().await
                             .map_err(|error| classify(error.into()))?;
                     }
                     Ok(Replacement { lease, inbox })
@@ -323,12 +333,12 @@ impl ObservationRecovery {
         )
     }
 
-    /// Fail observers without discarding a live native recovery worker.
-    pub(super) fn fail_storage(&mut self) {
-        self.storage_failed = true;
+    /// Block replacement without discarding a live native recovery worker.
+    pub(super) fn block(&mut self, failure: ProviderLifecycleFailure) {
+        self.blocked = true;
         self.deadline = None;
         for reply in self.replies.drain(..) {
-            let _ = reply.send(Err(ProviderLifecycleFailure::StateUnavailable));
+            let _ = reply.send(Err(failure.clone()));
         }
         if matches!(self.stage, Stage::Requested | Stage::Idle | Stage::Failed) {
             self.stage = Stage::Failed;
@@ -349,12 +359,13 @@ impl ObservationRecovery {
         drop(lease);
     }
 
-    /// Reject a not-yet-started recovery when shutdown closes admission.
+    /// Stop recovery from publishing a replacement after session closure starts.
     ///
     /// Return whether a requested restart was cancelled, because the owner that requested it
     /// still holds execution for that restart and must settle its own state.
     pub(super) fn close_pending(&mut self) -> bool {
-        if matches!(self.stage, Stage::Requested) {
+        self.closing = true;
+        if matches!(self.stage, Stage::Requested | Stage::Draining(_)) {
             self.finish(Err(ProviderLifecycleFailure::ControllerClosed));
             return true;
         }
@@ -414,7 +425,7 @@ impl ObservationRecovery {
             }
             return Err(failure);
         }
-        if self.storage_failed {
+        if self.blocked {
             self.stage = Stage::Failed;
             match event {
                 RecoveryEvent::Collected(Ok(lease)) => self.retain_fenced(lease),
@@ -437,6 +448,12 @@ impl ObservationRecovery {
             }
             return Ok(false);
         }
+        if self.closing {
+            // The in-flight job returned and no longer owns the recovery guards.
+            // Session shutdown owns the collected binding and any pending initialization.
+            self.stage = Stage::Idle;
+            return Err(ProviderLifecycleFailure::ControllerClosed);
+        }
         self.stage = Stage::Idle;
         match event {
             RecoveryEvent::Deadline => unreachable!("deadline retains its original recovery stage"),
@@ -455,7 +472,7 @@ impl ObservationRecovery {
                 broker
                     .clear_effective_capabilities()
                     .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
-                let inbox = if lease.provider.instance().invalidated() {
+                let inbox = if lease.provider.session_lost() {
                     let inbox = broker.replace_invalidated_instance().map_err(|error| {
                         ProviderLifecycleFailure::SessionUnavailable(error.to_string())
                     })?;
@@ -490,7 +507,7 @@ impl ObservationRecovery {
             Stage::Collecting(_) | Stage::Replacing(_) | Stage::Initializing(_)
         ) {
             // An observation result cannot dispose the only handle to native work still running.
-            self.fail_storage();
+            self.block(ProviderLifecycleFailure::StateUnavailable);
             return;
         }
         for reply in self.replies.drain(..) {

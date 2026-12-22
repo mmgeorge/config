@@ -135,13 +135,19 @@ impl ExchangeDriver {
         }
         // Read admission again, because the turn started above changes its facts.
         let run_turn_effects = self.admission(services, state, closed).run_turn_effects;
+        let lost_binding = services.binding_lost();
         if let Some(runtime) = state.foreground.as_mut() {
             let gate = if run_turn_effects {
                 ForegroundEffectGate::Open
             } else {
                 ForegroundEffectGate::CollectionOnly
             };
-            runtime.dispatch_live_effects(broker, gate).await;
+            let live_gate = if lost_binding {
+                ForegroundEffectGate::CollectionOnly
+            } else {
+                gate
+            };
+            runtime.dispatch_live_effects(broker, live_gate).await;
             runtime.run_effects(gate);
         }
     }
@@ -837,13 +843,18 @@ impl ExchangeDriver {
         // commands and later turns never read the failed stream.
         let admission = self.admission(services, state, closed);
         if admission.request_restart {
-            self.recover_after_failure(
-                env, state, step, FailedWork::StreamClosed, Recovery::ReplaceSession,
-            );
+            if services.observer.session_events().binding_lost() {
+                self.recover_after_binding_loss(env, state, step);
+            } else {
+                self.recover_after_failure(
+                    env, state, step, FailedWork::StreamClosed, Recovery::ReplaceSession,
+                );
+            }
         }
         if self.observation_recovery.active() {
             let progress = if self.commands.storage_unavailable() {
-                self.observation_recovery.fail_storage();
+                self.observation_recovery
+                    .block(crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable);
                 self.execution_fail(services);
                 Ok(false)
             } else if admission.restart_idle || self.observation_recovery.started() {
@@ -872,7 +883,7 @@ impl ExchangeDriver {
                     self.execution_restart_begin(services)
                 }
                 Ok(false) => {}
-                Err(error) => self.restart_failed(env, step, error),
+                Err(error) => self.restart_failed(env, state, step, error),
             }
         } else if self.execution_state == ExecutionState::Retiring && admission.restart_idle {
             self.execution_reopen(services);

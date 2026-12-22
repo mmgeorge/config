@@ -1,6 +1,7 @@
 //! Apply provider restart wakes, and own the transitions into and out of a restart.
 
 use super::super::*;
+use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
 
 impl ExchangeDriver {
     /// Apply one provider restart fact.
@@ -18,7 +19,8 @@ impl ExchangeDriver {
             broker, services, ..
         } = env;
         if self.commands.storage_unavailable() {
-            self.observation_recovery.fail_storage();
+            self.observation_recovery
+                .block(ProviderLifecycleFailure::StateUnavailable);
             self.execution_fail(services);
         }
         let result = {
@@ -35,13 +37,14 @@ impl ExchangeDriver {
                     }
                     Err(_) => self.restart_failed(
                         env,
+                        state,
                         step,
                         crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable,
                     ),
                 }
             }
             Ok(false) => {}
-            Err(error) => self.restart_failed(env, step, error),
+            Err(error) => self.restart_failed(env, state, step, error),
         }
         WakeEnd::Finished
     }
@@ -76,9 +79,11 @@ impl ExchangeDriver {
             self.commands.retention_failed(session_id, step);
         }
         if recovery == Recovery::Block(BlockReason::Host) {
-            self.failure_reason.get_or_insert_with(|| {
+            let reason = self.failure_reason.get_or_insert_with(|| {
                 "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.".into()
             });
+            self.observation_recovery
+                .block(ProviderLifecycleFailure::SessionUnavailable(reason.clone()));
         }
         if recovery == Recovery::Block(BlockReason::Host)
             || self.execution_state == ExecutionState::Failed
@@ -101,12 +106,33 @@ impl ExchangeDriver {
             }
             return;
         };
-        if state.retain_failed_work(failed) {
+        if state.retain_failed_work(failed) && !services.binding_lost() {
             queued_turns_reject(
                 &mut state.pending,
                 "the provider is restarting after a failure",
                 env.context(step),
             );
+        }
+        self.request_recovery(env, state, step);
+    }
+
+    /// Reopen a session whose binding has been retired by the instance registry.
+    pub(in crate::exchange::driver) fn recover_after_binding_loss(
+        &mut self,
+        env: &DriverEnv,
+        state: &DriverState,
+        step: u64,
+    ) {
+        tracing::info!(session_id = %env.session_id, step, "native session binding lost");
+        self.request_recovery(env, state, step);
+    }
+
+    fn request_recovery(&mut self, env: &DriverEnv, state: &DriverState, step: u64) {
+        let DriverEnv {
+            session_id, services, ..
+        } = env;
+        if self.observation_recovery.is_closing() {
+            return;
         }
         if let Some(first) = self.observation_recovery
             .request_after_failure(services.observer.session_events(), step)
@@ -121,7 +147,13 @@ impl ExchangeDriver {
             target: "forge::record", event_name = "provider.recovery.requested",
             session_id, step,
         );
-        self.execution_restart_begin(services);
+        // An affected turn still owns its local settlement while the old instance is disposed.
+        // Admission independently fences new work through the provider's lost binding state.
+        if !services.observer.session_events().binding_lost() || state.foreground.is_none() {
+            self.execution_restart_begin(services);
+        } else {
+            services.execution.fence_collection_pending();
+        }
     }
 
     /// Reopen execution after the provider restarted, and release the failed turn it replaced.
@@ -154,6 +186,7 @@ impl ExchangeDriver {
     pub(in crate::exchange::driver) fn restart_failed(
         &mut self,
         env: &DriverEnv,
+        state: &mut DriverState,
         step: u64,
         error: crate::exchange::provider_lifecycle::ProviderLifecycleFailure,
     ) {
@@ -166,6 +199,11 @@ impl ExchangeDriver {
             error,
             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed
         ) {
+            queued_turns_reject(
+                &mut state.pending,
+                "the session controller closed",
+                env.context(step),
+            );
             self.observation_recovery.finish(Err(error));
             self.execution_fail(&env.services);
             return;
@@ -180,6 +218,11 @@ impl ExchangeDriver {
         // cause rather than a generic one.
         let reason = format!(
             "The provider stopped and could not be restarted ({error}). Select the session in /sessions and press Enter to reopen it."
+        );
+        queued_turns_reject(
+            &mut state.pending,
+            "the provider could not be restarted",
+            env.context(step),
         );
         self.observation_recovery.finish(Err(
             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::SessionUnavailable(
