@@ -56,7 +56,68 @@ local M = {}
 ---@field stream_id string
 ---@field target? "prompt"|"summary" Exchange row for a prompt or live activity. Answers use their stream.
 
----Open the exact saved transcript message under the cursor, when one exists.
+---Locate the row in the attached transcript, including answers still streaming.
+---@param message ForgeInlineMessageAddress
+---@param transcript table
+local function message_row(message, transcript)
+  local exchange = message.exchange_id
+  local sequence = transcript.sequence
+  local function row(id)
+    local node = sequence.node[id]
+    if not node or node.entry.row_count == 0 then return end
+    local _, offset = sequence:position(id)
+    return require("forge.buffer").physical_row(transcript, offset) + 1
+  end
+  if message.target then
+    return row(exchange .. ":" .. message.target) or row(exchange .. ":prompt")
+  end
+  -- Live and saved answers share the provider turn's content block identity.
+  local item, turn = message.stream_id:match("^message:((.+):message:%d+)$")
+  if turn then return row(turn .. ":content:" .. item) end
+end
+
+---@param message ForgeInlineMessageAddress
+---@param source integer
+local function discussion_destination(message, source)
+  local buffer = vim.api.nvim_win_get_buf(source)
+  local function focus(window, transcript)
+    if not vim.api.nvim_win_is_valid(source) or vim.api.nvim_win_get_buf(source) ~= buffer
+      or not window or not vim.api.nvim_win_is_valid(window)
+      or vim.api.nvim_win_get_tabpage(window) ~= vim.api.nvim_get_current_tabpage()
+      or vim.api.nvim_win_get_buf(window) ~= transcript.buffer then return end
+    local jump = require("forge.infra.jump")
+    jump.link(window, jump.push(source))
+    vim.api.nvim_set_current_win(window)
+    local row = message_row(message, transcript)
+    if not row then return end
+    vim.api.nvim_win_set_cursor(window, { row, 0 })
+    vim.cmd("normal! zvzz")
+  end
+  local function live(state)
+    local presentation = state.presentation
+    if not presentation then return end
+    local selected = vim.api.nvim_get_current_win()
+    local function reveal()
+      if state.presentation ~= presentation or vim.api.nvim_get_current_win() ~= selected then return end
+      focus(state.transcript_win, presentation.transcript)
+    end
+    if presentation.timeline_key ~= "main" or state.selected_agent_run_id then
+      require("forge.views.harness.controller").select_agent("main", nil, state)
+      presentation.sync(reveal)
+    elseif presentation.ready then
+      reveal()
+    else
+      presentation.when_rendered(function(rendered)
+        if rendered then vim.schedule(reveal) end
+      end)
+    end
+  end
+  return { open_mode = "tab", on_open = live, on_saved = function(view)
+    focus(assert(view.destination).window, view.transcript)
+  end }
+end
+
+---Open the discussion even when the selected message has no visible row.
 ---@param window integer
 ---@return boolean
 function M.jump(window)
@@ -64,7 +125,7 @@ function M.jump(window)
   if comments.suggestion_at_cursor(window) then return false end
   local message = comments.message_at_cursor(window)
   if not message then return false end
-  require("forge.views.harness.saved_navigation").open_message(message, window)
+  require("forge.views.harness.session_navigation").resume(message.session_id, discussion_destination(message, window))
   return true
 end
 

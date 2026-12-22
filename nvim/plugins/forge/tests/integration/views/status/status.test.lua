@@ -1424,7 +1424,9 @@ T["a saved change suggestion restores its source and asks before applying from t
     eq(buffer.find_row(replica.buffer, "fn new() {}"), row + 1)
   end
   local jumps = {}
-  stub(require("forge.views.harness.saved_navigation"), "open_message", function(address)
+  stub(require("forge.views.harness.session_navigation"), "resume", function(id)
+    local address = require("forge.draft_comments").message_at_cursor(window)
+    eq(id, address.session_id)
     jumps[#jumps + 1] = address.stream_id
   end)
   for _, key in ipairs({ "<CR>", "." }) do
@@ -1645,7 +1647,10 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local answer = assert(buffer.find_row(replica.buffer, "Saved answer"))
   vim.api.nvim_win_set_cursor(0, { answer, 0 })
   local address
-  stub(require("forge.views.harness.saved_navigation"), "open_message", function(value) address = value end)
+  stub(require("forge.views.harness.session_navigation"), "resume", function(id)
+    eq(id, "origin")
+    address = require("forge.draft_comments").message_at_cursor(vim.api.nvim_get_current_win())
+  end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
   eq(address, { session_id = "origin", exchange_id = "42", stream_id = "answer" })
 end

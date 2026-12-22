@@ -726,8 +726,10 @@ base commit changes, the discussion remains available in Harness history.
 Forge keeps the reviewed file in its private checkpoint store. Threads on
 identical content share one copy.
 
-Press `Enter` or `.` outside the suggestion on a question or answer to jump to that exact message in
-the discussion's timeline. On a working row, the same keys jump to that
+Press `Enter` or `.` outside a suggestion to open the discussion, even while
+the answer is streaming. Forge jumps to the selected question or answer
+when it has a visible row. Otherwise the timeline stays open at its current
+position. On a working row, the same keys jump to that
 exchange's activity heading. If the exchange is still queued and has no
 heading yet, Forge focuses its prompt. Forge reuses an open tab and resumes the discussion if it needs to
 open the session. If another editor holds the lease, Forge shows the saved

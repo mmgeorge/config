@@ -825,6 +825,7 @@ end
 
 ---@class ForgeHarnessSessionResume : ForgeHarnessSessionActivation
 ---@field on_failed? fun(failure: string) Report an opening failure to the initiating view.
+---@field on_saved? fun(view: ForgeSavedTranscriptView) Receive the read-only destination after attachment.
 ---@field on_abandoned? fun() Release the initiating view when the opening is superseded.
 
 ---Check whether the editor already displays this session.
@@ -867,7 +868,7 @@ function M.resume(session_id, options)
       if settled then settled() end
       vim.api.nvim_set_current_win(assert(saved_view.destination).window)
       saved_view.on_execution_settled = options and options.on_execution_settled
-      saved_navigation.retry(saved_view, options and options.on_open, options and options.on_failed)
+      saved_navigation.retry(saved_view, options)
       return
     end
   end
@@ -915,7 +916,7 @@ function M.resume(session_id, options)
       startup.finish("abandoned")
       if options and options.on_abandoned then options.on_abandoned() end
     end,
-    saved = not (options and options.on_open) and function(result, current, settle)
+    saved = (not options or not options.on_open or options.on_saved) and function(result, current, settle)
       startup.finish("saved")
       saved_transcript.prepare(result, current, function(view, failure)
         settle()
@@ -927,10 +928,12 @@ function M.resume(session_id, options)
           if not installed then
             saved_transcript.release(view)
             failed(install_failure or "Could not replace Harness with the saved transcript")
+            return
           end
         else
           saved_navigation.open_tab(view, source_tab)
         end
+        if options and options.on_saved then options.on_saved(view) end
       end)
     end or nil,
   }, false)

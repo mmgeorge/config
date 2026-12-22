@@ -5483,9 +5483,12 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
     { exchange_id = "10", prompt = "Same question", prompt_stream_id = "a" },
     { exchange_id = "11", prompt = "Same question", prompt_stream_id = "b", active_state = "running" },
   }, "thread")
+  local selected
+  stub(require("forge.draft_comments"), "message_at_cursor", function() return selected end)
   local function jump(message, row)
     vim.api.nvim_set_current_win(source)
-    require("forge.views.harness.saved_navigation").open_message(assert(message), source)
+    selected = assert(message)
+    eq(require("forge.shared.inline_thread").jump(source), true)
     wait_until(function()
       local state = tabs.session.harness_by_id.thread
       return state and vim.api.nvim_get_current_win() == state.transcript_win
@@ -5504,6 +5507,91 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
   eq(state.selected_agent_run_id, nil)
   eq(state.presentation.timeline_key, "main")
   tabs.host:expect_no_request(rpc.session.transcript_get)
+end
+
+T["a streaming answer opens its live row without reading saved history"] = function()
+  local tabs = session_tabs({
+    { id = "12:prompt", text = { "Weather?" }, metadata = { transcript_exchange = "12" } },
+    { id = "rain:content:rain:message:1", text = { "Cloudy" }, metadata = { transcript_exchange = "12" } },
+    { id = "12:tool", text = { "Forecast" }, metadata = { transcript_exchange = "12" } },
+  })
+  local source = vim.api.nvim_get_current_win()
+  local message = { session_id = "weather", exchange_id = "12", stream_id = "message:rain:message:1" }
+  stub(require("forge.draft_comments"), "message_at_cursor", function() return message end)
+  eq(require("forge.shared.inline_thread").jump(source), true)
+  wait_until(function()
+    return vim.api.nvim_get_current_line() == "Cloudy"
+  end, "streaming answer did not open")
+  tabs.host:expect_no_request(require("forge.rpc").session.transcript_get)
+  eq(require("forge.infra.jump").back(vim.api.nvim_get_current_win()), true)
+  eq(vim.api.nvim_get_current_win(), source)
+  tabs.failures:assert_none()
+end
+
+T["a missing answer still opens the session and allows a second jump"] = function()
+  local tabs = session_tabs()
+  local source = vim.api.nvim_get_current_win()
+  stub(require("forge.draft_comments"), "message_at_cursor", function()
+    return { session_id = "garden", exchange_id = "8", stream_id = "message:seed:message:1" }
+  end)
+  for _ = 1, 2 do
+    eq(require("forge.shared.inline_thread").jump(source), true)
+    wait_until(function()
+      local state = tabs.registry.garden
+      return state and vim.api.nvim_get_current_win() == state.transcript_win
+    end, "discussion did not open")
+    eq(require("forge.infra.jump").back(vim.api.nvim_get_current_win()), true)
+  end
+  tabs.failures:assert_none()
+end
+
+T["discussion navigation reuses a read-only tab while another editor holds the session"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local source = vim.api.nvim_get_current_win()
+  stub(require("forge.draft_comments"), "message_at_cursor", function()
+    return { session_id = "lake", exchange_id = "42", stream_id = "message:tide:message:1" }
+  end)
+  tabs.host:handle(rpc.session.resume, function(request)
+    request:fail("busy", { code = "session_lease_conflict", data = { session_id = "lake" } })
+  end)
+  tabs.host:respond(rpc.session.transcript_get, {
+    session = tabs.snapshot("lake").session, target = {}, block = {
+      mock_client.recording("expanded-prompt.json"),
+      { id = "tide:content:tide:message:1", text = { "Low water" }, metadata = { transcript_exchange = "42" } },
+    },
+  })
+  local destination
+  for _ = 1, 2 do
+    eq(require("forge.shared.inline_thread").jump(source), true)
+    wait_until(function() return vim.api.nvim_get_current_line() == "Low water" end, "saved answer did not open")
+    destination = destination or vim.api.nvim_get_current_win()
+    eq(vim.api.nvim_get_current_win(), destination)
+    eq(require("forge.infra.jump").back(destination), true)
+  end
+  tabs.failures:assert_none()
+end
+
+T["a superseded discussion releases its provisional transcript"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local source = vim.api.nvim_get_current_win()
+  local message = { session_id = "forest", exchange_id = "7", stream_id = "message:tree:message:1" }
+  stub(require("forge.draft_comments"), "message_at_cursor", function() return message end)
+  tabs.host:defer(rpc.session.resume)
+  local discussion = require("forge.shared.inline_thread")
+  discussion.jump(source)
+  local older = tabs.host:take(rpc.session.resume)
+  message = { session_id = "river", exchange_id = "8", stream_id = "message:fish:message:1" }
+  discussion.jump(source)
+  local newer = tabs.host:take(rpc.session.resume)
+  older:reply(tabs.attached(older, tabs.snapshot("forest")))
+  newer:reply(tabs.attached(newer, tabs.snapshot("river")))
+  wait_until(function() return tabs.registry.river and tabs.registry.river.presentation.ready end, "missing session")
+  eq(tabs.registry.forest, nil)
+  assert(vim.iter(tabs.host.requests):any(function(request)
+    return request.spec.method == rpc.method_name(rpc.active.document) and request.spec.session_id == "forest"
+      and request.spec.params.operation == "close"
+      and request.spec.params.document == older.spec.params.attachment.document_id
+  end), "superseded discussion stayed attached")
 end
 
 local function submit_last(tabs)

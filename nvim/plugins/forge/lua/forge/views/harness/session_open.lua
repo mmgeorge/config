@@ -42,7 +42,7 @@ end
 ---@param result table?
 ---@param requested ForgeHarnessAttachmentRequest?
 function M.release_attachment(result, requested)
-  if not (requested and result and result.session and type(result.attachment) == "table"
+  if not (requested and result and result.session and result.session.id and type(result.attachment) == "table"
     and result.attachment.request_id == requested.request_id) then return end
   rpc.active.document(result.session.id, { operation = "close", document = requested.document_id }, function() end)
 end
@@ -73,7 +73,6 @@ end
 ---@field expected_id? string
 ---@field startup? ForgeHarnessStartupTrace
 ---@field render_window? integer
----@field saved_focus? { exchange_id: string, stream_id: string }
 ---@field owns_destination? ForgeHarnessOpenCurrent
 ---@field live fun(result: table)
 ---@field saved? ForgeHarnessSavedOpening
@@ -133,10 +132,12 @@ function M.open(attempt, initialize)
     if not failure then
       if not (result and result.session and result.session.id
         and (not attempt.expected_id or result.session.id == attempt.expected_id)) then
+        M.release_attachment(result, attachment)
         finish(attempt.failed, "Harness returned a different session than requested")
         return
       end
       if not M.bind_attachment(result, attachment) then
+        M.release_attachment(result, attachment)
         finish(attempt.failed, "Harness returned a document for a different opening")
         return
       end
@@ -155,7 +156,6 @@ function M.open(attempt, initialize)
     if not render_window or not vim.api.nvim_win_is_valid(render_window) then render_window = destination.window end
     rpc.session.transcript_get(target, {
       width = width.capture(render_window),
-      focus = attempt.saved_focus,
     }, function(saved, read_failure)
       if not current() then return end
       if read_failure then

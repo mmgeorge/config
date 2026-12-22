@@ -10,6 +10,8 @@ The owner publishes snapshots and changes to the editor. A replacement owner sta
 
 An interactive open reserves the document and view identities in Neovim. The host starts the provider and prepares the transcript concurrently. The reply includes the document, input queue and publication position, so the editor can attach without fetching them again. Readiness can arrive in that reply or in a later event. Neovim checks both the opening request and the owner epoch before applying it.
 
+Discussion links resume the session by ID. The editor releases an attachment if the opening is superseded or the reply fails validation. Once the view owns the transcript, the editor looks for the selected message in its rendered blocks. A streaming answer can appear there before it reaches saved history. A missing row leaves the session open.
+
 For a new interactive conversation the broker keeps the reserved session in memory until the exchange owner accepts the provider binding. The owner inserts the conversation with its native identity before releasing queued input. A failed launch leaves the draft with the live owner and creates no empty conversation in the catalog.
 
 A fork reserves a separate owner for the child. The child starts with its own [permission policy](permissions.md#access-and-approval) resolved from destination settings. Ordinary forks and asides ask the provider to copy its latest available conversation state when the source binding supports live forks. The source owner can keep running during that copy. A provider that supports only checkpoint forks needs a completed checkpoint. Historical forks always use the selected checkpoint.
