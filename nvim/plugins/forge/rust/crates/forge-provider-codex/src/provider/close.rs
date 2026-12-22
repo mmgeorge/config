@@ -247,38 +247,87 @@ impl CodexProvider {
         Ok(())
     }
 
-    /// Kill the binding's own app-server and forget the binding without native settlement.
-    ///
-    /// `thread_open` starts one app-server per binding, and that binding's subagent threads run
-    /// inside it, so ending the process ends every native thread and tool the binding owns.
-    pub(super) async fn terminate_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let session = match self.bindings.lock_unpoisoned().get(binding).cloned() {
-            Some(session) => session,
-            None => return Ok(()),
-        };
-        session.closing.store(true, Ordering::Release);
-        session.fenced.store(true, Ordering::Release);
-        session.forced.store(true, Ordering::Release);
-        let runtime = session.runtime.lock().await.clone();
-        runtime.shutdown().await.map_err(|error| {
-            crate::error::shutdown_runtime_failure(
-                error,
-                ProviderOperation::ThreadClose,
-                ProviderFailureKind::Runtime,
-            )
-        })?;
-        session.sink.fail(events::EventDeliveryError::Closed);
-        self.closed_bindings.lock().await.insert(binding.clone());
-        self.bindings.lock_unpoisoned().remove(binding);
-        self.fork_targets
+    /// Fence and end this adapter's conversation, provisional and discovery transports.
+    pub(super) async fn terminate_native(&self) -> Result<(), ProviderError> {
+        self.closed.store(true, Ordering::Release);
+        self.records.registry.close_admission();
+        let openings = self
+            .pending
             .lock()
             .await
-            .retain(|_, target| target.source_binding.as_ref() != Some(binding));
-        let mut owners = self.owners.lock().await;
-        if owners.get(&session.owner) == Some(binding) {
-            owners.remove(&session.owner);
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let bindings = self
+            .bindings
+            .lock_unpoisoned()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for session in &bindings {
+            session.closing.store(true, Ordering::Release);
+            session.fenced.store(true, Ordering::Release);
+            session.forced.store(true, Ordering::Release);
+            session.sink.fail(events::EventDeliveryError::Closed);
         }
+
+        let mut errors = Vec::new();
+        for opening in openings {
+            let rpc = opening.rpc.lock().await.clone();
+            Self::end_runtime(&opening.runtime, rpc, &mut errors).await;
+        }
+        for session in bindings {
+            let binding = &session.binding.id;
+            drop(self.pending_inputs.fence_binding(binding));
+            let runtime = session.runtime.lock().await.clone();
+            let rpc = session.rpc.lock().await.shared();
+            let previous = errors.len();
+            Self::end_runtime(&runtime, Some(rpc), &mut errors).await;
+            let retired = session.retired_rpcs.lock().await.clone();
+            for retired in retired {
+                if let Err(error) = retired.disconnect().await {
+                    errors.push(error);
+                }
+            }
+            if errors.len() == previous {
+                self.closed_bindings.lock().await.insert(binding.clone());
+                self.bindings.lock_unpoisoned().remove(binding);
+                let mut owners = self.owners.lock().await;
+                if owners.get(&session.owner) == Some(binding) {
+                    owners.remove(&session.owner);
+                }
+            }
+        }
+        Self::end_runtime(&self.runtime, None, &mut errors).await;
+        let discovery = self.discovery.lock().await.clone();
+        for rpc in discovery {
+            if let Err(error) = rpc.disconnect().await {
+                errors.push(error);
+            }
+        }
+        combine_errors(errors)?;
+        self.pending.lock().await.clear();
+        self.fork_targets.lock().await.clear();
         Ok(())
+    }
+
+    async fn end_runtime(
+        runtime: &crate::runtime::CodexRuntime,
+        rpc: Option<std::sync::Arc<NativeRpc>>,
+        errors: &mut Vec<ProviderError>,
+    ) {
+        if let Err(error) = runtime.shutdown().await {
+            errors.push(crate::error::shutdown_runtime_failure(
+                error,
+                ProviderOperation::Shutdown,
+                ProviderFailureKind::Runtime,
+            ));
+        }
+        if let Some(rpc) = rpc
+            && let Err(error) = rpc.disconnect().await
+        {
+            errors.push(error);
+        }
     }
 }
 

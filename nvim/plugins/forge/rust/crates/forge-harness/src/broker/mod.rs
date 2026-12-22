@@ -2377,6 +2377,7 @@ struct ProvisionalFork {
 
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
 pub struct HarnessBroker {
+    runtime: Arc<BrokerRuntime>,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     question_model: Option<crate::settings::AskModel>,
     question_discussion: bool,
@@ -2550,6 +2551,20 @@ impl HarnessBroker {
     #[cfg(test)]
     pub(crate) fn set_provider_for_test(&mut self, provider: Arc<crate::provider::Provider>) {
         self.provider = provider;
+    }
+
+    /// Reacquire the configured runtime only after the old session's observations drain.
+    pub(crate) fn replace_invalidated_instance(
+        &mut self,
+    ) -> Result<Arc<crate::provider::session_execution::SessionObservationInbox>> {
+        let launch = self.runtime.provider_launch(&self.session.provider)?;
+        let runtime = self.runtime.provider_runtime(&launch, &self.session.id)?;
+        let inbox = runtime
+            .execution
+            .observer(crate::provider::ThreadOwner::root(&self.session.id))?;
+        self.provider = runtime.provider.clone();
+        self.execution_registry = runtime.execution.clone();
+        Ok(inbox)
     }
 
     pub(crate) fn execution_registry(
@@ -3279,6 +3294,7 @@ impl HarnessBroker {
             store.event_is_continuation(&session.id)?
         };
         let mut broker = Self {
+            runtime: runtime.clone(),
             providers: runtime.providers,
             provider_fork,
             provisional: provisional.then_some(ProvisionalSession {

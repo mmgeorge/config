@@ -701,6 +701,18 @@ impl NativeRpc {
 
     /// Collect the socket owner and dispatcher after native session work has settled.
     pub(crate) async fn close(&self) -> Result<(), ProviderError> {
+        self.collect(self.connection.close()).await
+    }
+
+    /// Discard this adapter's transport without waiting for a native response.
+    pub(crate) async fn disconnect(&self) -> Result<(), ProviderError> {
+        self.collect(self.connection.disconnect()).await
+    }
+
+    async fn collect(
+        &self,
+        connection: impl Future<Output = Result<(), tokio::task::JoinError>>,
+    ) -> Result<(), ProviderError> {
         // Observation owners must wake before the dispatcher is aborted, including explicit close.
         let pending = std::mem::take(&mut *self.waiters.lock().await);
         for (_, waiter) in pending {
@@ -709,7 +721,7 @@ impl NativeRpc {
                 ProviderFailureKind::BindingClosed,
             )));
         }
-        let connection = self.connection.close().await.map_err(|error| {
+        let connection = connection.await.map_err(|error| {
             let reason = if error.is_panic() {
                 "the Codex socket owner panicked during collection"
             } else {

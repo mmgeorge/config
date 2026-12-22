@@ -468,8 +468,9 @@ impl ClaudeLauncher for TranscriptlessLauncher {
     async fn version(
         &self,
         context: &forge_provider_api::OperationContext,
+        cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<String, ProviderError> {
-        self.peers.version(context).await
+        self.peers.version(context, cleanup).await
     }
 
     fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError> {
@@ -517,8 +518,9 @@ impl ClaudeLauncher for RecoveryLauncher {
     async fn version(
         &self,
         context: &forge_provider_api::OperationContext,
+        cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<String, ProviderError> {
-        self.peer.version(context).await
+        self.peer.version(context, cleanup).await
     }
 
     fn transcript_projects(&self) -> Option<std::path::PathBuf> {

@@ -40,64 +40,53 @@ impl ClaudeProvider {
             .await
     }
 
-    /// Kill the binding's CLI process tree, which serves this binding alone.
-    ///
-    /// Ending the process ends its output and every tool it could run, so the guarantee is a
-    /// process-level one. The transcript keeps what the CLI had flushed before the kill.
-    pub(super) async fn terminate_thread(
+    /// Reap the live and provisional native processes owned by this adapter.
+    pub(super) async fn terminate_runtime(
         &self,
         context: OperationContext,
-        binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        let Ok(session) = self.binding(binding, ProviderOperation::ThreadClose) else {
-            return Ok(());
-        };
-        session.state.close_admission();
-        drop(self.pending_inputs.fence_binding(binding));
-        if let Some(active) = session.active.lock_unpoisoned().as_mut() {
-            active.cancelled = true;
-            active.cancellation.cancel();
-        }
-        // Success proves the process and its readers are gone, which is what releases native
-        // history. A profile that could not be removed yet stays retained for the next open's
-        // history reservation check or provider shutdown to retry.
-        session.cleanup.terminate().await?;
-        session.state.mark_collected().await;
-        session.history_released.store(true, Ordering::Release);
-        let mut owners = self.owners.lock().await;
-        if owners.get(&session.owner) == Some(binding) {
-            owners.remove(&session.owner);
-        }
-        Ok(())
+        context.check_admission(ProviderOperation::Shutdown)?;
+        self.admission.store(false, Ordering::Release);
+        self.operations.close_admission();
+        self.cleanup.close_admission();
+        self.fence_bindings_for_termination();
+        self.cleanup.terminate().await?;
+        self.collect_terminated_bindings().await;
+        let joined = self.operations.join_all_except(context.id()).await;
+        self.cleanup.terminate().await?;
+        self.collect_terminated_bindings().await;
+        joined
     }
 
-    pub(super) async fn terminate_opening(
-        &self,
-        context: OperationContext,
-        thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        let cleanup = self.opening_cleanup.lock().await.get(opening).cloned();
-        if let Some(cleanup) = &cleanup {
-            cleanup.terminate().await?;
-        }
-        self.operations.open.join_operation(opening).await?;
-        if let Some(cleanup) = cleanup {
-            let binding = self.owners.lock().await.get(thread).cloned();
-            if let Some(binding) = binding
-                && self
-                    .binding(&binding, ProviderOperation::ThreadClose)
-                    .is_ok_and(|session| session.cleanup.same_scope(&cleanup))
-            {
-                self.terminate_thread(context, &binding).await?;
-            } else {
-                cleanup.terminate().await?;
+    fn fence_bindings_for_termination(&self) {
+        for (binding, session) in self.bindings.lock_unpoisoned().iter() {
+            session.state.close_admission();
+            if let Some(active) = session.active.lock_unpoisoned().as_mut() {
+                active.cancelled = true;
+                active.cancellation.cancel();
             }
-            self.opening_cleanup.lock().await.remove(opening);
+            drop(self.pending_inputs.fence_binding(binding));
         }
-        Ok(true)
+    }
+
+    async fn collect_terminated_bindings(&self) {
+        let bindings = self
+            .bindings
+            .lock_unpoisoned()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for session in bindings {
+            // A killed reader cannot deliver EOF to the prompt and compaction waiters.
+            session
+                .state
+                .invalidate_binding(ProviderError::Cancelled)
+                .await;
+            session.state.revoke_authority().await;
+            session.state.mark_collected().await;
+            session.history_released.store(true, Ordering::Release);
+        }
+        self.owners.lock().await.clear();
     }
 
     pub(super) async fn shutdown_runtime(
@@ -235,7 +224,7 @@ async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError>
             active.scope.clone()
         })
     };
-    // Explicit binding close owns the entire transport, including unresponsive prompts.
+    // Request transport exit before joining the active prompt.
     let collected = match session.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {

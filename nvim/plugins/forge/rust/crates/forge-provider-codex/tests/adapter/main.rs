@@ -189,7 +189,7 @@ async fn open_version(
 }
 
 #[tokio::test]
-async fn terminating_a_binding_preserves_the_sibling_app_server_connection() {
+async fn closing_a_binding_preserves_the_sibling_app_server_connection() {
     use forge_provider_api::provider::Provider;
 
     let (provider, stopped, _events, _stopped_socket) = open_durable().await;
@@ -231,7 +231,7 @@ async fn terminating_a_binding_preserves_the_sibling_app_server_connection() {
     let sibling = sibling.unwrap();
 
     provider
-        .thread_terminate(context(), &stopped.binding.id)
+        .thread_close(context(), &stopped.binding.id)
         .await
         .unwrap();
     let (terminals, _) = tokio::join!(
@@ -582,4 +582,30 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
         turn_control: authority.clone(),
         host_effects: authority,
     }
+}
+#[tokio::test]
+async fn terminating_the_instance_disconnects_a_pending_open() {
+    let (provider, anchor, _events, _anchor_peer) = open_durable().await;
+    let request = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("pending-orchard"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: anchor.workspace,
+        history: forge_provider_api::SessionHistory::Durable { resume: None },
+        configuration: configuration(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+    };
+    let terminate = async {
+        let (stream, _) = anchor.listener.accept().await.unwrap();
+        let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(receive(&mut peer).await.method, "initialize");
+        provider.terminate(context()).await.unwrap();
+        let disconnect = peer.next().await;
+        assert!(matches!(disconnect, None | Some(Err(_))));
+    };
+    let (opened, ()) = tokio::join!(provider.thread_open(context(), request), terminate);
+    assert!(opened.is_err());
+    assert!(!provider.instance_healthy());
 }

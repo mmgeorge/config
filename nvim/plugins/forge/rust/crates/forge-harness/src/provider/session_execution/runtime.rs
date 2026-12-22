@@ -254,7 +254,7 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
-    /// Retire a closing session, collecting its provisional native opening if necessary.
+    /// Retire the session, escalating only if its opening or binding remains live.
     pub(crate) async fn retire_for_shutdown(
         &self,
         owner: &ThreadOwner,
@@ -263,7 +263,7 @@ impl SessionExecutionRegistry {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        match self.provider.collect_retired_opening(owner).await {
+        match self.provider.recover_retained_owner(owner, &primary).await {
             Ok(true) => self.retire(owner, OwnerCloseReason::Shutdown).await,
             Ok(false) => Err(primary),
             Err(cleanup) => Err(ProviderError::Combined {
@@ -294,7 +294,7 @@ impl SessionExecutionRegistry {
         Ok(())
     }
 
-    /// Terminate one native owner and distinguish retirement from stale observation diagnostics.
+/// Recover the failed instance and distinguish owner retirement from stale observations.
     ///
     /// A joined execution can retain an observation error after native resources are gone. The
     /// owner slot may be released when termination succeeds, while the diagnostic remains
@@ -381,6 +381,13 @@ impl SessionExecutionRegistry {
             .session_close_owner(&owner)
             .await
             .map_err(RegistryError::Retirement)?;
+        if self.provider.instance().invalidated() {
+            self.owners
+                .lock()
+                .map_err(|_| protocol("execution registry poisoned"))?
+                .remove(&owner);
+            return Ok(old.observer.clone());
+        }
         let observer = Arc::new(super::SessionObservationInbox::default());
         let engine = Arc::new(
             SessionExecution::open(

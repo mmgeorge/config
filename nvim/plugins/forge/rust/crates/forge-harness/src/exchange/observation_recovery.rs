@@ -297,6 +297,10 @@ impl ObservationRecovery {
                         }
                         Err(error) => return Err(classify(error)),
                     };
+                    if lease.provider.instance().invalidated() {
+                        lease.provider.instance().confirm_recovery().await
+                            .map_err(|error| classify(error.into()))?;
+                    }
                     Ok(Replacement { lease, inbox })
                 }));
             }
@@ -447,8 +451,18 @@ impl ObservationRecovery {
                 broker
                     .clear_effective_capabilities()
                     .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
+                let inbox = if lease.provider.instance().invalidated() {
+                    let inbox = broker.replace_invalidated_instance().map_err(|error| {
+                        ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                    })?;
+                    *services.provider.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        broker.provider_handle();
+                    inbox
+                } else {
+                    inbox
+                };
                 services.observer.replace_session_events(inbox);
-                let provider = lease.provider.clone();
+                let provider = broker.provider_handle();
                 // Publish the new inbox under retirement; release guards before initialization observes it.
                 drop(lease.configuration);
                 drop(lease.retirement);

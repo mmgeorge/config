@@ -130,6 +130,7 @@ impl ClaudeLauncher for PeerLauncher {
     async fn version(
         &self,
         _: &forge_provider_api::OperationContext,
+        _: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<String, ProviderError> {
         Ok("2.1.317".into())
     }

@@ -34,11 +34,6 @@ pub fn capability_report(
                 "Each conversation runs in its own Claude CLI process.",
             ),
             Capability::unavailable(
-                Id::IndependentTermination,
-                Reason::Unsupported,
-                "Forced cleanup ends the Claude CLI process for the conversation.",
-            ),
-            Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
                 "The fork leaves the new session closed after copying its history.",

@@ -12,7 +12,7 @@ export def windows-target [] {
 }
 
 # Prepare the user's Rust toolchain after machine prerequisites are ready.
-export def --env install-windows-rust [target: record, --preview] {
+export def --env install-windows-rust [target: record, --dry-run] {
   let cargo_bin = ($env.CARGO_HOME? | default ($nu.home-dir | path join .cargo) | path join bin)
   $env.PATH = ($env.PATH | prepend $cargo_bin | uniq)
   let host = $"($target.host)-pc-windows-msvc"
@@ -21,10 +21,10 @@ export def --env install-windows-rust [target: record, --preview] {
       error make {msg: 'Rust exists without rustup. Resolve the existing installation before rerunning setup.'}
     }
     print 'Rust: missing (install stable MSVC)'
-    if $preview { return }
+    if $dry_run { return }
     install-package Rustlang.Rustup --no-upgrade --override $"-y --default-host ($host) --default-toolchain stable --profile default"
   }
-  configure-toolchain $host --preview=$preview
+  configure-toolchain $host --dry-run=$dry_run
 }
 
 export def install-build-tools [target: record] {
@@ -54,20 +54,20 @@ def --wrapped install-package [id: string, ...options: string] {
   }
 }
 
-def configure-toolchain [host: string, --preview] {
+def configure-toolchain [host: string, --dry-run] {
   if (which rustup.exe | is-empty) {
     error make {msg: 'Rustup is unavailable after installation. Open a new terminal and rerun setup.'}
   }
   let toolchain = ^rustup default | complete
   if $toolchain.exit_code != 0 {
     print 'Rust default toolchain: missing (configure stable MSVC)'
-    if $preview { return }
+    if $dry_run { return }
     ^rustup default $"stable-($host)"
     if $env.LAST_EXIT_CODE != 0 { error make {msg: 'Rust stable MSVC toolchain setup failed.'} }
   } else {
     print 'Rust: installed (skip)'
   }
-  if $preview { return }
+  if $dry_run { return }
   ^rustc --version
   if $env.LAST_EXIT_CODE != 0 { error make {msg: 'Rust compiler verification failed.'} }
   ^cargo --version

@@ -308,6 +308,10 @@ impl Provider for BenchmarkProvider {
         Ok(acceptance)
     }
 
+    async fn terminate(&self, context: OperationContext) -> std::result::Result<(), ProviderError> {
+        self.shutdown(context).await
+    }
+
     async fn shutdown(
         &self,
         context: OperationContext,

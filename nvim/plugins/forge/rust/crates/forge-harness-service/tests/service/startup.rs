@@ -122,20 +122,15 @@ impl Provider for StartupProvider {
     ) -> std::result::Result<(), ProviderError> {
         context.check_admission(ProviderOperation::ThreadClose)
     }
-    async fn thread_terminate_opening(
+    async fn terminate(
         &self,
         context: forge_provider_api::OperationContext,
-        thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> std::result::Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        let Some((owner, original)) = self.pending_open.lock().unwrap().take() else {
-            return Ok(false);
-        };
-        assert_eq!(&owner, thread);
-        assert_eq!(&original, opening);
-        self.collected_open.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
+    ) -> std::result::Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::Shutdown)?;
+        if self.pending_open.lock().unwrap().take().is_some() {
+            self.collected_open.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
     async fn turn_interrupt(
         &self,

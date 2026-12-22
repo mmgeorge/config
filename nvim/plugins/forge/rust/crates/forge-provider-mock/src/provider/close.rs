@@ -118,13 +118,24 @@ impl MockProvider {
         result
     }
 
-    pub(super) async fn terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        self.terminate_binding(binding).await
+    pub(super) async fn terminate_instance(&self) -> Result<(), ProviderError> {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.operations.identities.close_admission();
+        self.control.cancel_thread(None);
+        let bindings = {
+            let _admission = self.admission.lock().await;
+            self.bindings
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for binding in bindings {
+            self.terminate_binding(&binding).await?;
+        }
+        Ok(())
     }
 
     /// Forget a binding at once: cancel its turn and release its owner without settlement.

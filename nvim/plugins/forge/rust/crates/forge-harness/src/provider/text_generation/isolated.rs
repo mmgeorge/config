@@ -104,7 +104,7 @@ impl TextGenerationJobs {
     /// Admit isolated work and await its result without transferring collection ownership.
     pub(crate) async fn generate(
         &self,
-        provider: Arc<dyn api::provider::Provider>,
+        provider: api::registry::ProviderLease,
         access: api::access::AccessPolicy,
         mut request: api::TextGenerationRequest,
         request_cancellation: Option<tokio_util::sync::CancellationToken>,
@@ -127,7 +127,7 @@ impl TextGenerationJobs {
     /// Start opening and validating a temporary conversation without dispatching input.
     pub(crate) fn prepare(
         &self,
-        provider: Arc<dyn api::provider::Provider>,
+        provider: api::registry::ProviderLease,
         access: api::access::AccessPolicy,
         request: api::TextGenerationRequest,
         early_delivery: bool,
@@ -152,7 +152,7 @@ impl TextGenerationJobs {
             let mut send = Some(send);
             let mut operations = api::provider::TemporaryGenerationOperations::default();
             let result = generate(
-                provider.clone(),
+                &provider,
                 access,
                 request,
                 observer,
@@ -165,15 +165,23 @@ impl TextGenerationJobs {
                 },
             )
             .await;
-            let _ = provider.release_temporary_generation(operations).await;
+            let cleanup = release_generation(&provider, operations).await;
             if let Some(send) = send {
+                let result = match (result, &cleanup) {
+                    (result, Ok(())) => result,
+                    (Ok(_), Err(error)) => Err(error.clone()),
+                    (Err(primary), Err(error)) => Err(ProviderError::Combined {
+                        primary: Box::new(primary), secondary: vec![error.clone()],
+                    }),
+                };
                 let _ = send.send(result);
             }
+            cleanup
         });
         let collection = async move {
             worker
                 .await
-                .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime))
+                .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime))?
         }
         .boxed()
         .shared();
@@ -357,9 +365,36 @@ impl api::ProviderHostEffects for IsolatedCallbacks {
     }
 }
 
+/// Wait for retained opening and cancellation work before escalating a failed release.
+async fn release_generation(
+    instance: &api::registry::ProviderLease,
+    operations: api::provider::TemporaryGenerationOperations,
+) -> Result<(), ProviderError> {
+    let release = instance.adapter().release_temporary_generation(operations);
+    let primary = match tokio::time::timeout(std::time::Duration::from_secs(10), release).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error,
+        Err(_) => failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout),
+    };
+    recover_generation(instance, primary).await
+}
+
+async fn recover_generation(
+    instance: &api::registry::ProviderLease,
+    primary: ProviderError,
+) -> Result<(), ProviderError> {
+    match crate::provider::bridge::recovery::recover_instance(instance).await {
+        Ok(()) => Err(primary),
+        Err(secondary) => Err(ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![secondary],
+        }),
+    }
+}
+
 /// Open temporary history, collect normalized final text, validate it, and always close.
 async fn generate(
-    provider: Arc<dyn api::provider::Provider>,
+    instance: &api::registry::ProviderLease,
     access: api::access::AccessPolicy,
     request: api::TextGenerationRequest,
     cancellation: api::OperationCancellation,
@@ -383,6 +418,7 @@ async fn generate(
     let scope = api::InvocationScope::new(owner.clone(), uuid::Uuid::new_v4().to_string());
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
     operations.open = Some(open_operation.context().id().clone());
+    let provider = instance.adapter();
     let opened = observe_operation(
         &open_operation,
         &cancellation,
@@ -415,29 +451,7 @@ async fn generate(
         ),
     )
     .await;
-    let opened = match opened {
-        Ok(opened) => opened,
-        Err(primary) => {
-            let context = open_operation.context();
-            if context.cancellation().is_cancelled() {
-                let cleanup = OperationControl::fresh(ProviderOperation::ThreadClose)?;
-                if let Err(secondary) = crate::provider::bridge::recovery::recover_opening(
-                    provider.as_ref(),
-                    cleanup.context(),
-                    &owner,
-                    context.id(),
-                )
-                .await
-                {
-                    return Err(ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![secondary],
-                    });
-                }
-            }
-            return Err(primary);
-        }
-    };
+    let opened = opened?;
 
     let binding = opened.binding.id;
     operations.binding = Some(binding.clone());
@@ -503,7 +517,10 @@ async fn generate(
     // The retained worker collects the binding even when its spare is dropped unused.
     let close_operation = OperationControl::fresh(ProviderOperation::ThreadClose)?;
     operations.close = Some(close_operation.context().id().clone());
-    let closed = close(provider.as_ref(), &close_operation, &binding, &mut events).await;
+    let closed = match close(provider.as_ref(), &close_operation, &binding, &mut events).await {
+        Ok(()) => Ok(()),
+        Err(primary) => recover_generation(instance, primary).await,
+    };
     match (result, closed) {
         (Ok(text), Ok(())) => Ok(text),
         (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -1180,7 +1197,7 @@ mod tests {
             let waiter = tokio::spawn(async move {
                 running
                     .generate(
-                        native,
+                        api::registry::ProviderLease::dedicated(native.registration()),
                         api::access::AccessPolicy {
                             write_access: api::access::WriteScope::Off,
                             ..Default::default()

@@ -1,15 +1,56 @@
 use super::*;
 
 #[tokio::test]
-async fn terminating_an_active_turn_allows_adapter_shutdown() {
+async fn terminating_the_adapter_closes_all_active_bindings() {
     let directory = tempfile::tempdir().unwrap();
-    let (provider, mut opened) = open(scripted_peer(vec![first_reply]), directory.path()).await;
-    start_prompt(&provider, &opened.binding.id, "active").await;
-    until_message(&mut opened.events).await;
-    provider
-        .thread_terminate(operation_context(), &opened.binding.id)
+    let launcher =
+        PeerLauncher::new(|| Box::new(|frame| user_uuid(frame).map(|id| first_reply(&[id]))));
+    let (provider, mut first) = open(launcher, directory.path()).await;
+    let mut sibling = session_request(directory.path());
+    sibling.thread_id = forge_provider_api::testing::root_thread("sibling");
+    let mut second = provider
+        .thread_open(operation_context(), sibling)
         .await
         .unwrap();
+    let prompt = |owner, binding: &forge_provider_api::BindingId, turn| {
+        owner_prompt(
+            owner,
+            binding,
+            turn,
+            receipt(turn),
+            forge_provider_api::permissions::PermissionResponse::Allow,
+        )
+    };
+    for (owner, session) in [("claude-owner", &mut first), ("sibling", &mut second)] {
+        let binding = &session.binding.id;
+        provider
+            .turn_start(
+                operation_context(),
+                binding,
+                prompt(owner, binding, "active"),
+            )
+            .await
+            .unwrap();
+        until_message(&mut session.events).await;
+    }
+
+    provider.terminate(operation_context()).await.unwrap();
+
+    for (owner, binding) in [
+        ("claude-owner", &first.binding.id),
+        ("sibling", &second.binding.id),
+    ] {
+        assert!(
+            provider
+                .turn_start(
+                    operation_context(),
+                    binding,
+                    prompt(owner, binding, "later")
+                )
+                .await
+                .is_err()
+        );
+    }
     provider.shutdown(operation_context()).await.unwrap();
 }
 

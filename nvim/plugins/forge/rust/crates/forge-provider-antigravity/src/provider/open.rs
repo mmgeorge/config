@@ -329,13 +329,7 @@ pub(super) async fn thread_open(
     let provider = adapter.clone();
     let worker_context = context.clone();
     let payload = request.identity();
-    let cleanup = adapter
-        .opening_cleanup
-        .lock()
-        .await
-        .entry(context.id().clone())
-        .or_insert_with(|| adapter.cleanup.scope())
-        .clone();
+    let cleanup = adapter.cleanup.scope();
     let interrupt_cleanup = cleanup.clone();
     adapter
         .operations

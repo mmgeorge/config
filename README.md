@@ -1,10 +1,10 @@
 # Machine setup
 
-Install Nushell first. Run the preview from the repository root on Windows
+Install Nushell first. Run the dry run from the repository root on Windows
 or macOS, then run the second command to apply the changes.
 
 ```nu
-nu --no-config-file setup.nu --preview
+nu --no-config-file setup.nu --dry-run
 nu --no-config-file setup.nu
 ```
 
@@ -30,6 +30,8 @@ the [PowerToys snapshot](backups/powertoys/backup/), and an empty
 to validate the keyboard layout separately. The layout files live in `kanata/`.
 
 Interactive shell commands live in `nushell/modules/`. The shell also imports
-`install-rust`, `install-required`, `update dev` and the Windows PowerToys
-commands from the same modules that machine setup uses.
+`install-tools`, `update dev` and the Windows PowerToys commands from the same
+modules that machine setup uses. Run `install-tools --dry-run` to see which
+CLI tools, standalone tools and Cargo tools are missing. Run `install-tools`
+to install them without changing desktop apps or machine settings.
 

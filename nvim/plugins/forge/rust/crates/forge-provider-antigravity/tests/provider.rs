@@ -323,9 +323,9 @@ async fn thread_rename_requires_acp_title_support() {
     }
 }
 
-/// Terminating one ACP binding leaves its sibling connection able to accept prompts.
+/// Closing one ACP binding leaves its sibling connection able to accept prompts.
 #[tokio::test]
-async fn terminating_a_binding_preserves_the_sibling_agent() {
+async fn closing_a_binding_preserves_the_sibling_agent() {
     use forge_provider_api::provider::Provider;
 
     let (fixture, provider, mut sibling) = provider_fixture("ok", "").await;
@@ -339,7 +339,7 @@ async fn terminating_a_binding_preserves_the_sibling_agent() {
         .unwrap();
 
     provider
-        .thread_terminate(operation_context(), &stopped.binding.id)
+        .thread_close(operation_context(), &stopped.binding.id)
         .await
         .unwrap();
     send_instruction_fixture_prompt(&provider, &mut sibling, "sibling still responds").await;
@@ -507,7 +507,7 @@ async fn accepted_while_running<Output: std::fmt::Debug>(
 
 /// Unblock the host's unbounded interrupt by reaping the exact unresponsive transport.
 #[tokio::test(start_paused = true)]
-async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
+async fn instance_termination_reaps_unresponsive_native_prompt() {
     use forge_provider_api::{CancelRequest, InterruptInput, provider::Provider};
 
     let (fixture, provider, opened) = provider_fixture("held_cancel", "").await;
@@ -538,7 +538,7 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
 
     let termination = operation_context();
     provider
-        .thread_terminate(termination.clone(), binding)
+        .terminate(termination)
         .await
         .unwrap();
     assert!(prompt.await.is_err());
@@ -556,35 +556,16 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
             .iter()
             .all(|request| request.method != "session/close")
     );
-    let successor = provider
-        .thread_open(
-            operation_context(),
-            resume_request(&fixture, "successor-owner"),
-        )
-        .await
-        .unwrap();
-    assert_ne!(successor.binding.id, *binding);
-    provider
-        .thread_terminate(termination, binding)
-        .await
-        .unwrap();
-    provider
-        .thread_close(operation_context(), binding)
-        .await
-        .unwrap();
-    provider
-        .thread_close(operation_context(), &successor.binding.id)
-        .await
-        .unwrap();
-    assert_eq!(
-        fixture
-            .peer
-            .requests()
-            .iter()
-            .filter(|request| request.method == "session/close")
-            .count(),
-        1,
+    assert!(
+        provider
+            .thread_open(
+                operation_context(),
+                resume_request(&fixture, "successor-owner"),
+            )
+            .await
+            .is_err()
     );
+    provider.shutdown(operation_context()).await.unwrap();
 }
 
 /// Accept a root prompt at the agent's first activity for its turn, while its request still runs.
@@ -644,7 +625,7 @@ async fn terminating_an_active_turn_allows_adapter_shutdown() {
     let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
     accepted_while_running(&receipt, &mut prompt).await;
     provider
-        .thread_terminate(operation_context(), binding)
+        .terminate(operation_context())
         .await
         .unwrap();
     assert!(prompt.await.is_err());
@@ -670,7 +651,7 @@ async fn prompt_reaped_before_agent_activity_stays_uncertain() {
     }
 
     provider
-        .thread_terminate(operation_context(), binding)
+        .terminate(operation_context())
         .await
         .unwrap();
     assert!(prompt.await.is_err());
@@ -739,7 +720,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
     assert_eq!(prompt_count(&fixture), 2,);
 
     provider
-        .thread_terminate(operation_context(), &binding)
+        .terminate(operation_context())
         .await
         .unwrap();
     assert!(steer.await.is_err());
@@ -1380,7 +1361,7 @@ async fn close_after_forced_termination_only_retries_the_retained_profile() {
     let obstruction = obstruct_profile_link(&fixture);
     let profile = obstruction.parent().unwrap().to_owned();
     provider
-        .thread_terminate(operation_context(), binding)
+        .terminate(operation_context())
         .await
         .unwrap();
     assert!(profile.exists(), "the obstructed profile was removed");

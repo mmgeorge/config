@@ -709,7 +709,7 @@ async fn live_fork_copies_before_the_source_turn_completes() -> Result<()> {
     assert_eq!(copied.session_id(), history.as_str());
     assert!(copied.params::<Fork>().to_event_id.is_none());
     provider
-        .thread_terminate(context("terminate"), &opened.binding.id)
+        .terminate(context("terminate"))
         .await?;
     provider.shutdown(context("shutdown")).await?;
     Ok(())
@@ -787,14 +787,14 @@ async fn terminating_an_active_turn_allows_adapter_shutdown() {
     let (provider, mut opened, _root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
     start_stalled_turn(&provider, &mut opened).await;
     provider
-        .thread_terminate(context("terminate"), &opened.binding.id)
+        .terminate(context("terminate"))
         .await
         .unwrap();
     provider.shutdown(context("shutdown")).await.unwrap();
 }
 
 /// An acknowledged abort without terminal evidence must fence the runtime rather than hang
-/// collection, and closing its binding must collect the force-stopped client so the same
+/// collection, and closing its binding must collect the failed client so the same
 /// thread opens again on a replacement client.
 #[tokio::test(start_paused = true)]
 async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
@@ -859,7 +859,7 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
         .await;
     assert!(
         closed.is_ok(),
-        "closing a binding of the force-stopped client failed: {closed:?}"
+        "closing a binding of the failed client failed: {closed:?}"
     );
     assert!(
         provider
@@ -1561,14 +1561,13 @@ _ => return support::session_reply(request),
 vec![result]
 }).await
 }
-/// Force termination must close only the addressed conversation's native connection.
 #[tokio::test]
-async fn terminating_a_binding_preserves_the_sibling_client() {
+async fn closing_a_binding_preserves_the_sibling_client_until_instance_termination() {
     let root = tempfile::tempdir().unwrap();
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     let mut opened = Vec::new();
     let mut peers = Vec::new();
-    for name in ["stopped", "sibling"] {
+    for name in ["stopped", "sibling", "survey"] {
         let (reader, writer, peer) = test_peer::streams(|request| {
             let result = match request.method.as_str() {
                 "status.get" => test_peer::response(request, test_peer::status()),
@@ -1638,11 +1637,11 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
             .unwrap();
         opened.push(binding);
     }
-    let [stopped, sibling] = opened.as_slice() else {
-        unreachable!("fixture opens two bindings");
+    let [stopped, siblings @ ..] = opened.as_slice() else {
+        unreachable!("fixture opens three bindings");
     };
     provider
-        .thread_terminate(context("stop-first"), &stopped.binding.id)
+        .thread_close(context("stop-first"), &stopped.binding.id)
         .await
         .unwrap();
     assert!(
@@ -1651,11 +1650,24 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
             .await
             .is_err()
     );
-    let terminals = provider
-        .terminal_list(context("sibling-terminals"), &sibling.binding.id)
-        .await
-        .unwrap();
-    assert!(terminals.complete);
-    provider.shutdown(context("shutdown")).await.unwrap();
+    for (index, sibling) in siblings.iter().enumerate() {
+        let terminals = provider
+            .terminal_list(context(&format!("sibling-{index}")), &sibling.binding.id)
+            .await
+            .unwrap();
+        assert!(terminals.complete);
+    }
+    provider.terminate(context("terminate")).await.unwrap();
+    for (index, sibling) in siblings.iter().enumerate() {
+        assert!(
+            provider
+                .terminal_list(
+                    context(&format!("after-terminate-{index}")),
+                    &sibling.binding.id
+                )
+                .await
+                .is_err()
+        );
+    }
     drop(peers);
 }

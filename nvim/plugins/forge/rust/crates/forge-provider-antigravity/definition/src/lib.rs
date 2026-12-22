@@ -63,12 +63,6 @@ pub fn capability_report(
                 "Each conversation runs with its own ACP client and profile.",
             ),
             Capability::unavailable(
-                Id::IndependentTermination,
-                Reason::Unsupported,
-                "ACP has no force-stop request for one session on a shared client.",
-            )
-            .with_workaround("If cancellation fails, Forge can stop the conversation's dedicated ACP process."),
-            Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
                 "Forge closes the ACP fork before using it.",

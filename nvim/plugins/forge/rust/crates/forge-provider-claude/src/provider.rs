@@ -39,7 +39,7 @@ use forge_provider_runtime::resource_cleanup::{ResourceCleanup, RetainedProfile}
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 
 /// One completed root turn in the binding's native history.
@@ -299,14 +299,6 @@ pub struct ClaudeProvider {
     pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
     cleanup: ResourceCleanup,
     runtime_root: PathBuf,
-    opening_cleanup: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                forge_provider_api::OperationId,
-                forge_provider_runtime::resource_cleanup::ResourceCleanup,
-            >,
-        >,
-    >,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<ClaudeBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
@@ -343,7 +335,6 @@ impl ClaudeProvider {
             model_catalog: Default::default(),
             cleanup: ResourceCleanup::default(),
             runtime_root,
-            opening_cleanup: Default::default(),
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             preparation: Arc::new(Mutex::new(HashMap::new())),
@@ -481,21 +472,12 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         self.close_thread(context, binding).await
     }
 
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        self.terminate_thread(context, binding).await
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
+        self.terminate_runtime(context).await
     }
 
-    async fn thread_terminate_opening(
-        &self,
-        context: OperationContext,
-        thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> Result<bool, ProviderError> {
-        self.terminate_opening(context, thread, opening).await
+    fn instance_healthy(&self) -> bool {
+        self.admission.load(Ordering::Acquire)
     }
 
     async fn turn_interrupt(

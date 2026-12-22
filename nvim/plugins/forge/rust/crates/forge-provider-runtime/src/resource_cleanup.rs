@@ -50,11 +50,6 @@ impl Default for ResourceCleanup {
 }
 
 impl ResourceCleanup {
-    /// Test whether two handles retain the same exact operation's resources.
-    pub fn same_scope(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.resources, &other.resources)
-    }
-
     /// Create an operation-local cleanup scope while preserving provider shutdown ownership.
     pub fn scope(&self) -> Self {
         Self {
@@ -149,17 +144,18 @@ impl ResourceCleanup {
     /// them and reports a failure that persists.
     pub async fn terminate(&self) -> Result<(), ProviderError> {
         self.close_admission();
-        for resource in &self.retained() {
-            if let RetainedResource::Native(native) = resource {
-                native.terminate().await?;
+        let resources = self.retained();
+        let mut errors = Vec::new();
+        for resource in &resources {
+            if let RetainedResource::Native(native) = resource
+                && let Err(error) = native.terminate().await
+            {
+                errors.push(error);
             }
         }
-        // A startup that was already past admission can have registered more while the kill ran.
-        let resources = self.retained();
-        let native_errors = collect_natives(&resources).await;
         // The outcome reports native collection alone. Dependent failures stay retained for retry.
         collect_dependents(&resources).await;
-        combine(native_errors)
+        combine(errors)
     }
 
     /// Retry processes first, then profiles and callback leases only after native collection.

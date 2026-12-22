@@ -95,10 +95,16 @@ impl CodexProvider {
             rpc: Mutex::new(None),
             history: Mutex::new(request.history.resume_id().cloned()),
         });
-        self.pending
-            .lock()
-            .await
-            .insert(binding_id.clone(), pending.clone());
+        {
+            let mut openings = self.pending.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::BindingClosed,
+                ));
+            }
+            openings.insert(binding_id.clone(), pending.clone());
+        }
         crate::operation::mark_changed();
         crate::operation::check()?;
         let connection = runtime
@@ -106,7 +112,16 @@ impl CodexProvider {
             .await
             .map_err(|error| connection_failure(ProviderOperation::ThreadOpen, error))?;
         let rpc = Arc::new(NativeRpc::new(connection));
-        *pending.rpc.lock().await = Some(rpc.clone());
+        {
+            let mut opening_rpc = pending.rpc.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::BindingClosed,
+                ));
+            }
+            *opening_rpc = Some(rpc.clone());
+        }
         let validated =
             initialize_connection(&rpc, &self.command, ProviderOperation::ThreadOpen).await?;
 
@@ -247,9 +262,18 @@ impl CodexProvider {
             rollback: Mutex::new(None),
             turn_context: Mutex::new(Default::default()),
         });
-        self.bindings
-            .lock_unpoisoned()
-            .insert(binding_id.clone(), retained.clone());
+        {
+            let _openings = self.pending.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::BindingClosed,
+                ));
+            }
+            self.bindings
+                .lock_unpoisoned()
+                .insert(binding_id.clone(), retained.clone());
+        }
         *retained.terminal_observer.lock().await = Some(start_terminal_observer(&retained));
         if let Some(start) = start_background_reader(&retained).await? {
             let _ = start.send(());

@@ -354,27 +354,6 @@ impl Provider for CodexProvider {
             .await
     }
 
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        self.terminate_binding(binding).await
-    }
-
-    async fn thread_terminate_opening(
-        &self,
-        context: OperationContext,
-        _thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        self.records.open.join_operation(opening).await?;
-        self.collect_open_operation(opening).await?;
-        Ok(true)
-    }
-
     async fn turn_interrupt(
         &self,
         context: OperationContext,
@@ -563,6 +542,15 @@ impl Provider for CodexProvider {
                 move |reason| cleanup_provider.operation_interruption(native, target, reason),
             )
             .await
+    }
+
+    fn instance_healthy(&self) -> bool {
+        !self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::Shutdown)?;
+        self.terminate_native().await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {

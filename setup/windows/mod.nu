@@ -8,28 +8,28 @@ use native.nu [windows-info set-user-variable]
 
 const root = path self ../..
 
-export def setup-windows [--preview, --desktop, --apply-powertoys-config] {
+export def setup-windows [--dry-run, --desktop, --apply-powertoys-config] {
   let started = date now
-  let mode = if $preview { 'Preview' } else { 'Setup' }
+  let mode = if $dry_run { 'Dry run' } else { 'Setup' }
   print $"\n($mode) · Windows\n[1/3] Applications and machine prerequisites"
   let packages = missing-windows-apps
   let target = windows-target
-  install-prerequisites $packages $target --preview=$preview
+  install-prerequisites $packages $target --dry-run=$dry_run
   print $"\n[2/3] Rust toolchain · (elapsed $started) elapsed"
-  install-windows-rust $target --preview=$preview
+  install-windows-rust $target --dry-run=$dry_run
   print $"\n[3/3] Tools and settings · parallel · (elapsed $started) elapsed"
   let jobs = [
-    {name: 'Cargo tools', run: {|| install-rust --preview=$preview }}
-    {name: 'Fonts', run: {|| install-fonts --preview=$preview }}
-    {name: 'User paths', run: {|| configure-paths --preview=$preview }}
-    {name: 'tui-test', run: {|| install-tui-test --preview=$preview }}
-    {name: 'GitHub', run: {|| setup-github --preview=$preview }}
+    {name: 'Cargo tools', run: {|| install-rust --dry-run=$dry_run }}
+    {name: 'Fonts', run: {|| install-fonts --dry-run=$dry_run }}
+    {name: 'User paths', run: {|| configure-paths --dry-run=$dry_run }}
+    {name: 'tui-test', run: {|| install-tui-test --dry-run=$dry_run }}
+    {name: 'GitHub', run: {|| setup-github --dry-run=$dry_run }}
     {name: 'Windows utilities', run: {||
-      setup-powertoys --preview=$preview --apply-config=$apply_powertoys_config
+      setup-powertoys --dry-run=$dry_run --apply-config=$apply_powertoys_config
       if $desktop {
         print 'Kanata: skipped (desktop mode)'
       } else {
-        setup-kanata --preview=$preview
+        setup-kanata --dry-run=$dry_run
       }
     }}
   ]
@@ -94,7 +94,7 @@ def missing-windows-apps [] {
   missing-winget $packages
 }
 
-def --env install-prerequisites [packages: list<string>, target: record, --preview] {
+def --env install-prerequisites [packages: list<string>, target: record, --dry-run] {
   const machine_ids = [Nushell.Nushell OpenJS.NodeJS.LTS Valve.Steam DigitalScholar.Zotero wez.wezterm.nightly Neovim.Neovim GoLang.Go]
   let machine = $packages | where {|id| $id in $machine_ids }
   let user = $packages | where {|id| $id not-in $machine_ids }
@@ -106,9 +106,9 @@ def --env install-prerequisites [packages: list<string>, target: record, --previ
   }
   if ($tasks | is-not-empty) {
     print $"Administrator install: ($tasks | str join ', ')"
-    if not $preview { install-machine $tasks }
+    if not $dry_run { install-machine $tasks }
   }
-  if $preview { return }
+  if $dry_run { return }
   install-batch $user --scope user
   refresh-windows-path
 }
@@ -134,7 +134,7 @@ def install-machine [tasks: list<string>] {
   }
 }
 
-def configure-paths [--preview] {
+def configure-paths [--dry-run] {
   let current = windows-info
   let development = [$current.DEV_HOME $env.DEV_HOME? ($root | path dirname | path join code)]
     | where {|value| $value != null and ($value | str trim | is-not-empty) }
@@ -149,12 +149,12 @@ def configure-paths [--preview] {
       print $"($setting.name): configured (skip)"
     } else {
       print $"($setting.name): ($setting.value) (configure)"
-      if not $preview { set-user-variable $setting.name $setting.value }
+      if not $dry_run { set-user-variable $setting.name $setting.value }
     }
   }
   if ($development | path type) != 'dir' {
     print $"Development directory: ($development) (create)"
-    if not $preview { mkdir $development }
+    if not $dry_run { mkdir $development }
   }
 }
 

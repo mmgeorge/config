@@ -230,11 +230,8 @@ async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catal
         opened.binding.provider_session_id.as_ref().unwrap().as_str(),
         "new-survey-history"
     );
-    provider
-        .thread_terminate(context(), &session.binding.id)
-        .await
-        .unwrap();
-    // Shutdown collects the original connection and its interrupted turn.
+    provider.terminate(context()).await.unwrap();
+    // Shutdown joins the original interrupted turn and reports its retained failure.
     let error = provider.shutdown(context()).await.unwrap_err();
     let ProviderError::Combined { primary, secondary } = error else {
         panic!("expected both transport failures: {error:?}");
@@ -249,7 +246,7 @@ async fn disconnect_interrupts_the_turn_and_a_new_conversation_reloads_the_catal
 }
 
 #[tokio::test]
-async fn terminating_an_active_turn_allows_adapter_shutdown() {
+async fn terminating_the_instance_releases_an_active_turn_and_rejects_opens() {
     let (provider, session, _events, mut socket) = open_durable().await;
     start(
         &provider,
@@ -259,12 +256,26 @@ async fn terminating_an_active_turn_allows_adapter_shutdown() {
         "active",
     )
     .await;
-    provider
-        .thread_terminate(context(), &session.binding.id)
-        .await
-        .unwrap();
-    // The fixture owns the peer that would exit with the terminated process.
-    drop(socket);
+    provider.terminate(context()).await.unwrap();
+    assert!(!provider.instance_healthy());
+    assert!(
+        provider
+            .terminal_list(context(), &session.binding.id)
+            .await
+            .is_err()
+    );
+    let reopened = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("closed-orchard"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: session.workspace.clone(),
+        history: forge_provider_api::SessionHistory::Durable { resume: None },
+        configuration: configuration(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+    };
+    assert!(provider.thread_open(context(), reopened).await.is_err());
     provider.shutdown(context()).await.unwrap();
 }
 

@@ -468,7 +468,7 @@ impl CopilotProvider {
             ));
         }
         let runtime = match thread {
-            Some(thread) => self.binding_runtime(thread).await,
+            Some(thread) => self.binding_runtime(thread).await?,
             None => self.runtime.clone(),
         };
         runtime
@@ -498,29 +498,28 @@ impl CopilotProvider {
         state.ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
     }
 
-    /// Reserve one process owner before a binding opens, including provisional resources.
-    ///
-    /// A runtime that a stopped or failed open closed refuses every later open. Its entry
-    /// leaves the cache only after the whole collection of that open succeeds, so a collection
-    /// that failed part way once left the closed runtime here and the next open of the
-    /// conversation was rejected at once. A closed entry is therefore replaced, and its
-    /// shutdown finishes in the background.
-    async fn binding_runtime(&self, owner: &forge_provider_api::ThreadId) -> Arc<CopilotRuntime> {
-        let mut runtimes = self.binding_runtimes.lock().await;
-        if let Some(closed) = runtimes
-            .get(owner)
-            .filter(|runtime| runtime.admission_closed())
-            .cloned()
-        {
-            runtimes.remove(owner);
-            tokio::spawn(async move {
-                let _ = closed.shutdown().await;
-            });
+    /// Retain the current process until collection succeeds before reserving its replacement.
+    async fn binding_runtime(
+        &self,
+        owner: &forge_provider_api::ThreadId,
+    ) -> Result<Arc<CopilotRuntime>, ProviderError> {
+        let current = self.binding_runtimes.lock().await.get(owner).cloned();
+        if let Some(runtime) = current {
+            if !runtime.admission_closed() {
+                return Ok(runtime);
+            }
+            runtime.shutdown().await?;
         }
-        runtimes
-            .entry(owner.clone())
-            .or_insert_with(|| Arc::new(self.runtime.cleanup_runtime()))
-            .clone()
+        let mut runtimes = self.binding_runtimes.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Rejected,
+            ));
+        }
+        let runtime = Arc::new(self.runtime.cleanup_runtime());
+        runtimes.insert(owner.clone(), runtime.clone());
+        Ok(runtime)
     }
 
     /// Collect a failed process and its local work before permitting a replacement binding.
@@ -753,34 +752,10 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         .await
     }
 
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        self.terminate_binding(binding).await
-    }
-
-    async fn thread_terminate_opening(
-        &self,
-        context: OperationContext,
-        thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
-        if let Some(runtime) = &runtime {
-            runtime.terminate_opening().await?;
-        }
-        self.operations.open.join_operation(opening).await?;
-        self.cleanup_interrupted(InterruptedResource::Opening {
-            owner: thread.clone(),
-            operation: opening.clone(),
-        })
-        .await?;
-        self.retire_unbound_runtime(thread).await?;
-        Ok(true)
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::Shutdown)?;
+        self.terminate_native().await?;
+        self.shutdown_native(context.id()).await
     }
 
     async fn turn_interrupt(
@@ -912,7 +887,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             async move {
                 {
                     super::operation::dispatch()?;
-                    provider.shutdown_native().await
+                    provider.shutdown_native(&crate::operation::id()?).await
                 }
             },
         )

@@ -10,16 +10,16 @@ From Nushell or PowerShell in `D:/config` (the repository root), check installed
 configuration without installing applications or writing configuration:
 
 ```nu
-nu --no-config-file setup.nu --preview
+nu --no-config-file setup.nu --dry-run
 ```
 
-Preview uses setup's detection checks and prints one status per item, such as
+A dry run uses setup's detection checks and prints one status per item, such as
 `Rust: installed (skip)` or `Zotero: missing (install)`. It compares PowerToys
 settings against the snapshot and checks the Kanata sign-in task and old Startup shortcut. Checks
 that require a missing Kanata installation are reported as unchecked.
-Detection errors stop preview instead of being reported as missing packages.
+Detection errors stop the dry run instead of being reported as missing packages.
 
-Install and configure what is missing after reviewing the preview:
+Install and configure what is missing after reviewing the dry run:
 
 ```nu
 nu --no-config-file setup.nu
@@ -27,10 +27,10 @@ nu --no-config-file setup.nu
 
 Use `--desktop` to skip Kanata installation,
 profile validation, and startup configuration. Existing Kanata installations
-and startup settings are left as they are. These commands preview and apply desktop setup.
+and startup settings are left as they are. These commands show and apply desktop setup.
 
 ```nu
-nu --no-config-file setup.nu --desktop --preview
+nu --no-config-file setup.nu --desktop --dry-run
 nu --no-config-file setup.nu --desktop
 ```
 
@@ -47,7 +47,7 @@ Setup installs missing `tui-test` with the upstream PowerShell installer.
 Start setup in a regular terminal. Setup lists missing machine packages and
 requests administrator approval once for those packages, MSVC and the Windows SDK.
 The elevated process reports elapsed time every 15 seconds. Cancelling the prompt
-stops setup before installation. Preview, runs with no missing machine prerequisites
+stops setup before installation. Dry runs, runs with no missing machine prerequisites
 and already elevated terminals skip the prompt. Setup runs the remaining steps
 in the original terminal so they use the original account.
 
@@ -87,7 +87,7 @@ inherit the variable. The script does not change the default terminal.
 Setup also saves `DEV_HOME` for the current user and creates its directory if
 missing. It preserves an existing value; otherwise it uses a `code` directory
 beside this repository (`D:\code` for `D:\config`). Nushell's development
-directory shortcuts use this variable. `--preview` previews these changes.
+directory shortcuts use this variable. `--dry-run` shows these changes.
 
 Setup saves the repository's `wezterm/wezterm.lua` path in the current user's
 `WEZTERM_CONFIG_FILE` environment variable, replacing any previous value.
@@ -96,7 +96,7 @@ It also installs Cascadia Code NF regular and italic for the current user,
 using Microsoft's pinned Cascadia Code 2407.24 release and verifying the ZIP's
 SHA256 checksum. WinGet does not currently list this font, so `setup/windows/fonts.nu`
 downloads it directly from GitHub. Existing registered font files are skipped;
-`--preview` previews both steps without downloading or changing anything.
+`--dry-run` shows both steps without downloading or changing anything.
 Restart WezTerm after font installation.
 
 Setup leaves Git's SSH client selection and global configuration unchanged.
@@ -132,11 +132,11 @@ It validates the snapshot's JSON and checksums before installing or restoring.
 Matching settings are skipped. Existing differing settings are preserved by
 default, while an unconfigured installation receives the saved settings.
 
-From the repository root, preview a standalone restore without changing settings.
+From the repository root, inspect a standalone restore without changing settings.
 
 ```nu
 use setup/windows/powertoys.nu *
-powertoys restore --preview
+powertoys restore --dry-run
 ```
 
 To replace existing settings during machine setup, run the following command. It stops PowerToys and Command Palette.

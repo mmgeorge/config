@@ -48,11 +48,6 @@ pub fn capability_report(
                 "Forge opens a separate app-server process for each conversation.",
             ),
             Capability::unavailable(
-                Id::IndependentTermination,
-                Reason::Unsupported,
-                "Forced cleanup ends the app-server process and all the work it owns.",
-            ),
-            Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
                 "A native fork restores the source tool list and cannot replace it with the target's.",

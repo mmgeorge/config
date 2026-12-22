@@ -140,12 +140,6 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             Provider,
             "Run independent sessions in one provider process.",
         ),
-        CapabilityId::IndependentTermination => provider_row(
-            "Conversation",
-            "Force stop",
-            Provider,
-            "End one unresponsive session without closing others in the same process.",
-        ),
         CapabilityId::LiveForkAdoption => provider_row(
             "History",
             "Direct fork",

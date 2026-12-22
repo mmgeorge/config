@@ -636,8 +636,12 @@ impl BackgroundManager {
                 let owner = crate::provider::ThreadOwner::root(&retained.retained.session_id);
                 let engine = registry.owner(owner.clone()).await?;
                 let mut retained = retained;
-                if !engine.is_healthy().await {
-                    engine.close().await?;
+                let observer = registry.observer(owner.clone())?;
+                let replaced = !Arc::ptr_eq(&observer, &retained.retained.observer);
+                if replaced || !engine.is_healthy().await {
+                    if !replaced {
+                        engine.close().await?;
+                    }
                     loop {
                         match retained.retained.observer.drain() {
                             Ok(events) if events.is_empty() => break,
@@ -649,7 +653,19 @@ impl BackgroundManager {
                             Err(error) => return Err(error.into()),
                         }
                     }
-                    let observer = registry.replace(owner).await?;
+                    // Initialization may already have acquired a fresh instance.
+                    let observer = if replaced {
+                        observer
+                    } else {
+                        let observer = registry.replace(owner).await?;
+                        let provider = broker.provider_handle();
+                        if provider.instance().invalidated() {
+                            provider.instance().confirm_recovery().await?;
+                            broker.replace_invalidated_instance()?
+                        } else {
+                            observer
+                        }
+                    };
                     broker.observer().replace_session_events(observer.clone());
                     let replacement = Arc::new(RetainedBackground {
                         runtime: retained.retained.runtime.clone(),

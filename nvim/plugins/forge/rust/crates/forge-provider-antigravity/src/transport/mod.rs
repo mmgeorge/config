@@ -320,6 +320,7 @@ pub(super) struct AcpCliLaunch {
 
 /// Fence CLI launch against removal of the profile it needs.
 struct AcpCliProcess {
+    closing: tokio_util::sync::CancellationToken,
     operation: forge_provider_api::ProviderOperation,
     process: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
     collected: std::sync::atomic::AtomicBool,
@@ -335,9 +336,24 @@ struct CliCommandExit {
 #[async_trait]
 impl forge_provider_runtime::resource_cleanup::NativeResource for AcpCliProcess {
     async fn shutdown(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.collect(ProcessExit::Wait).await
+    }
+
+    async fn terminate(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.collect(ProcessExit::Kill).await
+    }
+
+    fn is_collected(&self) -> bool {
+        self.collected.load(Ordering::Acquire)
+    }
+}
+
+impl AcpCliProcess {
+    async fn collect(&self, exit: ProcessExit) -> Result<(), forge_provider_api::ProviderError> {
+        self.closing.cancel();
         let mut process = self.process.lock().await;
         if let Some(child) = process.as_mut() {
-            Box::into_pin(child.kill()).await.map_err(|source| {
+            exit.collect(child.as_mut()).await.map_err(|source| {
                 crate::error::acp(
                     AcpConnectionError::Process {
                         operation: "collect Antigravity CLI query",
@@ -351,9 +367,26 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for AcpCliProcess 
         self.collected.store(true, Ordering::Release);
         Ok(())
     }
+}
 
-    fn is_collected(&self) -> bool {
-        self.collected.load(Ordering::Acquire)
+#[derive(Clone, Copy)]
+enum ProcessExit {
+    Wait,
+    Kill,
+}
+
+impl ProcessExit {
+    async fn collect(
+        self,
+        process: &mut dyn process_wrap::tokio::ChildWrapper,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Wait => tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
+                .await
+                .map_err(std::io::Error::from)?
+                .map(drop),
+            Self::Kill => Box::into_pin(process.kill()).await,
+        }
     }
 }
 
@@ -422,6 +455,7 @@ impl AcpCliLaunch {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let resources = Arc::new(AcpCliProcess {
+            closing: tokio_util::sync::CancellationToken::new(),
             operation,
             process: Mutex::new(None),
             collected: std::sync::atomic::AtomicBool::new(false),
@@ -480,9 +514,13 @@ impl AcpCliLaunch {
                 operation, ProviderPhase::Observation, FailureDisposition::Unchanged,
             )),
             _ = binding_closed => Err(binding_closed_failure().into()),
+            _ = resources.closing.cancelled() => Err(binding_closed_failure().into()),
             result = output => result,
         };
         drop(process);
+        if resources.closing.is_cancelled() {
+            return result;
+        }
         match (result, resources.shutdown().await) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) => Err(error),
@@ -518,7 +556,13 @@ struct TransportState {
 #[async_trait]
 impl forge_provider_runtime::resource_cleanup::NativeResource for AcpTransportResources {
     async fn shutdown(&self) -> Result<(), forge_provider_api::ProviderError> {
-        self.collect().await.map_err(|error| {
+        self.collect(ProcessExit::Wait).await.map_err(|error| {
+            crate::error::acp(error, forge_provider_api::ProviderOperation::Shutdown)
+        })
+    }
+
+    async fn terminate(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.collect(ProcessExit::Kill).await.map_err(|error| {
             crate::error::acp(error, forge_provider_api::ProviderOperation::Shutdown)
         })
     }
@@ -530,17 +574,8 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for AcpTransportRe
 
 impl AcpTransportResources {
     /// Collect independent native phases while retaining handles for cancellation and retry.
-    async fn collect(&self) -> Result<(), AcpConnectionError> {
+    async fn collect(&self, exit: ProcessExit) -> Result<(), AcpConnectionError> {
         let mut state = self.state.lock().await;
-        let process_failure = if let Some(process) = state.process.as_mut() {
-            let failure = Box::into_pin(process.kill()).await.err();
-            if failure.is_none() {
-                state.process = None;
-            }
-            failure
-        } else {
-            None
-        };
         let (reader_failure, driver_failure) = match &mut state.driver {
             DriverState::Running(task) => {
                 task.abort();
@@ -567,6 +602,15 @@ impl AcpTransportResources {
                 Err(error) => Some(error),
             };
             state.stderr = None;
+            failure
+        } else {
+            None
+        };
+        let process_failure = if let Some(process) = state.process.as_mut() {
+            let failure = exit.collect(process.as_mut()).await.err();
+            if failure.is_none() {
+                state.process = None;
+            }
             failure
         } else {
             None
@@ -844,7 +888,7 @@ impl AcpConnection {
         if matches!(retained.driver, DriverState::Collected) || !cleanup.is_admitting() {
             drop(retained);
             let startup = AcpConnectionError::Configuration("ACP startup was collected");
-            return match resources.collect().await {
+            return match resources.collect(ProcessExit::Wait).await {
                 Ok(()) => Err(startup),
                 Err(cleanup) => Err(AcpConnectionError::StartupCleanup {
                     startup: Box::new(startup),
@@ -889,7 +933,7 @@ impl AcpConnection {
                     message: "ACP driver exited before connection startup",
                     source: Box::new(source),
                 };
-                return match resources.collect().await {
+                return match resources.collect(ProcessExit::Wait).await {
                     Ok(()) => Err(startup),
                     Err(cleanup) => Err(AcpConnectionError::StartupCleanup {
                         startup: Box::new(startup),
@@ -1276,7 +1320,7 @@ impl AcpConnection {
 
     /// Collect the process tree and stop the native driver.
     pub async fn shutdown(&self) -> Result<(), AcpConnectionError> {
-        self.resources.collect().await
+        self.resources.collect(ProcessExit::Wait).await
     }
 }
 

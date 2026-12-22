@@ -2681,7 +2681,7 @@ start while that draft waits for your decision.
 Ctrl-C sends the provider's own interrupt and keeps the provider process and its
 conversation, whatever the turn was doing: answering, running a tool or a shell command,
 waiting for the provider to confirm the prompt, or holding an unanswered steering
-message. Forge does not end the provider's processes to stop a turn. A command that
+message. Forge first asks the provider to interrupt the turn. A command that
 the provider leaves running after its interrupt is the provider's to end, and Ctrl-C
 with nothing running does not end it either. Whether a parent interrupt reaches
 native children depends on the provider. Ctrl-C does not interrupt a context
@@ -2693,8 +2693,9 @@ The session reads as stopped as soon as you press Ctrl-C, and a prompt, `/goal r
 may still be handling the interrupt in the background, and the new work starts when it
 has. Forge warns after 5 seconds without an answer to the interrupt. After 20 seconds,
 or when the provider fails the interrupt, Forge reports an interrupt timeout or failure
-that names the step it waited on. Forge tries to close the affected provider binding
-and can force it closed if cleanup fails. A prompt still in the queue can run after
+that names the step it waited on. Forge tries to close the affected provider session.
+If cleanup fails, Forge can terminate and replace its provider instance.
+A prompt still in the queue can run after
 recovery. A turn the host had already admitted fails with the same error.
 
 Antigravity confirms a prompt only when its turn ends. Forge therefore treats a prompt as

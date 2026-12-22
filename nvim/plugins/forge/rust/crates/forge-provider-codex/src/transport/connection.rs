@@ -44,6 +44,7 @@ pub struct CodexConnection {
     received: tokio::sync::Mutex<mpsc::UnboundedReceiver<ReceivedMessage>>,
     failure: watch::Receiver<Option<CodexConnectionError>>,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    abort: tokio::task::AbortHandle,
 }
 
 enum Command {
@@ -84,6 +85,7 @@ impl CodexConnection {
             commands,
             received: tokio::sync::Mutex::new(received),
             failure: failures,
+            abort: task.abort_handle(),
             task: tokio::sync::Mutex::new(Some(task)),
         })
     }
@@ -131,6 +133,15 @@ impl CodexConnection {
         let collected = running.await;
         task.take();
         collected
+    }
+
+    /// Revoke the native socket even while an orderly close is waiting for it.
+    pub(super) async fn disconnect(&self) -> Result<(), tokio::task::JoinError> {
+        self.abort.abort();
+        match self.close().await {
+            Err(error) if error.is_cancelled() => Ok(()),
+            result => result,
+        }
     }
 
     /// Get the sticky loss reason even when the ordinary data queue has no spare capacity.

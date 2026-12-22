@@ -101,6 +101,7 @@ impl CodexProvider {
         if catalog.is_none() {
             let runtime = self.runtime.clone();
             let discovery = self.discovery.clone();
+            let closed = self.closed.clone();
             let command = self.command.clone();
             let native = crate::operation::current();
             *catalog = Some(CatalogConnection::Starting(tokio::spawn(async move {
@@ -110,7 +111,16 @@ impl CodexProvider {
                         .await
                         .map_err(|error| connection_failure(ProviderOperation::Inspect, error))?;
                     let rpc = Arc::new(NativeRpc::new(connection));
-                    discovery.lock().await.push(rpc.clone());
+                    {
+                        let mut discovery = discovery.lock().await;
+                        if closed.load(Ordering::Acquire) {
+                            return Err(failure(
+                                ProviderOperation::Inspect,
+                                ProviderFailureKind::BindingClosed,
+                            ));
+                        }
+                        discovery.push(rpc.clone());
+                    }
                     let initialized =
                         initialize_connection(&rpc, &command, ProviderOperation::Inspect).await;
                     if let Err(primary) = initialized {

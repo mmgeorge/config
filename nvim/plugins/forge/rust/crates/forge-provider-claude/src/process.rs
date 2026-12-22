@@ -6,6 +6,7 @@ use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
 };
+use forge_provider_runtime::resource_cleanup::{NativeResource, ResourceCleanup};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -309,6 +310,7 @@ pub trait ClaudeLauncher: Send + Sync {
     async fn version(
         &self,
         context: &forge_provider_api::OperationContext,
+        cleanup: &ResourceCleanup,
     ) -> Result<String, ProviderError>;
     /// Locate durable native transcripts when the launcher's transport has a filesystem history.
     fn transcript_projects(&self) -> Option<PathBuf> {
@@ -369,6 +371,7 @@ impl ClaudeLauncher for ProcessLauncher {
     async fn version(
         &self,
         context: &forge_provider_api::OperationContext,
+        cleanup: &ResourceCleanup,
     ) -> Result<String, ProviderError> {
         use tokio::io::AsyncReadExt;
         let (program, fixed) = self
@@ -381,59 +384,39 @@ impl ClaudeLauncher for ProcessLauncher {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let mut child = forge_process::process::spawn_owned(command)
+        let probe = std::sync::Arc::new(VersionProbe::default());
+        let mut process = probe.process.lock().await;
+        cleanup.retain_native(probe.clone());
+        if !cleanup.is_admitting() {
+            return Err(version_failure(ProviderFailureKind::BindingClosed));
+        }
+        let child = forge_process::process::spawn_owned(command)
             .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
-        // SAFETY: Taking stdout preserves the wrapped child's identity and collection ownership.
-        let mut stdout = unsafe { child.try_inner_child_mut() }
-            .and_then(|child| child.stdout.take())
+        let child = process.insert(child);
+        let mut stdout = child.stdout().take()
             .ok_or_else(|| version_failure(ProviderFailureKind::Runtime))?;
-        let mut reader = tokio::spawn(async move {
+        let finished = async {
             let mut output = Vec::new();
-            stdout.read_to_end(&mut output).await.map(|_| output)
-        });
-        let result = tokio::select! {
-            biased;
-            result = async {
-                let status = child.wait().await;
-                let output = (&mut reader).await;
-                (status, output)
-            } => Some(result),
-            _ = context.interrupted() => None,
+            let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))
+                .map_err(|error| {
+                    version_failure(ProviderFailureKind::Runtime).with_source(error)
+                })?;
+            Ok::<_, ProviderError>((status, output))
         };
-        let Some((status, output)) = result else {
-            let collected = Box::into_pin(child.kill()).await;
-            let mut cleanup = Vec::new();
-            if let Err(error) = collected {
-                cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error));
-            }
-            match reader.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error))
-                }
-                Err(error) => {
-                    cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error))
-                }
-            }
-            let interruption = context.interrupted().await.failure(
+        let (status, output) = tokio::select! {
+            biased;
+            result = finished => result?,
+            interruption = context.interrupted() => return Err(interruption.failure(
                 ProviderOperation::Inspect,
                 ProviderPhase::Observation,
                 FailureDisposition::Unchanged,
-            );
-            return Err(if cleanup.is_empty() {
-                interruption
-            } else {
-                ProviderError::Combined {
-                    primary: Box::new(interruption),
-                    secondary: cleanup,
-                }
-            });
+            )),
+            _ = probe.closing.cancelled() => return Err(version_failure(ProviderFailureKind::BindingClosed)),
         };
-        let output = output
-            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?
-            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
-        let status = status
-            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
+        process.take();
+        probe
+            .collected
+            .store(true, std::sync::atomic::Ordering::Release);
         if !status.success() {
             return Err(version_failure(ProviderFailureKind::Runtime));
         }
@@ -481,6 +464,52 @@ impl ClaudeLauncher for ProcessLauncher {
             stdin: Box::new(stdin),
             process: Some(process),
         })
+    }
+}
+
+/// Retain a version probe with the adapter that launched it.
+#[derive(Default)]
+struct VersionProbe {
+    closing: tokio_util::sync::CancellationToken,
+    process: tokio::sync::Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
+    collected: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl NativeResource for VersionProbe {
+    async fn shutdown(&self) -> Result<(), ProviderError> {
+        self.closing.cancel();
+        let mut process = self.process.lock().await;
+        if let Some(child) = process.as_mut() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+                .await
+                .map_err(|error| version_failure(ProviderFailureKind::Timeout).with_source(error))?
+                .map_err(|error| {
+                    version_failure(ProviderFailureKind::Runtime).with_source(error)
+                })?;
+            process.take();
+        }
+        self.collected
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn terminate(&self) -> Result<(), ProviderError> {
+        self.closing.cancel();
+        let mut process = self.process.lock().await;
+        if let Some(child) = process.as_mut() {
+            Box::into_pin(child.kill()).await.map_err(|error| {
+                version_failure(ProviderFailureKind::Runtime).with_source(error)
+            })?;
+            process.take();
+        }
+        self.collected
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn is_collected(&self) -> bool {
+        self.collected.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

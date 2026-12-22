@@ -118,10 +118,34 @@ struct Instances {
     retired: Vec<Arc<Instance>>,
 }
 
-#[derive(Default)]
+/// Collect host-owned descendants that the native adapter cannot see.
+pub trait InstanceProcesses: Send + Sync {
+    /// Block new spawns and capture descendants before the adapter ends its processes.
+    fn fence(&self);
+    /// Stop any descendants that survived native termination.
+    fn stop_remaining(&self) -> Result<(), ProviderError>;
+}
+
 struct Instance {
+    lifecycle: tokio::sync::Mutex<()>,
+    processes: Mutex<Vec<std::sync::Weak<dyn InstanceProcesses>>>,
     started: OnceLock<Result<RegisteredProvider, ProviderError>>,
     collected: std::sync::atomic::AtomicBool,
+    invalidated: tokio::sync::watch::Sender<bool>,
+    terminated: tokio::sync::OnceCell<()>,
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self {
+            lifecycle: tokio::sync::Mutex::new(()),
+            processes: Mutex::default(),
+            started: OnceLock::new(),
+            collected: false.into(),
+            invalidated: tokio::sync::watch::Sender::new(false),
+            terminated: tokio::sync::OnceCell::new(),
+        }
+    }
 }
 
 // Keep launch arguments out of logs. Roots distinguish process-wide workspace configuration.
@@ -134,6 +158,59 @@ struct LaunchKey {
 }
 
 impl ProviderLease {
+    /// Wrap an already constructed adapter owned exclusively by one bridge.
+    pub fn dedicated(registered: RegisteredProvider) -> Self {
+        let instance = Arc::new(Instance {
+            started: OnceLock::from(Ok(registered.clone())),
+            ..Instance::default()
+        });
+        Self {
+            registered,
+            instance,
+            shared: false,
+        }
+    }
+
+    /// Include this host process scope in recovery of the exact leased generation.
+    pub fn register_processes(&self, scope: Arc<dyn InstanceProcesses>) {
+        let mut processes = self.instance.processes.lock().unwrap();
+        if self.invalidated() {
+            scope.fence();
+            return;
+        }
+        processes.retain(|scope| scope.strong_count() != 0);
+        processes.push(Arc::downgrade(&scope));
+    }
+
+    /// Observe invalidation even if recovery began before this listener attached.
+    pub fn invalidation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.instance.invalidated.subscribe()
+    }
+
+    /// Check whether the instance has lost authority to accept work.
+    pub fn invalidated(&self) -> bool {
+        *self.instance.invalidated.borrow()
+    }
+
+    /// Check whether all native writers have been stopped.
+    pub fn terminated(&self) -> bool {
+        self.instance.terminated.initialized()
+    }
+
+    /// Wait for any in-flight recovery before allowing a replacement to take over.
+    pub async fn confirm_recovery(&self) -> Result<(), ProviderError> {
+        let _guard = self.instance.lifecycle.lock().await;
+        if self.terminated()
+            || self
+                .instance
+                .collected
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        Err(ProviderError::MutationUnconfirmed)
+    }
+
     /// Get metadata and fixture controls for the acquired generation.
     pub fn registered(&self) -> &RegisteredProvider {
         &self.registered
@@ -155,16 +232,14 @@ impl ProviderLease {
             .instance
             .collected
             .load(std::sync::atomic::Ordering::Acquire)
+            && !self.invalidated()
             && self.registered.adapter().instance_healthy()
     }
 
-    /// Record successful shutdown of a dedicated instance by its exclusive owner.
-    pub fn confirm_dedicated_collection(&self) {
-        if !self.shared {
-            self.instance
-                .collected
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
+    /// Collect an exclusive instance after its host has drained admission.
+    pub async fn shutdown_dedicated(&self, context: OperationContext) -> Result<(), ProviderError> {
+        assert!(!self.shared);
+        ProviderInstanceRegistry::shutdown_instance(&self.instance, &self.registered, context).await
     }
 }
 
@@ -226,15 +301,17 @@ impl ProviderInstanceRegistry {
                 return Err(registry_closed());
             }
             let instance = if let Some(key) = key {
-                if state
-                    .shared
-                    .get(key)
-                    .and_then(|instance| instance.started.get())
-                    .is_some_and(|started| {
-                        started
-                            .as_ref()
-                            .is_ok_and(|registered| !registered.adapter().instance_healthy())
-                    })
+                if state.shared.get(key).is_some_and(|instance| {
+                    *instance.invalidated.borrow() && !instance.terminated.initialized()
+                }) {
+                    return Err(ProviderError::MutationUnconfirmed);
+                }
+                if state.shared.get(key).is_some_and(|instance| {
+                    *instance.invalidated.borrow()
+                        || instance.started.get().is_some_and(|started| {
+                            started.as_ref().is_ok_and(|registration| !registration.adapter().instance_healthy())
+                        })
+                })
                     && let Some(retired) = state.shared.remove(key)
                 {
                     // Existing leases keep their exact instance and callback identities. The
@@ -281,7 +358,7 @@ impl ProviderInstanceRegistry {
                 error.clone()
             })?
             .clone();
-        if self.state.lock().unwrap().closed {
+        if self.state.lock().unwrap().closed || *instance.invalidated.borrow() {
             return Err(registry_closed());
         }
         Ok(ProviderLease {
@@ -289,6 +366,73 @@ impl ProviderInstanceRegistry {
             instance,
             shared: key.is_some(),
         })
+    }
+
+    /// Fence an exact generation after failed collection and stop all its native writers.
+    /// Concurrent owners share confirmation. An unsuccessful attempt leaves the instance
+    /// fenced and retryable. Shutdown still owns residual profile and reader cleanup.
+    pub async fn recover(
+        lease: &ProviderLease,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
+        Self::recover_instance(&lease.instance, &lease.registered, context).await
+    }
+
+    async fn recover_instance(
+        instance: &Instance,
+        registered: &RegisteredProvider,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
+        let _guard = instance.lifecycle.lock().await;
+        instance.invalidated.send_replace(true);
+        instance.terminated.get_or_try_init(|| async {
+            if instance.collected.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            let scopes = instance.processes.lock().unwrap()
+                .iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>();
+            for scope in &scopes {
+                scope.fence();
+            }
+            let (native, mut failures) = tokio::join!(
+                biased;
+                registered.adapter().terminate(context),
+                async { scopes.iter().filter_map(|scope| scope.stop_remaining().err()).collect::<Vec<_>>() },
+            );
+            if let Err(error) = native {
+                failures.insert(0, error);
+            }
+            collect_failures(failures)
+        }).await.copied()
+    }
+
+    async fn shutdown_instance(
+        instance: &Instance,
+        registered: &RegisteredProvider,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
+        let guard = instance.lifecycle.lock().await;
+        if instance
+            .collected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let Err(primary) = registered.adapter().shutdown(context).await else {
+            instance
+                .collected
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        };
+        drop(guard);
+        // A failed shutdown can still own profiles and readers. Leave it retryable
+        // even when recovery confirms that all native writers have stopped.
+        let id = crate::OperationId::new(uuid::Uuid::new_v4().to_string())?;
+        let recovery = OperationContext::unbounded(id, crate::OperationCancellation::channel().1);
+        match Self::recover_instance(instance, registered, recovery).await {
+            Ok(()) => Err(primary),
+            Err(secondary) => collect_failures(vec![primary, secondary]),
+        }
     }
 
     /// Reject acquisitions and collect open instance generations after the host drains bindings.
@@ -318,17 +462,8 @@ impl ProviderInstanceRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
                 continue;
             };
-            if instance
-                .collected
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                continue;
-            }
-            match registered.adapter().shutdown(context.clone()).await {
-                Ok(()) => instance
-                    .collected
-                    .store(true, std::sync::atomic::Ordering::Release),
-                Err(error) => failures.push(error),
+            if let Err(error) = Self::shutdown_instance(&instance, registered, context.clone()).await {
+                failures.push(error);
             }
         }
         {
@@ -349,21 +484,22 @@ impl ProviderInstanceRegistry {
                     .load(std::sync::atomic::Ordering::Acquire)
             });
         }
-        if failures.is_empty() {
-            return Ok(());
-        }
-        let mut failures = failures.into_iter();
-        let primary = failures.next().expect("at least one shutdown failed");
-        let secondary: Vec<_> = failures.collect();
-        if secondary.is_empty() {
-            Err(primary)
-        } else {
-            Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary,
-            })
-        }
+        collect_failures(failures)
     }
+}
+
+fn collect_failures(failures: Vec<ProviderError>) -> Result<(), ProviderError> {
+    let mut failures = failures.into_iter();
+    let Some(primary) = failures.next() else {
+        return Ok(());
+    };
+    if failures.len() == 0 {
+        return Err(primary);
+    }
+    Err(ProviderError::Combined {
+        primary: Box::new(primary),
+        secondary: failures.collect(),
+    })
 }
 
 impl From<ProviderSource> for ProviderInstanceRegistry {

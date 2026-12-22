@@ -55,7 +55,6 @@ pub(super) struct AcpOperations {
         forge_provider_api::CompactionResult,
     >,
     pub(super) close: Store<BindingId, ()>,
-    pub(super) terminate_binding: Store<BindingId, ()>,
     pub(super) cancel: Store<
         (BindingId, forge_provider_api::CancelRequest),
         forge_provider_api::TurnInterruptResult,
@@ -92,7 +91,6 @@ impl AcpOperations {
             fork: Store::registered(identities.clone()),
             compact: Store::registered(identities.clone()),
             close: Store::registered(identities.clone()),
-            terminate_binding: Store::registered(identities.clone()),
             cancel: Store::registered(identities.clone()),
             submit: Store::registered(identities.clone()),
             steer: Store::registered(identities.clone()),
@@ -128,9 +126,6 @@ impl AcpOperations {
             failures.push(error);
         }
         if let Err(error) = self.close.join_all_except(id).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.terminate_binding.join_all_except(id).await {
             failures.push(error);
         }
         if let Err(error) = self.cancel.join_all_except(id).await {

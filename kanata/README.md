@@ -23,7 +23,7 @@ Select either profile from the Kanata tray menu. The task launches Kanata
 in your interactive session at sign-in with no
 configured delay. It runs on battery and has no time limit. Setup verifies
 the task before removing the old `Kanata.lnk` from your Startup folder.
-Use `--preview` to inspect the planned changes.
+Use `--dry-run` to inspect the planned changes.
 
 To also create or update a desktop shortcut, run:
 

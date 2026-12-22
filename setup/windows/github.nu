@@ -56,19 +56,19 @@ def persist-token [hostname: string, name: string, writer: path] {
   print $"Saved ($name) from ($hostname)."
 }
 
-export def setup-github [--preview, --interactive] {
+export def setup-github [--dry-run, --interactive] {
   const token_writer = path self native/set-github-token.ps1
   hide-env --ignore-errors GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
   if not $interactive { $env.GH_PROMPT_DISABLED = '1' }
   let available = (which gh | is-not-empty)
   let authenticated = $available and ((^gh auth status --active --hostname github.com | complete).exit_code == 0)
   if not $authenticated and not $interactive {
-    if not $available and not $preview {
+    if not $available and not $dry_run {
       error make {msg: 'GitHub CLI is unavailable after installation. Reopen the terminal and rerun setup.'}
     }
     return {pending: 'GitHub sign-in pending. Run nu --no-config-file setup.nu github'}
   }
-  if $preview {
+  if $dry_run {
     print 'GitHub login: authenticated (skip)'
     for name in ['GITHUB_PERSONAL_ACCESS_TOKEN' 'GH_ENTERPRISE_AGENT_TOKEN'] {
       let status = (^pwsh -NoProfile -NonInteractive -File $token_writer -Name $name -Check | complete)

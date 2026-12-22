@@ -3,7 +3,7 @@ use macos.nu [macos-executable macos-startup]
 export def setup-kanata [
     --paths: record = {}
     --check
-    --preview
+    --dry-run
     --desktop
 ] {
     let executable = $paths.executable?
@@ -11,8 +11,8 @@ export def setup-kanata [
     const layer_path = path self ../../kanata/layer.kbd
     const qwerty_path = path self ../../kanata/default.kbd
     let platform = $nu.os-info.name
-    if $preview and $platform != 'windows' {
-        error make {msg: '--preview is Windows-only. Use --check on macOS.'}
+    if $dry_run and $platform != 'windows' {
+        error make {msg: '--dry-run is Windows-only. Use --check on macOS.'}
     }
     if $platform not-in ['windows' 'macos'] {
         error make {msg: $'Unsupported operating system: ($platform)'}
@@ -36,7 +36,7 @@ export def setup-kanata [
         let discovery_pattern = ($package_pattern | str replace --all '\' '/')
         mut candidate = (glob $discovery_pattern)
         if ($candidate | is-empty) {
-            if $preview {
+            if $dry_run {
                 print 'Kanata: missing (install)'
                 print 'Kanata startup: unchecked (requires Kanata installation)'
                 return
@@ -94,7 +94,7 @@ export def setup-kanata [
         print {executable: $executable_path, profiles: $config_path_list, task: $location.task, desktop: $desktop, status: 'Validated without changing startup'}
         return
     }
-    let action = if $preview { 'preview' } else { 'create' }
+    let action = if $dry_run { 'dry-run' } else { 'create' }
     let targets = if $desktop { ['Task' 'Desktop'] } else { ['Task'] }
     for target in $targets {
         let creation = (^pwsh -NoProfile -NonInteractive -File $adapter $action $target $executable_path ...$config_path_list | complete)
@@ -103,5 +103,5 @@ export def setup-kanata [
         }
         print ($creation.stdout | str trim)
     }
-    if not $preview { print 'Kanata will launch at your next Windows sign-in.' }
+    if not $dry_run { print 'Kanata will launch at your next Windows sign-in.' }
 }

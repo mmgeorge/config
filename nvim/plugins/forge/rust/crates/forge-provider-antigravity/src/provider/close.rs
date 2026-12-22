@@ -1,8 +1,7 @@
 //! Close admission before collecting outstanding ACP work and owned resources.
 
 use super::{AcpBinding, AcpProvider};
-use forge_provider_api::provider::Provider;
-use forge_provider_api::retained_operation::{Interruption, without_cleanup};
+use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
     FailureDisposition, OperationContext, OperationId, ProviderError, ProviderFailureKind,
@@ -16,6 +15,46 @@ use std::sync::atomic::Ordering;
 const NATIVE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl AcpProvider {
+    /// Reap the live and provisional native processes owned by this adapter.
+    pub(super) async fn terminate_runtime(
+        &self,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::Shutdown)?;
+        self.admission.store(false, Ordering::Release);
+        self.operations.close_admission();
+        self.cleanup.close_admission();
+        self.fence_bindings_for_termination();
+        self.cleanup.terminate().await?;
+        self.collect_terminated_bindings().await;
+        let joined = self.operations.join_all_except(context.id()).await;
+        self.cleanup.terminate().await?;
+        self.collect_terminated_bindings().await;
+        joined
+    }
+
+    fn fence_bindings_for_termination(&self) {
+        for (binding, session) in self.bindings.lock_unpoisoned().iter() {
+            session.close_prompt_admission();
+            drop(self.pending_inputs.fence_binding(binding));
+        }
+    }
+
+    async fn collect_terminated_bindings(&self) {
+        let bindings = self
+            .bindings
+            .lock_unpoisoned()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for session in bindings {
+            session.state.revoke_authority().await;
+            session.state.mark_collected();
+            session.history_released.store(true, Ordering::Release);
+        }
+        self.owners.lock().await.clear();
+    }
+
     /// Close every producer before joining retained native operations and pending opens.
     async fn shutdown_provider(&self, operation_id: OperationId) -> Result<(), ProviderError> {
         self.admission.store(false, Ordering::Release);
@@ -177,8 +216,7 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
             ),
         }
     }
-    // Explicit binding close owns the entire transport, including unresponsive prompts.
-    // Collect it before joining settlement instead of adding a second cancellation timer.
+    // Close the dedicated transport before joining the prompt settlement.
     let collected = match session.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {
@@ -251,77 +289,6 @@ pub(super) async fn thread_close(
             },
         )
         .await
-}
-
-pub(super) async fn thread_terminate(
-    adapter: &AcpProvider,
-    context: OperationContext,
-    binding: &BindingId,
-) -> Result<(), ProviderError> {
-    let provider = adapter.clone();
-    let binding = binding.clone();
-    let worker_context = context.clone();
-    adapter
-        .operations
-        .terminate_binding
-        .observe(
-            context,
-            ProviderOperation::ThreadClose,
-            binding.clone(),
-            async move {
-                worker_context.check_admission(ProviderOperation::ThreadClose)?;
-                let Ok(session) = provider.binding(&binding, ProviderOperation::ThreadClose) else {
-                    return Ok(());
-                };
-                session.close_prompt_admission();
-                drop(provider.pending_inputs.fence_binding(&binding));
-                // Success proves the process and its readers are gone, which is what releases
-                // native history. A profile that could not be removed yet stays retained for
-                // the next open's history reservation check or provider shutdown to retry.
-                session.cleanup.terminate().await?;
-                session.state.mark_collected();
-                session.history_released.store(true, Ordering::Release);
-                let mut owners = provider.owners.lock().await;
-                if owners.get(&session.owner) == Some(&binding) {
-                    owners.remove(&session.owner);
-                }
-                Ok(())
-            },
-            without_cleanup(
-                ProviderOperation::ThreadClose,
-                ProviderPhase::Close,
-                FailureDisposition::Uncertain,
-            ),
-        )
-        .await
-}
-
-pub(super) async fn thread_terminate_opening(
-    adapter: &AcpProvider,
-    context: OperationContext,
-    thread: &forge_provider_api::ThreadId,
-    opening: &forge_provider_api::OperationId,
-) -> Result<bool, ProviderError> {
-    context.check_admission(ProviderOperation::ThreadClose)?;
-    let cleanup = adapter.opening_cleanup.lock().await.get(opening).cloned();
-    if let Some(cleanup) = &cleanup {
-        cleanup.terminate().await?;
-    }
-    adapter.operations.open.join_operation(opening).await?;
-    if let Some(cleanup) = cleanup {
-        let binding = adapter.owners.lock().await.get(thread).cloned();
-        if let Some(binding) = binding
-            && adapter
-                .binding(&binding, ProviderOperation::ThreadClose)
-                .is_ok_and(|session| session.cleanup.same_scope(&cleanup))
-        {
-            adapter.thread_terminate(context, &binding).await?;
-        } else {
-            cleanup.terminate().await?;
-        }
-        adapter.opening_cleanup.lock().await.remove(opening);
-    }
-    Ok(true)
 }
 
 pub(super) async fn shutdown(

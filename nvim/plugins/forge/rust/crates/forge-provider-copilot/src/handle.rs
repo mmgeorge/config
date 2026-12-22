@@ -96,7 +96,7 @@ impl CopilotClient {
         }
     }
 
-    /// Fence an unexposed transport rejected during runtime initialization.
+    /// Force the SDK transport and its owned process to stop.
     pub(crate) fn force_stop(&self) {
         self.inner.force_stop();
     }

@@ -6,6 +6,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[tokio::test]
+async fn failed_instance_termination_still_collects_other_native_resources() {
+    let provider = ResourceCleanup::default();
+    let failed = FixtureNative::retained(&provider.scope(), false);
+    let collected = FixtureNative::retained(&provider.scope(), true);
+
+    assert!(provider.terminate().await.is_err());
+
+    assert!(!failed.is_collected());
+    assert!(collected.is_collected());
+}
+
 /// Stand in for one native process whose collection the test decides.
 struct FixtureNative {
     collects: bool,

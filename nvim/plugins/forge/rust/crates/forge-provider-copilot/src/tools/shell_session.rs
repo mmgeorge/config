@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::handle::CopilotClient;
 use crate::provider::callbacks::NativeCallbackRouter;
-use forge_provider_runtime::error::failure;
+use forge_provider_runtime::error::{LockUnpoisoned, failure};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -82,6 +82,7 @@ enum LaunchDisposition {
     Uncertain,
 }
 
+#[derive(Clone)]
 enum HistoryCleanup {
     Pending,
     Deleting(Arc<crate::runtime::CopilotRuntime>),
@@ -121,7 +122,7 @@ pub(crate) struct ShellSession {
     interruption: watch::Sender<u64>,
     cancellation: watch::Sender<()>,
     cleanup_factory: std::sync::OnceLock<Arc<crate::runtime::CopilotRuntime>>,
-    history_cleanup: Mutex<HistoryCleanup>,
+    history_cleanup: std::sync::Mutex<HistoryCleanup>,
 }
 
 /// Expose only tool execution on a session whose model queue remains permanently paused.
@@ -318,7 +319,7 @@ impl ShellSession {
             interruption,
             cancellation,
             cleanup_factory: std::sync::OnceLock::new(),
-            history_cleanup: Mutex::new(HistoryCleanup::Pending),
+            history_cleanup: std::sync::Mutex::new(HistoryCleanup::Pending),
         }
     }
 
@@ -696,58 +697,66 @@ impl ShellSession {
         }
     }
 
-    /// Delete only this helper's history, collecting any independent cleanup process on every outcome.
+    /// Find an auxiliary CLI already started by retained shell history cleanup.
+    pub(crate) fn history_runtime(&self) -> Option<Arc<crate::runtime::CopilotRuntime>> {
+        match &*self.history_cleanup.lock_unpoisoned() {
+            HistoryCleanup::Deleting(runtime) | HistoryCleanup::Stopping { runtime, .. } => {
+                Some(runtime.clone())
+            }
+            HistoryCleanup::Pending | HistoryCleanup::Complete => None,
+        }
+    }
+
+    /// Delete only this helper's history and collect any independent cleanup process.
     async fn delete_history(
         &self,
         original: &CopilotClient,
         id: &SessionId,
         workspace: &std::path::Path,
     ) -> Result<(), ProviderError> {
-        let mut state = self.history_cleanup.lock().await;
-        if matches!(*state, HistoryCleanup::Complete) {
+        // The retained close task is the only writer. Instance recovery can take a snapshot.
+        let mut state = self.history_cleanup.lock_unpoisoned().clone();
+        if matches!(state, HistoryCleanup::Complete) {
             return Ok(());
         }
         if !original.generation.is_collected() {
             delete_native_history(&original.inner, id).await?;
-            *state = HistoryCleanup::Complete;
+            *self.history_cleanup.lock_unpoisoned() = HistoryCleanup::Complete;
             return Ok(());
         }
-        if matches!(*state, HistoryCleanup::Pending) {
+        if matches!(state, HistoryCleanup::Pending) {
             let factory = self.cleanup_factory.get().ok_or_else(|| {
-                failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Transport,
-                )
+                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
             })?;
-            *state = HistoryCleanup::Deleting(Arc::new(factory.cleanup_runtime()));
+            state = HistoryCleanup::Deleting(Arc::new(factory.cleanup_runtime()));
+            *self.history_cleanup.lock_unpoisoned() = state.clone();
         }
-        if let HistoryCleanup::Deleting(runtime) = &*state {
-            let runtime = runtime.clone();
+        if let HistoryCleanup::Deleting(runtime) = state {
             let deletion = match runtime.client(&workspace.to_string_lossy()).await {
                 Ok(client) => delete_native_history(&client.inner, id).await,
                 Err(error) => Err(error),
             };
-            *state = HistoryCleanup::Stopping { runtime, deletion };
+            state = HistoryCleanup::Stopping { runtime, deletion };
+            *self.history_cleanup.lock_unpoisoned() = state.clone();
         }
-        if let HistoryCleanup::Stopping { runtime, deletion } = &*state {
-            let deletion = deletion.clone();
-            if let Err(collection) = runtime.shutdown().await {
-                return Err(match deletion {
-                    Ok(()) => collection,
-                    Err(deletion) => ProviderError::Combined {
-                        primary: Box::new(deletion),
-                        secondary: vec![collection],
-                    },
-                });
-            }
-            if deletion.is_ok() {
-                *state = HistoryCleanup::Complete;
-            } else {
-                *state = HistoryCleanup::Pending;
-            }
-            return deletion;
+        let HistoryCleanup::Stopping { runtime, deletion } = state else {
+            unreachable!("history cleanup retains its active stage");
+        };
+        if let Err(collection) = runtime.shutdown().await {
+            return Err(match deletion {
+                Ok(()) => collection,
+                Err(deletion) => ProviderError::Combined {
+                    primary: Box::new(deletion),
+                    secondary: vec![collection],
+                },
+            });
         }
-        Ok(())
+        *self.history_cleanup.lock_unpoisoned() = if deletion.is_ok() {
+            HistoryCleanup::Complete
+        } else {
+            HistoryCleanup::Pending
+        };
+        deletion
     }
 
     /// Route a shell tool through native permissions while keeping model notification work paused.

@@ -149,7 +149,7 @@ impl CopilotProvider {
             .capability
             .validate_access(&request.configuration.access)
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
-        let runtime = self.binding_runtime(&request.thread_id).await;
+        let runtime = self.binding_runtime(&request.thread_id).await?;
         self.collect_failed_runtime(&runtime).await?;
         if self.owners.lock().await.contains_key(&request.thread_id) {
             return Err(failure(

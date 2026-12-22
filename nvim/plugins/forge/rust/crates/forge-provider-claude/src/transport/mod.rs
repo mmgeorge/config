@@ -382,7 +382,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
     async fn shutdown(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().await;
         let mut failures = Vec::new();
-        // Closing stdin lets the CLI flush its transcript before the tree is terminated.
+        // Closing stdin lets the CLI flush its transcript before exit.
         if let Some(mut writer) = self.shared.writer.lock().await.take()
             && let Err(error) = writer.shutdown().await
         {
@@ -405,53 +405,23 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                 let exited = tokio::time::timeout(EXIT_GRACE, process.wait()).await;
                 match exited {
                     Ok(Ok(_)) => state.process_collected = true,
-                    Ok(Err(error)) => {
-                        failures.push(
-                            ProviderError::from(
-                                forge_provider_api::ProviderFailure::new(
-                                    forge_provider_api::ProviderOperation::Shutdown,
-                                    forge_provider_api::ProviderFailureKind::Runtime,
-                                )
-                                .at_phase(
-                                    forge_provider_api::ProviderPhase::Collection,
-                                    forge_provider_api::FailureDisposition::Invalidated,
-                                ),
-                            )
-                            .with_source(error),
-                        );
-                        match Box::into_pin(process.kill()).await {
-                            Ok(()) => state.process_collected = true,
-                            Err(error) => failures.push(
-                                ProviderError::from(
-                                    forge_provider_api::ProviderFailure::new(
-                                        forge_provider_api::ProviderOperation::Shutdown,
-                                        forge_provider_api::ProviderFailureKind::Runtime,
-                                    )
-                                    .at_phase(
-                                        forge_provider_api::ProviderPhase::Collection,
-                                        forge_provider_api::FailureDisposition::Invalidated,
-                                    ),
-                                )
-                                .with_source(error),
-                            ),
-                        }
-                    }
-                    Err(_) => match Box::into_pin(process.kill()).await {
-                        Ok(()) => state.process_collected = true,
-                        Err(error) => failures.push(
-                            ProviderError::from(
-                                forge_provider_api::ProviderFailure::new(
-                                    forge_provider_api::ProviderOperation::Shutdown,
-                                    forge_provider_api::ProviderFailureKind::Runtime,
-                                )
-                                .at_phase(
-                                    forge_provider_api::ProviderPhase::Collection,
-                                    forge_provider_api::FailureDisposition::Invalidated,
-                                ),
-                            )
-                            .with_source(error),
-                        ),
-                    },
+                    Ok(Err(error)) => failures.push(
+                        forge_provider_runtime::error::failure(
+                            forge_provider_api::ProviderOperation::Shutdown,
+                            forge_provider_api::ProviderFailureKind::Runtime,
+                        )
+                        .with_source(error),
+                    ),
+                    Err(error) => failures.push(
+                        forge_provider_runtime::error::failure(
+                            forge_provider_api::ProviderOperation::Shutdown,
+                            forge_provider_api::ProviderFailureKind::Timeout,
+                        )
+                        .with_source(error),
+                    ),
+                }
+                if !state.process_collected {
+                    return Err(forge_provider_runtime::error::combine_errors(failures));
                 }
             } else {
                 state.process_collected = true;
@@ -524,7 +494,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                     Err(error) => failures.push(
                         ProviderError::from(
                             forge_provider_api::ProviderFailure::new(
-                                forge_provider_api::ProviderOperation::ThreadClose,
+                                forge_provider_api::ProviderOperation::Shutdown,
                                 forge_provider_api::ProviderFailureKind::Runtime,
                             )
                             .at_phase(
@@ -548,7 +518,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                 failures.push(
                     ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::ThreadClose,
+                            forge_provider_api::ProviderOperation::Shutdown,
                             forge_provider_api::ProviderFailureKind::Runtime,
                         )
                         .at_phase(

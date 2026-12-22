@@ -35,12 +35,6 @@ pub fn capability_report(
                 "Each conversation runs with its own SDK runtime.",
             ),
             Capability::unavailable(
-                Id::IndependentTermination,
-                Reason::Unsupported,
-                "Forced cleanup ends the SDK runtime.",
-            )
-            .with_workaround("Each conversation has a dedicated runtime, so cleanup leaves other conversations running."),
-            Capability::unavailable(
                 Id::LiveForkAdoption,
                 Reason::Unsupported,
                 "The SDK fork returns a history ID without an open session.",

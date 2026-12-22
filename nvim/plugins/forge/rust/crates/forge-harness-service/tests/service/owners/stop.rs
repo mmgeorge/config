@@ -94,6 +94,51 @@ async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -
 }
 
 #[tokio::test(start_paused = true)]
+async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instance() -> Result<()> {
+    use forge_harness::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::registry::ProviderPurpose;
+
+    let providers = crate::MockProvider::default();
+    let (started, mut instances) = tokio::sync::mpsc::unbounded_channel();
+    providers.sessions(move |launch, path, purpose| {
+        let instance = forge_test::provider::scripted(launch, path, purpose)?;
+        if purpose == ProviderPurpose::Session {
+            let _ = started.send(instance.adapter.clone());
+        }
+        Ok(instance)
+    });
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let failed = instances
+        .try_recv()
+        .context("missing initial provider instance")?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client
+        .rpc(Some(session), MockResponseCommand::FailClose)
+        .await?;
+    client.provider(session).hold_interrupt().await?;
+    client.hold_turn(session).await?;
+    assert!(client.stop(session, "cancel-label").await?.input_suspended);
+    client
+        .submit(session, "next-label", "Read the next label")
+        .await?;
+    for code in ["stop_interrupt_slow", "stop_interrupt_timeout"] {
+        let notice = next_interrupt_notice(client).await?;
+        assert_eq!(notice.code.as_deref(), Some(code), "{notice:?}");
+    }
+    client.wait_for_idle_event().await?;
+    let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    let replacement = instances
+        .try_recv()
+        .context("missing replacement provider instance")?;
+    assert!(!failed.instance_healthy());
+    assert!(replacement.instance_healthy());
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_deadline() -> Result<()> {
     let (mut test, sending) = super::dispatch::dispatch(false)?.start().await?;
     let session = &test.session;

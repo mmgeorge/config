@@ -74,8 +74,6 @@ pub enum CapabilityId {
     LiveFork,
     /// Multiple isolated conversation bindings use one native instance.
     ProviderMultiplexing,
-    /// Force collection of one binding without damaging sibling ownership.
-    IndependentTermination,
     /// Retain a copied history as a configured binding with its own reader.
     LiveForkAdoption,
     /// Explicit correlated native history compaction.
@@ -629,7 +627,6 @@ impl CapabilityManifest {
         self.transport = Some(transport.to_owned());
         let operations = [
             ProviderMultiplexing,
-            IndependentTermination,
             LiveForkAdoption,
             InstructionCatalog,
             InstructionSelection,
@@ -726,8 +723,6 @@ pub enum ProviderFeature {
     NativeConversationRewind,
     /// Admitted image attachment input.
     ImageInput,
-    /// Forced termination of one binding's native process or connection.
-    ForcedTermination,
 }
 
 impl std::fmt::Display for UnsupportedCapability {

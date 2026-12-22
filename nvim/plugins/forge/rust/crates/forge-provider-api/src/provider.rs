@@ -233,43 +233,11 @@ pub trait Provider: Send + Sync + 'static {
         binding: &BindingId,
     ) -> Result<(), ProviderError>;
 
-    /// End the binding's native process or connection at once, after a bounded close failed.
-    ///
-    /// The host calls this only for a binding it is abandoning: after `thread_close` retries
-    /// failed or a cancellation never settled. It must not await native settlement, transcript
-    /// flushing, or any reply from the native side. Success guarantees that nothing the binding
-    /// owned can deliver output to the host or run a tool on its behalf, so a replacement binding
-    /// can resume the same native conversation without two live writers. Each adapter documents
-    /// whether it reaches that by ending a process the binding owns alone or, where a native
-    /// process serves several bindings, by severing only this binding's session from it. Durable
-    /// native history is retained; work the native side was doing has an unknown outcome. Success
-    /// can leave cleanup that needs no native side, such as a private profile that could not be
-    /// removed yet, retained for a later collection. Removes the binding's native side, so a
-    /// later close of it has no native effects: it retries that retained cleanup and reports its
-    /// failure, and succeeds once nothing remains.
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        let _ = binding;
-        Err(UnsupportedCapability(ProviderFeature::ForcedTermination).into())
-    }
-
-    /// End any provisional process owned by an open cancelled before it returned a binding.
-    ///
-    /// Return true only after the exact cancelled open has joined and all its resources ended.
-    /// Adapters can leave collection to their existing opening operation.
-    async fn thread_terminate_opening(
-        &self,
-        context: OperationContext,
-        _thread: &ThreadId,
-        _opening: &crate::OperationId,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        Ok(false)
-    }
+    /// Force the entire instance offline after graceful collection failed or timed out.
+    /// Only registry recovery invokes this operation. Revoke every binding and pending
+    /// open before waiting for native resources. Success guarantees no writer or callback
+    /// can outlive this instance. Preserve native history and allow cleanup retries.
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError>;
 
     /// Interrupt the exact invocation and await its retained native foreground settlement.
     /// Leave the binding reusable only after successful collection, preserving independent background

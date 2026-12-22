@@ -28,7 +28,58 @@ async fn new_session_replaces_a_failed_runtime_without_reopening_its_bindings() 
 }
 
 #[tokio::test]
-async fn adopted_fork_transfers_one_reader_and_terminates_independently() {
+async fn recovery_fences_every_lease_and_replaces_only_the_failed_instance() {
+    let registry = ProviderInstanceRegistry::from(ProviderCatalog::new(&[REGISTRATION]).unwrap());
+    let root = runtime_root();
+    let acquire = || {
+        registry
+            .acquire(launch(), root.clone(), &root, ProviderPurpose::Session)
+            .unwrap()
+    };
+    let first = acquire();
+    let sibling = acquire();
+    let mut invalidation = sibling.invalidation();
+    let a = first
+        .adapter()
+        .thread_open(context("a"), session_request("grove"))
+        .await
+        .unwrap();
+    let b = sibling
+        .adapter()
+        .thread_open(context("b"), session_request("field"))
+        .await
+        .unwrap();
+    ProviderInstanceRegistry::recover(&first, context("recover"))
+        .await
+        .unwrap();
+    assert!(*invalidation.borrow_and_update());
+    assert!(sibling.terminated());
+    assert!(!first.healthy() && !sibling.healthy());
+    assert!(
+        first
+            .adapter()
+            .capabilities(Some(&a.binding.id))
+            .await
+            .is_err()
+    );
+    assert!(
+        sibling
+            .adapter()
+            .capabilities(Some(&b.binding.id))
+            .await
+            .is_err()
+    );
+    let next = acquire();
+    assert!(next.healthy());
+    ProviderInstanceRegistry::recover(&sibling, context("late"))
+        .await
+        .unwrap();
+    assert!(next.healthy());
+    registry.shutdown(context("shutdown")).await.unwrap();
+}
+
+#[tokio::test]
+async fn adopted_fork_transfers_one_reader_and_closes_independently() {
     let provider =
         (REGISTRATION.create)(launch(), runtime_root(), Default::default()).unwrap();
     let provider = provider.adapter;
@@ -64,7 +115,7 @@ async fn adopted_fork_transfers_one_reader_and_terminates_independently() {
     changed.target.system_instructions = "Check the grafts.".into();
     assert!(provider.thread_fork_open(operation, changed).await.is_err());
     provider
-        .thread_terminate(context("terminate"), &opened.binding.id)
+        .thread_close(context("close"), &opened.binding.id)
         .await
         .unwrap();
     assert!(

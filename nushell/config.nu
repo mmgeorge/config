@@ -36,7 +36,6 @@ alias top = btop
 alias h = yazi
 alias python = python3
 
-use ../setup/dependencies.nu install-rust
 use modules/commands.nu *
 use modules/prompt.nu *
 use modules/screenshots.nu *

@@ -40,7 +40,7 @@ use forge_provider_bridge::{
 /// Prepare host resources and consume normalized provider observations for each owner.
 pub struct ProviderBridge {
     providers: forge_provider_api::registry::ProviderCatalog,
-    instance: Option<forge_provider_api::registry::ProviderLease>,
+    instance: forge_provider_api::registry::ProviderLease,
     startup_settings: std::sync::Mutex<HashMap<String, StartupResourceSettings>>,
     utility: super::text_generation::TextGenerationJobs,
     history_operations: history_operation::HistoryOperations,
@@ -68,7 +68,6 @@ struct StartupResourceSettings {
 
 struct HostSession {
     process_scope: Option<Arc<super::process_scope::ProcessScope>>,
-    forced_termination: OnceCell<Option<BindingId>>,
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
     open_operation: super::session_opening::SessionOpening,
@@ -384,20 +383,15 @@ impl ResourceLease for NativeProcessLease {
 
 /// Keep host observation available before native initialization without inventing events.
 pub(crate) struct HostEventStream {
+    invalidated: watch::Receiver<bool>,
     receiver: mpsc::UnboundedReceiver<Result<ProviderObservation, EventDeliveryError>>,
     owner_stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Announce that the owner stopped reading its event stream on purpose.
 ///
-/// A hard stop revokes the owner's execution actor first and terminates the native binding
-/// afterwards, from another task. Until that termination stops the relay, the relay can find the
-/// stream's receiver gone while the binding still looks live. Without the announcement it treated
-/// the closed receiver as a lost observer and closed the binding itself, racing the termination:
-/// the close failed on the process being killed, the relay kept that failure, and the provider
-/// restart that follows every hard stop then failed for the session's lifetime. An announced stop
-/// ends the relay cleanly instead. The termination that follows owns native collection, and a
-/// termination that fails leaves the binding unretired, so the restart's own close reports it.
+/// The relay must distinguish deliberate receiver release from a lost observer.
+/// Otherwise it closes the binding concurrently with the recovery that owns it.
 #[derive(Clone)]
 pub(crate) struct OwnerStop(Arc<std::sync::atomic::AtomicBool>);
 
@@ -416,7 +410,15 @@ impl HostEventStream {
 
     /// Receive the next already-normalized event or its typed delivery failure.
     pub(crate) async fn recv(&mut self) -> Result<Option<ProviderObservation>, EventDeliveryError> {
-        self.receiver.recv().await.transpose()
+        tokio::select! {
+            biased;
+            event = self.receiver.recv() => event.transpose(),
+            _ = self.invalidated.wait_for(|invalidated| *invalidated) => {
+                Err(EventDeliveryError::Observation(
+                    forge_provider_api::ObservationFailure::LifecycleUnavailable,
+                ))
+            }
+        }
     }
 
     /// Drain one pending event without waiting for native work.
@@ -430,20 +432,38 @@ impl HostEventStream {
 }
 
 impl ProviderBridge {
-    /// Existing owners keep their binding, but new work needs a healthy generation.
-    pub(crate) fn accepts_new_bindings(&self) -> bool {
-        self.instance
-            .as_ref()
-            .is_none_or(|instance| instance.healthy())
+    /// Get the exact generation pinned by this bridge.
+    pub(crate) fn instance(&self) -> &forge_provider_api::registry::ProviderLease {
+        &self.instance
     }
 
-    /// Retain host policy independently of native construction and session lifetime.
+    /// Existing owners keep their binding, but new work needs a healthy generation.
+    pub(crate) fn accepts_new_bindings(&self) -> bool {
+        self.instance.healthy()
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
         providers: forge_provider_api::registry::ProviderCatalog,
         registration: forge_provider_api::registry::RegisteredProvider,
         permissions: Arc<PermissionCoordinator>,
         root: std::path::PathBuf,
     ) -> Self {
+        Self::from_lease(
+            providers,
+            forge_provider_api::registry::ProviderLease::dedicated(registration),
+            permissions,
+            root,
+        )
+    }
+
+    fn from_lease(
+        providers: forge_provider_api::registry::ProviderCatalog,
+        instance: forge_provider_api::registry::ProviderLease,
+        permissions: Arc<PermissionCoordinator>,
+        root: std::path::PathBuf,
+    ) -> Self {
+        let registration = instance.registered();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let binding_collection = Arc::new(BindingCollection::new(
             registration.adapter().clone(),
@@ -453,7 +473,7 @@ impl ProviderBridge {
         ));
         Self {
             providers,
-            instance: None,
+            instance,
             startup_settings: Default::default(),
             utility: Default::default(),
             history_operations: Default::default(),
@@ -487,14 +507,12 @@ impl ProviderBridge {
             &canonical_workspace,
             purpose,
         )?;
-        let mut provider = Self::new(
+        Ok(Arc::new(Self::from_lease(
             instances.catalog(),
-            instance.registered().clone(),
+            instance,
             permissions,
             root,
-        );
-        provider.instance = Some(instance);
-        Ok(Arc::new(provider))
+        )))
     }
 
     /// Reuse the configuration already read during session admission on its first binding open.
@@ -2582,7 +2600,7 @@ impl ProviderBridge {
         )?;
         self.utility
             .generate(
-                self.binding_collection.adapter().clone(),
+                self.instance.clone(),
                 self.generation_access(),
                 request,
                 None,
@@ -2604,7 +2622,7 @@ impl ProviderBridge {
         let request =
             Self::generation_request(&manifest, workspace, purpose, selection, String::new())?;
         self.utility.prepare(
-            self.binding_collection.adapter().clone(),
+            self.instance.clone(),
             self.generation_access(),
             request,
             true,
@@ -3176,10 +3194,7 @@ impl ProviderBridge {
         // to retire after native shutdown, or native shutdown itself fails. After native
         // shutdown, an open that stays uncertain settles too: no native process remains that
         // could hold what it may have created.
-        let shared = self
-            .instance
-            .as_ref()
-            .is_some_and(|instance| instance.shared());
+        let shared = self.instance.shared();
         let mut provisional = Vec::new();
         for owner in owners {
             if let Err(error) = self.retire_owner(&owner).await {
@@ -3202,14 +3217,11 @@ impl ProviderBridge {
         }
         let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
         let span = self.operation_span(Some(&context), None, None, "shutdown");
-        let shutdown = trace(ProviderOperation::Shutdown, self.binding_collection.adapter().shutdown(context))
+        let shutdown = trace(ProviderOperation::Shutdown, self.instance.shutdown_dedicated(context))
             .instrument(span)
             .await;
         match shutdown {
             Ok(()) => {
-                if let Some(instance) = &self.instance {
-                    instance.confirm_dedicated_collection();
-                }
                 self.binding_collection.confirm_collection();
                 let remaining = self
                     .sessions
@@ -3262,6 +3274,12 @@ impl ProviderBridge {
         for invocation in session.invocations.lock().await.values() {
             invocation.cancel();
         }
+        if self.instance.terminated() {
+            self.binding_collection.confirm_collection();
+            if let Some(opening) = session.open_operation.pending_id() {
+                session.open_operation.release_stopped(&opening);
+            }
+        }
         if session.initialized.get().is_none()
             && let Some(opened) = session
                 .open_operation
@@ -3291,7 +3309,7 @@ impl ProviderBridge {
                     forge_provider_api::ObservationFailure::ownership_conflict(),
                 ));
             }
-            if self.binding_collection.collected() {
+            if self.binding_collection.collected() || self.instance.terminated() {
                 *native.retired.lock().await = true;
                 if let Some(events) = &native.rejected_events {
                     events.lock().await.take();
@@ -3582,7 +3600,7 @@ impl ProviderBridge {
 
     /// Reject new native work as soon as host shutdown closes its global admission gate.
     fn ensure_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.instance.invalidated() || self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(
                 ProviderFailure::new(operation, ProviderFailureKind::BindingClosed)
                     .at_phase(
@@ -3701,10 +3719,11 @@ impl ProviderBridge {
                 let (sender, receiver) = mpsc::unbounded_channel();
                 let owner_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 Arc::new(HostSession {
-                    forced_termination: OnceCell::new(),
-                    process_scope: owner
-                        .is_root()
-                        .then(|| Arc::new(super::process_scope::ProcessScope::new(&self.root))),
+                    process_scope: owner.is_root().then(|| {
+                        let scope = Arc::new(super::process_scope::ProcessScope::new(&self.root));
+                        self.instance.register_processes(scope.clone());
+                        scope
+                    }),
                     initialized: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     open_operation: Default::default(),
@@ -3713,6 +3732,7 @@ impl ProviderBridge {
                     preparation: Mutex::new(()),
                     closing: std::sync::atomic::AtomicBool::new(false),
                     receiver: Mutex::new(Some(HostEventStream {
+                        invalidated: self.instance.invalidation(),
                         receiver,
                         owner_stopped,
                     })),

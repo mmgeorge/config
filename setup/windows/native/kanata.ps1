@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('locations', 'create', 'preview')]
+    [ValidateSet('locations', 'create', 'dry-run')]
     [string] $Action,
     [Parameter(Position = 1)]
     [ValidateSet('Task', 'Desktop')]
@@ -52,14 +52,14 @@ function Set-KanataTask {
     $task = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $TaskName
     if (Test-KanataTask $task) {
         Write-Output 'Kanata sign-in task: configured (skip)'
-    } elseif ($Action -eq 'preview') {
+    } elseif ($Action -eq 'dry-run') {
         $status = if ($task) { 'different (update)' } else { 'missing (create)' }
         Write-Output "Kanata sign-in task: $status"
     } else {
         Register-KanataTask
     }
     if (-not $hasShortcut) { return }
-    if ($Action -eq 'preview') {
+    if ($Action -eq 'dry-run') {
         Write-Output "Kanata Startup shortcut: remove after task verification ($legacyPath)"
         return
     }
@@ -112,7 +112,7 @@ if ((Test-Path -LiteralPath $ShortcutPath) -and
     Write-Output 'Kanata Desktop: configured (skip)'
     exit 0
 }
-if ($Action -eq 'preview') {
+if ($Action -eq 'dry-run') {
     $Status = if (Test-Path -LiteralPath $ShortcutPath) { 'different (update)' } else { 'missing (create)' }
     Write-Output "Kanata Desktop: $Status"
     exit 0

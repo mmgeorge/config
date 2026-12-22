@@ -494,21 +494,19 @@ impl NativeProvider for BridgeFixtureProvider {
         Ok(())
     }
 
-    /// End the binding's native stream without any reply from the native side.
-    async fn thread_terminate(
+    async fn terminate(
         &self,
         operation: forge_provider_api::OperationContext,
-        binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        operation.check_admission(ProviderOperation::ThreadClose)?;
+        operation.check_admission(ProviderOperation::Shutdown)?;
         self.terminate_calls.fetch_add(1, Ordering::AcqRel);
         if self.terminate_fails.load(Ordering::Acquire) {
             return Err(provider_failure(
-                ProviderOperation::ThreadClose,
+                ProviderOperation::Shutdown,
                 ProviderFailureKind::Transport,
             ));
         }
-        self.close_native_stream(binding);
+        self.sinks.lock().unwrap().clear();
         Ok(())
     }
 
@@ -845,6 +843,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         native.shutdown_failed.store(true, Ordering::Release);
         *stage.lock().unwrap() = "first shutdown";
         assert!(provider.shutdown().await.is_err());
+        assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
         assert!(
             rejected
                 .initialized
@@ -858,20 +857,18 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 .is_some()
         );
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
-        original_sink
-            .capabilities_changed(capabilities.clone())
-            .await?;
-        rejected_sink
-            .capabilities_changed(capabilities.clone())
-            .await?;
+        assert!(matches!(
+            observer.await?,
+            Err(ProviderError::Observation(failure))
+                if failure == forge_provider_api::ObservationFailure::LifecycleUnavailable
+        ));
         native.shutdown_failed.store(false, Ordering::Release);
         *stage.lock().unwrap() = "second shutdown";
         provider.shutdown().await?;
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
         assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 2);
         assert!(provider.sessions.lock().await.is_empty());
-        *stage.lock().unwrap() = "collect observer";
-        observer.await??;
+        assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
         assert!(
             rejected_sink
                 .capabilities_changed(capabilities.clone())
@@ -1427,7 +1424,7 @@ async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Resul
             assert_eq!(secondary.len(), 1);
             assert_eq!(
                 secondary[0].to_string(),
-                "provider ThreadClose failed: Transport"
+                "provider Shutdown failed: Transport"
             );
         } else {
             outcome?;
@@ -1454,7 +1451,6 @@ async fn restart_after_forced_stop_with_a_streamed_event(
     native: &Arc<BridgeFixtureProvider>,
 ) -> crate::error::Result<(Result<(), ProviderError>, Option<String>, usize)> {
     let bound = std::time::Duration::from_secs(600);
-    let poll = std::time::Duration::from_secs(1);
     let provider = Arc::new(bridge(root, native.clone()).await?);
     let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
         provider.clone(),
@@ -1478,17 +1474,16 @@ async fn restart_after_forced_stop_with_a_streamed_event(
         native.descriptor(),
     ))
     .await?;
-    tokio::time::timeout(bound, async {
-        loop {
-            let relay = host.initialized.get().unwrap().relay.lock().await;
-            if relay.as_ref().is_none_or(|task| task.is_finished()) {
-                break;
-            }
-            drop(relay);
-            tokio::time::sleep(poll).await;
-        }
-    })
-    .await?;
+    let relay = host
+        .initialized
+        .get()
+        .unwrap()
+        .relay
+        .lock()
+        .await
+        .take()
+        .unwrap();
+    let _relay_result = tokio::time::timeout(bound, relay).await??;
 
     let terminated = provider
         .recover_failed_retirement(&owner, Some(&engine), &ProviderError::MutationUnconfirmed)

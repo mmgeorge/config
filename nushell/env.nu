@@ -16,7 +16,7 @@
 #
 # You can remove these comments if you want or leave
 # them for future reference.
-use ../setup/dependencies.nu [install-required 'update dev']
+use ../setup/dependencies.nu [install-tools 'update dev']
 
 def cache-completion [target: path, program: string, ...args: string] {
   let executable = which $program | where type == external | get -o 0.path

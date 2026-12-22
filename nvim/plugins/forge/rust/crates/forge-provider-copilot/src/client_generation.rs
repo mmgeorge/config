@@ -1,8 +1,8 @@
 //! Scope native health and recovery proofs to one shared SDK client.
 
 use super::file_change::SpillDirectory;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use forge_provider_api::ProviderError;
 use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
@@ -81,7 +81,6 @@ pub(crate) struct ClientGeneration(Arc<GenerationState>);
 struct GenerationState {
     client: Client,
     spill_directory: Option<Arc<SpillDirectory>>,
-    first_failure: OnceLock<ObservationFailure>,
     stopped: AtomicBool,
     failure: watch::Sender<Option<ObservationFailure>>,
     collection: Mutex<Collection>,
@@ -94,7 +93,6 @@ impl ClientGeneration {
         Self(Arc::new(GenerationState {
             client,
             spill_directory: spill_directory.map(Arc::new),
-            first_failure: OnceLock::new(),
             stopped: AtomicBool::new(false),
             failure,
             collection: Mutex::new(Collection::Idle),
@@ -128,7 +126,7 @@ impl ClientGeneration {
 
     /// Read sticky transport health before admitting new session work.
     pub(crate) fn failure(&self) -> Option<ObservationFailure> {
-        self.0.first_failure.get().cloned()
+        self.0.failure.borrow().clone()
     }
 
     /// Reject work on a stopped generation without implicitly replaying it elsewhere.
@@ -143,41 +141,24 @@ impl ClientGeneration {
         }
     }
 
-    /// Fence this transport before publishing the token that permits SDK collection.
+    /// Fence new requests and publish the first transport failure for owner recovery.
     pub(crate) fn fail(&self, reason: ObservationFailure) {
-        self.fail_after_fencing(reason, || self.0.client.force_stop());
-    }
-
-    /// Reject new writes immediately, but expose recovery only after synchronous fencing completes.
-    fn fail_after_fencing(&self, reason: ObservationFailure, fence: impl FnOnce()) {
-        let first = self.0.first_failure.get_or_init(|| reason).clone();
-        fence();
         self.0.failure.send_if_modified(|current| {
             if current.is_some() {
                 return false;
             }
-            *current = Some(first);
+            *current = Some(reason);
             true
         });
     }
 
-    /// Obtain an opaque recovery token only after a failure has been published.
+    /// Obtain a recovery token after the first failure has been published.
     pub(crate) fn failed(&self) -> Option<FailedGeneration> {
         self.0.failure.borrow().as_ref().map(|_| FailedGeneration {
             generation: self.clone(),
         })
     }
 
-    /// Wait for an already known failure's physical fence before admitting recovery.
-    pub(crate) async fn failed_after_fencing(&self) -> Option<FailedGeneration> {
-        self.failure()?;
-        let mut failure = self.failures();
-        failure
-            .wait_for(Option::is_some)
-            .await
-            .expect("generation owns the fence completion sender");
-        self.failed()
-    }
 
     /// Join SDK collection with bounded waiting while retaining ownership on cancellation.
     pub(crate) async fn collect(

@@ -6,10 +6,9 @@ use process_wrap::tokio::ChildWrapper;
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 type Result<T> = std::result::Result<T, CodexError>;
@@ -123,7 +122,7 @@ pub struct CodexRuntime {
     source: ServerSource,
     pub(super) models: Arc<crate::transport::rpc::ModelCatalog>,
     server: Mutex<Option<CodexAppServer>>,
-    closed: AtomicBool,
+    closed: watch::Sender<bool>,
     process_owner: Option<Arc<dyn process::ProcessOwner>>,
 }
 
@@ -161,7 +160,7 @@ impl CodexRuntime {
             source,
             models,
             server: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            closed: watch::channel(false).0,
             process_owner: None,
         }
     }
@@ -178,9 +177,7 @@ impl CodexRuntime {
         rpc: &crate::transport::rpc::NativeRpc,
     ) -> Result<bool> {
         if let ServerSource::Local { id, .. } = &self.source {
-            return Ok(
-                !self.closed.load(Ordering::Acquire) && rpc.belongs_to(id)
-            );
+            return Ok(!*self.closed.borrow() && rpc.belongs_to(id));
         }
         let mut server = self.server.lock().await;
         match server.as_mut() {
@@ -220,10 +217,16 @@ impl CodexRuntime {
 
     /// Connect one session channel without starting another app-server.
     pub async fn connect(&self) -> Result<CodexConnection> {
-        let mut server = self.server.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(CodexError::RuntimeClosed);
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => Err(CodexError::RuntimeClosed),
+            result = self.connect_open() => result,
         }
+    }
+
+    async fn connect_open(&self) -> Result<CodexConnection> {
+        let mut server = self.server.lock().await;
         let command = match &self.source {
             ServerSource::Managed(command) => command,
             ServerSource::Local { port, id } => {
@@ -285,7 +288,7 @@ impl CodexRuntime {
 
     /// Terminate and collect the shared provider after session work has drained.
     pub async fn shutdown(&self) -> Result<()> {
-        self.closed.store(true, Ordering::Release);
+        self.closed.send_replace(true);
         let mut server = self.server.lock().await;
         if let Some(running) = server.as_mut() {
             running.collect().await?;

@@ -22,7 +22,7 @@ use operation::{AcpOperations, OperationRecord};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 use turn::ActiveExecution;
 
@@ -240,14 +240,6 @@ pub struct AcpProvider {
     connector: Option<Arc<crate::transport::AcpConnector>>,
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
     runtime_root: PathBuf,
-    opening_cleanup: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                forge_provider_api::OperationId,
-                forge_provider_runtime::resource_cleanup::ResourceCleanup,
-            >,
-        >,
-    >,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<AcpBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
@@ -311,7 +303,6 @@ impl AcpProvider {
             connector: None,
             cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup::default(),
             runtime_root,
-            opening_cleanup: Default::default(),
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             preparation: Arc::new(Mutex::new(HashMap::new())),
@@ -444,22 +435,12 @@ impl forge_provider_api::provider::Provider for AcpProvider {
         close::thread_close(self, context, binding).await
     }
 
-    /// Reap the binding's dedicated process tree without waiting for a protocol reply.
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        close::thread_terminate(self, context, binding).await
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
+        self.terminate_runtime(context).await
     }
 
-    async fn thread_terminate_opening(
-        &self,
-        context: OperationContext,
-        thread: &forge_provider_api::ThreadId,
-        opening: &forge_provider_api::OperationId,
-    ) -> Result<bool, ProviderError> {
-        close::thread_terminate_opening(self, context, thread, opening).await
+    fn instance_healthy(&self) -> bool {
+        self.admission.load(Ordering::Acquire)
     }
 
     async fn turn_interrupt(

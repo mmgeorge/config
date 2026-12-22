@@ -2,7 +2,7 @@ const adapter = path self native/fonts.ps1
 const archive_url = 'https://github.com/microsoft/cascadia-code/releases/download/v2407.24/CascadiaCode-2407.24.zip'
 const checksum = 'e67a68ee3386db63f48b9054bd196ea752bc6a4ebb4df35adce6733da50c8474'
 
-export def install-fonts [--preview] {
+export def install-fonts [--dry-run] {
   let status = ^pwsh -NoProfile -NonInteractive -File $adapter | complete
   if $status.exit_code != 0 { error make {msg: $status.stderr} }
   if ($status.stdout | str trim) == 'installed' {
@@ -10,7 +10,7 @@ export def install-fonts [--preview] {
     return
   }
   print 'Cascadia Code NF: missing (install for current user)'
-  if $preview { return }
+  if $dry_run { return }
 
   let archive = $nu.temp-path | path join $"(random uuid).zip"
   try {

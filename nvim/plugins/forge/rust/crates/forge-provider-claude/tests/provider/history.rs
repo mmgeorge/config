@@ -528,7 +528,7 @@ async fn live_fork_copies_before_the_source_turn_completes() {
     assert!(fork.iter().any(|argument| argument == "--fork-session"));
     assert_eq!(argument_value(fork, "--resume-session-at"), None);
     provider
-        .thread_terminate(operation_context(), &binding)
+        .terminate(operation_context())
         .await
         .unwrap();
     provider.shutdown(operation_context()).await.unwrap();

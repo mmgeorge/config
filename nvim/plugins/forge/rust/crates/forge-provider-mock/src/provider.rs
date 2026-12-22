@@ -196,12 +196,9 @@ impl Provider for MockProvider {
         self.close(context, binding).await
     }
 
-    async fn thread_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<(), ProviderError> {
-        self.terminate(context, binding).await
+    async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
+        context.check_admission(ProviderOperation::Shutdown)?;
+        self.terminate_instance().await
     }
 
     async fn turn_interrupt(
@@ -387,7 +384,6 @@ fn mock_capabilities() -> capability::CapabilityManifest {
     manifest.capability.extend(
         [
             CapabilityId::ProviderMultiplexing,
-            CapabilityId::IndependentTermination,
             CapabilityId::LiveForkAdoption,
         ]
         .map(|id| Capability::native(id, CapabilityApplication::Immediate)),

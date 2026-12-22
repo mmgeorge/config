@@ -60,10 +60,7 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&id);
         let supports_adoption = !retained
-            && self
-                .instance
-                .as_ref()
-                .is_some_and(|instance| instance.shared())
+            && self.instance.shared()
             && self
                 .capability_report(&source)
                 .await

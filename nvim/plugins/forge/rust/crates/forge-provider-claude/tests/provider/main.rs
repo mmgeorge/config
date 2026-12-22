@@ -245,8 +245,18 @@ fn prompt_request(
     receipt: Arc<FixtureReceipt>,
     permission: forge_provider_api::permissions::PermissionResponse,
 ) -> forge_provider_api::session::PromptRequest {
+    owner_prompt("claude-owner", binding, turn, receipt, permission)
+}
+
+fn owner_prompt(
+    owner: &str,
+    binding: &forge_provider_api::BindingId,
+    turn: &str,
+    receipt: Arc<FixtureReceipt>,
+    permission: forge_provider_api::permissions::PermissionResponse,
+) -> forge_provider_api::session::PromptRequest {
     let scope = forge_provider_api::InvocationScope::new(
-        forge_provider_api::testing::root_thread("claude-owner"),
+        forge_provider_api::testing::root_thread(owner),
         turn,
     );
     let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
@@ -407,7 +417,7 @@ async fn open(
 }
 
 #[tokio::test]
-async fn terminating_a_binding_preserves_the_sibling_cli() {
+async fn closing_a_binding_preserves_the_sibling_cli() {
     use forge_provider_api::provider::Provider;
 
     let workspace = tempfile::tempdir().unwrap();
@@ -421,7 +431,7 @@ async fn terminating_a_binding_preserves_the_sibling_cli() {
         .unwrap();
 
     provider
-        .thread_terminate(operation_context(), &stopped.binding.id)
+        .thread_close(operation_context(), &stopped.binding.id)
         .await
         .unwrap();
     start_prompt(&provider, &sibling.binding.id, "sibling prompt").await;

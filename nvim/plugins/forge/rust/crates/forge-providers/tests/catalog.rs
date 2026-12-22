@@ -198,7 +198,6 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
         assert!(report.support(CapabilityId::ChildToolExclusion).is_some());
         for id in [
             CapabilityId::ProviderMultiplexing,
-            CapabilityId::IndependentTermination,
             CapabilityId::LiveForkAdoption,
         ] {
             assert_eq!(report.supports(id), !entry.selectable);

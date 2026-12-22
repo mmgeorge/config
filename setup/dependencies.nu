@@ -17,31 +17,85 @@ export const required = [
   { name: 'sem', winget: 'AtaraxyLabs.sem', brew: 'sem-cli' }
 ]
 
-export def install-required [--preview] {
-  install-package-dependencies --preview=$preview
-  install-tui-test --preview=$preview
-  install-rust --preview=$preview
+const rust_tools = [
+  {name: 'cargo-nextest', crate: 'cargo-nextest'}
+  {name: 'docs-mcp', crate: 'docs-mcp'}
+  {name: 'ast-grep', crate: 'ast-grep'}
+  {name: 'ast-grep-mcp-server', crate: 'ast-grep-mcp'}
+]
+
+# Install missing command-line tools, tui-test, and Rust tools.
+#
+# Use WinGet on Windows or Homebrew on macOS for CLI packages.
+# Missing Rust tools require a working Rust and Cargo installation.
+# Run setup.nu for Windows desktop apps and machine settings.
+export def install-tools [
+  --dry-run  # Show installed counts and missing tools by group without installing anything.
+] {
+  if $dry_run {
+    show-tool-plan
+    return
+  }
+  install-package-dependencies
+  install-tui-test
+  install-rust
 }
 
-export def --env install-rust [--preview] {
-  let cargo_bin = ($env.CARGO_HOME? | default ($nu.home-dir | path join '.cargo') | path join 'bin')
-  if ($cargo_bin | path exists) {
-    $env.PATH = ($env.PATH | prepend $cargo_bin | uniq)
-  }
-
-  let rust_dependency = [
-    {name: 'cargo-nextest', crate: 'cargo-nextest'}
-    {name: 'docs-mcp', crate: 'docs-mcp'}
-    {name: 'ast-grep', crate: 'ast-grep'}
-    {name: 'ast-grep-mcp-server', crate: 'ast-grep-mcp'}
+def show-tool-plan [] {
+  print 'Dependency dry run · No changes'
+  let windows = $nu.os-info.name == 'windows'
+  let label = if $windows { 'CLI tools (WinGet)' } else { 'CLI tools (Homebrew)' }
+  let candidates = missing-commands $required
+  let packages = if $windows {
+    let ids = unregistered-packages $candidates --quiet
+    $candidates | where {|tool| $tool.winget in $ids }
+  } else { $candidates }
+  let standalone = if (which tui-test | is-empty) { [tui-test] } else { [] }
+  let groups = [
+    {label: $label, total: ($required | length), missing: ($packages | each {|tool| $tool.name })}
+    {label: 'Standalone tools', total: 1, missing: $standalone}
+    {label: 'Rust tools (Cargo)', total: ($rust_tools | length), missing: (missing-rust-tools | each {|tool| $tool.name })}
   ]
-  let missing = ($rust_dependency | where {|dependency| (which $dependency.name | is-empty) })
+  let missing = $groups | each {|group| $group.missing | length } | math sum
+  print-tool-groups $groups $missing
+  if $missing == 0 {
+    print 'All dependencies installed.'
+    return
+  }
+  let installed = ($groups.total | math sum) - $missing
+  let noun = if $missing == 1 { 'tool' } else { 'tools' }
+  print $"($missing) ($noun) to install · ($installed) already installed"
+}
+
+def print-tool-groups [groups: table, missing: int] {
+  let width = $groups.label | str length | math max
+  let muted = ansi {fg: '#888888'}
+  print ''
+  for group in $groups {
+    let installed = $group.total - ($group.missing | length)
+    let count = $"($muted)· ($installed)/($group.total) installed(ansi reset)"
+    if $missing == 0 {
+      print $"(ansi green)✓ ($group.label | fill -a left -w $width)(ansi reset) ($count)"
+      continue
+    }
+    print $"($group.label) ($count)"
+    if ($group.missing | is-empty) {
+      print $"  (ansi green)✓ All installed(ansi reset)"
+    }
+    for name in $group.missing { print $"  (ansi yellow)+ ($name)(ansi reset)" }
+    print ''
+  }
+  if $missing == 0 { print '' }
+}
+
+export def --env install-rust [--dry-run] {
+  let missing = missing-rust-tools
   if ($missing | is-empty) {
     print 'All Rust dependencies are installed.'
     return
   }
 
-  if $preview {
+  if $dry_run {
     for dependency in $missing { print ($dependency.name + ': missing (install)') }
     return
   }
@@ -64,17 +118,24 @@ export def --env install-rust [--preview] {
   }
 }
 
-def install-package-dependencies [--preview] {
+def --env missing-rust-tools [] {
+  let cargo_bin = ($env.CARGO_HOME? | default ($nu.home-dir | path join '.cargo') | path join 'bin')
+  if ($cargo_bin | path exists) {
+    $env.PATH = ($env.PATH | prepend $cargo_bin | uniq)
+  }
+  missing-commands $rust_tools
+}
+
+def install-package-dependencies [] {
   let missing = missing-cli-tools
   if ($missing | is-empty) {
     return
   }
   if $nu.os-info.name == 'windows' {
-    install-winget $missing --preview=$preview | ignore
+    install-winget $missing | ignore
     return
   }
   for dependency in $missing { print ($dependency.name + ': missing (install)') }
-  if $preview { return }
   ^brew install ...$missing.brew
   if $env.LAST_EXIT_CODE != 0 {
     error make {msg: 'Homebrew installation failed. Check the output and rerun setup.'}
@@ -82,25 +143,33 @@ def install-package-dependencies [--preview] {
 }
 
 export def missing-cli-tools [] {
-  let missing = $required | where {|dependency| (which $dependency.name | is-empty) }
+  let missing = missing-commands $required
   print $"CLI tools: (($required | length) - ($missing | length)) of ($required | length) on PATH"
   $missing
 }
 
-export def install-winget [missing: list<record>, --preview, --scope: string = ''] {
+def missing-commands [tools: table] {
+  $tools | where {|tool| (which $tool.name | is-empty) }
+}
+
+export def install-winget [missing: list<record>, --dry-run, --scope: string = ''] {
   let package = missing-winget $missing
-  if $preview { return [] }
+  if $dry_run { return [] }
   install-batch $package --scope $scope
   $package
 }
 
-# Check registrations concurrently and finish detection before installing anything.
 export def missing-winget [missing: list<record>] {
   if ($missing | is-empty) { return [] }
   print $"Checking ($missing | length) WinGet registrations…"
+  unregistered-packages $missing
+}
+
+# Check registrations concurrently and finish detection before installing anything.
+def unregistered-packages [missing: list<record>, --quiet] {
   let results = $missing | par-each --keep-order {|dependency|
     let installed = (^winget list --id $dependency.winget --exact --source winget --accept-source-agreements --disable-interactivity | complete)
-    if $installed.exit_code == 0 { print ($dependency.name + ': installed (skip)') }
+    if not $quiet and $installed.exit_code == 0 { print ($dependency.name + ': installed (skip)') }
     {dependency: $dependency, result: $installed}
   }
   mut package = []
@@ -112,7 +181,7 @@ export def missing-winget [missing: list<record>] {
       error make {msg: $'Cannot check ($dependency.name): ($installed.stdout)($installed.stderr)'}
     }
     $package = ($package | append $dependency.winget)
-    print ($dependency.name + ': missing (install)')
+    if not $quiet { print ($dependency.name + ': missing (install)') }
   }
   $package
 }
@@ -127,13 +196,13 @@ export def install-batch [package: list<string>, --scope: string = ''] {
   }
 }
 
-export def install-tui-test [--preview] {
+export def install-tui-test [--dry-run] {
   if (which tui-test | is-not-empty) {
     print 'tui-test: installed (skip)'
     return
   }
   print 'tui-test: missing (install)'
-  if $preview { return }
+  if $dry_run { return }
 
   if $nu.os-info.name == 'windows' {
     ^pwsh -NoProfile -NonInteractive -Command 'Invoke-RestMethod -Uri https://tui-test.dev/install.ps1 -ErrorAction Stop | Invoke-Expression -ErrorAction Stop'

@@ -29,13 +29,7 @@ impl ClaudeProvider {
         let provider = self.clone();
         let worker_context = context.clone();
         let payload = request.identity();
-        let cleanup = self
-            .opening_cleanup
-            .lock()
-            .await
-            .entry(context.id().clone())
-            .or_insert_with(|| self.cleanup.scope())
-            .clone();
+        let cleanup = self.cleanup.scope();
         let interrupt_cleanup = cleanup.clone();
         self.operations
             .open
@@ -74,13 +68,22 @@ impl ClaudeProvider {
                 .probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
                 .into());
         }
-        let version = self.launcher.version(context).await.map_err(|error| {
-            ProviderError::from(
-                requirement
-                    .probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable),
-            )
-            .with_source(error)
-        })?;
+        let cleanup = self.cleanup.scope();
+        let version = self.launcher.version(context, &cleanup).await;
+        let version = match version {
+            Ok(version) => version,
+            Err(error) => {
+                let primary =
+                    ProviderError::from(requirement.probe_failed(
+                        forge_provider_api::version::RuntimeProbeFailure::Unavailable,
+                    ))
+                    .with_source(error);
+                return match cleanup.shutdown().await {
+                    Ok(()) => Err(primary),
+                    Err(error) => Err(with_cleanup(primary, vec![error])),
+                };
+            }
+        };
         requirement.validate(Some(&version))?;
         Ok(())
     }

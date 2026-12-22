@@ -46,18 +46,18 @@ export def 'powertoys backup' [
 }
 
 # Replace differing settings after saving the previous files.
-export def 'powertoys restore' [--backup: path = $snapshot, --preview] {
-  setup-powertoys --backup $backup --apply-config --preview=$preview
+export def 'powertoys restore' [--backup: path = $snapshot, --dry-run] {
+  setup-powertoys --backup $backup --apply-config --dry-run=$dry_run
 }
 
 # Machine setup preserves an existing configuration unless explicitly asked to replace it.
-export def setup-powertoys [--backup: path = $snapshot, --preview, --apply-config] {
+export def setup-powertoys [--backup: path = $snapshot, --dry-run, --apply-config] {
   let locations = settings-locations
   let plan = restore-plan $backup $locations
   let configured = ([$locations.PowerToys $locations.CommandPalette] | any {|root|
     $root | path join settings.json | path exists
   }) or ($plan | any {|entry| $entry.exists })
-  let installed = install-winget [{name: PowerToys, winget: Microsoft.PowerToys}] --scope user --preview=$preview
+  let installed = install-winget [{name: PowerToys, winget: Microsoft.PowerToys}] --scope user --dry-run=$dry_run
   let changes = $plan | where {|entry| not $entry.matches }
   let count = $changes | length
   if $count == 0 {
@@ -69,7 +69,7 @@ export def setup-powertoys [--backup: path = $snapshot, --preview, --apply-confi
     return
   }
   print $"PowerToys settings: ($count) files (restore)"
-  if $preview {
+  if $dry_run {
     if (running-tools | is-not-empty) { print 'Exit PowerToys and Command Palette before restoring.' }
     return
   }

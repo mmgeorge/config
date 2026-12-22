@@ -35,6 +35,21 @@ pub(super) struct ProcessScope {
     state: Mutex<ProcessState>,
 }
 
+impl forge_provider_api::registry::InstanceProcesses for ProcessScope {
+    fn fence(&self) {
+        self.close_admission();
+    }
+
+    fn stop_remaining(&self) -> Result<(), forge_provider_api::ProviderError> {
+        self.stop().map_err(|error| {
+            super::lifecycle_error::classify(
+                forge_provider_api::ProviderOperation::Shutdown,
+                error.into(),
+            )
+        })
+    }
+}
+
 impl ProcessScope {
     /// Create a process scope without inspecting any previous host.
     pub(super) fn new(root: &Path) -> Self {
