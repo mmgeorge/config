@@ -1,5 +1,6 @@
 export const required = [
   { name: 'tree-sitter', winget: 'tree-sitter.tree-sitter-cli', brew: 'tree-sitter' }
+  { name: 'lua-language-server', winget: 'LuaLS.lua-language-server', brew: 'lua-language-server' }
   { name: 'carapace', winget: 'rsteube.Carapace', brew: 'carapace' }
   { name: 'bat', winget: 'sharkdp.bat', brew: 'bat' }
   { name: 'btop', winget: 'aristocratos.btop4win', brew: 'btop' }
@@ -149,7 +150,15 @@ export def missing-cli-tools [] {
 }
 
 def missing-commands [tools: table] {
-  $tools | where {|tool| (which $tool.name | is-empty) }
+  $tools | where {|tool|
+    # Forge needs the standalone executable even when Mason supplies a .cmd wrapper.
+    let command = if $nu.os-info.name == 'windows' and $tool.name == 'lua-language-server' {
+      'lua-language-server.exe'
+    } else {
+      $tool.name
+    }
+    which $command | is-empty
+  }
 }
 
 export def install-winget [missing: list<record>, --dry-run, --scope: string = ''] {
