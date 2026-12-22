@@ -55,7 +55,18 @@ pub struct BackgroundGenerationDefaults {
     pub reasoning_effort: &'static str,
 }
 
-/// A native switch and its Forge launch policy, advertised without starting the CLI.
+/// Define the default and native argument writer for a provider launch setting.
+#[derive(Clone, Copy)]
+pub enum LaunchSetting {
+    /// Fixed switch controlled by the adapter.
+    Managed(bool),
+    /// Editable switch and its default state.
+    Switch { enabled: bool, configure: fn(&mut Vec<String>, &str, bool) },
+    /// Append a token limit only when the user overrides the native default.
+    ContextWindow(fn(&mut Vec<String>, i64)),
+}
+
+/// A native setting advertised without starting the CLI.
 pub struct ProviderFeature {
     /// Stable native preference key within the provider.
     pub id: &'static str,
@@ -63,10 +74,8 @@ pub struct ProviderFeature {
     pub label: &'static str,
     /// Behavior and ownership of the native feature.
     pub description: &'static str,
-    /// Launch value in the absence of an explicit preference.
-    pub enabled: bool,
-    /// Only editable switches supply an adapter-owned launch handler.
-    pub configure: Option<fn(&mut Vec<String>, &str, bool)>,
+    /// Native launch policy.
+    pub setting: LaunchSetting,
 }
 
 /// Describe the adapter's verified process isolation before acquisition.

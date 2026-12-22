@@ -235,9 +235,26 @@ pub struct ProviderFeature {
     pub provider: String,
     pub section: String,
     pub feature: Feature,
-    pub default: bool,
-    pub saved: bool,
-    pub running: bool,
+    pub default: FeatureValue,
+    pub saved: FeatureValue,
+    pub running: FeatureValue,
+}
+
+/// Show native switches and token limits in the same provider list.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum FeatureValue {
+    Switch(bool),
+    ContextWindow(ContextWindow),
+}
+
+/// Choose the native context default or a token count at provider launch.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub enum ContextWindow {
+    #[default]
+    Auto,
+    #[serde(untagged)]
+    Tokens(i64),
 }
 
 /// Describe the feature in the editor's picker.

@@ -1304,11 +1304,19 @@ local function open_scoped_settings(hold_catalogs, background_provider)
     if request.spec.params.provider_features_only then
       eq(request.spec.params.workspace, vim.fn.getcwd())
       local provider = (layers.global.provider_settings or {}).fixture_alpha
-      request:reply({ revision = revision, provider_features = { {
-        provider = "fixture_alpha", section = "Orchard", running = false, default = false,
-        saved = provider and provider.features.harvest or false,
-        feature = { id = "harvest", label = "Harvest", editable = true, description = "Collect fruit." },
-      } } })
+      local codex = (layers.global.provider_settings or {}).codex
+      request:reply({ revision = revision, provider_features = {
+        {
+          provider = "fixture_alpha", section = "Orchard", running = false, default = false,
+          saved = provider and provider.features.harvest or false,
+          feature = { id = "harvest", label = "Harvest", editable = true, description = "Collect fruit." },
+        },
+        {
+          provider = "codex", section = "Codex", running = "Auto", default = "Auto",
+          saved = codex and codex.model_context_window or "Auto",
+          feature = { id = "model_context_window", label = "Context window", editable = true, description = "Set the token count." },
+        },
+      } })
       return
     end
     if request.spec.params.include_models and hold_catalogs then
@@ -1357,6 +1365,24 @@ T["provider feature edits show the pending host restart until the saved choice i
   local text = buffer.text(instance.buf)
   assert(text:find("restart pending", 1, true), text)
   assert(text:find("Saved on · Running off", 1, true), text)
+  press("J")
+  eq(layers.global.provider_settings, nil)
+  eq(buffer.find_row(instance.buf, "restart pending"), nil)
+end
+
+T["provider context window saves an explicit limit and can restore its default"] = function()
+  local picker, layers, press = open_scoped_settings()
+  for _ = 1, 4 do press("<Down>") end
+  press("<CR>")
+  press("<Down>")
+  press("<CR>")
+  local instance = picker._state_for_test()
+  local editor = assert(instance.field_editor)
+  eq(buffer.line(editor.buffer, 1), "Auto")
+  buffer.set(editor.buffer, { "42000" })
+  keymap.invoke("<CR>", { buffer = editor.buffer })
+  eq(layers.global.provider_settings.codex.model_context_window, 42000)
+  assert(buffer.text(instance.buf):find("Saved 42000 · Running Auto", 1, true))
   press("J")
   eq(layers.global.provider_settings, nil)
   eq(buffer.find_row(instance.buf, "restart pending"), nil)

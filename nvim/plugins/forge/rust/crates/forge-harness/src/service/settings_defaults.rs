@@ -36,7 +36,10 @@ pub(super) fn save(
                 providers
                     .features(provider)
                     .iter()
-                    .any(|feature| feature.configure.is_some() && feature.id == key),
+                    .any(|feature| feature.id == key && matches!(
+                        feature.setting,
+                        forge_provider_api::registration::LaunchSetting::Switch { .. }
+                    )),
                 "unknown or managed feature {provider}.{key}"
             );
         }

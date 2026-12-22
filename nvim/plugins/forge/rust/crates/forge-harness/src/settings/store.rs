@@ -86,6 +86,8 @@ pub struct ProviderPreferences {
     )]
     pub(super) features: Option<Option<BTreeMap<String, bool>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) model_context_window: Option<crate::protocol::settings::ContextWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_compaction: Option<crate::session::AutoCompaction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
@@ -116,6 +118,7 @@ impl ProviderPreferences {
         if layer.effort.is_some() { self.effort = layer.effort; }
         if layer.service_tier.is_some() { self.service_tier = layer.service_tier; }
         if layer.context_window.is_some() { self.context_window = layer.context_window; }
+        if layer.model_context_window.is_some() { self.model_context_window = layer.model_context_window; }
         if layer.ask_model.is_some() { self.ask_model = layer.ask_model; }
         if layer.plan_executor.is_some() { self.plan_executor = layer.plan_executor; }
         if layer.auto_compaction.is_some() { self.auto_compaction = layer.auto_compaction; }
@@ -1059,6 +1062,10 @@ fn unapproved_controls(
     blocked.skill = unconfirmed_grants(&mut layer.skill, &approved.skill);
     blocked.mcp = unconfirmed_grants(&mut layer.mcp, &approved.mcp);
     for (name, provider) in &mut layer.provider_settings {
+        let approved_window = approved.provider_settings.get(name).and_then(|entry| entry.model_context_window);
+        if let Some(window) = unconfirmed(&mut provider.model_context_window, &approved_window) {
+            blocked.provider_settings.entry(name.clone()).or_default().model_context_window = Some(window);
+        }
         if provider.features.is_some() && approved.provider_settings.get(name)
             .is_none_or(|entry| entry.features != provider.features)
         {
@@ -1137,6 +1144,9 @@ fn prepare_file_edit(setting: &mut PortableSettings, previous: &PortableSettings
 
 fn validate_config(layer: &PortableSettings) -> Result<()> {
     for (id, selection) in &layer.provider_settings {
+        if let Some(crate::protocol::settings::ContextWindow::Tokens(tokens)) = selection.model_context_window {
+            ensure!(tokens > 0, "context window must be a positive token count");
+        }
         if !matches!(id.as_str(), "background" | "commit") {
             ensure!(selection.model.is_none() && selection.effort.is_none()
                 && selection.context_window.is_none() && selection.service_tier.is_none(),

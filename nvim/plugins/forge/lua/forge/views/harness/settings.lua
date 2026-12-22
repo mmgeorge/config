@@ -811,7 +811,10 @@ function M.open_scoped(state, host, resume_state, defaults)
       for _, option in ipairs(category.field_navigation and category.option_list or {}) do
         for _, field in ipairs(option.fields) do
           local value = defaults.annotation(field, model_provider(field.id))
-          if category.id == "providers" and type(value) == "boolean" then field.value = value end
+          if category.id == "providers" then
+            if type(value) == "number" then value = tostring(value) end
+            field.value = value
+          end
         end
       end
       for index, scope in ipairs(defaults.scope_list) do
@@ -861,6 +864,21 @@ function M.open_scoped(state, host, resume_state, defaults)
           if not current() then complete("This session is no longer active.") return end
           if pending or loading then complete("Settings are being updated. Try again.") return end
           local id = context.field.id
+          if id == "codex.model_context_window" then
+            local input = vim.trim(tostring(value))
+            local limit = input:lower() == "auto" and "Auto" or input:match("^%d+$") and tonumber(input)
+            if not limit or type(limit) == "number" and (limit <= 0 or limit == math.huge) then
+              complete("Enter Auto or a positive whole number of tokens.")
+              return
+            end
+            pending = true
+            defaults.feature(id, limit, function(applied)
+              pending = false
+              complete(not applied and "Could not save the context window." or nil)
+              if current() and picker.is_open("harness-config") then provider_features.load() end
+            end)
+            return
+          end
           if id == "branch-prefix" then
             local prefix = tostring(value)
             if prefix:find("[%c%s]") then complete("Branch prefixes cannot contain whitespace.") return end
@@ -884,6 +902,7 @@ function M.open_scoped(state, host, resume_state, defaults)
           if not current() or pending or loading then return end
           local id = context.field.id
           if category.id == "providers" then
+            if context.field.kind ~= "toggle" then return end
             pending = true
             defaults.feature(id, not context.field.value, function()
               pending = false

@@ -12,7 +12,11 @@ The versioned state directory holds remembered provider and model choices in `hi
 
 Configuration edits lock the shared document and preserve unrelated TOML sections. The host stores imported resources, local preferences and configuration operation receipts in private storage. If an operation spans session state and settings, the committed session intent lets the host finish the settings write after interruption.
 
-Forge samples native launch switches when the host starts. The editor distinguishes saved switches from the running host's selection so a restart requirement remains visible.
+Forge resolves scoped provider launch settings when the host starts. The editor
+shows saved and running values so a pending restart stays visible. Forge passes
+the resolved numeric context window to Codex at launch. With Auto, Codex
+resolves the window from its native configuration. Codex owns how that window
+applies to subagents.
 
 ## Configuration timing
 

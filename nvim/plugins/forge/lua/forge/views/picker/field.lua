@@ -23,7 +23,7 @@ end
 ---@field disabled_reason? string
 ---@field muted? boolean
 ---@field read_only? boolean Keep focus and help without accepting field actions.
----@field default? boolean Built-in value, when supplied by the host.
+---@field default? string|boolean Built-in value, when supplied by the host.
 ---@field suffix? string Annotation following the rendered value.
 ---@field join_previous? boolean Share the previous field column while retaining separate focus.
 ---@field input? {kind: 'integer'|'text'|'choice', minimum?: number, maximum?: number, values?: string[], initial?: string} Input validation or ordered choices, defaulting to text.

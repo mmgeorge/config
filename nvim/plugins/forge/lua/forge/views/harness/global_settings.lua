@@ -7,6 +7,7 @@ local sequence = 0
 local scope_list = { "global", "user", "workspace" }
 local scope_label = { global = "Global", user = "User", workspace = "Workspace", default = "Default" }
 local field_paths = {
+  ["codex.model_context_window"] = { "provider_settings", "codex", "model_context_window" },
   ["auto-compact"] = { "auto_compaction", "enabled" },
   ["compact-threshold"] = { "auto_compaction", "threshold_tokens" },
   ["readable-directories"] = { "access", "readable_directory" },
@@ -221,13 +222,14 @@ function M.open(host, source, resume_state)
       end, completed)
     end
     target.feature = function(id, value, completed)
-      local _, feature_provider, _, feature_id = unpack(field_path(id, provider))
+      local path = field_path(id, provider)
       save(function(layer)
-        layer.provider_settings = layer.provider_settings or {}
-        local settings = layer.provider_settings[feature_provider] or {}
-        settings.features = settings.features or {}
-        settings.features[feature_id] = value
-        layer.provider_settings[feature_provider] = settings
+        for index = 1, #path - 1 do
+          local key = path[index]
+          layer[key] = layer[key] or {}
+          layer = layer[key]
+        end
+        layer[path[#path]] = value
       end, completed)
     end
     target.annotation = function(field, selected_provider)

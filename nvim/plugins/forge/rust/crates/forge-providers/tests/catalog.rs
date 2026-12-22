@@ -40,6 +40,22 @@ fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
     }
 }
 
+#[test]
+fn codex_context_window_sets_only_the_native_token_override() {
+    use forge_provider_api::registration::LaunchSetting;
+
+    let mut command = Vec::new();
+    for provider in catalog().descriptors() {
+        for feature in catalog().features(provider.id.as_str()) {
+            if let LaunchSetting::ContextWindow(configure) = feature.setting {
+                assert_eq!(provider.id.as_str(), "codex");
+                configure(&mut command, 42000);
+            }
+        }
+    }
+    assert_eq!(command, ["-c", "model_context_window=42000"]);
+}
+
 /// Pin the native replacement boundary independently of the current delegation toggle.
 #[test]
 fn providers_advertise_which_settings_replace_the_native_session() {

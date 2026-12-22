@@ -116,11 +116,18 @@ macro_rules! submitted_layer {
 }
 
 submitted_layer! {
+    branch_prefix: String,
+    tree_sitter_diff: bool,
+    diff_delimiters: bool,
+    diff_extractions: bool,
+    hide_rename_references: bool,
+    logging: forge_trace::LogLevel,
     approval_mode: session::ApprovalMode,
     auto_compaction: session::AutoCompaction,
     access: SubmittedAccess,
     write_access: super::WriteRestriction,
     sandbox_override: bool,
+    clear_sandbox_override: bool,
     shell: session::CheckShell,
     check_timing: crate::checks::CheckTiming,
     automatic_checks: bool,
@@ -141,6 +148,7 @@ submitted_layer! {
     auto_scroll_timeline: bool,
     skill: BTreeMap<String, bool>,
     mcp: BTreeMap<String, bool>,
+    provider_settings: BTreeMap<String, super::ProviderPreferences>,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]

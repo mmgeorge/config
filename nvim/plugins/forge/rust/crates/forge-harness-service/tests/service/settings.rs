@@ -4,7 +4,7 @@ use forge_harness::protocol::configuration::{
     ConfigurationState, ConfigureSession, PermissionChange, PermissionCommand,
 };
 use forge_harness::protocol::settings::{
-    GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
+    FeatureValue, GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
 };
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
@@ -62,11 +62,78 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
             .iter()
             .find(|row| row.provider == "codex" && row.feature.id == "async_compaction")
             .context("missing compaction feature")?;
-        assert!(feature.saved);
-        assert_eq!(feature.running, restarted);
+        assert!(matches!(feature.saved, FeatureValue::Switch(true)));
+        assert!(matches!(feature.running, FeatureValue::Switch(enabled) if enabled == restarted));
         host.sessions.shutdown(Duration::from_secs(5)).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn provider_preferences_survive_a_settings_update_and_retry() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let before = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let preference = ProviderDefaults {
+        features: Some([("async_compaction".into(), true)].into()),
+        ..ProviderDefaults::default()
+    };
+    let update = || {
+        let mut update = UpdateSettings::portable(
+            SettingScope::Global,
+            before.revision,
+            PortableSettings {
+                branch_prefix: Some("orchard/".into()),
+                provider_settings: [("codex".into(), (&preference).into())].into(),
+                ..before.layers.global.clone()
+            },
+        );
+        update.operation_id = Some("orchard-settings".into());
+        update
+    };
+    let saved = test.client.rpc(None, update()).await?;
+    let replayed = test.client.rpc(None, update()).await?;
+    let after = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    assert_eq!(saved.revision, Some(after.revision));
+    assert_eq!(replayed.revision, saved.revision);
+    assert_eq!(
+        after.layers.global.branch_prefix.as_deref(),
+        Some("orchard/")
+    );
+    assert_eq!(
+        after.layers.global.provider_settings["codex"],
+        (&preference).into()
+    );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn codex_context_window_tracks_saved_and_running_scopes() -> Result<()> {
+    use forge_harness::protocol::settings::ContextWindow::{Auto, Tokens};
+
+    let fixture = tempfile::tempdir()?;
+    let request = initialize(&fixture)?;
+    let root = std::path::Path::new(&request.data_root);
+    forge_harness_storage::layout::prepare(root)?;
+    std::fs::create_dir_all(root.join("user"))?;
+    let section = "[settings.provider_settings.codex]";
+    std::fs::write(root.join("config.toml"), format!("{section}\nmodel_context_window = 42000\n"))?;
+    std::fs::write(root.join("user/config.toml"), format!("{section}\nmodel_context_window = 'Auto'\n"))?;
+    let host = service();
+    host.initialize_services(1, request).await?;
+    let mut client = Client::new(&host);
+    let before = client.rpc(None, mock_defaults()).await?.settings()?;
+    let update = UpdateSettings::portable(SettingScope::Workspace, before.revision, before.layers.global);
+    client.rpc(None, update).await?;
+    let query = GetSettings { provider_features_only: true, ..GetSettings::default() };
+    let SettingsReply::Features(report) = client.rpc(None, query).await? else {
+        forge_harness::bail!("missing provider settings")
+    };
+    let window = report.provider_features.iter()
+        .find(|row| row.provider == "codex" && row.feature.id == "model_context_window")
+        .context("missing Codex context window")?;
+    assert_eq!(window.running, FeatureValue::ContextWindow(Auto));
+    assert_eq!(window.saved, FeatureValue::ContextWindow(Tokens(42000)));
+    host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
 #[derive(serde::Serialize)]

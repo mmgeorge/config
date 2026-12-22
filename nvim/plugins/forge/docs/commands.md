@@ -3010,7 +3010,16 @@ Enter leave that value unchanged. **Background compaction** lets Codex summarize
 older context while it continues working. This experimental switch is independent
 of the automatic compaction controls under **Workflow**. When a saved choice
 differs from the running provider configuration, a red reminder appears below the
-tabs. Restart the Forge host to apply the change, or toggle back to undo it.
+tabs. Restart the Forge host to apply the change, or restore the running value
+to undo it.
+
+To set the Codex context limit, find **Context window** in the **Codex** section
+of **Providers**. Press Enter and enter a positive whole number of tokens or **Auto**
+to let Codex resolve the window from its own configuration. The field follows
+the Global, User and Workspace scopes. Press `J` to remove the value in the
+current scope and restore inheritance. Forge passes a numeric value as
+`-c model_context_window=N` when it launches Codex. Compaction settings are
+independent of this override. Codex controls whether subagents inherit it.
 
 **Models** contains Ask, Utility and Background model settings. These inherit
 through the three configuration scopes. Use `/model` to change the main model,
