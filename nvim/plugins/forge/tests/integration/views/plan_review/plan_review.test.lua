@@ -90,11 +90,11 @@ T["plan_optimistic_edit"] = function()
   vim.api.nvim_win_set_buf(0, native)
   local window = vim.api.nvim_get_current_win()
   vim.wo[window].conceallevel, vim.wo[window].concealcursor = 1, "n"
-  local current = true
   local review = { buf = native, win = window, owner = {
-    document = "rename-preview", is_current = function() return current end,
+    document = "rename-preview", has_view = vim.api.nvim_win_is_valid,
     replica = { physical_row = function(row) return row end,
-      sequence = { position = function(_, block) return 0, block == "first" and 0 or 1 end } },
+      sequence = { node = { first = { entry = { row_count = 1 } }, second = { entry = { row_count = 1 } } },
+        position = function(_, block) return 0, block == "first" and 0 or 1 end } },
   } }
   local selection = { symbol = "original", name = "Original", expected_version = 1, existing_names = { "Original" },
     preview = { { block = "first", column = 0, length = 8 }, { block = "second", column = 4, length = 8 } } }
@@ -105,7 +105,7 @@ T["plan_optimistic_edit"] = function()
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
   local function marks() return vim.api.nvim_buf_get_extmarks(native, namespace, 0, -1, { details = true }) end
   local function commit(name, settle) committed, finish = name, settle end
-  rename.proposed(review, selection, {}, commit)
+  rename.proposed(review, selection, commit)
   input.on_change("Renamed ")
   answer("Renamed ")
   assert(committed == "Renamed" and #marks() == 2, "confirmation cleared the pending semantic preview")
@@ -118,27 +118,30 @@ T["plan_optimistic_edit"] = function()
     "rollback did not restore display options")
 
   committed = nil
-  rename.proposed(review, selection, {}, commit)
+  rename.proposed(review, selection, commit)
   input.on_change("Cancelled")
   answer(nil)
   assert(not committed and #marks() == 0, "cancellation submitted or retained a preview")
-  rename.proposed(review, selection, {}, commit)
+  rename.proposed(review, selection, commit)
   input.on_change("Original ")
   answer("Original ")
   assert(not committed and #marks() == 0, "unchanged normalized name was submitted")
 
   local notices = notify.capture()
-  rename.proposed(review, selection, {}, commit)
+  rename.proposed(review, selection, commit)
   input.on_change("Stale")
-  current = false
+  review.owner.replica.sequence.node.second = nil
+  vim.api.nvim_win_set_cursor(window, { 2, 0 })
   answer("Stale")
-  assert(not committed and #marks() == 0 and notices[#notices].message:find("Plan changed", 1, true))
-  current = true
-  rename.proposed(review, selection, {}, function() error("submission failed") end)
+  MiniTest.expect.equality(committed, "Stale")
+  MiniTest.expect.equality(#marks(), 1)
+  finish()
+  review.owner.replica.sequence.node.second = { entry = { row_count = 1 } }
+  rename.proposed(review, selection, function() error("submission failed") end)
   input.on_change("Broken")
   answer("Broken")
   assert(#marks() == 0 and notices[#notices].message:find("submission failed", 1, true), "submission error stranded preview")
-  rename.proposed(review, selection, {}, commit)
+  rename.proposed(review, selection, commit)
   input.on_change("Pending")
   answer("Pending")
   assert(#marks() == 2)
@@ -375,6 +378,41 @@ T["current_plan_review_binds_abort"] = function()
   MiniTest.expect.equality({ mapping.buffer, mapping.desc }, { 1, "Abort this active plan and exit Plan mode" })
 end
 
+T["review decisions send comments after the plan buffer changes"] = function()
+  local fixture = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({ lines = { "Scoreboard" } })
+  local review = fixture.open()
+  local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+  local submit
+  stub(require("forge.views.plan_review.decision"), "open", function(_, receive) submit = receive end)
+  local function redraw()
+    vim.bo[review.buf].modifiable = true
+    vim.api.nvim_buf_set_text(review.buf, 0, 1, 0, 2, { "c" })
+  end
+  local comment = "Review the scoring rules"
+  keymap.invoke("oN", { buffer = review.buf })
+  redraw()
+  submit({ text = comment })
+  local changes = fixture.requests[1]
+  MiniTest.expect.equality(changes.spec.method, "session.active.plan.changes.request")
+  MiniTest.expect.equality(changes.spec.params.comment, comment)
+  changes:fail("Review unavailable")
+
+  keymap.invoke("oY", { buffer = review.buf })
+  redraw()
+  submit({ text = comment })
+  local approval = fixture.requests[2]
+  MiniTest.expect.equality(approval.spec.method, "session.active.plan.accept")
+  MiniTest.expect.equality(approval.spec.params.comment, comment)
+  approval:fail("Workspace changed", { code = "plan_stale", data = { paths = { "src/game.rs" } } })
+  MiniTest.expect.equality(vim.bo.filetype, "ForgeConfirm")
+  redraw()
+  keymap.invoke("y")
+  local refresh = fixture.requests[3]
+  MiniTest.expect.equality(refresh.spec.method, "session.active.plan.changes.request")
+  MiniTest.expect.equality(refresh.spec.params.comment,
+    comment .. "\n\nRefresh and resubmit the plan against the current workspace.")
+end
+
 T["plan_test_delete"] = function()
   local review, plan = test_plan(1)
   assert(vim.fn.maparg("j", "n", false, true).buffer ~= 1, "normal navigation was replaced")
@@ -384,7 +422,7 @@ T["plan_test_delete"] = function()
   plan.select()
   review.owner.view.sequence = review.owner.view.sequence + 1
   keymap.invoke("y")
-  assert(plan.pending == nil and plan.notices[#plan.notices].message:find("Plan changed", 1, true), "stale confirmation was accepted")
+  MiniTest.expect.equality(#plan.pending.spec.params.tests, 4)
 end
 
 T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
@@ -829,6 +867,47 @@ T["a submitted revision reanchors an unsaved comment without shifting focus"] = 
   MiniTest.expect.equality({ draft.body, draft.start_line }, { "Keep this draft across the revision.", 3 })
 end
 
+T["reference previews survive a redraw and restore the picker departure point"] = function()
+  local fixture = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Route", "Departure", "Arrival" },
+  })
+  local review = fixture.open()
+  local document = require("forge.rpc").active.document
+  fixture.client:defer(document)
+  local picker
+  local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+  stub(require("forge.views.picker"), "open", function(options) picker = options end)
+  keymap.invoke("or", { buffer = review.buf })
+  local request = fixture.client:take(document)
+  vim.api.nvim_win_set_cursor(review.win, { 2, 1 })
+  request:reply({ references = { { id = "stop", path = "route.lua", line = 3, name = "stop",
+    owner = "route", text = "stop()", text_highlight = {} } } })
+  picker.on_change({ preview_height = 5, option = picker.page_list[1].option_list[1] })
+  local preview = fixture.client:take(document)
+  vim.bo[review.buf].modifiable = true
+  vim.api.nvim_buf_set_text(review.buf, 0, 1, 0, 2, { "o" })
+  preview:reply({ jump = { block = "plan:3", position = { row = 0, column = 0 } } })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 3, 0 })
+  picker.on_close()
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 2, 1 })
+end
+
+T["a delayed plan jump records the cursor position at departure"] = function()
+  local fixture = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Schedule", "Departures", "Station" },
+  })
+  local review = fixture.open()
+  local document = require("forge.rpc").active.document
+  fixture.client:defer(document)
+  keymap.invoke(".", { buffer = review.buf })
+  local request = fixture.client:take(document)
+  vim.api.nvim_win_set_cursor(review.win, { 2, 1 })
+  request:reply({ jump = { block = "plan:3", position = { row = 0, column = 0 } } })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 3, 0 })
+  keymap.feed("<C-o>")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 2, 1 })
+end
+
 T["workspace symbol definition opens the file at the symbol and supports jump back"] = function()
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local workspace = temp.directory("plan-definition")
@@ -855,6 +934,8 @@ T["workspace symbol definition opens the file at the symbol and supports jump ba
   local origin = { assert(buffer.find_row(review.buf, "Use Health")), 4 }
   vim.api.nvim_win_set_cursor(review.win, origin)
   keymap.invoke(".", { buffer = review.buf })
+  origin = { origin[1], 1 }
+  vim.api.nvim_win_set_cursor(review.win, origin)
   wait_until(function()
     return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == path
   end, "workspace symbol did not open")

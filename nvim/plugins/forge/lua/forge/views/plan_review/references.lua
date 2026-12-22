@@ -21,11 +21,10 @@ local preview_namespace = vim.api.nvim_create_namespace("forge.plan.references.p
 ---@field text string
 ---@field text_highlight ForgePlanReferenceHighlight[]
 
---- Open snapshot-bound plan usages through the shared searchable picker.
+--- Open plan usages through the shared searchable picker.
 ---@param review table
 ---@param references ForgePlanReference[]
----@param captured table
-function M.open(review, references, captured)
+function M.open(review, references)
   local show_caller = M.show_caller
   local text_column = show_caller and 3 or 2
   local options = {}
@@ -71,7 +70,8 @@ function M.open(review, references, captured)
     }
   end
   local origin = vim.api.nvim_win_call(review.win, vim.fn.winsaveview)
-  local origin_block, origin_position = captured.block, vim.deepcopy(captured.position)
+  local buffer = require("forge.buffer")
+  local location = buffer.locate(review.owner.replica, origin.lnum - 1, origin.col)
   local closed, busy, confirming = false, false, false
   local preview_height = vim.api.nvim_win_get_height(review.win)
   ---@type ForgePlanReference?
@@ -95,12 +95,15 @@ function M.open(review, references, captured)
     review.owner.current_view(review.win).cursor = vim.api.nvim_win_get_cursor(review.win)
   end
   local function restore()
-    if not review.owner.is_current(captured, false) or not vim.api.nvim_win_is_valid(review.win) then return end
-    local _, row = review.owner.replica.sequence:position(origin_block)
-    if not row then return end
-    row = row + origin_position.row
-    origin.lnum = require("forge.buffer").physical_row(review.owner.replica, row) + 1
-    origin.col = require("forge.buffer").physical_column(review.owner.replica, row, origin_position.column)
+    if not review.owner.has_view(review.win) then return end
+    local sequence = review.owner.replica.sequence
+    local node = location and sequence.node[location.block]
+    if node and location.position.row < node.entry.row_count then
+      local _, row = sequence:position(location.block)
+      row = row + location.position.row
+      origin.lnum = buffer.physical_row(review.owner.replica, row) + 1
+      origin.col = buffer.physical_column(review.owner.replica, row, location.position.column)
+    end
     vim.api.nvim_win_call(review.win, function() vim.fn.winrestview(origin) end)
     review.owner.current_view(review.win).cursor = vim.api.nvim_win_get_cursor(review.win)
   end
@@ -123,11 +126,7 @@ function M.open(review, references, captured)
     if closed then return end
     pending = reference
     if busy then clear() return end
-    if not review.owner.is_current(captured, false) then
-      notifications.warn("Plan references changed while the picker was open", "ForgePlanReview")
-      picker.close(true)
-      return
-    end
+    if not review.owner.has_view(review.win) then picker.close(true) return end
     if displayed == reference.id then
       if confirming then finish() else center() end
       return
@@ -140,22 +139,14 @@ function M.open(review, references, captured)
         notifications.error(failure, "ForgePlanReview")
         return
       end
-      captured = input
       if closed then restore() return end
-      if not review.owner.is_current(captured, false) then
-        notifications.warn("Plan references changed while the picker was open", "ForgePlanReview")
-        picker.close(true)
-        return
-      end
+      if not review.owner.has_view(review.win) then picker.close(true) return end
       if not pending or pending.id ~= reference.id then
         if pending then preview(pending) end
         return
       end
-      local view = review.owner.current_view(review.win)
-      local applied = require("forge.effects").apply(review.owner.replica, view, {
-        id = "plan:reference:" .. captured.sequence, kind = "cursor", jump = false,
-        document = captured.document, revision = captured.revision, view = captured.view,
-        sequence = captured.sequence, block = result.jump.block, position = result.jump.position,
+      local applied = review.owner.navigate(input, {
+        kind = "cursor", jump = false, block = result.jump.block, position = result.jump.position,
       })
       if applied ~= "Applied" then return end
       displayed = reference.id

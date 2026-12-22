@@ -6,7 +6,7 @@ Plan review ties feedback and decisions to a specific version of a design. The w
 
 Harness supplies a working plan, a frozen revision or a completed report. `forge-plan-review` projects it into Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback.
 
-Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. A newer navigation action can supersede a pending cursor jump without discarding a valid document update.
+Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision.
 
 ## File comparisons
 
@@ -17,6 +17,8 @@ The review groups nearby edits and retains enclosing declarations and complete b
 Diff actions use raw changes. Comments, syntax and navigation use the original authored positions, so even a removal can point into the proposed behavior. The saved navigation index supplies stable line numbers for loaded files. Saving comments replaces the ranges to keep visible on the next layout. Partial viewed selections translate to authored positions on disk and back to current raw edits when reopened.
 
 ## Navigation
+
+Neovim resolves a delayed jump against the open review view even if its cursor or contents have changed. It records the departure point when the jump runs. Closing or replacing the view ends navigation for that view.
 
 Walkthroughs connect design notes to declarations. The review resolves proposed symbols from the saved design, including files that do not yet exist. A request for a definition in real project source can use an existing [language server](lsp.md). The editor verifies the captured source digest before and after the lookup so a later edit cannot redirect the reviewer.
 
@@ -32,7 +34,7 @@ Comments attach to source or document targets. The host checks both the source v
 
 ## Decisions
 
-Only one decision can be pending at a time. Harness checks the review identity and source freshness again during acceptance. A refusal leaves the review and unsent feedback available. Outstanding revision comments send the design back for changes. Question-only discussions do not trigger that transition.
+Only one decision can be pending at a time. Neovim captures the working review when the reviewer submits the comment. A redraw or edit while the popup is open does not cancel the decision. Harness checks the review identity and source freshness again during acceptance. Workspace changes block approval and trigger a refresh prompt. A change request includes the affected paths in the planner's feedback. Outstanding revision comments send the design back for changes. Question-only discussions do not trigger that transition.
 
 When acceptance requires additional choices, the session retains the decision until the answers are saved. Closing a picker cannot implicitly answer a question or authorize execution.
 

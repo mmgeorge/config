@@ -113,25 +113,33 @@ function M.attach(options, callback)
     local fold = require("forge.nodes").at(owner.replica, row, true)
     if fold then diagrams.open(fold.fold.id) end
   end
-  function owner.is_current(captured, cursor_bound)
-    local view
-    for _, candidate in pairs(owner.views) do
-      if captured and candidate.id == captured.view then view = candidate break end
+  function owner.has_view(window)
+    local view = owner.views[window]
+    return owner.attached() and view ~= nil and view.active
+      and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == options.buffer
+  end
+  local function input_view(captured)
+    for window, view in pairs(owner.views) do
+      if view.id == captured.view and owner.has_view(window) then return view end
     end
-    return captured and alive() and view and captured.revision == owner.replica.revision
-      and captured.document == owner.document and view.active
-      and vim.api.nvim_win_is_valid(view.window) and vim.api.nvim_win_get_buf(view.window) == options.buffer
-      and view.changedtick == vim.api.nvim_buf_get_changedtick(options.buffer)
-      and view.sequence == captured.sequence
-      and (cursor_bound == false or vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor))
+  end
+  function owner.navigate(captured, fields)
+    local view = input_view(captured)
+    if not view then return end
+    -- Keep the requested destination but take the departure point from the live view.
+    view.cursor = vim.api.nvim_win_get_cursor(view.window)
+    return require("forge.effects").apply(owner.replica, view, vim.tbl_extend("force", {
+      id = "plan:" .. captured.sequence, document = owner.document, revision = owner.replica.revision,
+      view = view.id, sequence = view.sequence,
+    }, fields))
   end
   ---@param captured ForgeDocumentInput
   ---@param capture string?
   function owner.highlight_symbol(captured, capture)
-    if not capture or not owner.is_current(captured) then return end
-    local _, row = owner.replica.sequence:position(captured.block)
+    if not capture or not input_view(captured) then return end
     local node = owner.replica.sequence.node[captured.block]
-    if not node or not row then return end
+    if not node then return end
+    local _, row = owner.replica.sequence:position(captured.block)
     for _, target in ipairs(node.entry.metadata.target or {}) do
       if target.id == captured.target then
         vim.api.nvim_buf_set_extmark(options.buffer, symbol_namespace, buffer.physical_row(owner.replica, row + target.range.start.row), buffer.physical_column(owner.replica, row + target.range.start.row, target.range.start.column), {
@@ -840,13 +848,15 @@ function M.attach(options, callback)
       captured = vim.tbl_extend("force", captured, { revision = owner.replica.revision })
     end
     if view and view.id == captured.view then
-      local jump = result.jump
       local projection = owner.replica.projection
-      local revealed = type(jump) == "table" and node_projection.reveal(projection, jump.block, jump.position.row)
-      if type(result.reveal) == "table" then
-        revealed = node_projection.reveal(projection, result.reveal.block, result.reveal.position.row) or revealed
+      local function reveal(target)
+        if type(target) ~= "table" then return false end
+        local node = projection.source.sequence.node[target.block]
+        return node and target.position.row < node.entry.row_count
+          and node_projection.reveal(projection, target.block, target.position.row)
       end
-      if revealed then
+      local jumped = reveal(result.jump)
+      if reveal(result.reveal) or jumped then
         owner.replica.project_source()
       end
       view.cursor = vim.api.nvim_win_get_cursor(view.window)
@@ -861,15 +871,16 @@ function M.attach(options, callback)
   ---@param target ForgeDefinitionLocation
   ---@param receive fun(result: table?, failure: string?, captured: table)
   function owner.definition(captured, source, target, receive)
-    if not owner.is_current(captured) then return end
+    if not input_view(captured) then return end
     if vim.bo[options.buffer].modified then
       if options.notice then options.notice("Save plan annotations before jumping to a definition") end
       return
     end
     request({ operation = "plan_definition", input = captured, source = source, target = target }, function(result, failure)
-      if not owner.is_current(captured) then return end
+      local view = input_view(captured)
+      if not view then return end
       if not failure then
-        local applied, projection_failure = apply_action_projection(result, captured, owner.current_view())
+        local applied, projection_failure = apply_action_projection(result, captured, view)
         if not applied then receive(nil, projection_failure, captured) return end
         captured = applied
       end
@@ -900,9 +911,8 @@ function M.attach(options, callback)
     end)
   end
 
-  ---Sends one projection action. `receive` gets failures that stop the action before the request
-  ---and the reply of a capture that is still current. When `settled` is given it instead gets
-  ---every reply exactly once, current or stale, after any returned patch has been applied.
+  ---Deliver navigation while the original view remains open. A settled callback receives
+  ---every reply once, after any applicable document patch.
   ---@param action string
   ---@param receive fun(result: table?, failure: string?, captured: table?)
   ---@param window? integer
@@ -1083,16 +1093,17 @@ function M.attach(options, callback)
         duration_ms = perf.elapsed_ms(preview_started), status = error and "failed" or "completed",
         count = result and result.rename and #result.rename.preview or 0,
       }) end
-      local reference_preview = action:find("reveal_reference:", 1, true) == 1
-      local current = owner.is_current(captured, not reference_preview)
-      -- The host has already applied an accepted action to its document, so the returned patch
-      -- applies whenever its base is still the replica's revision, even after a newer input or a
-      -- cursor move made this capture stale. Dropping it would leave every later input on an
-      -- older revision than the host's. Staleness suppresses only the cursor effect and callback.
+      local navigation = walkthrough_action[action] or action == "open" or action == "jump_entity"
+        or action == "references" or action == "rename_entity" or action:match("^jump_symbol:")
+        or action:match("^reveal_reference:")
+      local current = input_view(captured) and (navigation or (captured.revision == owner.replica.revision
+        and view.sequence == captured.sequence and view.changedtick == vim.api.nvim_buf_get_changedtick(options.buffer)
+        and vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor)))
+      -- Apply compatible document patches even when the originating view has closed.
       local patched = not error and result.patch and result.patch ~= vim.NIL
       if not error and not patched then update_view_state(result) end
       if (patched or current and not error and type(result.jump) == "table") and alive()
-        and captured.document == owner.document and (patched and result.patch.base or captured.revision) == owner.replica.revision then
+        and captured.document == owner.document and (not patched or result.patch.base == owner.replica.revision) then
         if current and action == "toggle_declaration" then
           local node = owner.replica.sequence.node[captured.block]
           local collapse = node and node.entry.metadata.collapse and node.entry.metadata.collapse[1]
@@ -1110,21 +1121,17 @@ function M.attach(options, callback)
         update_view_state(result)
       end
       if settled then settled(result, error) return end
-      if not current then
-        if reference_preview then receive({ cancelled = true }, nil, captured) end
-        return
-      end
-      receive(result, error, captured)
+      if current then receive(result, error, captured) end
     end)
     return true
   end
-  ---@return {file: string, name: string}[]?, ForgeDocumentInput?, string?, table<string, boolean>?
+  ---@return {file: string, name: string}[]?, string?, table<string, boolean>?
   function owner.selected_tests()
-    if not owner.attached() then return nil, nil, "Plan review is not ready" end
+    if not owner.attached() then return nil, "Plan review is not ready" end
     local view = owner.current_view()
-    if not view then return nil, nil, "Plan review window is no longer available" end
+    if not view then return nil, "Plan review window is no longer available" end
     local mode = vim.fn.mode(1)
-    if mode ~= "v" and mode ~= "V" and mode ~= "\22" then return nil, nil, "Select the planned tests first" end
+    if mode ~= "v" and mode ~= "V" and mode ~= "\22" then return nil, "Select the planned tests first" end
     local first, last = require("forge.document_commands").visual_row_range(view.window)
     local selected, seen, checks = {}, {}, {}
     for row = first, last do
@@ -1138,10 +1145,8 @@ function M.attach(options, callback)
       end
     end
     vim.cmd("normal! " .. string.char(27))
-    if #selected == 0 and not next(checks) then return nil, nil, "The selection contains no planned tests or checks" end
-    local captured, failure = input.capture(owner.replica, view, "delete_tests")
-    ---@cast captured ForgeDocumentInput?
-    return selected, captured, failure, checks
+    if #selected == 0 and not next(checks) then return nil, "The selection contains no planned tests or checks" end
+    return selected, nil, checks
   end
   return owner
 end

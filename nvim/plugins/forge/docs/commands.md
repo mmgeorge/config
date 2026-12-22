@@ -3420,6 +3420,8 @@ Accepting an implementation amendment resumes the same task in a new exchange, e
 if implementation was paused. The exchange that submitted the amendment keeps its
 review decision and checkpoint.
 
+Approval and change requests use the working review at submission time. Changes
+to the open review also leave rename and test deletion confirmations active.
 The approval and change request popups both accept an optional comment. Press
 `Enter` or `Ctrl-S` in normal or insert mode to submit. Approval accepts an empty
 comment. A change request needs an overall comment, a saved or unsaved inline comment, or
@@ -3462,7 +3464,8 @@ Test names use function highlighting and omit the leading `tests::` in the file
 list. Navigation and test selection retain the full qualified name.
 Names absent from the plan fall back to exact workspace symbol lookup through
 running project language servers. Removed declarations do not fall back to old
-source definitions.
+source definitions. A delayed jump can still open its destination after you move
+the cursor. Press `Ctrl-O` to return to where you were when the jump completed.
 
 PlanReview has three independent filters. `<leader>v` switches between All and Public declarations.
 `ot` shows or hides the Tests section and Rust test declarations. `oi` shows or hides imports.

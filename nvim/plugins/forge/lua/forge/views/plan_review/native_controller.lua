@@ -127,13 +127,10 @@ local function show_document(review, snapshot, title, filetype)
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = native_buffer, once = true, callback = close })
 end
 
-local function effect(review, captured, fields)
-  local view = review.owner.current_view()
-  if not view or view.id ~= captured.view then return end
-  require("forge.effects").apply(review.owner.replica, view, vim.tbl_extend("force", {
-    id = "plan:" .. captured.action, document = captured.document, revision = captured.revision,
-    view = captured.view, sequence = captured.sequence,
-  }, fields))
+local function owns_review_window(review, window)
+  local harness = session.harness
+  return harness == review.harness and harness.plan_review == review
+    and harness.session and harness.session.id == review.session_id and review.owner.has_view(window)
 end
 
 
@@ -218,24 +215,24 @@ local function action(review, name)
     notice("Only plans awaiting review can be renamed") return
   end
   if review.plan.historical_revision and name == "comment" then return end
-  local opening_cursor = vim.api.nvim_win_get_cursor(review.win)
+  local window = review.win
+  local function available() return owns_review_window(review, window) end
   local function receive(result, failure, captured)
-    if (name == "rename_entity" or name == "jump_entity" or name == "open" or name:find("jump_symbol:", 1, true) == 1 or name == "references" or name:find("reveal_reference:", 1, true) == 1) and (not review.owner.is_current(captured)
-        or not vim.api.nvim_win_is_valid(review.win)
-        or vim.api.nvim_win_get_buf(review.win) ~= review.buf) then return end
+    if not available() then return end
     if failure then notice(failure) return end
     if walkthrough then
       if type(result.jump) == "table" then
-        effect(review, captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
+        review.owner.navigate(captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
       end
     elseif name == "toggle_declaration" then
       if result.jump then
-        effect(review, captured, { kind = "cursor", block = result.jump.block, position = result.jump.position, viewport = result.viewport })
+        review.owner.navigate(captured, { kind = "cursor", block = result.jump.block, position = result.jump.position, viewport = result.viewport })
       end
     elseif file_review or name == "comment" or name == "question" or name == "delete" then
       return
     elseif name == "rename_entity" and type(result.rename) == "table" then
-      require("forge.views.plan_review.entity_rename").proposed(review, result.rename, captured, function(name, finish)
+      require("forge.views.plan_review.entity_rename").proposed(review, result.rename, function(name, finish)
+        if not available() then finish() return end
         local queued = review.owner.submit(rpc.active.plan_entity_rename, { symbol = result.rename.symbol, name = name,
           expected_version = result.rename.expected_version }, function(renamed, failure)
           if failure then finish() notice(failure) return end
@@ -246,32 +243,27 @@ local function action(review, name)
         if not queued then finish() end
       end)
     elseif name == "references" and type(result.references) == "table" then
-      require("forge.views.plan_review.references").open(review, result.references, captured)
+      require("forge.views.plan_review.references").open(review, result.references)
     elseif type(result.symbol_choices) == "table" then
       vim.ui.select(result.symbol_choices, { prompt = "Planned definition", format_item = function(choice) return choice.label end }, function(choice)
-        if choice and review.owner.is_current(captured) and vim.api.nvim_win_is_valid(review.win)
-          and vim.deep_equal(vim.api.nvim_win_get_cursor(review.win), opening_cursor) then
+        if choice and available() then
           action(review, "jump_symbol:" .. choice.index)
         end
       end)
     elseif type(result.workspace_symbol) == "table" then
       review.cancel_definition = require("forge.views.plan_review.workspace_symbol").request(result.workspace_symbol,
-        function() return review.owner.is_current(captured) and vim.api.nvim_win_is_valid(review.win)
-          and vim.api.nvim_win_get_buf(review.win) == review.buf
-          and vim.deep_equal(vim.api.nvim_win_get_cursor(review.win), opening_cursor) end,
+        available,
         function(target, lookup_failure, message)
           review.cancel_definition = nil
           if lookup_failure then notice(lookup_failure)
           elseif target then
             review.owner.highlight_symbol(captured, target.capture)
-            effect(review, captured, { kind = "open_file", path = target.path, row = target.line - 1, column = target.column })
+            review.owner.navigate(captured, { kind = "open_file", path = target.path, row = target.line - 1, column = target.column })
           elseif message and message ~= "cancelled" then notifications.info(message, "ForgePlanReview") end
         end)
     elseif type(result.workspace_definition) == "table" then
       review.cancel_definition = require("forge.views.plan_review.workspace_definition").request(result.workspace_definition,
-        function() return review.owner.is_current(captured)
-          and vim.api.nvim_win_is_valid(review.win)
-          and vim.deep_equal(vim.api.nvim_win_get_cursor(review.win), opening_cursor) end,
+        available,
         function(target, lookup_failure, message)
           review.cancel_definition = nil
           if lookup_failure then notice(lookup_failure)
@@ -285,13 +277,13 @@ local function action(review, name)
     elseif name == "entity_info" then
       if type(result.info) == "table" then show_document(review, result.info, "Plan entity") else notifications.info("External references are unchecked during planning", "ForgePlanReview") end
     elseif (name == "jump_entity" or name == "open" or name:find("jump_symbol:", 1, true) == 1 or name:find("reveal_reference:", 1, true) == 1) and type(result.jump) == "table" then
-      effect(review, captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
+      review.owner.navigate(captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
     elseif name == "open" and type(result.anchor) == "table" and type(result.anchor.target) == "table"
       and result.anchor.target.target_type == "dependency" then
       require("forge.views.plan_review.dependency_browser").open(result.anchor.target.name)
     elseif type(result.source) == "table" then
       local file_heading = name == "open" and captured.block:match("^plan:design:file:[^:]+$") ~= nil
-      effect(review, captured, { kind = "open_file", path = result.source.path, row = result.source.line - 1,
+      review.owner.navigate(captured, { kind = "open_file", path = result.source.path, row = result.source.line - 1,
         column = result.source.column or 0, layout = file_heading and "tab" or nil })
     else notifications.info("This target has no captured source definition", "ForgePlanReview") end
   end
@@ -357,8 +349,9 @@ local function delete_tests(review)
   if review.plan.historical_revision or review.plan.state ~= "awaiting_review" then
     notice("Only plans awaiting review can have tests deleted") return
   end
-  local tests, captured, failure, checks = review.owner.selected_tests()
-  if not tests or not captured then notice(failure or "Cannot capture selected tests") return end
+  local tests, failure, checks = review.owner.selected_tests()
+  if not tests then notice(failure or "Cannot capture selected tests") return end
+  local window = vim.api.nvim_get_current_win()
   checks = checks or {}
   local title = next(checks) and ("Delete %d planned tests and disable %d checks?"):format(#tests, vim.tbl_count(checks))
     or ("Delete %d planned test%s?"):format(#tests, #tests == 1 and "" or "s")
@@ -371,7 +364,7 @@ local function delete_tests(review)
   lines[#lines + 1] = ""
   lines[#lines + 1] = "Changes this plan only. Source files and project defaults are unchanged."
   require("forge.infra.confirm").open(lines, function()
-    if not review.owner.is_current(captured, false) then notice("Plan changed while test deletion was awaiting confirmation") return end
+    if not owns_review_window(review, window) then return end
     if next(checks) then update_checks(review, checks, tests) return end
     local queued = review.owner.submit(rpc.active.plan_test_delete, { tests = tests, expected_version = review.owner.version }, function(result, error)
       if error then notice(error) return end
@@ -396,41 +389,18 @@ local function decision_view(review)
   return review.owner.current_view()
 end
 
-local function capture_decision(review)
-  local harness, owner = session.harness, review.owner
-  local tick = vim.api.nvim_buf_get_changedtick(review.buf)
-  local digest, version = review.plan.review_digest, owner.version
-  local plan_id, revision = review.plan.id, review.plan.model_revision
-  local generation = client.host_get_generation()
-  return function()
-    return session.harness == harness and harness.plan_review == review and review.owner == owner
-      and harness.session and harness.session.id == review.session_id
-      and client.host_get_generation() == generation and owner.attached()
-      and vim.api.nvim_buf_is_valid(review.buf) and tick == vim.api.nvim_buf_get_changedtick(review.buf)
-      and digest == review.plan.review_digest and version == owner.version
-      and plan_id == review.plan.id and revision == review.plan.model_revision
-      and not review.plan.historical_revision and review.plan.state == "awaiting_review"
-  end
-end
-
-local function prompt_decision(review, view, title, is_current, receive, draft)
+local function prompt_decision(review, view, title, receive, draft)
   review.decision_window = require("forge.views.plan_review.decision").open({
     title = title, parent_win = view.window, harness = review.harness, draft = draft,
   }, function(draft)
     review.decision_window = nil
-    if draft ~= nil and not is_current() then
-      notice("Plan changed while the review comment was open. Review it again before submitting.")
-      draft = nil
-    end
-    receive(draft)
+    receive(owns_review_window(review, view.window) and draft or nil)
   end)
 end
 
 local function approve(review)
   local view = decision_view(review)
-  if not view then return end
-  local is_current = capture_decision(review)
-  if not is_current() then return end
+  if not view or not owns_review_window(review, view.window) then return end
   review.approval_pending = true
 
   local function settle()
@@ -441,7 +411,7 @@ local function approve(review)
     lines[#lines + 1] = ""
     lines[#lines + 1] = "Ask the planner to refresh and resubmit?"
     require("forge.infra.confirm").open(lines, function()
-      if not is_current() then settle() return end
+      if not owns_review_window(review, view.window) then settle() return end
       local request = "Refresh and resubmit the plan against the current workspace."
       local comment = draft and vim.trim(draft.text) or ""
       if comment ~= "" then request = comment .. "\n\n" .. request end
@@ -450,19 +420,19 @@ local function approve(review)
   end
 
   rpc.active.plan_freshness(review.session_id, { plan_id = review.plan.id, digest = review.plan.review_digest }, function(result, failure)
-    if not is_current() or vim.api.nvim_get_current_win() ~= view.window then
+    if not owns_review_window(review, view.window) or vim.api.nvim_get_current_win() ~= view.window then
       settle()
       return
     end
     if failure then settle() report_refusal(tostring(failure)) return end
     if #result.paths > 0 then confirm_refresh(result.paths, review.approval_draft) return end
-    prompt_decision(review, view, "Approval comment (optional)", is_current, function(draft)
+    prompt_decision(review, view, "Approval comment (optional)", function(draft)
       if not draft then settle() return end
       submit(review, rpc.active.plan_accept, { comment = vim.trim(draft.text), attachments = draft.attachments },
         function(detail, failure)
           review.approval_draft = failure and draft or nil
           if detail and detail.code == "plan_stale" and type(detail.data) == "table" and vim.islist(detail.data.paths) then
-            if is_current() then confirm_refresh(detail.data.paths, draft) else settle() end
+            if owns_review_window(review, view.window) then confirm_refresh(detail.data.paths, draft) else settle() end
             return true
           end
           settle()
@@ -505,7 +475,7 @@ local function commands(review)
   command_set.register(set, "request_changes", function()
     local view = decision_view(review)
     if not view then return end
-    prompt_decision(review, view, "Request changes comment (optional)", capture_decision(review), function(draft)
+    prompt_decision(review, view, "Request changes comment (optional)", function(draft)
       if not draft then return end
       submit(review, rpc.active.plan_changes_request, { comment = vim.trim(draft.text), attachments = draft.attachments },
         function(_, failure) review.changes_draft = failure and draft or nil end)

@@ -33,6 +33,7 @@ end
 
 ---@class ForgePlanRenamePreview
 ---@field block string
+---@field row? integer
 ---@field column integer
 ---@field length integer
 
@@ -46,13 +47,13 @@ end
 --- Retain the semantic preview until the commit callback calls its idempotent finish function.
 ---@param review table
 ---@param selection ForgePlanRenameSelection
----@param captured table
 ---@param commit fun(name: string, finish: fun())
-function M.proposed(review, selection, captured, commit)
+function M.proposed(review, selection, commit)
   local origin = popup_window.capture_origin()
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
-  local conceallevel, concealcursor = vim.wo[review.win].conceallevel, vim.wo[review.win].concealcursor
-  vim.wo[review.win].conceallevel, vim.wo[review.win].concealcursor = 2, "nvic"
+  local window = review.win
+  local conceallevel, concealcursor = vim.wo[window].conceallevel, vim.wo[window].concealcursor
+  vim.wo[window].conceallevel, vim.wo[window].concealcursor = 2, "nvic"
   local function clear()
     if vim.api.nvim_buf_is_valid(review.buf) then vim.api.nvim_buf_clear_namespace(review.buf, namespace, 0, -1) end
   end
@@ -63,8 +64,8 @@ function M.proposed(review, selection, captured, commit)
     finished = true
     if wipeout then pcall(vim.api.nvim_del_autocmd, wipeout) end
     clear()
-    if vim.api.nvim_win_is_valid(review.win) then
-      vim.wo[review.win].conceallevel, vim.wo[review.win].concealcursor = conceallevel, concealcursor
+    if vim.api.nvim_win_is_valid(window) then
+      vim.wo[window].conceallevel, vim.wo[window].concealcursor = conceallevel, concealcursor
     end
   end
   wipeout = vim.api.nvim_create_autocmd("BufWipeout", { buffer = review.buf, once = true, callback = finish })
@@ -72,19 +73,25 @@ function M.proposed(review, selection, captured, commit)
     if finished then return end
     local started = perf.now()
     clear()
-    if value == "" or value:find("[\r\n]") or not review.owner.is_current(captured) then return end
+    if value == "" or value:find("[\r\n]") or not review.owner.has_view(window) then return end
+    local sequence = review.owner.replica.sequence
     for _, edit in ipairs(selection.preview) do
-      local _, source_row = review.owner.replica.sequence:position(edit.block)
-      if source_row then
+      local node = sequence.node[edit.block]
+      if node and (edit.row or 0) < node.entry.row_count then
+        local _, source_row = sequence:position(edit.block)
         source_row = source_row + (edit.row or 0)
         -- Preview columns address canonical block text, while declaration rows render with a display indent.
         local buffer = require("forge.buffer")
         local row = buffer.physical_row(review.owner.replica, source_row)
         local column = buffer.physical_column(review.owner.replica, source_row, edit.column)
-        vim.api.nvim_buf_set_extmark(review.buf, namespace, row, column, {
-          end_col = column + edit.length, hl_group = "Substitute",
-          conceal = "", virt_text = { { value, "Substitute" } }, virt_text_pos = "inline", priority = 250,
-        })
+        -- A review update can remove preview text before the host validates the rename.
+        local line = vim.api.nvim_buf_get_lines(review.buf, row, row + 1, false)[1]
+        if line and column + edit.length <= #line then
+          vim.api.nvim_buf_set_extmark(review.buf, namespace, row, column, {
+            end_col = column + edit.length, hl_group = "Substitute",
+            conceal = "", virt_text = { { value, "Substitute" } }, virt_text_pos = "inline", priority = 250,
+          })
+        end
       end
     end
     perf.event("harness", "ui.plan.rename_preview", { phase = "apply", document = review.owner.document,
@@ -102,15 +109,11 @@ function M.proposed(review, selection, captured, commit)
       finish()
       notifications.error(("`%s` already exists in this scope"):format(value), "ForgePlanReview") return
     end
-    if not review.owner.is_current(captured) then
-      finish()
-      notifications.error("Plan changed while the rename popup was open", "ForgePlanReview") return
-    end
+    if not review.owner.has_view(window) then finish() return end
     preview(value)
     perf.event("harness", "ui.plan.rename_preview", { phase = "confirmed", document = review.owner.document,
       revision = selection.expected_version, count = #selection.preview, duration_ms = perf.elapsed_ms(started) })
-    -- The preview stays on screen while the reviewer confirms, so a name typed and entered in
-    -- one motion is still shown in every span it rewrites before anything changes.
+    -- Keep the preview visible while the reviewer confirms the rename.
     local count = #selection.preview
     -- The name input closes from its Insert-mode submit key, and Insert mode ends only once that
     -- key returns, so the confirmation returns to the review in the mode the rename began in.
@@ -118,10 +121,7 @@ function M.proposed(review, selection, captured, commit)
       ("Rename %s to %s in %d place%s?"):format(selection.name, value, count, count == 1 and "" or "s"),
       "Each highlighted span in the review changes.",
     }, function()
-      if not review.owner.is_current(captured) then
-        finish()
-        notifications.error("Plan changed while the rename was awaiting confirmation", "ForgePlanReview") return
-      end
+      if not review.owner.has_view(window) then finish() return end
       local submitted, failure = pcall(commit, value, finish)
       if not submitted then finish() notifications.error(tostring(failure), "ForgePlanReview") end
     end, finish, { title = "Rename symbol", origin = origin })
