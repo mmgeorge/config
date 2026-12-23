@@ -2,7 +2,6 @@ local rpc = require("forge.rpc")
 local client = require("forge.client")
 local picker = require("forge.views.picker")
 local picker_field = require("forge.views.picker.field")
-local model_picker = require("forge.views.harness.model_picker")
 local model_options = require("forge.shared.prompt.model_options")
 local notifications = require("forge.infra.notifications")
 local M = {}
@@ -130,7 +129,7 @@ end
 
 --- Edit the provider preference through the session's model catalog.
 ---@param options ForgeModelJumplistOptions
-function M.open(options)
+function M.open(options, open_model)
   lifetime = lifetime + 1
   local owner = "harness-model-jumplist-" .. lifetime
   local function current()
@@ -190,7 +189,7 @@ function M.open(options)
   local function add(index)
     if not current() then return end
     picker.close(false)
-    model_picker.open({ host = options.host, provider = options.provider, model_list = options.model_list,
+    open_model({ host = options.host, provider = options.provider, model_list = options.model_list,
       capability = options.capability or {}, current_speed = entries[selected] and entries[selected].service_tier or options.current_speed,
       current_model = entries[selected] and entries[selected].model or options.current_model,
       is_current = options.is_current, on_close = function()

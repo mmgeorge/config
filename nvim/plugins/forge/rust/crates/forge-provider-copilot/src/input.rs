@@ -1,8 +1,8 @@
 use super::error::native_failure;
+use copilot_sdk::types::{Attachment, MessageOptions};
 use forge_provider_api::input::FileAttachment;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
-use copilot_sdk::types::{Attachment, MessageOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ pub fn message<'attachment>(
     prompt: String,
     attachments: impl IntoIterator<Item = &'attachment FileAttachment>,
 ) -> MessageOptions {
-    let message = MessageOptions::new(prompt)
-        .with_agent_mode(copilot_sdk::types::AgentMode::Interactive);
+    let message =
+        MessageOptions::new(prompt).with_agent_mode(copilot_sdk::types::AgentMode::Interactive);
     let attachments: Vec<_> = attachments
         .into_iter()
         .map(|attachment| Attachment::File {
@@ -57,7 +57,7 @@ pub async fn send(
         attachments: message.attachments,
         mode: message.mode,
     })
-    .map_err(|_| ProviderError::NotConsumed)?;
+    .map_err(|_| ProviderError::InputNotConsumed(None))?;
     let sending = session.client().call("session.send", Some(params));
     tokio::pin!(sending);
     // Client::call commits its writer-actor frame before its first yield. Poll it

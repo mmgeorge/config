@@ -1,6 +1,5 @@
 local rpc = require("forge.rpc")
 local session = require("forge.session")
-local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 local M = {}
 local client = require("forge.client")
@@ -439,7 +438,7 @@ function M.open(options, callback)
       function() status_view:resize() end)
     status_view:resize()
   end
-  owner.selection = require("forge.document_commands").attach_selection(owner.transcript, { normalize = false })
+  owner.selection = require("forge.document_selection").attach_selection(owner.transcript, { normalize = false })
   owner.transcript.fold_loading = {}
   owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window,
     requested and requested.view_id)
@@ -1521,7 +1520,6 @@ function M.open(options, callback)
 end
 
 function M.render(state, callbacks)
-  if picker.is_open("sessions") then require("forge.views.harness.session_picker").refresh_activity() end
   if state.initial_snapshot_pending or state.host_error or state.switching_provider then
     callbacks.refresh_winbar(state)
     return
@@ -1591,7 +1589,6 @@ function M.render(state, callbacks)
     status_context = callbacks.status_context,
     on_update = function(speed_changed)
       if speed_changed and owns_presentation() then callbacks.write_winbar(state) end
-      if callbacks.observer then callbacks.observer(vim.api.nvim_buf_get_lines(state.transcript_buf, 0, -1, false), { native = true }) end
     end,
   }, function(opened, failure)
     if not owns_presentation() then return end

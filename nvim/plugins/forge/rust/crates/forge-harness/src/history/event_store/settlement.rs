@@ -1148,3 +1148,6 @@ fn terminal_values(outcome: TurnOutcome) -> Result<(Lifecycle, Option<String>, O
         TurnOutcome::Unknown => (Lifecycle::Unknown, None, None),
     })
 }
+
+#[cfg(test)]
+mod tests;

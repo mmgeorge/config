@@ -90,7 +90,7 @@ function M.models(force, callback, owner)
   local provider = state.session and state.session.provider
   local revision = state.model_catalog_revision
   local function refresh_winbar()
-    if state == session.harness then require("forge.views.harness.controller").refresh_winbar() end
+    if state == session.harness then require("forge.views.harness.winbar").refresh() end
   end
   local function deliver(value, failure)
     if failure then callback(nil, failure) return end

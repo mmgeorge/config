@@ -6,16 +6,7 @@ use crate::session::command::{
     Command, CommandId, CommandRequest, ConfigurationChange, InputControl,
     SessionConfigurationPatch,
 };
-use forge_protocol::RpcRequest;
 use serde::Deserialize;
-
-/// Recognize settings intent without excluding a separate question-model mutation path.
-pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.active.command.apply"
-        && requested_action(request) == Some("configure")
-        || request.method == ConfigureSession::METHOD
-}
-
 /// Normalize transport metadata separately from the immutable settings patch.
 pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     let (operation_id, patch) = if request.method == "session.active.command.apply" {

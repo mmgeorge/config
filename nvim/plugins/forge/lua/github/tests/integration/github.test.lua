@@ -44,7 +44,6 @@ T["issue_index"] = function()
     callback({ ready = true, republished = false, state = { repo = params.repo, revision = 0 } }, nil)
   end
   issue_index._set_storage_runner_for_test(recover_fixture)
-  local original_request = host_client.request
   local original_hostname = repo_cache.hostname
   local original_system = vim.system
   local original_notify = vim.notify
@@ -137,12 +136,12 @@ T["issue_index"] = function()
   local stale_repo = "org/repo"
   local stale_cwd = vim.fs.joinpath(test_root, "stale-cwd")
   repo_cache.remember_cwd_repo(stale_cwd, stale_repo)
-  local stale_delete_callback
-  mock_client.respond({ ["github.issue.list"] = function(request, callback)
-    eq(request.params.request.operation, "delete_cache", { fail_reason = "stale cache deletion operation" })
-    stale_delete_callback = callback
-    return 1
-  end })
+  local host = mock_client.new()
+  local stale_delete
+  host:handle("github.issue.list", function(request)
+    eq(request.spec.params.request.operation, "delete_cache", { fail_reason = "stale cache deletion operation" })
+    stale_delete = request
+  end)
   local stale_count = 0
   issue_index._set_sync_runner_for_test(function(_, callback)
     stale_count = stale_count + 1
@@ -150,11 +149,9 @@ T["issue_index"] = function()
   end)
   issue_index.sync_repo(stale_cwd, stale_repo)
   eq(repo_cache.repo_for_cwd(stale_cwd), nil, { fail_reason = "stale mapping was not cleared" })
-  assert(stale_delete_callback ~= nil, "stale cache deletion was not requested")
-  stale_delete_callback({ deleted = false }, nil)
+  assert(stale_delete, "stale cache deletion was not requested"):reply({ deleted = false })
   issue_index.sync_repo(stale_cwd, stale_repo)
   eq(stale_count, 1, { fail_reason = "missing repository retried automatically" })
-  host_client.request = original_request
 
   issue_index._set_sync_runner_for_test(function() error("mismatched host reached the service") end)
   vim.g.github_issue_index_hostname = "mismatched.example"
@@ -584,15 +581,12 @@ T["repo_cache"] = function()
     vim.fn.writefile({ "{}" }, review_path)
     assert(vim.uv.fs_stat(review_path) ~= nil, "review file was not created")
 
-    local deletion_callback
-    local deletion_params
-    mock_client.respond({ ["github.issue.list"] = function(message, callback)
-      local params = message.params
-      assert(params.request.operation == "delete_cache", "cache deletion sent the wrong operation")
-      deletion_callback = callback
-      deletion_params = params
-      return 1
-    end })
+    local host = mock_client.new()
+    local deletion
+    host:handle("github.issue.list", function(request)
+      assert(request.spec.params.request.operation == "delete_cache", "cache deletion sent the wrong operation")
+      deletion = request
+    end)
     local deleted
     local deletion_failure
     cache.delete_current(nil, cwd, function(count, failure)
@@ -602,7 +596,7 @@ T["repo_cache"] = function()
     assert(deleted == nil, "deletion completed before the host response")
     assert(cache.repo_for_cwd(cwd) == normalized_repo, "pending deletion cleared the cwd mapping")
     assert(#issue_index.list(normalized_repo:lower()) == 4, "pending deletion invalidated the snapshot")
-    deletion_callback(nil, "repository cache is busy")
+    deletion:fail("repository cache is busy")
     assert(deleted == 0 and deletion_failure ~= nil, "busy deletion did not fail")
     assert(saw_notification_containing("repository cache is busy", first_missing_repo_notification), "busy deletion did not notify")
     assert(cache.repo_for_cwd(cwd) == normalized_repo, "failed deletion cleared the cwd mapping")
@@ -612,10 +606,10 @@ T["repo_cache"] = function()
       deleted = count
       deletion_failure = failure
     end)
-    assert(deletion_params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.sqlite"),
+    assert(deletion.spec.params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.sqlite"),
       "deletion changed the cache path contract")
     vim.fn.delete(cache.repo_dir(normalized_repo), "rf")
-    deletion_callback({ deleted = true }, nil)
+    deletion:reply({ deleted = true })
     assert(deleted == 2 and deletion_failure == nil, "delete_current did not remove mapped repo and cwd cache")
     assert(#issue_index.list(normalized_repo:lower()) == 0, "successful deletion retained the snapshot")
     assert(#cache.contributors(normalized_repo) == 0, "contributors were not deleted with repo cache")
@@ -629,7 +623,7 @@ T["repo_cache"] = function()
       deletion_failure = failure
     end)
     cache.remember_cwd_repo(cwd, "Owner/Changed")
-    deletion_callback({ deleted = false }, nil)
+    deletion:reply({ deleted = false })
     assert(deleted == 0 and deletion_failure ~= nil, "changed cwd context was not rejected")
     assert(cache.repo_for_cwd(cwd) == "Owner/Changed", "late deletion cleared a newer cwd mapping")
   end

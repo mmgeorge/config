@@ -284,7 +284,6 @@ local function test_plan(version)
     { file = "tests/game.rs", name = "keep" },
   }
   if version == 2 then tests = { tests[5] } end
-  package.loaded["forge.views.harness.controller"] = { refresh_winbar = function() end }
   local opened, closed = 0, 0
   local function presentation(document)
     local source, blocks = {}, {}
@@ -639,7 +638,7 @@ T["walkthrough head supports a local discussion and plan feedback"] = function()
 end
 
 T["card navigation and native visual selection exclude the frame"] = function()
-  require("forge.shared.prompt").setup_controls(require("forge.views.harness.controller").prompt_controls)
+  require("forge.shared.prompt").setup_controls(require("forge.views.harness.commands").prompt_controls)
   vim.o.columns, vim.o.lines = 72, 28
   vim.api.nvim__inspect_cell(1, 0, 0)
   local host = mock_client.new()
@@ -1182,10 +1181,9 @@ end
 T["acceptance questions wait for the Harness tab"] = function()
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local plan_host = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
-    lines = { "pub fn requested_change();" }, use_harness_controller = true,
+    lines = { "pub fn requested_change();" }, use_live_harness = true,
   })
   local state = require("forge.session").harness
-  local controller = require("forge.views.harness.controller")
   local picker = require("forge.views.picker")
   local elicitation = { owner = "plan_review", plan_id = plan_host.plan.id, elicitation = {
     revision = 1, answer_revision = 0, current_index = 0, answer = {},
@@ -1198,13 +1196,13 @@ T["acceptance questions wait for the Harness tab"] = function()
     session = state.session, status = { kind = "awaiting_input" }, active_elicitation = elicitation,
   })
   plan_host.client:respond("session.active.input.get", { revision = 0, messages = {}, suspended = false })
-  stub(controller, "render", function() end)
+  stub(require("forge.views.harness.winbar"), "render", function() end)
   stub(require("forge.views.harness.workspace"), "attach", function() end)
   state.transcript_buf = vim.api.nvim_get_current_buf()
   vim.cmd("belowright split")
   state.composer_win, state.composer_buf = vim.api.nvim_get_current_win(), buffer.scratch()
   vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
-  controller.attach()
+  require("forge.views.harness.session_sync").attach(require("forge.session").harness, require("forge.views.harness.commands").bind)
   local review = plan_host.open()
   keymap.invoke("oY", { buffer = review.buf })
   keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
@@ -1341,7 +1339,7 @@ T["a second body delivery preserves source coordinates"] = function()
   local row = assert(buffer.find_row(replica.buffer, "café"))
   vim.api.nvim_win_set_cursor(owner.view.window, { row, 10 })
   keymap.feed("V")
-  local selected = require("forge.document_commands").selection_lines(replica)
+  local selected = require("forge.document_selection").selection_lines(replica)
   keymap.feed("<Esc>", "nx")
   MiniTest.expect.equality(selected, replica.block[code].text)
   local drafts = require("forge.views.review.draft_comments").capture(replica.buffer)

@@ -102,14 +102,14 @@ impl ClaudeProvider {
             Ok(observer) => observer,
             Err(_) => {
                 // The turn already ended; Harness delivers the input as a new turn instead.
-                let cause = ProviderError::PreparationFailed(Box::new(
+                let cause = ProviderError::InputNotConsumed(Some(Box::new(
                     ProviderFailure::new(
                         ProviderOperation::TurnSteer,
                         ProviderFailureKind::Rejected,
                     )
                     .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged)
                     .into(),
-                ));
+                )));
                 if let Some(receipt) = &receipt
                     && let Err(record) = receipt.clone().record_rejected(cause.clone()).await
                 {

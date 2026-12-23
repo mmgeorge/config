@@ -18,15 +18,17 @@ pub(crate) use interrupt::{NativeInterrupt, interrupt_ownership_failure};
 pub(crate) mod process_scope;
 mod session_opening;
 pub(crate) use bridge::{
-    ConfigurationResources, ConfigureReceipt, ConfiguredBindingReceipt, NativeBindingStatus,
+    ConfigurationResources, ConfigureReceipt, ConfiguredBindingReceipt, ThreadConfiguration,
 };
 mod completion;
 mod live_host_effect;
 pub(crate) use live_host_effect::{LiveHostCommit, LiveHostEffect, LiveHostEffectSender};
 pub mod events;
-pub use events::{HarnessEvent, HarnessEventSink, HarnessEventStream, NativeEventSource};
+pub use events::{HarnessEvent, HarnessEventSink, NativeEventSource};
 mod host_event;
-pub(crate) use forge_provider_bindings::ownership::ObservedAgentAssociation;
+pub(crate) use forge_provider_bindings::ownership::{
+    NativeBindingStatus, ObservedAgentAssociation,
+};
 pub use host_event::*;
 
 mod host_invocation;

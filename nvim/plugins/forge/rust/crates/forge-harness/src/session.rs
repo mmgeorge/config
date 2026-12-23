@@ -399,9 +399,6 @@ pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, MessageChange, Too
 
 pub(crate) mod provider_lifecycle;
 
-#[cfg(test)]
-pub(crate) use input_delivery::SteeringOffer;
-
 mod input_receipts;
 
 /// Resources retained by a running session.
@@ -493,7 +490,6 @@ pub(crate) use forge_exchange::{
     ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
 };
 pub(crate) use forge_exchange::{CheckpointComparison, ExchangeChangeResult};
-pub(crate) use forge_exchange::{CheckpointSettlement, HostFileChangeEdit, StopSettlement};
 pub use forge_exchange::{
     Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter,
 };
@@ -505,6 +501,7 @@ pub use forge_exchange::{
     HistoryDisposition,
 };
 pub(crate) use forge_exchange::{ExchangeActivity, ExchangeResumePredecessor};
+pub(crate) use forge_exchange::{HostFileChangeEdit, StopSettlement};
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
     ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,

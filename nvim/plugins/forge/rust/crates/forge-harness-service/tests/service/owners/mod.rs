@@ -3,7 +3,7 @@ use super::{Client, descriptor, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::session::presentation::session::PresentationRequest;
 use forge_test::{
-    Test,
+    SessionFixture,
     provider::{EventFixtureProvider, HeldTurn, held_provider},
 };
 use std::time::Duration;
@@ -35,20 +35,28 @@ fn normal_completion() -> forge_provider_api::turn::TurnOutcome {
     }
 }
 
-async fn refused_steer() -> Result<(Test, UnboundedReceiver<HeldTurn>, UnboundedReceiver<()>)> {
+async fn refused_steer() -> Result<(
+    SessionFixture,
+    UnboundedReceiver<HeldTurn>,
+    UnboundedReceiver<()>,
+)> {
     let providers = crate::MockProvider::default();
     let (native, turns) = held_provider(descriptor());
     let (refused, refusals) = mpsc::unbounded_channel();
     native.with_steering(move |_| {
         let _ = refused.send(());
-        async { Err(forge_provider_api::ProviderError::NotConsumed) }
+        async { Err(forge_provider_api::ProviderError::InputNotConsumed(None)) }
     });
-    providers.session(crate::with_models(native)?);
-    Ok((Test::new().provider(providers).await?, turns, refusals))
+    providers.session(crate::with_models(native));
+    Ok((
+        SessionFixture::builder().provider(providers).open().await?,
+        turns,
+        refusals,
+    ))
 }
 
 struct EchoOnInterrupt {
-    test: Test,
+    test: SessionFixture,
     opening: forge_provider_api::PromptRequest,
     starts: UnboundedReceiver<forge_provider_api::PromptRequest>,
     echoes: UnboundedReceiver<()>,
@@ -128,8 +136,8 @@ async fn echo_on_interrupt(
         }
     });
     let providers = crate::MockProvider::default();
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.submit("Opening request").await?;
     let opening = starts.recv().await.context("opening did not start")?;
     test.client
@@ -145,7 +153,7 @@ async fn echo_on_interrupt(
     })
 }
 
-async fn pending_cancellation(test: &Test) -> Result<String> {
+async fn pending_cancellation(test: &SessionFixture) -> Result<String> {
     loop {
         if let Some(exchange) = test.store.list_exchange(&test.session)?.pop()
             && exchange.cancellation_requested

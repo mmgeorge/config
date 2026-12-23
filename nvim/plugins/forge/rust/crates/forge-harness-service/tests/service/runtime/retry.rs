@@ -59,8 +59,11 @@ async fn unknown_outcome_settles_without_retry_or_reopening() -> Result<()> {
         opened.fetch_add(1, Ordering::SeqCst);
         async { Ok(()) }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.client
         .submit(&test.session, "meadow", "Survey the meadow")
         .await?;
@@ -98,8 +101,11 @@ async fn unknown_outcome_does_not_advance_a_goal() -> Result<()> {
             Ok(native_result(&request, TurnOutcome::Unknown))
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -161,8 +167,11 @@ async fn retry_until(terminal: ExchangeState) -> Result<()> {
                 .with_failure_message(Some(format!("failure on attempt {attempt}"))))
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.client
         .submit(&test.session, "original", "Read the report")
         .await?;

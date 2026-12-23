@@ -76,7 +76,7 @@ impl MockProvider {
         pending.check_admission(ProviderOperation::TurnStart)?;
         operation
             .admit(ProviderOperation::TurnStart)
-            .map_err(|cause| ProviderError::PreparationFailed(Box::new(cause)))?;
+            .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         ensure_open(&session, ProviderOperation::TurnStart)?;
         if request.scope.thread_id != session.owner
             || request.receipt.id() != &request.submission_id
@@ -148,8 +148,8 @@ impl MockProvider {
                 TestPromptTerminal::RejectedBeforeDispatch(kind) => {
                     let error = failure(ProviderOperation::TurnStart, *kind);
                     return match request.receipt.clone().record_rejected(error.clone()).await {
-                        Ok(()) => Err(ProviderError::PreparationFailed(Box::new(error))),
-                        Err(cleanup) => Err(ProviderError::PreparationCleanup {
+                        Ok(()) => Err(ProviderError::InputNotConsumed(Some(Box::new(error)))),
+                        Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
                             cause: Box::new(error),
                             cleanup: Box::new(cleanup),
                         }),
@@ -198,7 +198,7 @@ impl MockProvider {
         pending.check_admission(ProviderOperation::TurnStart)?;
         operation
             .dispatch(ProviderOperation::TurnStart)
-            .map_err(|cause| ProviderError::PreparationFailed(Box::new(cause)))?;
+            .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         let (cancelled, cancel_receiver) = watch::channel(false);
         let (settled, _) = watch::channel(None);
         let (accepted, acceptance) = tokio::sync::oneshot::channel();

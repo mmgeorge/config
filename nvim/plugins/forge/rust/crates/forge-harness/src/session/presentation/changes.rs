@@ -1,4 +1,6 @@
+use crate::session::presentation::saved_diff::DiffSource;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::Result;
 use forge_buffer::block::{
@@ -89,9 +91,11 @@ impl ChangeTree {
         tree.action.insert(
             target,
             TranscriptAction::Diff {
-                text: patch.into(),
+                source: DiffSource::Patch {
+                    text: Arc::new(patch.into()),
+                    checkpoint: None,
+                },
                 syntax: true,
-                checkpoint: None,
             },
         );
         tree.block[0] = replacement;
@@ -162,9 +166,11 @@ impl ChangeTree {
                 tree.push_action(
                     block,
                     TranscriptAction::Diff {
-                        text: text.into(),
+                        source: DiffSource::Patch {
+                            text: Arc::new(text.into()),
+                            checkpoint: None,
+                        },
                         syntax: false,
-                        checkpoint: None,
                     },
                 )?;
                 return Ok(tree);
@@ -190,9 +196,11 @@ impl ChangeTree {
         tree.push_action(
             heading,
             TranscriptAction::Diff {
-                text: text.into(),
+                source: DiffSource::Patch {
+                    text: Arc::new(text.into()),
+                    checkpoint: None,
+                },
                 syntax: true,
-                checkpoint: None,
             },
         )?;
         let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());

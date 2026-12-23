@@ -15,13 +15,13 @@ impl Session {
         wake: (InputDeliveryTarget, InputDeliveryEvent),
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
         } = env;
         let RunnerState {
-            pending,
+            staged_turn,
             command,
             deferred_publications,
             tasks:
@@ -39,7 +39,7 @@ impl Session {
         let progress = run.update(
             event,
             foreground_status.clone(),
-            &mut *broker.lock().await,
+            &mut *session_state.lock().await,
             services,
             &mut self.inputs.pending,
             crate::session::input_delivery::InputEffectAdmission {
@@ -83,11 +83,10 @@ impl Session {
                 if let Some(changed) = start.input {
                     publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
-                pending.push_back(QueuedTurn {
+                *staged_turn = Some(QueuedTurn {
                     id: start.id,
                     transaction: start.transaction,
                     messages: output,
-                    initial: None,
                     completion: ForegroundCompletion::Caller(start.completion),
                     updates: Some(start.updates),
                     execution: start.execution,
@@ -114,7 +113,7 @@ impl Session {
                 // A turn that failed before it started settles its input here, after the status
                 // last predicted that input's turn as `Working`.
                 super::super::refresh_idle_status(
-                    &mut *broker.lock().await,
+                    &mut *session_state.lock().await,
                     services,
                     session_id,
                     step,

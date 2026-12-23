@@ -1,7 +1,7 @@
 //! Preserve one resolved adapter and the exact identity of each native generation.
 use crate::{
-    operation::{OperationControl, OperationRegistry},
-    ownership::{ObservedAgentAssociation, OwnershipRegistry},
+    operation::OperationRegistry,
+    ownership::{NativeBindingStatus, ObservedAgentAssociation, OwnershipRegistry},
 };
 use forge_provider_api::{
     BindingId, ProviderError, ProviderEvent, ProviderOperation,
@@ -9,19 +9,11 @@ use forge_provider_api::{
 };
 use forge_thread_identity::{ScopeOwner, ThreadOwner};
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::Mutex;
-
-/// Distinguish retained provenance from a generation still authorized to mutate session metadata.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NativeBindingStatus {
-    Active,
-    RetiredKnown,
-}
 
 /// Retain ambiguous native generations until provider-wide collection proves all resources closed.
 pub struct BindingCollection {
     lease: forge_provider_api::registry::ProviderLease,
-    retired_bindings: std::sync::Mutex<HashMap<ThreadOwner, Option<BindingId>>>,
+    retired_bindings: std::sync::Mutex<HashMap<ThreadOwner, BindingId>>,
     ownership: std::sync::Mutex<HashMap<BindingId, Arc<std::sync::Mutex<OwnershipRegistry>>>>,
     owner_admission: std::sync::Mutex<HashMap<ThreadOwner, Arc<tokio::sync::RwLock<()>>>>,
 
@@ -91,7 +83,7 @@ impl BindingCollection {
     }
 
     /// Retain the last collection result for repeated close requests.
-    pub fn record_retired(&self, owner: &ThreadOwner, binding: Option<BindingId>) {
+    pub fn record_retired(&self, owner: &ThreadOwner, binding: BindingId) {
         self.retired_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -105,7 +97,6 @@ impl BindingCollection {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(owner)
             .cloned()
-            .flatten()
     }
 
     /// Reserve the sole registry for a generation and quarantine any duplicate.
@@ -267,7 +258,8 @@ impl BindingCollection {
         self.lease.invalidated()
     }
     /// Wait for confirmed provider-wide collection while retaining the sole stream.
-    async fn wait(&self) {
+    /// Wait for provider-wide collection or the loss of this instance.
+    pub async fn wait_for_collection(&self) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -305,42 +297,4 @@ pub fn is_native_child_observation(owner: &ThreadOwner, event: &ProviderEvent) -
     };
     ThreadOwner::from_thread_id(thread)
         .is_ok_and(|candidate| candidate.session_id() == owner.session_id() && candidate != *owner)
-}
-
-/// Always attempt collection after fencing, retaining the original observation failure.
-pub async fn retire_failed_observer(
-    binding: &BindingId,
-    retired: &Mutex<bool>,
-    retiring: &std::sync::atomic::AtomicBool,
-    collection: &BindingCollection,
-    primary: ProviderError,
-) -> Result<(), ProviderError> {
-    if collection.collected() || collection.lost() {
-        return Ok(());
-    }
-    if collection.ambiguous(binding) {
-        collection.wait().await;
-        return Ok(());
-    }
-    retiring.store(true, std::sync::atomic::Ordering::Release);
-    let mut errors = Vec::new();
-    let mut retired = retired.lock().await;
-    if !*retired && !collection.lost() {
-        match collection
-            .session(binding)
-            .thread_close(OperationControl::fresh(ProviderOperation::ThreadClose)?.context())
-            .await
-        {
-            Ok(()) => *retired = true,
-            Err(error) => errors.push(error),
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: errors,
-        })
-    }
 }

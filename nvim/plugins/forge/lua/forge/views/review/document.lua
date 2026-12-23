@@ -10,7 +10,6 @@ local log = require("forge.startup_log")
 local field_editor = require("github.field_editor")
 local description_markdown = require("forge.description_markdown")
 local document_window = require("github.document_window")
-local runner_for_test
 local finish_close
 local dispatch_save
 local dispatch_lifecycle
@@ -64,7 +63,7 @@ local function request(state, operation, params, callback)
   end
   local started = vim.uv.hrtime()
   log.write("pr.request", { load_id = state.load_id, document = state.document, method = method })
-  local delivered, dispatched = false, false
+  local delivered = false
   local function receive(result, failure)
     if delivered then return end
     delivered = true
@@ -96,11 +95,7 @@ local function request(state, operation, params, callback)
     end
     vim.schedule(deliver)
   end
-  local ok, failure = pcall(function()
-    if runner_for_test then runner_for_test(method, params, receive)
-    else operation(params, receive) end
-  end)
-  dispatched = true
+  local ok, failure = pcall(operation, params, receive)
   if not ok then receive(nil, tostring(failure)) end
 end
 
@@ -385,12 +380,26 @@ function M.sync_dirty(state)
   vim.bo[replica.buffer].modified = dirty
 end
 
+local function attach_comments(state, delivery, recovery)
+  require("forge.review_comments").attach(state, delivery, recovery, function()
+    M.sync_editing(state)
+    M.sync_dirty(state)
+  end)
+end
+
+local function edit_published_comment(state, comment)
+  require("forge.review_comments").edit_published(state, comment, function(command, completed)
+    M.sync_dirty(state)
+    return M.comment(state, command, completed)
+  end)
+end
+
 ---Attach projected rows before resolving the physical description range.
 ---@param state table
 ---@param delivery ForgeGithubReviewMaterialization
 function M.present(state, delivery)
   if delivery.comment and not state.local_comment_view then
-    require("forge.review_comments").attach(state, delivery)
+    attach_comments(state, delivery)
   end
   M.sync_markdown(state)
 end
@@ -706,7 +715,7 @@ function M.activate(state, action, intent, location, gap_done)
           or vim.api.nvim_get_current_buf() ~= state.replica.buffer then return end
         local selected = require("forge.review_comments").selected(state)
         if selected and selected.comment == comment.comment then
-          require("forge.review_comments").edit_published(state, selected)
+          edit_published_comment(state, selected)
         end
       end
       if state.refresh_pending then
@@ -1932,7 +1941,7 @@ function M.rebind(state, callback)
               field.base = next_field[field.region] and next_field[field.region].revision or 0
             end
           end
-          if recovery then require("forge.review_comments").attach(state, delivery, recovery) end
+          if recovery then attach_comments(state, delivery, recovery) end
           table.sort(capture, function(left, right)
             local anchor = state.replica.editable.native.anchor
             return (anchor[left.region] and anchor[left.region].start.row or -1)
@@ -2358,7 +2367,7 @@ function M.open(options)
         if comments.selected_draft(state) then M.add_comment(state) return end
         local comment = comments.selected(state)
         if state.mode ~= "overview" then return end
-        if comment then return comments.edit_published(state, comment) end
+        if comment then return edit_published_comment(state, comment) end
         local cursor = vim.api.nvim_win_get_cursor(state.window)
         local location = state.replica.decoration_location(cursor[1] - 1)
         if location and (location.block:match("^section:Conversation:%x+:") or location.block:match("^thread:%x+:%x+:")) then
@@ -2406,11 +2415,6 @@ function M.open(options)
     finish_close(state)
   end)
   return state
-end
-
-function M._set_runner_for_test(runner)
-  for _, state in pairs(retained) do finish_close(state, true) end
-  runner_for_test = runner
 end
 
 return M

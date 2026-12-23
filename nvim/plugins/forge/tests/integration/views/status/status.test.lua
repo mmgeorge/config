@@ -138,24 +138,26 @@ T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
   local screen_row = vim.fn.screenpos(source, 100, 1).row
   MiniTest.expect.equality(screen_row > 1, true)
   local received, finished = {}, false
-  status._set_runner_for_test(function(_, params, callback)
+  local host = mock_client.new()
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
     if params.operation == "open" or params.operation == "snapshot" then
-      callback(fixture.snapshot(params.document))
+      request:reply(fixture.snapshot(params.document))
     elseif params.operation == "reveal_line" then
       received[#received + 1] = { params.filename, params.line }
       if params.line == 99 and params.filename == path then
-        callback({ body = fixture.body(params.input.document, lines),
+        request:reply({ body = fixture.body(params.input.document, lines),
           location = { kind = "body", file = 1, generation = 1, revision = 1,
             block = "body:1", position = { row = 99, column = 0 } } })
       else
         finished = true
-        callback({})
+        request:reply({})
       end
     else
-      callback(nil)
+      request:reply(nil)
     end
   end)
-  mock_client.new()
   local forge = require("forge")
   local state = forge.open()
   wait_until(function() return state.ready end, "Status did not open")
@@ -420,9 +422,12 @@ T["effort keys target the active editor session"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local status = require("forge.views.status")
-  status._set_runner_for_test(function(_, params, callback)
-    if params.operation == "open" then callback(fixture.snapshot(params.document))
-    else callback(nil) end
+  local host = mock_client.new()
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
+    if params.operation == "open" then request:reply(fixture.snapshot(params.document))
+    else request:reply(nil) end
   end)
   local view = status.open({ workspace = vim.fn.getcwd() })
   MiniTest.finally(function() pcall(status.close, view) end)
@@ -437,7 +442,6 @@ T["effort keys target the active editor session"] = function()
   selected.session = { id = "other", provider = "mock", model = "first", effort = "low" }
 
   local rpc = require("forge.rpc")
-  local host = mock_client.new()
   host:defer(rpc.active.provider_model_list)
   host:defer(rpc.provider_model_jumplist_get)
   host:defer(rpc.active.configure)
@@ -476,7 +480,10 @@ T["cursor_gates_count_pages"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local status = require("forge.views.status")
   local requests, state = {}, nil
-  status._set_runner_for_test(function(_, params, callback)
+  local host = mock_client.new()
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
     if params.operation == "open" then
       local snapshot = fixture.snapshot(params.document)
       snapshot.cursor_counts = true
@@ -484,17 +491,17 @@ T["cursor_gates_count_pages"] = function()
         snapshot.file[id] = fixture.file("path-" .. id, id)
         snapshot.section[1].file[id] = id
       end
-      callback(snapshot)
+      request:reply(snapshot)
     elseif params.operation == "line_counts" then
-      requests[#requests + 1] = { params = params, finish = callback }
-    else callback(nil) end
+      requests[#requests + 1] = request
+    else request:reply(nil) end
   end)
   state = status.open({ workspace = vim.fn.getcwd() })
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready end, "file list waited for counts")
   wait_until(function() return requests[1] end, "first count page never requested")
-  MiniTest.expect.equality(#requests[1].params.files, 100)
-  MiniTest.expect.equality(requests[1].params.files[1].id, 1)
+  MiniTest.expect.equality(#requests[1].spec.params.files, 100)
+  MiniTest.expect.equality(requests[1].spec.params.files[1].id, 1)
   local function move(id)
     local _, row = state.replica.sequence:position("file:" .. id)
     vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
@@ -504,24 +511,24 @@ T["cursor_gates_count_pages"] = function()
   move(300)
   MiniTest.expect.equality(#requests, 1)
   local tick = vim.api.nvim_buf_get_changedtick(state.replica.buffer)
-  requests[1].finish({ { id = 1, generation = 1, stats = { state = "exact", added = 3, deleted = 2 },
+  requests[1]:reply({ { id = 1, generation = 1, stats = { state = "exact", added = 3, deleted = 2 },
     suffix = vim.list_slice(fixture.header("path-1", 3, 2), 3) } })
   wait_until(function() return requests[2] end, "jump did not prioritize the cursor page")
-  MiniTest.expect.equality(requests[2].params.files[1].id, 201)
+  MiniTest.expect.equality(requests[2].spec.params.files[1].id, 201)
   MiniTest.expect.equality(state.replica.file[1].count, {
     { " ", "ForgeStatusPath" }, { "+3", "ForgeAddRange" }, { " ", "ForgeStatusPath" }, { "-2", "ForgeDeleteRange" },
   })
   MiniTest.expect.equality(vim.api.nvim_buf_get_changedtick(state.replica.buffer), tick)
-  requests[2].finish({})
+  requests[2]:reply({})
   wait_until(function() return requests[3] end, "nearby page did not prefetch")
-  MiniTest.expect.equality(requests[3].params.files[1].id, 301)
-  requests[3].finish({})
+  MiniTest.expect.equality(requests[3].spec.params.files[1].id, 301)
+  requests[3]:reply({})
   wait_until(function() return not state.count_pending and not state.scheduled end, "count reads did not settle")
   MiniTest.expect.equality(#requests, 3) -- Page 401 is still 101 physical lines away.
   move(301)
   wait_until(function() return requests[4] end, "page exactly 100 lines ahead was not prefetched")
-  MiniTest.expect.equality(requests[4].params.files[1].id, 401)
-  MiniTest.expect.equality(#requests[4].params.files, 20)
+  MiniTest.expect.equality(requests[4].spec.params.files[1].id, 401)
+  MiniTest.expect.equality(#requests[4].spec.params.files, 20)
 end
 
 T["branch review paints counts on a collapsed heading after opening"] = function()
@@ -630,7 +637,7 @@ T["standalone diff discussion displays provider settings without starting a sess
   local initial = mock_client.recording("initial-model.json")
   request:reply({ selected_provider = "mock", provider = { model = "different", effort = "high" },
     model_catalog = { capability = { model_selection = true }, models = models, initial_model = initial } })
-  local timeline = require("forge.views.harness.controller").session_model_status({
+  local timeline = require("forge.views.harness.winbar").session_model_status({
     session = vim.tbl_extend("force", initial, { provider = "mock" }), model_provider = "mock", model_list = models,
   })
   eq(vim.endswith(title(), timeline .. " ─"), true)
@@ -1405,7 +1412,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   keymap.invoke("W")
   keymap.feed("j")
   vim.cmd("redraw!")
-  local selected = require("forge.document_commands").selection_lines(replica)
+  local selected = require("forge.document_selection").selection_lines(replica)
   eq(selected, { " 1 + " .. lines[row + 1], "     " .. lines[row + 2] })
   local screen = vim.fn.screenpos(window, row + 1, 1).row
   local sign = vim.fn.strdisplaywidth(border) + 3
@@ -1425,6 +1432,7 @@ T["a saved change suggestion restores its source and asks before applying from t
     eq(buffer.find_row(replica.buffer, "fn new() {}"), row + 1)
   end
   local jumps = {}
+  require("forge.views.harness")
   stub(require("forge.views.harness.session_navigation"), "resume", function(id)
     local address = require("forge.views.review.draft_comments").message_at_cursor(window)
     eq(id, address.session_id)
@@ -1648,6 +1656,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local answer = assert(buffer.find_row(replica.buffer, "Saved answer"))
   vim.api.nvim_win_set_cursor(0, { answer, 0 })
   local address
+  require("forge.views.harness")
   stub(require("forge.views.harness.session_navigation"), "resume", function(id)
     eq(id, "origin")
     address = require("forge.views.review.draft_comments").message_at_cursor(vim.api.nvim_get_current_win())
@@ -2028,7 +2037,7 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
     callback({ settings = { provider = "mock", models = { mock = { model = "fixture-model" } } } })
   end)
   local pending = {}
-  stub(require("forge.client"), "generation_request", function(_, callback)
+  stub(require("forge.integrations.generation"), "request", function(_, callback)
     pending[#pending + 1] = callback
     return function() end
   end)
@@ -2073,20 +2082,21 @@ local function revision_source()
   local function original_lines(relpath)
     return { "alpha " .. relpath, "old " .. relpath, "omega " .. relpath }
   end
-  require("forge.source_document")._set_runner_for_test(function(method, params, callback)
-    assert(method == "repository.source.document", "revision must use shared native source route")
-    if params.operation ~= "open" then callback({ closed = true }) return end
+  local host = mock_client.new()
+  host:handle("repository.source.document", function(request)
+    local params = request.spec.params
+    if params.operation ~= "open" then request:reply({ closed = true }) return end
     local path = vim.base64.decode(params.path)
     if path == "b.txt" or params.revision == "missingrev" then
-      callback(nil, "revision unavailable: " .. params.revision)
+      request:fail("revision unavailable: " .. params.revision)
       return
     end
     local object = params.revision == "feature" and "fff5678" or "abc1234"
-    callback({ object = object, title = path .. " @ " .. object, state = { state = "ready" }, more = false,
+    request:reply({ object = object, title = path .. " @ " .. object, state = { state = "ready" }, more = false,
       snapshot = { document = params.document, revision = 1, block = { { id = "historical", text = original_lines(path),
         metadata = { target = {}, decoration = {}, editable_region = {}, visible_decoration = {} } } } } })
   end)
-  return root
+  return root, host
 end
 
 ---@param expected_name string
@@ -2113,7 +2123,7 @@ local function row_containing(buf, needle)
 end
 
 local function open_revision_status()
-  local root = revision_source()
+  local root, host = revision_source()
   vim.fn.writefile({ "first", "NEW a.txt" }, root .. "/a.txt")
   vim.fn.writefile({ "first", "NEW b.txt" }, root .. "/b.txt")
   local fixture = dofile(vim.fn.getcwd() .. "/nvim/plugins/forge/tests/support/status_fixture.lua")
@@ -2144,10 +2154,11 @@ local function open_revision_status()
     snapshot.section = { { kind = "unstaged", file = { 1, 2 } }, { kind = "staged", file = { 3 } } }
     return snapshot
   end
-  status._set_runner_for_test(function(method, params, callback)
-    assert(method == "repository.status.document", "file revision status must use the native route")
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
     if params.operation == "open" then
-      callback(native_status_snapshot(params.document))
+      request:reply(native_status_snapshot(params.document))
     elseif params.operation == "demand" then
       local id = params.input.location.id
       local name = ({ "a", "b", "c" })[id]
@@ -2156,24 +2167,24 @@ local function open_revision_status()
       delivery.snapshot.block[1].id = name .. "-hunk"
       delivery.snapshot.block[1].metadata = metadata({ { id = name .. "-deleted", start_row = 0, end_row = 1 },
         { id = name .. "-added", start_row = 1, end_row = 2 } })
-      callback(delivery)
+      request:reply(delivery)
     elseif params.operation == "close_view" or params.operation == "refresh" then
-      callback(nil)
+      request:reply(nil)
     elseif params.operation == "open_target" then
       local target = params.input.location.target
       local name = target:match("^([abc])%-")
       if name then
         local path = name .. ".txt"
-        callback({
+        request:reply({
           id = "open-file-" .. target, kind = "open_file", document = params.input.document,
           revision = params.input.revision, view = params.input.view, sequence = params.input.sequence,
           path = root .. "/" .. path, row = 1, column = 0,
         })
       else
-        callback(nil, "unexpected status target: " .. tostring(target))
+        request:fail("unexpected status target: " .. tostring(target))
       end
     elseif params.operation == "close" then
-      callback({ closed = true })
+      request:reply({ closed = true })
     else
       error("unexpected native status operation: " .. params.operation)
     end
@@ -2431,19 +2442,22 @@ T["diff_controls"] = function()
     for key, entry in pairs(value) do result[key] = replace_document(entry, document) end
     return result
   end
-  status._set_runner_for_test(function(method, params, callback)
-    assert(method == "repository.status.document", method)
+  local host = mock_client.new()
+  host:respond(require("forge.rpc").review_thread_list, {})
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
     if params.operation == "open" then
       fixture = replace_document(fixture, params.document)
-      callback(fixture.initial)
-    elseif params.operation == "line_counts" then callback({})
+      request:reply(fixture.initial)
+    elseif params.operation == "line_counts" then request:reply({})
     elseif params.operation == "demand" then
       for _, delivery in ipairs(fixture.full) do
         if delivery.document == params.input.document and delivery.file == params.input.location.id then
           if not full_delivered[delivery.document] then
             full_delivered[delivery.document] = true
-            callback(delivery)
-          else callback({ document = delivery.document, file = delivery.file, generation = delivery.generation, more = false, state = "ready" }) end
+            request:reply(delivery)
+          else request:reply({ document = delivery.document, file = delivery.file, generation = delivery.generation, more = false, state = "ready" }) end
           return
         end
       end
@@ -2453,13 +2467,13 @@ T["diff_controls"] = function()
       assert(#params.related == 1 and params.related[1] == fixture.child_initial.document)
       local group = ({ fixture.semantic, fixture.public, fixture.public_full, fixture.all_full })[#controls]
       assert(group, "unexpected diff control request")
-      if #controls == 1 then delayed = function() callback(group) end else callback(group) end
+      if #controls == 1 then delayed = function() request:reply(group) end else request:reply(group) end
     elseif params.operation == "source_section" then
       sections[#sections + 1] = params.input
       assert(params.input.action == "source_expand")
-      delayed = function() callback(fixture.expanded) end
-    elseif params.operation == "refresh" or params.operation == "close_view" then callback(nil)
-    elseif params.operation == "close" then callback({ closed = true })
+      delayed = function() request:reply(fixture.expanded) end
+    elseif params.operation == "refresh" or params.operation == "close_view" then request:reply(nil)
+    elseif params.operation == "close" then request:reply({ closed = true })
     else error("unexpected status request: " .. params.operation) end
   end)
   local state = status.open({ workspace = root })
@@ -2554,7 +2568,6 @@ T["diff_controls"] = function()
   notices:assert_none()
   status.close(state)
   wait_until(function() return not state.request_active end, "Status close did not settle", { context = notice_text })
-  status._set_runner_for_test(nil)
   local replica = render.open(fixture.initial.document, { notice = function(message) vim.notify(message) end })
   vim.api.nvim_win_set_buf(0, replica.buffer)
   local child = require("forge.status_history").new(replica.document, commit)
@@ -2584,21 +2597,24 @@ T["tab_retries_deferred_body"] = function()
   local state, complete
   local demand_count = 0
   MiniTest.finally(function() if state then pcall(status.close, state) end end)
-  status._set_runner_for_test(function(_, params, callback)
-    if params.operation == "open" then callback(fixture.snapshot(params.document))
+  local host = mock_client.new()
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
+    if params.operation == "open" then request:reply(fixture.snapshot(params.document))
     elseif params.operation == "demand" then
       demand_count = demand_count + 1
       if demand_count == 1 then
-        callback({ document = params.input.document, file = 1, generation = 1,
+        request:reply({ document = params.input.document, file = 1, generation = 1,
           state = { state = "deferred" }, more = true })
       else
         assert(demand_count == 2, "completed body was fetched again")
         complete = function()
-          callback(fixture.body(params.input.document, { "@@ -1 +1 @@", "old", "new" }))
+          request:reply(fixture.body(params.input.document, { "@@ -1 +1 @@", "old", "new" }))
         end
       end
-    elseif params.operation == "refresh" or params.operation == "close_view" then callback(nil)
-    elseif params.operation == "close" then callback({ closed = true })
+    elseif params.operation == "refresh" or params.operation == "close_view" then request:reply(nil)
+    elseif params.operation == "close" then request:reply({ closed = true })
     else error("unexpected Status request: " .. vim.inspect(params)) end
   end)
   state = status.open({ workspace = vim.fn.getcwd() })
@@ -2681,26 +2697,30 @@ T["recent_commits"] = function()
   } }
   local pending
   local state
-  status._set_runner_for_test(function(method, params, callback)
-    requests[#requests + 1] = params.operation or method
-    if params.operation == "open" then callback(fixture.snapshot(params.document, { context = context }))
+  local host = mock_client.new()
+  host:respond(require("forge.rpc").review_thread_list, {})
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
+    requests[#requests + 1] = params.operation or request.spec.method
+    if params.operation == "open" then request:reply(fixture.snapshot(params.document, { context = context }))
     elseif params.operation == "comparison" then
       assert(params.worktree == false and params.reference:match("^%x+$"))
       local snapshot = fixture.snapshot(params.document, { view = { kind = "comparison", title = params.reference, worktree = false } })
       if params.reference == empty then snapshot.file, snapshot.section = {}, {} end
-      if params.reference == failing then callback(nil, "comparison fixture failure")
-      else pending = function() callback(snapshot) end end
+      if params.reference == failing then request:fail("comparison fixture failure")
+      else pending = function() request:reply(snapshot) end end
     elseif params.operation == "demand" then
       demand[#demand + 1] = params.input
       assert(params.input.location.id == 1, "UI identity leaked to native comparison")
-      callback(fixture.body(params.input.document, { "@@ -1 +1 @@", "old", "new" }, { block = "body:2", target = "hunk:3" }))
+      request:reply(fixture.body(params.input.document, { "@@ -1 +1 @@", "old", "new" }, { block = "body:2", target = "hunk:3" }))
     elseif params.operation == "open_target" then
       assert(params.input.document == state.replica.commit[first].document)
       assert(params.input.location.block == "body:2" and params.input.location.target == "hunk:3")
-      callback({ id = "effect", document = params.input.document, revision = params.input.revision,
+      request:reply({ id = "effect", document = params.input.document, revision = params.input.revision,
         view = params.input.view, sequence = params.input.sequence, kind = "notify", message = "Historical source selected", level = 2 })
-    elseif params.operation == "refresh" or params.operation == "close_view" then callback(nil)
-    elseif params.operation == "close" then closed[params.document] = true callback({ closed = true })
+    elseif params.operation == "refresh" or params.operation == "close_view" then request:reply(nil)
+    elseif params.operation == "close" then closed[params.document] = true request:reply({ closed = true })
     else error("unexpected request " .. vim.inspect(params)) end
   end)
   local function settled() return state.ready and not state.request_active and not state.scheduled end
@@ -4176,7 +4196,7 @@ T["new issue worktrees use the configured base and prefix with a generated descr
   local base = { reference = "refs/heads/canopy", commit = "abc" }
   flow.repository.bases = { base }
   stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
-  stub(require("forge.views.harness.session_name"), "utility_config", function(_, done) done({ model = "small" }) end)
+  stub(require("forge.integrations.generation"), "utility_config", function(_, done) done({ model = "small" }) end)
   flow.host:respond(require("forge.rpc").repository_generation, { message = "nest-count" })
   require("forge.views.status.worktree").for_issue(flow.repository.source, 72, "Nest", "Count birds")
   flow.request():reply(flow.repository)

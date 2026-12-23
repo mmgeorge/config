@@ -13,7 +13,7 @@ use forge_harness::session::presentation::{
     session::{PresentationOpen, PresentationReply, PresentationRequest, PresentationSync},
 };
 use forge_harness_service::{DocumentReply, HarnessService};
-use forge_test::Test;
+use forge_test::SessionFixture;
 use std::sync::Arc;
 
 pub(crate) struct Transcript {
@@ -26,7 +26,7 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
-    pub async fn open(test: &Test, width: WidthProfile) -> Result<Self> {
+    pub async fn open(test: &SessionFixture, width: WidthProfile) -> Result<Self> {
         let transcript = Self {
             host: test.client.service.clone(),
             session: test.session.clone(),
@@ -64,6 +64,17 @@ impl Transcript {
         })
         .await?;
         self.attach().await
+    }
+
+    /// Change the viewport before applying pending highlights.
+    pub async fn resize(&self, width: WidthProfile) -> Result<()> {
+        self.call(PresentationRequest::Resize {
+            document: self.document.clone(),
+            view: self.view.clone(),
+            width,
+        })
+        .await?;
+        Ok(())
     }
 
     pub async fn snapshot(&self) -> Result<BufferSnapshot> {

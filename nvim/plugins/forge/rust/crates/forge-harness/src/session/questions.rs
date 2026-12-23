@@ -559,7 +559,7 @@ impl QuestionController {
     #[cfg(test)]
     pub(crate) fn open(root: &Path, session_id: &str) -> Result<Self> {
         let controller = Self::open_session(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             root,
             session_id,
             root,

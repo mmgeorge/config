@@ -51,7 +51,7 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
         .await
         .context("Harness session stop did not settle before its deadline")??;
 
-    controller.broker.lock().await.release_lease()?;
+    controller.session_state.lock().await.release_lease()?;
     controller.execution.close();
     controller.control.close();
     registry.controller_by_id.write().await.remove(session_id);
@@ -73,10 +73,8 @@ async fn collect(controller: &SessionControl, session_id: &str) -> Result<()> {
             None => error,
         });
     }
-    if let Some(control) = controller.provider_handle().mock_response_control()
-        && let Err(error) = control.cancel_session(session_id).await
-    {
-        retain_failure(&mut failure, error);
+    if let Some(control) = controller.provider_handle().mock_response_control() {
+        control.cancel_session(session_id);
     }
     if let Err(error) = controller.finish_prompt_workers().await {
         retain_failure(&mut failure, error);
@@ -112,7 +110,7 @@ async fn collect(controller: &SessionControl, session_id: &str) -> Result<()> {
         retain_failure(&mut failure, error);
     }
 
-    let execution = controller.broker.lock().await.execution_registry();
+    let execution = controller.session_state.lock().await.execution_registry();
     if let Err(error) = execution
         .forget(&crate::session::provider::ThreadOwner::root(session_id))
         .await

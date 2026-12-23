@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use forge_harness::protocol::input::{ActiveState, SessionStatus as Status, WorkflowActivity};
 
-async fn delivery_state(test: &mut Test) -> Result<ActiveState> {
+async fn delivery_state(test: &mut SessionFixture) -> Result<ActiveState> {
     test.client.state(&test.session).await
 }
 
@@ -32,7 +32,7 @@ fn messages(input: &InputSnapshot) -> Vec<(&str, u64, &str, InputDelivery)> {
 
 #[tokio::test]
 async fn idle_interrupt_keeps_input_unchanged() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let before = delivery_state(&mut test).await?;
     let reply = test
         .client
@@ -51,7 +51,7 @@ async fn idle_interrupt_keeps_input_unchanged() -> Result<()> {
 
 #[tokio::test]
 async fn permission_replays_are_idempotent() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let before = delivery_state(&mut test).await?;
     let initial = before.session.access.write_access;
     for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
@@ -70,7 +70,7 @@ async fn permission_replays_are_idempotent() -> Result<()> {
 
 #[tokio::test]
 async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let owner = Some(test.session.as_str());
     // The provider can enter the hold before the owner publishes its acceptance receipt.
@@ -108,7 +108,7 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     test.shutdown().await
 }
 
-async fn failed_input(test: &mut Test, id: &str) -> Result<InputMessage> {
+async fn failed_input(test: &mut SessionFixture, id: &str) -> Result<InputMessage> {
     loop {
         let state = delivery_state(test).await?;
         if state.status == Status::Idle
@@ -126,7 +126,7 @@ async fn failed_input(test: &mut Test, id: &str) -> Result<InputMessage> {
 
 #[tokio::test]
 async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     test.provider()
         .outcome(
@@ -183,7 +183,7 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
 #[tokio::test]
 async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
     for goal in [false, true] {
-        let mut test = Test::new().await?;
+        let mut test = SessionFixture::builder().open().await?;
         let first = test.client.hold(&test.session).await?;
         if goal {
             test.client

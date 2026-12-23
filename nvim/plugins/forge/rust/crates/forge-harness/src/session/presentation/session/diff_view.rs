@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::presentation::saved_diff::DiffSource;
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -9,10 +10,7 @@ pub enum DiffUpdate {
     },
 }
 
-use crate::session::presentation::{
-    nodes::{NodeAction, NodeRequest},
-    projection::SavedCheckpoint,
-};
+use crate::session::presentation::nodes::{NodeAction, NodeRequest};
 use forge_buffer::{
     block::{BufferBlock, DiffGap, GapExpansion},
     identity::{BlockId, FoldId},
@@ -58,18 +56,8 @@ fn intent(request: &NodeRequest) -> OpenIntent {
     }
 }
 
-enum CapturedDiff {
-    Patch {
-        text: Arc<String>,
-        checkpoint: Option<SavedCheckpoint>,
-    },
-    Indexed(crate::history::IndexedCheckpointDiff),
-    ProviderChanges(crate::history::IndexedFileChanges),
-    PlanPatch(crate::history::IndexedPlanPatch),
-}
-
 pub(super) struct RetainedDiff {
-    source: Arc<CapturedDiff>,
+    source: DiffSource,
     model: Arc<SavedDiffProjection>,
     target: BTreeMap<TargetId, SavedDiffTarget>,
 }
@@ -78,7 +66,7 @@ struct DiffWork {
     id: TargetId,
     width: WidthProfile,
     nesting: usize,
-    source: Arc<CapturedDiff>,
+    source: DiffSource,
     model: Option<Arc<SavedDiffProjection>>,
     previous_model: Option<Arc<SavedDiffProjection>>,
     folded: Option<SavedExpansionState>,
@@ -120,7 +108,8 @@ impl TimelineGap {
                 && open
                     .action
                     .get(&self.root)
-                    .is_some_and(|action| retained.source.matches(action))
+                    .and_then(TranscriptAction::diff_source)
+                    == Some(&retained.source)
                 && retained
                     .target
                     .contains_key(&TargetId(self.block.0.clone())),
@@ -153,68 +142,6 @@ impl Default for TimelineDiffStore {
             folded: BTreeMap::new(),
             expansion: ExpansionState::default(),
             operation: Arc::default(),
-        }
-    }
-}
-
-impl CapturedDiff {
-    fn matches(&self, action: &TranscriptAction) -> bool {
-        match (self, action) {
-            (
-                Self::Patch { text, checkpoint },
-                TranscriptAction::Diff {
-                    text: current,
-                    checkpoint: saved,
-                    ..
-                },
-            ) => text.as_ref() == current && checkpoint == saved,
-            (Self::Indexed(source), TranscriptAction::CheckpointDiff { source: current }) => {
-                source == current
-            }
-            (
-                Self::ProviderChanges(source),
-                TranscriptAction::ProviderChanges { source: current },
-            ) => source == current,
-            (Self::PlanPatch(source), TranscriptAction::IndexedPlanPatch { source: current }) => {
-                source == current
-            }
-            _ => false,
-        }
-    }
-
-    fn from_action(action: &TranscriptAction) -> Option<Self> {
-        match action {
-            TranscriptAction::Diff {
-                text, checkpoint, ..
-            } => Some(Self::Patch {
-                text: Arc::new(text.clone()),
-                checkpoint: checkpoint.clone(),
-            }),
-            TranscriptAction::CheckpointDiff { source } => Some(Self::Indexed(source.clone())),
-            TranscriptAction::ProviderChanges { source } => {
-                Some(Self::ProviderChanges(source.clone()))
-            }
-            TranscriptAction::IndexedPlanPatch { source } => Some(Self::PlanPatch(source.clone())),
-            _ => None,
-        }
-    }
-
-    fn action(&self) -> TranscriptAction {
-        match self {
-            Self::Patch { text, checkpoint } => TranscriptAction::Diff {
-                text: text.as_ref().clone(),
-                checkpoint: checkpoint.clone(),
-                syntax: false,
-            },
-            Self::Indexed(source) => TranscriptAction::CheckpointDiff {
-                source: source.clone(),
-            },
-            Self::ProviderChanges(source) => TranscriptAction::ProviderChanges {
-                source: source.clone(),
-            },
-            Self::PlanPatch(source) => TranscriptAction::IndexedPlanPatch {
-                source: source.clone(),
-            },
         }
     }
 }
@@ -272,7 +199,10 @@ impl TimelineDiffStore {
             .iter()
             .find(|(id, retained)| *id == target || retained.target.contains_key(target))?
             .1;
-        Some(retained.source.action())
+        Some(TranscriptAction::Diff {
+            source: retained.source.clone(),
+            syntax: false,
+        })
     }
 }
 
@@ -430,7 +360,7 @@ pub(crate) async fn update(
                 if !open.diff.root.iter().any(|(id, retained)| {
                     open.action
                         .get(id)
-                        .is_some_and(|action| !retained.source.matches(action))
+                        .is_some_and(|action| action.diff_source() != Some(&retained.source))
                 }) {
                     return Ok(None);
                 }
@@ -488,71 +418,60 @@ pub(crate) async fn update(
                     }
                     Transition::Refresh => open.diff.view.committed(),
                 };
-                let source = open
-                    .action
-                    .iter()
-                    .filter_map(|(id, action)| {
-                        if !is_diff(action) {
-                            return None;
-                        }
-                        let previous = open.diff.root.get(id);
-                        let retained = previous.filter(|retained| retained.source.matches(action));
-                        let selected = match &transition {
-                            Transition::Control(_) => {
-                                retained.is_some()
-                                    || open.view.sections.expansion(&id.0) == Some(true)
-                            }
-                            Transition::Gap(gap) => &gap.root == id,
-                            Transition::Node(_, root, _) => root == id,
-                            Transition::Refresh => previous.is_some() && retained.is_none(),
-                        };
-                        selected.then(|| DiffWork {
-                            id: id.clone(),
-                            width: open
-                                .view
-                                .transcript
-                                .views
-                                .profile()
-                                .unwrap_or(&open.view.last_width)
-                                .clone(),
-                            nesting: open
-                                .view
-                                .transcript
-                                .document
-                                .block(&BlockId(id.0.clone()))
-                                .map_or(2, diff_indent),
-                            source: retained.map_or_else(
-                                || {
-                                    Arc::new(
-                                        CapturedDiff::from_action(action)
-                                            .expect("selected diff action"),
-                                    )
-                                },
-                                |retained| Arc::clone(&retained.source),
-                            ),
-                            model: retained.map(|retained| Arc::clone(&retained.model)),
-                            folded: open.diff.folded.get(id).cloned(),
-                            previous_model: previous
-                                .filter(|_| retained.is_none())
-                                .map(|previous| Arc::clone(&previous.model)),
-                            target: match (&transition, retained) {
-                                (Transition::Gap(gap), Some(retained)) => {
-                                    retained.target.get(&TargetId(gap.block.0.clone())).cloned()
+                let source =
+                    open.action
+                        .iter()
+                        .filter_map(|(id, action)| {
+                            let source = action.diff_source()?;
+                            let previous = open.diff.root.get(id);
+                            let retained = previous.filter(|retained| retained.source == *source);
+                            let selected = match &transition {
+                                Transition::Control(_) => {
+                                    retained.is_some()
+                                        || open.view.sections.expansion(&id.0) == Some(true)
                                 }
-                                (Transition::Node(request, _, _), Some(retained)) => retained
-                                    .target
-                                    .get(&TargetId(request.node.clone()))
-                                    .cloned(),
-                                _ => None,
-                            },
-                            edit_session: (id
-                                .0
-                                .ends_with(super::super::projection::workspace::PLAN_EDITS_SUFFIX)
-                                || in_edit_group(open, id))
-                            .then(|| session_id.clone()),
+                                Transition::Gap(gap) => &gap.root == id,
+                                Transition::Node(_, root, _) => root == id,
+                                Transition::Refresh => previous.is_some() && retained.is_none(),
+                            };
+                            selected.then(|| DiffWork {
+                                id: id.clone(),
+                                width: open
+                                    .view
+                                    .transcript
+                                    .views
+                                    .profile()
+                                    .unwrap_or(&open.view.last_width)
+                                    .clone(),
+                                nesting: open
+                                    .view
+                                    .transcript
+                                    .document
+                                    .block(&BlockId(id.0.clone()))
+                                    .map_or(2, diff_indent),
+                                source: source.clone(),
+                                model: retained.map(|retained| Arc::clone(&retained.model)),
+                                folded: open.diff.folded.get(id).cloned(),
+                                previous_model: previous
+                                    .filter(|_| retained.is_none())
+                                    .map(|previous| Arc::clone(&previous.model)),
+                                target: match (&transition, retained) {
+                                    (Transition::Gap(gap), Some(retained)) => {
+                                        retained.target.get(&TargetId(gap.block.0.clone())).cloned()
+                                    }
+                                    (Transition::Node(request, _, _), Some(retained)) => retained
+                                        .target
+                                        .get(&TargetId(request.node.clone()))
+                                        .cloned(),
+                                    _ => None,
+                                },
+                                edit_session: (id.0.ends_with(
+                                    super::super::projection::workspace::PLAN_EDITS_SUFFIX,
+                                ) || in_edit_group(open, id))
+                                .then(|| session_id.clone()),
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>();
+                        .collect::<Vec<_>>();
                 (options, source)
             };
             let mut prepared = Vec::new();
@@ -609,9 +528,8 @@ pub(crate) async fn update(
             } in &prepared
             {
                 ensure!(
-                    open.action
-                        .get(id)
-                        .is_some_and(|action| retained.source.matches(action)),
+                    open.action.get(id).and_then(TranscriptAction::diff_source)
+                        == Some(&retained.source),
                     "timeline captured comparison changed during preparation"
                 );
             }
@@ -808,59 +726,11 @@ async fn prepare_diff(
                 }
                 Ok(Arc::new(model))
             };
-            match source.as_ref() {
-                CapturedDiff::Patch { text, checkpoint } => {
-                    let text = Arc::clone(text);
-                    let checkpoint = checkpoint.clone();
-                    let data_root = data_root.to_owned();
-                    worker(syntax.pool(), text.len(), move || {
-                        let saved = crate::session::presentation::saved_diff::capture(
-                            &data_root,
-                            checkpoint.as_ref(),
-                            text,
-                        );
-                        prepare_model(saved)
-                    })
-                    .await?
-                }
-                CapturedDiff::Indexed(checkpoint) => {
-                    let saved = crate::session::presentation::saved_diff::capture_indexed(
-                        data_root,
-                        checkpoint.clone(),
-                        reads,
-                        diff,
-                    )
-                    .await?;
-                    worker(syntax.pool(), saved.text.len(), move || {
-                        prepare_model(saved)
-                    })
-                    .await?
-                }
-                CapturedDiff::ProviderChanges(source) => {
-                    let saved = crate::session::presentation::saved_diff::capture_reported(
-                        data_root,
-                        source.clone(),
-                        reads,
-                    )
-                    .await?;
-                    worker(syntax.pool(), saved.text.len(), move || {
-                        prepare_model(saved)
-                    })
-                    .await?
-                }
-                CapturedDiff::PlanPatch(source) => {
-                    let saved = crate::session::presentation::saved_diff::capture_plan_patch(
-                        data_root,
-                        source.clone(),
-                        reads,
-                    )
-                    .await?;
-                    worker(syntax.pool(), saved.text.len(), move || {
-                        prepare_model(saved)
-                    })
-                    .await?
-                }
-            }
+            let saved = source.clone().load(data_root, reads, diff).await?;
+            worker(syntax.pool(), saved.text.len(), move || {
+                prepare_model(saved)
+            })
+            .await?
         }
     };
     let gap = match transition {
@@ -1021,7 +891,12 @@ fn node_root(open: &OpenSession, node: &str) -> Option<TargetId> {
         return Some(id.clone());
     }
     let id = TargetId(node.into());
-    if open.action.get(&id).is_some_and(is_diff) {
+    if open
+        .action
+        .get(&id)
+        .and_then(TranscriptAction::diff_source)
+        .is_some()
+    {
         return Some(id);
     }
     let position = open
@@ -1032,9 +907,7 @@ fn node_root(open: &OpenSession, node: &str) -> Option<TargetId> {
     open.action
         .iter()
         .filter_map(|(id, action)| {
-            if !is_diff(action) {
-                return None;
-            }
+            action.diff_source()?;
             let start = open
                 .view
                 .transcript
@@ -1055,16 +928,6 @@ fn node_root(open: &OpenSession, node: &str) -> Option<TargetId> {
         })
         .max_by_key(|(start, _)| *start)
         .map(|(_, id)| id)
-}
-
-fn is_diff(action: &TranscriptAction) -> bool {
-    matches!(
-        action,
-        TranscriptAction::Diff { .. }
-            | TranscriptAction::CheckpointDiff { .. }
-            | TranscriptAction::ProviderChanges { .. }
-            | TranscriptAction::IndexedPlanPatch { .. }
-    )
 }
 
 fn release_indexed_root(

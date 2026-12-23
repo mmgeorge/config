@@ -14,7 +14,7 @@ pub(super) type CommandReply = oneshot::Sender<Result<CommandResult, ExecuteComm
 
 /// Bind a stop to the driver foreground and the native invocation known at admission.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct StopTarget {
+pub(super) struct CapturedTurn {
     pub(super) foreground: uuid::Uuid,
     pub(super) invocation: Option<forge_provider_api::InvocationScope>,
 }
@@ -22,7 +22,7 @@ pub(super) struct StopTarget {
 /// Transfer one identified command and its admitted completion ownership together.
 pub(super) struct CommandAdmission {
     pub(super) request: CommandRequest,
-    pub(super) stop_target: Option<StopTarget>,
+    pub(super) stop_target: Option<CapturedTurn>,
     pub(super) reply: CommandReply,
 }
 
@@ -32,7 +32,7 @@ pub(super) struct CommandQueue {
     order: VecDeque<CommandId>,
     pending: HashMap<CommandId, QueuedCommand>,
     availability: tokio::sync::watch::Sender<QueueAvailability>,
-    publications: Option<std::sync::Arc<super::publication::SessionPublications>>,
+    publications: std::sync::Arc<super::publication::SessionPublications>,
 }
 
 impl CommandQueue {
@@ -108,13 +108,6 @@ impl CommandQueue {
         let _ = reply.send(result);
     }
 
-    /// Couple command certification to the session's required publication storage.
-    pub(super) fn bind_publications(
-        &mut self,
-        publications: std::sync::Arc<super::publication::SessionPublications>,
-    ) {
-        self.publications = Some(publications);
-    }
     /// Fence admission and terminate pending observers when committed output cannot be retained.
     pub(super) fn retention_failed(&mut self, session: &str, step: u64) {
         tracing::error!(session, step, "command retention failed");
@@ -129,58 +122,19 @@ impl CommandQueue {
         self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
     }
     /// Start admission with an empty command epoch.
-    pub(super) fn open(root: &std::path::Path, session: &str) -> Result<Self, CommandJournalError> {
+    pub(super) fn open(
+        root: &std::path::Path,
+        session: &str,
+        publications: std::sync::Arc<super::publication::SessionPublications>,
+    ) -> Result<Self, CommandJournalError> {
         let journal = CommandJournal::begin_owner(root, session)?;
         Ok(Self {
             journal,
             order: VecDeque::new(),
             pending: HashMap::new(),
             availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
-            publications: None,
+            publications,
         })
-    }
-
-    /// Prevent interrupted task startup from becoming an automatic readiness resend after recovery.
-    pub(super) fn restore_task_delivery(
-        &self,
-        services: &super::services::ExecutionServices,
-    ) -> Result<Option<crate::session::input::InputUpdate>, CommandJournalError> {
-        let task = services
-            .tasks
-            .current()
-            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?;
-        let Some(entry) = task
-            .as_ref()
-            .and_then(|task| task.entry.as_ref())
-            .filter(|entry| entry.delivery == crate::session::tasks::TaskInputDelivery::Pending)
-        else {
-            return Ok(None);
-        };
-        if services
-            .submissions
-            .latest_input(services.observer.session_id(), entry.id.as_str())
-            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let input = services
-            .input
-            .snapshot()
-            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?;
-        if input.suspended
-            || services
-                .input
-                .resumed_recovery_hold(entry.id.as_str())
-                .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?
-        {
-            return Ok(None);
-        }
-        services
-            .input
-            .suspend(true, Some(entry.id.as_str()))
-            .map(Some)
-            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))
     }
 
     /// Attach to an existing command or append the live FIFO admission.
@@ -372,10 +326,7 @@ impl CommandQueue {
 
     /// Notify disconnected response observers that this exact durable result can be read once.
     fn publish_completion(&self, record: &CommandRecord, session: &str, step: u64) {
-        let Some(publications) = &self.publications else {
-            return;
-        };
-        if let Err(error) = publications.publish_batch(vec![
+        if let Err(error) = self.publications.publish_batch(vec![
             forge_protocol::message::SessionEvent::new(
                 session.into(),
                 forge_protocol::contract::SessionEventName::CommandCompleted,
@@ -449,10 +400,7 @@ impl CommandQueue {
         matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
-        ) || self
-            .publications
-            .as_ref()
-            .is_some_and(|publications| publications.storage_failed())
+        ) || self.publications.storage_failed()
     }
 
     /// Close admission after a storage failure without pretending the rejected wait committed.
@@ -480,7 +428,7 @@ pub(super) struct QueuedCommand {
     /// Monotonic active-command admission; FIFO waiting does not consume its response budget.
     pub(super) admitted_at: tokio::time::Instant,
     /// Foreground invocation selected for Stop or steering collection.
-    pub(super) stop_target: Option<StopTarget>,
+    pub(super) stop_target: Option<CapturedTurn>,
     waiters: Vec<CommandReply>,
 }
 

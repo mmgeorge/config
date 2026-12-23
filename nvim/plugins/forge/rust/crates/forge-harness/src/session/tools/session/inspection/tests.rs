@@ -215,25 +215,21 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     let initial = persisted_fixture_address(&source, "1")?;
     crate::history::test::seed_event_turn_request(&store, &initial.scope, 1)?;
     start_inspection_turn(&mut store, &mut source, &initial, 2)?;
-    let record_turn = |store: &mut SqliteStore,
-                       source: &mut Exchange,
-                       address: &TurnAddress,
-                       name: &str,
-                       at|
-     -> Result<()> {
-        let output = format!("{name} parity output");
-        let command = ItemStart::CommandExecution(ToolDescriptor {
-            semantics: Default::default(),
-            name: "shell".into(),
-            title: "echo parity".into(),
-            arguments: InspectableArguments::empty(),
-        });
-        let reply = format!("{name} parity answer");
-        record_indexed_inspection_turn(store, source, address, command, &output, &reply, at)
-    };
-    record_turn(&mut store, &mut source, &initial, "First", 5)?;
+    let record_turn =
+        |source: &mut Exchange, address: &TurnAddress, name: &str, at| -> Result<()> {
+            let output = format!("{name} parity output");
+            let command = ItemStart::CommandExecution(ToolDescriptor {
+                semantics: Default::default(),
+                name: "shell".into(),
+                title: "echo parity".into(),
+                arguments: InspectableArguments::empty(),
+            });
+            let reply = format!("{name} parity answer");
+            record_indexed_inspection_turn(source, address, command, &output, &reply, at)
+        };
+    record_turn(&mut source, &initial, "First", 5)?;
     let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source)?;
-    record_turn(&mut store, &mut source, &follow_up, "Second", 15)?;
+    record_turn(&mut source, &follow_up, "Second", 15)?;
     source.finish(ExchangeOutcome::Complete, 20)?;
     {
         store.save_event_exchange_close(&source)?;
@@ -355,7 +351,11 @@ fn start_inspection_turn(
     };
     let start = crate::session::fixture::start(source, &address.scope.clone().into(), &event)?
         .context("missing native inspection turn start")?;
-    assert!(store.save_native_turn_start(source, &start, &[])?);
+    assert!(
+        store
+            .stage_root_native_turn_start(source, &start, &[], None, None)?
+            .0
+    );
     Ok(())
 }
 
@@ -370,7 +370,6 @@ fn admit_indexed_inspection_steer(
         },
         session::provider::{
             PromptMode, ProviderInput, ProviderRequest,
-            session_execution::AcceptedInputDelivery,
             submission::{SubmissionPolicy, SubmissionStore},
         },
     };
@@ -424,7 +423,7 @@ fn admit_indexed_inspection_steer(
     };
     let receipt = submissions.prepare_input_request(
         &request,
-        forge_test::provider::catalog()
+        forge_provider_fixtures::catalog()
             .nonselectable_id()
             .context("missing test provider")?,
         SubmissionPolicy::Editable(crate::session::command::InputId::new(id)?),
@@ -449,7 +448,7 @@ fn admit_indexed_inspection_steer(
         receipt.receipt_id().clone(),
         InputIntent::user_text(text.into()),
         text.into(),
-        AcceptedInputDelivery::TurnPrompt,
+        forge_exchange::input::InputRoute::Turn,
         10,
     )?;
     let edit = source
@@ -480,7 +479,6 @@ fn persisted_fixture_address(
 }
 
 fn record_indexed_inspection_turn(
-    store: &mut SqliteStore,
     source: &mut Exchange,
     address: &crate::session::provider::TurnAddress,
     command: forge_provider_api::ItemStart,
@@ -503,17 +501,12 @@ fn record_indexed_inspection_turn(
         item_id: tool.clone(),
         event,
     };
-    let admitted = source.observe_provider_evidence(
+    source.observe_provider_evidence(
         &scope,
         &event(ItemEvent::Started(command)),
         at,
         Vec::new(),
     )?;
-    assert!(store.save_addressed_item_admission(
-        source,
-        None,
-        crate::session::fixture::lifecycle(admitted).as_ref()
-    )?);
     let output = source.observe_provider_evidence(
         &scope,
         &event(ItemEvent::Tool {
@@ -535,12 +528,7 @@ fn record_indexed_inspection_turn(
     else {
         unreachable!("fixture response is native");
     };
-    let admitted = source.observe_provider_evidence(&scope, &response, at + 1, Vec::new())?;
-    assert!(store.save_addressed_item_admission(
-        source,
-        crate::session::fixture::message(admitted).as_ref(),
-        None
-    )?);
+    source.observe_provider_evidence(&scope, &response, at + 1, Vec::new())?;
     let completed = test_support::message_completed(address, "answer", reply);
     let HarnessEvent::Native {
         event: completed, ..
@@ -548,12 +536,7 @@ fn record_indexed_inspection_turn(
     else {
         unreachable!("fixture completion is native");
     };
-    let completed = source.observe_provider_evidence(&scope, &completed, at + 1, Vec::new())?;
-    assert!(crate::history::test::save_addressed_message_lifecycle(
-        store,
-        source,
-        crate::session::fixture::message(completed).as_ref()
-    )?);
+    source.observe_provider_evidence(&scope, &completed, at + 1, Vec::new())?;
 
     let result = TurnResult::new(
         TurnOutcome::Completed {
@@ -570,7 +553,6 @@ fn record_indexed_inspection_turn(
     let terminal = source
         .prepare_terminal_turn(address, &receipt, at + 2)?
         .context("missing inspection turn result")?;
-    store.save_terminal_turn(source, &terminal, &[])?;
     source.apply_terminal_turn(&terminal);
     Ok(())
 }

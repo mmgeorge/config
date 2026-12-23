@@ -301,7 +301,7 @@ pub(super) fn goal_evidence_id(
     })
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Apply a non-planning question control once and retain its exact presentation.
     pub(crate) fn apply_owned_question_effect(
         &mut self,
@@ -692,17 +692,21 @@ impl HarnessBroker {
             None
         };
         effects.push(match retained {
-            Some(patch) => AppliedProviderEvent::Timeline(patch),
+            Some(patch) => AppliedProviderEvent::Timeline(patch.into_change()),
             None if new_interaction => AppliedProviderEvent::Timeline(
-                self.present_admitted_interaction(interaction.clone())?,
+                self.present_admitted_interaction(interaction.clone())?
+                    .into_change(),
             ),
             None => AppliedProviderEvent::Timeline(
-                self.reconcile_committed_live_interaction(&interaction)?,
+                self.reconcile_committed_live_interaction(&interaction)?
+                    .into_change(),
             ),
         });
         if mode == PromptMode::Plan || admission.is_some_and(|value| value.plan_event_id.is_some())
         {
-            effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
+            effects.push(AppliedProviderEvent::Timeline(
+                self.reconcile_timeline()?.into_change(),
+            ));
         }
         self.session.active_task = self.task_controller.current()?;
         let snapshot = self.observer.publish_opening_state(self, &interaction)?;
@@ -771,7 +775,7 @@ impl HarnessBroker {
         let dispatch = self.begin_local_interaction_dispatch(text, mode, admission, input, sink)?;
         let result = self.drive_local_foreground(dispatch, updates).await?;
         match result.response {
-            PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
+            PreparedResponse::Success(reply) => Ok((reply, result.event)),
             PreparedResponse::Failure(response) => {
                 crate::error::bail!("local foreground dispatch failed: {:?}", response.error())
             }
@@ -828,7 +832,7 @@ impl HarnessBroker {
         Ok(())
     }
 
-    /// Apply completion metadata and derive the exact host effect set under broker ownership.
+    /// Apply completion metadata and derive the exact host effect set under session state ownership.
     pub(crate) fn stage_host_completion(
         &mut self,
         interaction: &mut Exchange,
@@ -949,13 +953,14 @@ mod receipt_tests {
     use super::*;
 
     async fn started_receipt_exchange(
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         text: &str,
     ) -> Result<(Exchange, crate::session::provider::TurnAddress)> {
-        let (mut exchange, _, _) = broker
+        let (mut exchange, _, _) = session_state
             .test_stage_interaction_for_turn(text, true, 100)
             .await?;
-        let address = crate::history::test::allocate_fixture_turn(&broker.store, &exchange, 100)?;
+        let address =
+            crate::history::test::allocate_fixture_turn(&session_state.store, &exchange, 100)?;
         let scope = address.scope.clone();
         let event = crate::session::provider::ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
@@ -968,9 +973,10 @@ mod receipt_tests {
             let start = crate::session::fixture::start(&mut exchange, &scope.into(), &event)?
                 .context("fixture turn did not start")?;
             assert!(
-                broker
+                session_state
                     .store
-                    .save_native_turn_start(&exchange, &start, &[])?
+                    .stage_root_native_turn_start(&mut exchange, &start, &[], None, None)?
+                    .0
             );
         }
         Ok((exchange, address))
@@ -981,9 +987,9 @@ mod receipt_tests {
     async fn failed_file_change_save_retains_reservation_and_unsaved_state() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
         let (mut exchange, address) =
-            started_receipt_exchange(&mut broker, "Record committed rename").await?;
+            started_receipt_exchange(&mut session_state, "Record committed rename").await?;
         let original_prompt = exchange.prompt.as_ptr();
 
         {
@@ -1012,7 +1018,7 @@ mod receipt_tests {
                 },
             );
             assert!(matches!(
-                broker.ingest_root(&mut exchange, &observation, None, &[], None)?,
+                session_state.ingest_root(&mut exchange, &observation, None, &[], None)?,
                 crate::session::ExchangeChange::Terminal(_)
             ));
         }
@@ -1044,11 +1050,11 @@ mod receipt_tests {
         };
         // Under the observer model, stage_host_completion commits host file changes in memory
         // without mid-exchange SQLite writes and releases the mutation reservation immediately.
-        broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
+        session_state.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
         assert_eq!(exchange.host_file_changes, vec![change.clone()]);
         assert_eq!(exchange.prompt.as_ptr(), original_prompt);
         assert!(
-            broker
+            session_state
                 .store
                 .load_exchange(&exchange.id)?
                 .context("original exchange disappeared")?
@@ -1062,17 +1068,15 @@ mod receipt_tests {
         )?;
         // Settlement flushes staged host file changes atomically and surfaces SQLite failures.
         let error = exchange
-            .commit_finish(
-                crate::session::ExchangeOutcome::Complete,
-                160,
-                |settled, _| broker.store.save_event_exchange_close(settled),
-            )
+            .commit_finish(crate::session::ExchangeOutcome::Complete, 160, |settled| {
+                session_state.store.save_event_exchange_close(settled)
+            })
             .err()
             .context("failed settlement unexpectedly acknowledged the host file change")?;
         assert!(crate::session::state::display_error_chain(&error).contains("file change refused"));
         assert!(!exchange.is_finished());
         assert!(
-            broker
+            session_state
                 .store
                 .load_exchange(&exchange.id)?
                 .context("original exchange disappeared")?
@@ -1080,12 +1084,10 @@ mod receipt_tests {
                 .is_empty()
         );
         database.execute_batch("DROP TRIGGER refuse_file_change;")?;
-        exchange.commit_finish(
-            crate::session::ExchangeOutcome::Complete,
-            160,
-            |settled, _| broker.store.save_event_exchange_close(settled),
-        )?;
-        let retained = broker
+        exchange.commit_finish(crate::session::ExchangeOutcome::Complete, 160, |settled| {
+            session_state.store.save_event_exchange_close(settled)
+        })?;
+        let retained = session_state
             .store
             .load_exchange(&exchange.id)?
             .context("recorded exchange disappeared")?;

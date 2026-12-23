@@ -391,35 +391,127 @@ pub(super) async fn respond_status(
     Ok(())
 }
 
-pub(super) enum CommandRoute {
-    Owner,
-    Task(crate::session::tasks::command::TaskRoute),
-    Other,
+pub(super) async fn respond_operation(
+    controller: &SessionControl,
+    request: Request,
+    message_sink: &MessageSender,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct OperationQuery<'a> {
+        operation_id: &'a str,
+    }
+    let OperationQuery { operation_id: id } = request
+        .decode_params::<OperationQuery>()
+        .context("operation_id is required")?;
+    let command_id = crate::session::command::CommandId::new(id)?;
+    #[derive(serde::Serialize)]
+    struct Operation<'a> {
+        id: &'a str,
+        state: &'static str,
+        sequence: u64,
+        revision: u64,
+        outcome: Option<&'a crate::session::command::CommandOutcome>,
+        error: Option<String>,
+        error_code: Option<&'static str>,
+        progress: &'a crate::session::journal::CommandState,
+    }
+    if let Some(record) = controller.executor.command_status(command_id).await? {
+        let (state, outcome, error, error_code) = match &record.state {
+            crate::session::journal::CommandState::Queued { .. } => ("queued", None, None, None),
+            crate::session::journal::CommandState::Active { .. } => ("active", None, None, None),
+            crate::session::journal::CommandState::Finished {
+                outcome: Ok(outcome),
+                ..
+            } => ("completed", Some(outcome), None, None),
+            crate::session::journal::CommandState::Finished {
+                outcome: Err(error),
+                ..
+            } => ("failed", None, Some(error.to_string()), Some(error.code())),
+        };
+        message_sink
+            .send_control_response(Response::success(
+                request.id,
+                Operation {
+                    id: record.request.id.as_str(),
+                    state,
+                    sequence: record.sequence,
+                    revision: record.state.revision(),
+                    outcome,
+                    error,
+                    error_code,
+                    progress: &record.state,
+                },
+            )?)
+            .await?;
+        return Ok(());
+    }
+    message_sink
+        .send_control_response(Response::success(request.id, Option::<Operation>::None)?)
+        .await?;
+    Ok(())
 }
 
-/// Recognize all caller command aliases before the transport coordinator can create a second owner.
-pub(super) fn classify(method: RuntimeMethod, request: &Request) -> Result<CommandRoute> {
-    if cancellation::handles(request)
-        || native_settings::handles(request)
-        || native_permission::handles(request)
-        || compaction::handles(request)
-        || local_configuration::handles(request)
-        || task_state::is_plan_edit_method(&request.method)
-        || rollback::handles(method, request)
-        || matches!(
-            method,
-            RuntimeMethod::SessionInputApply
-                | RuntimeMethod::SessionTurnSteer
-                | RuntimeMethod::SessionPromptSubmit
-                | RuntimeMethod::SessionQuestionContinue
-        )
-    {
-        return Ok(CommandRoute::Owner);
-    }
-    Ok(
-        match crate::session::tasks::command::classify_task_route(method, request)? {
-            Some(action) => CommandRoute::Task(action),
-            None => CommandRoute::Other,
-        },
-    )
+pub(super) enum CommandRoute {
+    Cancel,
+    Configure,
+    Local(local_configuration::ConfigurationRoute),
+    Permission,
+    Compact,
+    Rollback,
+    Input,
+    Prompt,
+    Continue,
+    EditPlan,
+    Task(crate::session::tasks::command::TaskRoute),
+}
+
+/// Select the handler before choosing between execution and transport receipts.
+pub(super) fn classify(method: RuntimeMethod, request: &Request) -> Result<Option<CommandRoute>> {
+    use crate::session::tasks::command::TaskRoute;
+    use CommandRoute::*;
+    use RuntimeMethod::*;
+
+    let route = match method {
+        SessionCommandApply => {
+            match requested_action(request).context("task action is required")? {
+                "cancel" | "stop" => Cancel,
+                "configure" => Configure,
+                "permission" => Permission,
+                "compact" => Compact,
+                "undo" => Rollback,
+                action => match TaskRoute::deserialize(serde::de::value::StrDeserializer::<
+                    serde::de::value::Error,
+                >::new(action))?
+                {
+                    TaskRoute::Other => return Ok(None),
+                    action => Task(action),
+                },
+            }
+        }
+        SessionTurnCancel | SessionTurnInterrupt => Cancel,
+        SessionPermissionSet => Permission,
+        SessionCompact => Compact,
+        SessionExchangeRollbackPrepare | SessionExchangeRollbackApply => Rollback,
+        SessionExchangeRecovery
+            if matches!(requested_action(request), Some("continue" | "undo")) =>
+        {
+            Rollback
+        }
+        SessionInputApply | SessionTurnSteer => Input,
+        SessionPromptSubmit => Prompt,
+        SessionQuestionContinue => Continue,
+        SessionPlanEntityRename | SessionPlanTestDelete | SessionPlanCheckUpdate => EditPlan,
+        SessionGoalSet => Task(TaskRoute::Goal),
+        SessionGoalPause => Task(TaskRoute::Pause),
+        SessionGoalResume => Task(TaskRoute::Resume),
+        SessionGoalClear => Task(TaskRoute::Clear),
+        SessionPlanAccept => Task(TaskRoute::Execute),
+        SessionPlanChangesRequest => Task(TaskRoute::RequestChanges),
+        SessionPlanCancel => Task(TaskRoute::CancelPlan),
+        SessionConfigure | SessionCheckOverride | SessionCheckEditingSet | SessionTuiTestToggle => {
+            local_configuration::ConfigurationRoute::decode(request).map_or(Configure, Local)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(route))
 }

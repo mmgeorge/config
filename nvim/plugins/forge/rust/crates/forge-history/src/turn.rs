@@ -6,7 +6,6 @@ use forge_provider_api::{CheckpointId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub mod metadata;
 pub mod record;
 
 /// Describe why the owner observed an interrupted execution.
@@ -72,32 +71,8 @@ impl TurnOwner<'_> {
             .optional()?
             .flatten())
     }
-
-    pub fn acknowledged_id(self, connection: &Connection) -> Result<Option<String>> {
-        self.native_started_at(connection)?
-            .map(|_| presentation_id(connection, self))
-            .transpose()
-    }
-
-    pub fn metadata(
-        self,
-        connection: &Connection,
-    ) -> Result<(
-        Option<forge_provider_api::ResolvedModel>,
-        Vec<forge_provider_api::ProviderFailure>,
-    )> {
-        let row = connection.query_row(
-            "SELECT resolved_model_json, diagnostics_json FROM turn WHERE id = ?1 AND exchange_id = ?2",
-            params![row_id(self.turn_id)?, row_id(self.exchange_id)?],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?.context("turn metadata has no admitted owner")?;
-        let (model, diagnostics) = row;
-        Ok((
-            model.as_deref().map(serde_json::from_str).transpose()?,
-            serde_json::from_str(&diagnostics)?,
-        ))
-    }
 }
+
 pub fn addressed_owner<'turn>(
     session_id: &'turn str,
     address: &'turn forge_provider_api::TurnAddress,

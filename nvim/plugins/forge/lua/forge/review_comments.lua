@@ -217,7 +217,8 @@ end
 ---@param state ForgeReviewCommentOwner
 ---@param delivery ForgeReviewCommentPresentation
 ---@param recovery? table
-function M.attach(state, delivery, recovery)
+---@param sync_editing? fun()
+function M.attach(state, delivery, recovery, sync_editing)
   local replica = state.replica
   state.comparison = delivery.comparison
   local ai_cards = state.discussion_cards or discussion_cards.attach(state.notice)
@@ -571,11 +572,7 @@ function M.attach(state, delivery, recovery)
     end,
     before_render = before_render, after_render = after_render,
     readonly = not replica.editable.native,
-    sync_editability = replica.editable.native and function()
-      local document = require("forge.views.review.document")
-      document.sync_editing(state)
-      document.sync_dirty(state)
-    end or nil,
+    sync_editability = replica.editable.native and sync_editing or nil,
   })
   state.local_comment_view = local_state
   state.discussion_projection = function()
@@ -875,7 +872,8 @@ end
 ---Publish only the selected GitHub comment when its composer is confirmed.
 ---@param state ForgeReviewCommentOwner
 ---@param comment ForgeReviewLocalComment
-function M.edit_published(state, comment)
+---@param submit fun(command: table, completed: ForgeCallback): boolean
+function M.edit_published(state, comment, submit)
   local view, replica = state.local_comment_view, state.replica
   if state.mode ~= "overview" or not view or not comment.viewer_did_author or comment.deleted or comment.uncertain then return end
   local nodes = require("forge.nodes")
@@ -920,11 +918,9 @@ function M.edit_published(state, comment)
         editable.record(edit, region, rows)
         comments.redraw(view)
       end
-      local document = require("forge.views.review.document")
-      document.sync_dirty(state)
       pending = edit.region[region].pending
       local command = { operation = "save", action = "save", comment = comment.comment }
-      local started = document.comment(state, command, function(delivery, failure)
+      local started = submit(command, function(delivery, failure)
         -- A rejected write can still acknowledge the local revision. Allow an
         -- explicit retry of this draft, while keeping newer edits protected.
         local snapshot = type(delivery) == "table" and delivery.snapshot

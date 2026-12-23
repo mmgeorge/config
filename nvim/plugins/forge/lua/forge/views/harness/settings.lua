@@ -413,16 +413,6 @@ function M.log(session_id, action)
   end
 end
 
----@param state ForgeHarnessPresentationState
----@param host table
-function M.open(state, host)
-  if not state.session then return end
-  require("forge.views.harness.global_settings").open(host, {
-    workspace = state.session.workspace or vim.fn.getcwd(), provider = state.session.provider,
-    session = state.session, state = state,
-  })
-end
-
 --- Share provider catalog replies across all sections of the settings view.
 ---@alias ForgeScopeModelRequest fun(provider: string, callback: fun(catalog?: ForgeBackgroundModelCatalog, failure?: string))
 ---@param request_models ForgeScopeModelRequest

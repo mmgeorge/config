@@ -25,7 +25,7 @@ impl ControlToolExecutor {
         self.lsp_mutations.failed()
     }
 
-    /// Creates a fresh execution generation from the broker's turn context.
+    /// Creates a fresh execution generation from the session state's turn context.
     pub(crate) fn new(context: ControlTurnContext) -> Self {
         let completion = context.provider_completion.clone();
         let runtime = ControlToolRuntime::new(context.clone());

@@ -19,12 +19,12 @@ The table lists starting points. The editor column gives suite names or a specif
 | Staging, discussions and refresh | `forge-status`, `forge` filter `status_snapshot` | `status` |
 | Worktrees and stashes | `forge-git`, `forge-status` | `status` worktree cases |
 | Plans and annotations | `forge-plan`, `forge-plan-review` | `plan_review` |
-| Session routing, reports, Stop and queues | `forge-harness-service` target `service`, `forge` target `harness_broker_stdio` | `harness`, `client` |
+| Session routing, reports, Stop and queues | `forge-test` target `service`, `forge` target `harness_broker_stdio` | `harness`, `client` |
 | Provider selection and dispatch | `forge-providers` target `catalog`, adapter packages | `provider_smoke` |
 | Language server requests | `forge-tools`, `forge-harness` | `lsp` |
 | Commit drafts | `forge` filter `commit_message::` | `status` |
 | Text correction | `forge-spelling` target `correction` | [Text fixtures](text-verification.md#fixtures) |
-| Configuration | `forge-harness-service` | `picker`, `harness` |
+| Configuration | `forge-test` target `service` | `picker`, `harness` |
 
 On Windows, `forge-shell` tests use a fixed command catalog. To check PowerShell discovery against the installed interpreter, run `cargo run --profile dev --locked -p forge-shell --example powershell_resolution`.
 
@@ -43,11 +43,11 @@ For a visual check, open `:ForgeDiffBeforeAfter` from the fixture directory and 
 
 ## Input and foreground execution
 
-The `service` target in `forge-harness-service` separates queue revisions (`runtime::queue::`), native interruption (`owners::stop::`) and the client-visible result (`cancellation::`). Two useful regressions cover conflicting edits and an opening prompt that has already reached the provider.
+The `service` target in `forge-test` separates queue revisions (`runtime::queue::`), native interruption (`owners::stop::`) and the client-visible result (`cancellation::`). These cases cover conflicting edits and an opening prompt that has already reached the provider.
 
 ```nu
-cargo nextest run --cargo-profile dev --locked -p forge-harness-service --test service queue_edits_reject_stale_revisions_and_keep_other_reservations
-cargo nextest run --cargo-profile dev --locked -p forge-harness-service --test service stop_discards_drafts_and_preserves_a_dispatched_opening_once
+cargo nextest run --cargo-profile dev --locked -p forge-test --test service queue_edits_reject_stale_revisions_and_keep_other_reservations
+cargo nextest run --cargo-profile dev --locked -p forge-test --test service stop_discards_drafts_and_preserves_a_dispatched_opening_once
 ```
 
 ## Project checks
@@ -72,7 +72,7 @@ The catalog tests compare the selectable providers with the scripted fixtures. A
 ```nu
 cargo nextest run --cargo-profile dev --locked -p forge-providers --test catalog
 cargo nextest run --cargo-profile dev --locked -p forge-provider-runtime --test runtime cleanup_failure_retains_native_result_and_fences_without_completion
-cargo nextest run --cargo-profile dev --locked -p forge-harness-service --test service isolated_generation_rejects_missing_models_and_cancels_in_flight
+cargo nextest run --cargo-profile dev --locked -p forge-test --test service isolated_generation_rejects_missing_models_and_cancels_in_flight
 ```
 
 ## Configuration controls

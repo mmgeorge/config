@@ -3,7 +3,7 @@ use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
 use std::sync::Arc;
 
-use super::super::{HarnessHost, InitializationMode, InitializeRequest, SessionQuestion};
+use super::super::{HarnessHost, InitializationMode, InitializeRequest};
 use crate::error::Result;
 use forge_protocol::{
     message::{Request, Response},
@@ -58,61 +58,12 @@ impl SessionFixture {
     pub(crate) async fn dispatch(
         &self,
         session: Option<String>,
-        mut request: Request,
-        sink: &MessageSender,
-    ) -> Result<()> {
-        let question = if request.method == "session.active.question.answer_batch" {
-            Some(prepare_batch(&mut request)?)
-        } else {
-            if let Ok(identity) =
-                <super::super::OperationIdentity as serde::Deserialize>::deserialize(
-                    &request.params,
-                )
-                && identity.operation_id.is_none()
-                && let Some(command) = identity.command
-            {
-                super::super::identify_operation(&mut request, &command.id)?;
-            }
-            None
-        };
-        self.dispatch_question(session, request, sink, question)
-            .await
-    }
-
-    pub(crate) async fn dispatch_question(
-        &self,
-        session: Option<String>,
         request: Request,
         sink: &MessageSender,
-        question: Option<SessionQuestion>,
     ) -> Result<()> {
-        let owner = self.0.prepare_owner(session.as_deref(), &request).await?;
-        if request.method == "session.preview" {
-            let history = self.0.history(sink).await?;
-            let preview = history
-                .preview(request.id, request.decode_params()?)
-                .await?;
-            sink.send_response(preview).await?;
-            return Ok(());
-        }
-        if let Some(reply) = Box::pin(self.0.dispatch(
-            session,
-            crate::protocol::RuntimeMethod::decode(&request.method)?,
-            request,
-            sink,
-            owner,
-            question,
-        ))
-        .await?
-        {
-            reply.publish(sink, |completion| completion.body).await?;
-        }
-        Ok(())
+        let method = crate::protocol::RuntimeMethod::decode(&request.method)?;
+        Box::pin(self.0.dispatch(session, method, request, sink)).await
     }
-}
-
-pub(super) fn prepare_batch(request: &mut Request) -> Result<SessionQuestion> {
-    SessionQuestion::prepare_batch(request)
 }
 
 /// Discard unused frames until the channel closes and report receive errors through the handle.
@@ -130,7 +81,7 @@ pub(super) fn service() -> SessionFixture {
     service_with(&Default::default())
 }
 
-pub(super) fn service_with(providers: &forge_test::provider::MockProvider) -> SessionFixture {
+pub(super) fn service_with(providers: &forge_provider_fixtures::MockProvider) -> SessionFixture {
     let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
         forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
             workers: 1,

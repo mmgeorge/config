@@ -1,11 +1,11 @@
-//! Own conversation rollback's native rewind outside broker ownership.
+//! Own conversation rollback's native rewind outside session state ownership.
 //!
 //! Rollback keeps the provider conversation and rewinds it natively to the checkpoint of the last
 //! retained exchange. A provider without native rewind makes conversation rollback unsupported;
 //! Harness never reconstructs a conversation by replaying retained history into a new prompt.
 use crate::session::state::*;
 
-/// Retain one native rewind request built while the broker still owns the session.
+/// Retain one native rewind request built while the session state still owns the session.
 #[derive(Clone)]
 pub(crate) struct NativeRewind {
     pub(in crate::session::state) request: ProviderRequest,
@@ -47,7 +47,7 @@ impl ConversationRewind {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Describe this session's provider for the shared conversation rewind rule.
     pub(in crate::session::state) fn rewind_provider(
         &self,
@@ -127,7 +127,7 @@ impl HarnessBroker {
             expected_latest: expected_latest.to_owned(),
             exchanges: ids,
             expected_task: self.task_controller.current()?,
-            provider: self.provider.clone(),
+            provider: self.provider_runtime.provider.clone(),
             inbox: self.observer.session_events(),
             goal_controller: self.task_controller.clone(),
             native,
@@ -141,7 +141,7 @@ impl HarnessBroker {
     ) -> Result<Vec<SessionEvent>> {
         crate::error::ensure!(
             self.session.id == rewind.session_id
-                && Arc::ptr_eq(&self.provider, &rewind.provider)
+                && Arc::ptr_eq(&self.provider_runtime.provider, &rewind.provider)
                 && Arc::ptr_eq(&self.observer.session_events(), &rewind.inbox)
                 && execution::failure::same_retraction_task(
                     self.task_controller.current()?.as_ref(),
@@ -215,8 +215,9 @@ mod tests {
     fn rewind_uses_the_latest_session_compaction_that_may_have_replaced_history() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let mut broker = crate::session::state::test::fixture_broker(workspace.path(), data.path());
-        let session_id = broker.session.id.clone();
+        let mut session_state =
+            crate::session::state::test::fixture_state(workspace.path(), data.path());
+        let session_id = session_state.session.id.clone();
         let thread_id = crate::session::provider::ThreadOwner::root(&session_id)
             .thread_id()
             .to_string();
@@ -238,40 +239,47 @@ mod tests {
             },
         };
 
-        broker.store.save_session_event(&event(
+        session_state.store.save_session_event(&event(
             "completed",
             20,
             Some(10),
             CompactionState::Running,
         ))?;
-        broker.store.save_session_event(&event(
+        session_state.store.save_session_event(&event(
             "completed",
             20,
             Some(10),
             CompactionState::Completed,
         ))?;
-        broker.store.save_session_event(&event(
+        session_state.store.save_session_event(&event(
             "uncertain",
             30,
             None,
             CompactionState::Unconfirmed,
         ))?;
-        broker.store.save_session_event(&event(
+        session_state.store.save_session_event(&event(
             "running",
             40,
             Some(40),
             CompactionState::Running,
         ))?;
         assert_eq!(
-            broker.rewind_provider()?.newest_session_compaction_ms,
+            session_state
+                .rewind_provider()?
+                .newest_session_compaction_ms,
             Some(30)
         );
 
-        broker
-            .store
-            .save_session_event(&event("uncertain", 30, None, CompactionState::Failed))?;
+        session_state.store.save_session_event(&event(
+            "uncertain",
+            30,
+            None,
+            CompactionState::Failed,
+        ))?;
         assert_eq!(
-            broker.rewind_provider()?.newest_session_compaction_ms,
+            session_state
+                .rewind_provider()?
+                .newest_session_compaction_ms,
             Some(10)
         );
         Ok(())

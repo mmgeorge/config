@@ -292,8 +292,11 @@ async fn stop_rejects_a_late_persistent_approval() -> Result<()> {
 
     let providers = crate::MockProvider::default();
     let (native, mut turns) = forge_test::provider::held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let prompt = test.submit("Inspect the inventory").await?;
     let turn = turns.recv().await.context("missing inventory turn")?;
     let request = PermissionRequest {
@@ -432,8 +435,11 @@ async fn resolve_pending(
             Ok(())
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     let client = &mut test.client;
     client.submit(session, "gated", "Run gated tool").await?;
@@ -507,8 +513,11 @@ async fn incomplete_observation_does_not_interrupt_successful_retry() -> Result<
                 completed_turn(&request, vec![])
             }
         });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let prompt = test.submit("Reconcile the order").await?;
     wait_for_approval(&mut test.client).await?;
     test.client
@@ -543,7 +552,7 @@ fn reports_expiry(input: &forge_provider_api::forge::TurnInput) -> bool {
 async fn expiring_approval(
     first_outcome: TurnOutcome,
 ) -> Result<(
-    forge_test::Test,
+    forge_test::SessionFixture,
     tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::forge::TurnInput>,
 )> {
     let providers = crate::MockProvider::default();
@@ -604,8 +613,11 @@ async fn expiring_approval(
             }
         });
 
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.submit("Run the gated command").await?;
     wait_for_approval(&mut test.client).await?;
     Ok((test, deliveries))
@@ -670,7 +682,7 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
             completed_turn(&request, Vec::new())
         }
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     forge_test::checks::empty_config(&root)?;
@@ -719,8 +731,11 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
 
     let providers = crate::MockProvider::default();
     let (native, mut turns) = forge_test::provider::held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let client = &mut test.client;
     let first = test.session.as_str();
     let sibling = client

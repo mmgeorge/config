@@ -7,6 +7,13 @@ use forge_provider_api::{
 use forge_thread_identity::{ScopeOwner, ThreadOwner};
 use std::collections::HashMap;
 
+/// Distinguish retained provenance from a generation still authorized to mutate session metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeBindingStatus {
+    Active,
+    RetiredKnown,
+}
+
 /// Prove one observed native child belongs to its original registered delegation and generation.
 #[derive(Clone, Debug)]
 pub struct ObservedAgentAssociation {
@@ -77,14 +84,14 @@ impl OwnershipRegistry {
         &self,
         owner: &ThreadOwner,
         thread: Option<&ThreadId>,
-    ) -> Result<super::binding::NativeBindingStatus, EventDeliveryError> {
+    ) -> Result<NativeBindingStatus, EventDeliveryError> {
         if owner != &self.owner || thread.is_some_and(|id| id != &owner.thread_id()) {
             return Err(conflict());
         }
         Ok(if self.retired {
-            super::binding::NativeBindingStatus::RetiredKnown
+            NativeBindingStatus::RetiredKnown
         } else {
-            super::binding::NativeBindingStatus::Active
+            NativeBindingStatus::Active
         })
     }
     /// Resolve one child by its exact registered thread and original turn.
@@ -157,8 +164,8 @@ impl OwnershipRegistry {
         }
     }
 
-    /// Retain a preparing invocation before the adapter may dispatch native work.
-    pub fn prepare(&mut self, scope: InvocationScope) -> Result<(), EventDeliveryError> {
+    /// Register an invocation before the adapter may dispatch native work.
+    pub fn register_turn(&mut self, scope: InvocationScope) -> Result<(), EventDeliveryError> {
         if scope.owner() != self.owner {
             return Err(conflict());
         }

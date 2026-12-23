@@ -22,8 +22,6 @@ mod rollback;
 pub(super) mod runtime;
 pub(super) mod stop;
 mod task_start;
-#[cfg(test)]
-pub(super) mod wait;
 
 #[cfg(test)]
 pub(super) trait ExchangeFixture {

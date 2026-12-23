@@ -30,7 +30,7 @@ pub(crate) struct ExecutionServices {
     /// Revision-scoped question authority revalidated before input dispatch.
     pub(crate) questions: Arc<crate::session::questions::QuestionController>,
     /// Published host state used to notify input scheduling and rendering.
-    pub(crate) observer: Arc<crate::session::state::BrokerObserver>,
+    pub(crate) observer: Arc<crate::session::state::SessionObserver>,
     /// Project committed owner task changes into the existing session document lifetime.
     pub(crate) presentation:
         Arc<std::sync::Mutex<crate::session::presentation::session::SessionPresentation>>,

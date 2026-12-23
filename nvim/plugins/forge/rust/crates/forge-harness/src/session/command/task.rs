@@ -697,21 +697,25 @@ pub enum TaskCommandFailure {
     InvalidObjective,
     /// Task preparation failed before task installation or native dispatch.
     #[error("task preparation failed")]
-    PreparationUnavailable,
+    #[serde(rename = "preparation_unavailable")]
+    CommandUnavailable,
     /// Task preparation refused the command for a domain reason the user can act on, such as a
     /// planning directory that changed after submission.
     #[error("task preparation failed: {reason}")]
-    PreparationRefused {
+    #[serde(rename = "preparation_refused")]
+    CommandRejected {
         reason: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stale_paths: Vec<String>,
     },
     /// The user stopped this command before it could commit.
     #[error("task preparation stopped")]
-    PreparationStopped,
+    #[serde(rename = "preparation_stopped")]
+    CommandStopped,
     /// A retained preparation worker did not settle within its observation deadline.
     #[error("task preparation exceeded its observation deadline")]
-    PreparationTimedOut,
+    #[serde(rename = "preparation_timed_out")]
+    CommandTimedOut,
     /// No task existed when a legacy request needed to capture its target.
     #[error("the session has no selected task")]
     MissingTask,
@@ -835,14 +839,14 @@ impl TaskCommandFailure {
         }
     }
 
-    /// Refuse a preparation for the domain reason in `error`, so the editor can say why.
-    pub(crate) fn preparation(error: &crate::error::HarnessError) -> Self {
+    /// Report the underlying cause of a rejected task operation, preserving stale plan paths.
+    pub(crate) fn rejected_with_cause(error: &crate::error::HarnessError) -> Self {
         if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind()
-            && let Self::PreparationRefused { .. } = refused.as_ref()
+            && let Self::CommandRejected { .. } = refused.as_ref()
         {
             return refused.as_ref().clone();
         }
-        Self::PreparationRefused {
+        Self::CommandRejected {
             reason: format!("{error:#}"),
             stale_paths: Vec::new(),
         }
@@ -850,7 +854,7 @@ impl TaskCommandFailure {
 
     /// Refuse execution against changed captures or occupied destinations.
     pub(crate) fn stale_plan(stale_paths: Vec<String>, reason: String) -> Self {
-        Self::PreparationRefused {
+        Self::CommandRejected {
             reason,
             stale_paths,
         }
@@ -869,12 +873,12 @@ impl TaskCommandFailure {
             Self::PlanForeignWorkspace => "plan_foreign_workspace",
             Self::PlanRevisionUnavailable => "plan_revision_unavailable",
             Self::InvalidObjective => "task_objective_required",
-            Self::PreparationRefused { stale_paths, .. } if !stale_paths.is_empty() => "plan_stale",
-            Self::PreparationUnavailable | Self::PreparationRefused { .. } => {
+            Self::CommandRejected { stale_paths, .. } if !stale_paths.is_empty() => "plan_stale",
+            Self::CommandUnavailable | Self::CommandRejected { .. } => {
                 "task_preparation_unavailable"
             }
-            Self::PreparationStopped => "task_preparation_stopped",
-            Self::PreparationTimedOut => "task_preparation_timeout",
+            Self::CommandStopped => "task_preparation_stopped",
+            Self::CommandTimedOut => "task_preparation_timeout",
             Self::MissingTask => "task_missing",
             Self::Changed => "task_changed",
             Self::InvalidPolicyTask => "task_policy_unavailable",
@@ -895,7 +899,8 @@ pub enum TaskSynchronizationFailure {
     Stopped,
     /// Task/input authority or compatibility resources prevented initial delivery after task commit.
     #[error("initial task input could not be prepared for dispatch")]
-    InputPreparationUnavailable,
+    #[serde(rename = "input_preparation_unavailable")]
+    InputUnavailable,
     /// The provider worker ended before it confirmed the task input's dispatch, so the input is never resent.
     #[error("the provider did not confirm it received the task input")]
     DispatchLost,

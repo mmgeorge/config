@@ -6,7 +6,11 @@ mod observations;
 pub use forge_history::database;
 pub use observations::CompactionRecord;
 mod event_store;
-pub(crate) use event_store::PreparedSessionFork;
+/// Child row and source checkpoint selected before any native fork.
+pub(crate) type ForkRecord = forge_history::fork::SelectedFork<
+    crate::session::tasks::Task,
+    event_store::session::SessionSettings,
+>;
 pub(crate) use event_store::SettledObservedChild;
 pub(crate) use event_store::authored_prompt::PromptId;
 pub(crate) use event_store::authored_prompt::insert as authored_insert;
@@ -15,11 +19,11 @@ pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
 pub(crate) use event_store::fork_notice;
 pub(crate) use event_store::pending_messages;
-pub(crate) use event_store::prepare_pending_steering;
 pub use event_store::prune_history;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
+    DisplayView, DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, HistorySource,
+    render_resident_compaction,
 };
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
 pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
@@ -33,13 +37,7 @@ mod history_host_effect;
 mod history_input;
 pub(crate) mod history_message;
 pub(crate) mod history_observed;
-#[cfg(test)]
-mod history_order;
 mod history_terminal;
-#[cfg(test)]
-pub(crate) use history_terminal::SettledTerminal;
-#[cfg(test)]
-mod history_turn_metadata;
 mod history_turn_start;
 #[cfg(test)]
 mod history_usage;
@@ -53,7 +51,7 @@ mod ownership;
 pub(crate) mod preferences;
 mod question;
 pub(crate) use ownership::DescendantUnsettled;
-pub(crate) type HistoryReader = forge_history::reader::HistoryReader<writer::SessionHistory>;
+pub(crate) type HistoryReader = forge_history::reader::PooledStore<writer::HarnessHistoryOwner>;
 pub(crate) use forge_history::exchange::lifecycle::ExchangeCloseIntent;
 pub mod state;
 mod task;
@@ -65,7 +63,6 @@ pub(crate) use task::{
     PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
-mod tool_output;
 pub(crate) mod writer;
 
 use crate::error::{Context, Result};
@@ -77,39 +74,6 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-
-/// Keeps storage failures explicit at the host boundary, including the configured contention wait.
-pub fn error_message(error: &crate::HarnessError) -> String {
-    if let Some(message) = crate::session::provider::lifecycle_error::provider_display(error) {
-        return message;
-    }
-    let sqlite = match error.kind() {
-        crate::HarnessError::Sqlite(error) => Some(error),
-        crate::HarnessError::StorageError(error) => storage_sqlite_error(error),
-        _ => None,
-    };
-    if let Some(rusqlite::Error::SqliteFailure(code, _)) = sqlite {
-        if matches!(
-            code.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-        ) {
-            return format!(
-                "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {}",
-                distinct_cause_message(error)
-            );
-        }
-        return format!("SQLite storage failure: {}", distinct_cause_message(error));
-    }
-    distinct_cause_message(error)
-}
-
-fn storage_sqlite_error(error: &forge_history::StorageError) -> Option<&rusqlite::Error> {
-    match error {
-        forge_history::StorageError::Sqlite(error) => Some(error),
-        forge_history::StorageError::Context { source, .. } => storage_sqlite_error(source),
-        _ => None,
-    }
-}
 
 /// Render an error chain without repeating a cause that an outer layer already displays.
 /// Several typed wrappers both print and expose their cause, so `{:#}` alone renders it twice.
@@ -142,13 +106,12 @@ struct SessionRuntimeOwner {
     _lock: fs::File,
 }
 
-/// Owns SQLite metadata and content-addressed objects for the Harness broker.
+/// Owns SQLite metadata and content-addressed objects for the Harness session state.
 pub struct SqliteStore {
     owner_origin: Option<(String, forge_history::admission::ExchangeOrigin)>,
     connection: database::HistoryConnection,
     writer: std::cell::OnceCell<writer::HistoryWriter>,
     admission: std::sync::Arc<admission::AdmissionRegistry>,
-    current_exchange: std::cell::RefCell<Option<current::CurrentExchangeCache>>,
     session_lock: std::collections::HashMap<String, std::sync::Arc<SessionRuntimeOwner>>,
     data_root: std::path::PathBuf,
     pub objects: objects::ObjectStore,
@@ -319,7 +282,6 @@ impl SqliteStore {
             connection,
             writer: Default::default(),
             admission: admission::registry(&state::directory(data_root))?,
-            current_exchange: Default::default(),
             session_lock: Default::default(),
             owner_origin: None,
             data_root: data_root.to_owned(),
@@ -545,36 +507,6 @@ impl SqliteStore {
 pub(crate) mod test {
     use super::*;
 
-    /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
-    pub(crate) fn save_addressed_message_lifecycle(
-        store: &mut SqliteStore,
-        exchange: &Exchange,
-        update: Option<&crate::session::MessageUpdate>,
-    ) -> Result<bool> {
-        let Some(update) = update else {
-            return Ok(false);
-        };
-        if update.durable_predecessor().is_none() {
-            return Ok(false);
-        }
-        let (address, item) = update.address();
-        let turn = exchange
-            .turn_by_address(address)
-            .context("accepted message lifecycle has no turn")?;
-        let message = turn
-            .provider_message(item)
-            .context("accepted message lifecycle has no item")?;
-        if message.kind() == forge_exchange::turn::MessageKind::User {
-            return Ok(false);
-        }
-        if message.state() == forge_exchange::turn::MessageState::Streaming {
-            return Ok(true);
-        }
-
-        store.event_save_message(exchange, update)?;
-        Ok(true)
-    }
-
     /// Set up connection-local witnesses without changing the committed schema.
     pub(crate) fn execute_fixture_sql(store: &SqliteStore, sql: &str) -> rusqlite::Result<()> {
         store.connection().execute_batch(sql)
@@ -639,30 +571,6 @@ pub(crate) mod test {
         Ok(crate::session::provider::test_support::address(&scope))
     }
 
-    /// Register a real indexed native start for a previously admitted fixture exchange.
-    pub(super) fn seed_checkpoint_turn_start(
-        store: &mut SqliteStore,
-        exchange: &mut Exchange,
-        address: &crate::session::provider::TurnAddress,
-        now: i64,
-    ) -> Result<()> {
-        use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
-
-        seed_event_turn_request(store, &address.scope, now)?;
-        let start = crate::session::fixture::start(
-            exchange,
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(now)),
-            },
-        )?
-        .context("checkpoint turn did not begin")?;
-        assert!(store.save_native_turn_start(exchange, &start, &[])?);
-        Ok(())
-    }
-
     /// Open a second, unmanaged connection to a root's history database.
     ///
     /// Tests use it to install a trigger that makes one statement fail, to seed rows a
@@ -725,38 +633,8 @@ pub(crate) mod test {
         let mut store = SqliteStore::open(root.path())?;
 
         store.save_session(&session("session", "D:/work"))?;
-        let mut exchange = running_exchange("1");
-        let address = crate::history::test::indexed_turn_address(&exchange, "1");
-        let message =
-            crate::session::turn_fixtures::message(&address, "prior", None, "durable text");
-        {
-            store.save_event_exchange_opening(&exchange)?;
-            seed_checkpoint_turn_start(&mut store, &mut exchange, &address, 30)?;
-            let crate::session::provider::HarnessEvent::Native { scope, event, .. } = &message
-            else {
-                unreachable!("fixture message is native");
-            };
-            let observed = crate::session::fixture::message(exchange.observe_provider_evidence(
-                scope,
-                event,
-                31,
-                Vec::new(),
-            )?)
-            .context("opening message was not accepted")?;
-            assert!(store.save_addressed_item_admission(&exchange, Some(&observed), None)?);
-            let completed =
-                crate::session::turn_fixtures::message_completed(&address, "prior", "durable text");
-            let crate::session::provider::HarnessEvent::Native { scope, event, .. } = &completed
-            else {
-                unreachable!("fixture completion is native");
-            };
-            let completion = exchange.observe_provider_evidence(scope, event, 31, Vec::new())?;
-            assert!(save_addressed_message_lifecycle(
-                &mut store,
-                &exchange,
-                crate::session::fixture::message(completion).as_ref()
-            )?);
-        }
+        let exchange = running_exchange("1");
+        store.save_event_exchange_opening(&exchange)?;
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),
             session_id: exchange.session_id.clone(),
@@ -803,7 +681,7 @@ pub(crate) mod test {
             Some(checkpoint_id.as_str())
         );
         assert_eq!(loaded.check_owner.as_deref(), Some("check-owner"));
-        assert_eq!(loaded.turn[0].messages()[0].text(), "durable text");
+        assert_eq!(loaded.prompt, exchange.prompt);
         assert!(store.load_checkpoint(&checkpoint_id)?.is_some());
 
         checkpoint.id = "stale-capture".into();

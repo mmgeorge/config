@@ -145,11 +145,13 @@ impl PendingInput {
     pub fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         match *self.state.prevention.borrow() {
             Prevention::Open => Ok(()),
-            Prevention::InvocationCancelled => Err(ProviderError::PreparationFailed(Box::new(
-                ProviderFailure::new(operation, ProviderFailureKind::Cancelled)
-                    .at_phase(ProviderPhase::Admission, FailureDisposition::Unchanged)
-                    .into(),
-            ))),
+            Prevention::InvocationCancelled => {
+                Err(ProviderError::InputNotConsumed(Some(Box::new(
+                    ProviderFailure::new(operation, ProviderFailureKind::Cancelled)
+                        .at_phase(ProviderPhase::Admission, FailureDisposition::Unchanged)
+                        .into(),
+                ))))
+            }
             Prevention::BindingClosed => Err(ProviderFailure::new(
                 operation,
                 ProviderFailureKind::BindingClosed,

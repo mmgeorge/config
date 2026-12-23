@@ -1,4 +1,8 @@
 use crate::failure::{Context, Result};
+use copilot_sdk::rpc::*;
+use copilot_sdk::session_events::{ReasoningSummary, SkillSource};
+use copilot_sdk::types::ContextTier;
+use copilot_sdk::{SessionId, SetModelOptions};
 use forge_provider_api::catalog::{
     McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, ResourceScope, SkillDefinition,
 };
@@ -10,10 +14,6 @@ use forge_provider_api::{
     CheckpointId, Compaction, CompactionState, FailureDisposition, ProviderError,
     ProviderFailureKind, ProviderModel, ProviderOperation, ProviderPhase,
 };
-use copilot_sdk::rpc::*;
-use copilot_sdk::session_events::{ReasoningSummary, SkillSource};
-use copilot_sdk::types::ContextTier;
-use copilot_sdk::{SessionId, SetModelOptions};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -351,17 +351,16 @@ impl CopilotSession {
                 (Ok(()), result) | (result, Ok(())) => result,
             };
         }
-        let native =
-            crate::transport::request::typed("session.detach", self.inner.disconnect())
-                .await
-                .map_err(|error| {
-                    transport_failure(
-                        forge_provider_api::error::ProviderOperation::TurnInterrupt,
-                        error,
-                    )
-                });
+        let native = crate::transport::request::typed("session.detach", self.inner.disconnect())
+            .await
+            .map_err(|error| {
+                transport_failure(
+                    forge_provider_api::error::ProviderOperation::TurnInterrupt,
+                    error,
+                )
+            });
         match (intake, native) {
-            (Err(cause), Err(cleanup)) => Err(ProviderError::PreparationCleanup {
+            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
                 cause: Box::new(cause),
                 cleanup: Box::new(cleanup),
             }),
@@ -1053,14 +1052,18 @@ impl CopilotSession {
                 if enabled {
                     crate::transport::request::typed(
                         "session.skills.enable",
-                        skills.enable(SkillsEnableRequest { name: skill.name.clone() }),
+                        skills.enable(SkillsEnableRequest {
+                            name: skill.name.clone(),
+                        }),
                     )
                     .await
                     .context("enable Copilot skill")?;
                 } else {
                     crate::transport::request::typed(
                         "session.skills.disable",
-                        skills.disable(SkillsDisableRequest { name: skill.name.clone() }),
+                        skills.disable(SkillsDisableRequest {
+                            name: skill.name.clone(),
+                        }),
                     )
                     .await
                     .context("disable Copilot skill")?;

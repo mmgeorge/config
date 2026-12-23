@@ -7,8 +7,6 @@ use crate::{
     session::{Exchange, ExchangeNode, ExchangeOutcome, ProviderChangeIndex, ToolCounter},
 };
 
-#[cfg(test)]
-pub(super) use forge_history::exchange_summary::update_resident_terminal;
 pub(super) use forge_history::exchange_summary::{self as persisted, record};
 
 /// Save summary and display references from the resident exchange in its close transaction.

@@ -25,7 +25,7 @@ pub(crate) struct HostInvocation {
     provider_id: ProviderId,
     binding: BindingId,
     scope: InvocationScope,
-    submission_invocation: super::contract::SubmissionInvocation,
+    pub(super) submission_scope: super::contract::SubmissionScope,
     executor: ControlToolExecutor,
     child_executor: ControlToolExecutor,
     filesystem_authoring: bool,
@@ -153,20 +153,19 @@ pub(crate) struct HostEventRelay {
 
 impl HostEventRelay {
     pub(crate) fn start(
-        _binding: BindingId,
         mut events: super::events::HarnessEventStream,
         sender: tokio::sync::mpsc::UnboundedSender<
             Result<
-                super::bridge::ProviderObservation,
+                super::events::ProviderObservation,
                 forge_provider_api::events::EventDeliveryError,
             >,
         >,
     ) -> Self {
         let (stop, mut stopping) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            let forward = |event: super::session_execution::QueueItem| {
+            let forward = |event: super::events::QueueItem| {
                 sender
-                    .send(Ok(super::bridge::ProviderObservation {
+                    .send(Ok(super::events::ProviderObservation {
                         event,
                         native: None,
                     }))
@@ -304,7 +303,7 @@ impl HostInvocation {
             provider_id,
             binding,
             scope,
-            submission_invocation: request.submission_invocation(),
+            submission_scope: request.submission_scope(),
             filesystem_authoring: context.plan_authoring.is_some(),
             executor: ControlToolExecutor::new(context),
             child_executor: ControlToolExecutor::new(child),
@@ -326,15 +325,12 @@ impl HostInvocation {
         }
     }
 
-    /// Get immutable invocation preferences only for the fully matching invocation scope.
-    pub(crate) fn submission_invocation(
-        &self,
-        scope: &InvocationScope,
-    ) -> Result<&super::contract::SubmissionInvocation, ProviderError> {
+    /// Require the exact invocation scope before acting on its work.
+    pub(super) fn require_scope(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
         if &self.scope != scope {
             return Err(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch.into());
         }
-        Ok(&self.submission_invocation)
+        Ok(())
     }
 
     /// Cancel this invocation's tools without granting replacement callbacks its authority.
@@ -381,12 +377,12 @@ impl HostInvocation {
         match state.admission {
             Admission::Open => {}
             Admission::Cancelled => {
-                return Err(ProviderError::PreparationFailed(Box::new(
+                return Err(ProviderError::InputNotConsumed(Some(Box::new(
                     ProviderError::Cancelled,
-                )));
+                ))));
             }
             Admission::Finishing => {
-                return Err(ProviderError::PreparationFailed(Box::new(rejected())));
+                return Err(ProviderError::InputNotConsumed(Some(Box::new(rejected()))));
             }
         }
         state.native_input = NativeInputAdmission::Requested;
@@ -972,13 +968,13 @@ impl TurnControl for HostInvocation {
                     result = gate.wait() => return result.map_err(|cause| {
                         match cause {
                             crate::session::checkpoints::CheckpointGateError::TimedOut => {
-                                ProviderError::PreparationFailed(Box::new(ProviderError::from_failure(
+                                ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from_failure(
                                     ProviderFailure::new(
                                         ProviderOperation::TurnStart,
                                         ProviderFailureKind::Timeout,
                                     ),
                                     Some("Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.".into()),
-                                )))
+                                ))))
                             }
                             crate::session::checkpoints::CheckpointGateError::Persistence
                             | crate::session::checkpoints::CheckpointGateError::OwnerEnded => rejected(),

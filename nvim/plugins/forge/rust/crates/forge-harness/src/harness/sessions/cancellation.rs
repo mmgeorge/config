@@ -7,15 +7,6 @@ use crate::session::command::{
     StopForeground,
 };
 
-/// Recognize supported root cancellation aliases at the transport boundary.
-pub(super) fn handles(request: &Request) -> bool {
-    matches!(
-        request.method.as_str(),
-        "session.active.turn.cancel" | "session.active.turn.interrupt"
-    ) || request.method == "session.active.command.apply"
-        && matches!(requested_action(request), Some("cancel" | "stop"))
-}
-
 /// Acknowledge the committed Stop outcome.
 pub(super) async fn apply(
     controller: &SessionControl,

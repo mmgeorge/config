@@ -51,7 +51,12 @@ impl AcpProvider {
                     return Ok(None);
                 };
                 let output = launch
-                    .query(operation, context, session.state.admission_closed(), &session.cleanup)
+                    .query(
+                        operation,
+                        context,
+                        session.state.admission_closed(),
+                        &session.cleanup,
+                    )
                     .await?;
                 session.state.ensure_admission(operation)?;
                 output
@@ -82,9 +87,8 @@ impl AcpProvider {
         };
         output
             .map(|bytes| {
-                String::from_utf8(bytes).map_err(|_| {
-                    ProviderError::failure(operation, ProviderFailureKind::Protocol)
-                })
+                String::from_utf8(bytes)
+                    .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Protocol))
             })
             .transpose()
     }
@@ -96,7 +100,8 @@ impl AcpProvider {
         context: &OperationContext,
         query: McpQuery,
     ) -> Result<Vec<McpDefinition>, ProviderError> {
-        let output = self.catalog_output(context, query.context(), ProviderOperation::McpList)
+        let output = self
+            .catalog_output(context, query.context(), ProviderOperation::McpList)
             .await?
             .ok_or(UnsupportedCapability(ProviderFeature::McpCatalog))?;
         let mut definitions = parse_servers(&output)?;
@@ -166,7 +171,7 @@ impl AcpProvider {
             (Ok(models), Ok(())) => Ok(models),
             (Err(cause), Ok(())) => Err(cause),
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(ProviderError::PreparationCleanup {
+            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
                 cause: Box::new(cause),
                 cleanup: Box::new(cleanup),
             }),
@@ -177,10 +182,12 @@ impl AcpProvider {
 /// Read the columns preceding COMMAND/URL. Refuse unknown table layouts rather
 /// than treating an error message as a list of servers.
 fn parse_servers(output: &str) -> Result<Vec<McpDefinition>, ProviderError> {
-    let malformed = || {
-        ProviderError::failure(ProviderOperation::McpList, ProviderFailureKind::Protocol)
-    };
-    let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
+    let malformed =
+        || ProviderError::failure(ProviderOperation::McpList, ProviderFailureKind::Protocol);
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
     let Some(header) = lines.next() else {
         return Ok(Vec::new());
     };
@@ -306,7 +313,11 @@ mod tests {
         assert_eq!(servers[1].transport, McpTransportKind::Http);
         assert_eq!(servers[1].status, McpStatus::Disabled);
         assert!(!servers[1].enabled);
-        assert!(parse_servers("No MCP servers configured.").unwrap().is_empty());
+        assert!(
+            parse_servers("No MCP servers configured.")
+                .unwrap()
+                .is_empty()
+        );
         let error = parse_servers(&format!("{header}\nink http unknown private-path")).unwrap_err();
         assert!(!error.to_string().contains("private-path"));
     }

@@ -172,7 +172,9 @@ pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -
             (Phase::Close, Disposition::Invalidated)
         }
         (ProviderOperation::TurnInterrupt, _) => (Phase::Interruption, Disposition::Uncertain),
-        (ProviderOperation::ThreadConfigure, _) => (Phase::Preparation, Disposition::Invalidated),
+        (ProviderOperation::ThreadConfigure, _) => {
+            (Phase::TransportSetup, Disposition::Invalidated)
+        }
         (ProviderOperation::ThreadCompact, _) => (Phase::Observation, Disposition::Invalidated),
         (ProviderOperation::UsageRead, _) => (Phase::Observation, Disposition::Unchanged),
         (

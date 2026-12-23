@@ -123,9 +123,8 @@ mod tests {
         before.id = store.save_initial_checkpoint(&before, &exchange, "check-owner")?;
         exchange.checkpoint_before = Some(before.id.clone());
         exchange.check_owner = Some("check-owner".into());
-        exchange.commit_begin_finalization(ExchangeOutcome::Complete, 20, |staged, _| {
-            store.save_event_finalization(staged, 20)
-        })?;
+        exchange.begin_finalization(ExchangeOutcome::Complete, 20)?;
+        store.save_event_finalization(&exchange, 20)?;
 
         let after = CheckpointRecord {
             id: String::new(),
@@ -140,7 +139,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'summary refused'); END;",
         )?;
         let error = exchange
-            .commit_finish(ExchangeOutcome::Complete, 22, |staged, _| {
+            .commit_finish(ExchangeOutcome::Complete, 22, |staged| {
                 store.save_event_final_checkpoint_with_children(
                     &after,
                     staged,
@@ -165,7 +164,7 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER reject_summary;")?;
-        exchange.commit_finish(ExchangeOutcome::Complete, 22, |staged, _| {
+        exchange.commit_finish(ExchangeOutcome::Complete, 22, |staged| {
             store.save_event_final_checkpoint_with_children(
                 &after,
                 staged,

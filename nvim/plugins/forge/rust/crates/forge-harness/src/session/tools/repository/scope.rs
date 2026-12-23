@@ -98,7 +98,7 @@ use crate::session::approvals::matcher::{
 
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
-/// Restricts repository inspection to one live broker interaction and its captured read policy.
+/// Restricts repository inspection to one live session state interaction and its captured read policy.
 pub struct RepositoryToolScope {
     session: String,
     interaction: String,

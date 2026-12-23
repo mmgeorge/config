@@ -5,7 +5,10 @@ local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local field = require("forge.views.picker.field")
 local notifications = require("forge.infra.notifications")
+local session = require("forge.session")
+local session_sync = require("forge.views.harness.session_sync")
 local source_actions = require("forge.views.harness.source_actions")
+local winbar = require("forge.views.harness.winbar")
 local owner = "forge-harness-checks"
 local category_priority = { typecheck = 0, test = 1, format = 2, lint = 3, build = 4, custom = 5 }
 local builtin_category = {
@@ -436,7 +439,7 @@ end
 ---@param state ForgeHarnessPresentationState
 ---@param enabled boolean
 ---@param completed? fun(applied: boolean)
-function Checks.set_editing(state, enabled, completed, refresh, synchronize)
+function Checks.set_editing(state, enabled, completed)
   local session_id, generation, epoch = state.session.id, client.host_get_generation(), state.runtime_epoch
   rpc.active.check_editing_set(session_id, { enabled = enabled }, function(result, failure)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
@@ -448,10 +451,10 @@ function Checks.set_editing(state, enabled, completed, refresh, synchronize)
       notifications.error(failure, "Harness checks")
     else
       state.check_editing = result.check_editing == true
-      refresh(state)
+      if session.harness == state then winbar.refresh(state) end
     end
     if completed then completed(not failure)
-    else synchronize(nil, state) end
+    else session_sync.synchronize_state(nil, state) end
   end)
 end
 

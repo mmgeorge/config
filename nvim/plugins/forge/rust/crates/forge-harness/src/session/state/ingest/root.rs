@@ -1,6 +1,6 @@
 use super::*;
 
-impl HarnessBroker {
+impl SessionState {
     /// Commit foreground evidence, then publish session effects and the accepted change in order.
     pub(in crate::session::state) fn apply_exchange_content(
         &mut self,
@@ -66,7 +66,8 @@ impl HarnessBroker {
             self.record_automatic_compaction_source(interaction);
             if interaction.source_node_count() != previous_source_count {
                 let timeline = AppliedProviderEvent::Timeline(
-                    self.reconcile_committed_live_interaction(interaction)?,
+                    self.reconcile_committed_live_interaction(interaction)?
+                        .into_change(),
                 );
                 return Ok(match notification {
                     Some(update) => AppliedProviderEvent::Effects(vec![
@@ -190,12 +191,9 @@ impl HarnessBroker {
             interaction.edit(invocation)?,
             IngestionContext {
                 terminal_policy: self.terminal_policy(observation),
-                writer: &self.history_writer,
                 store: &mut self.store,
-                start: TurnStartInputs::Root {
-                    submission: submission.as_deref(),
-                    pending: &self.pending,
-                },
+                submission: submission.as_deref(),
+                pending: &self.pending,
                 pending_message_ids,
                 access_label,
                 dependencies,

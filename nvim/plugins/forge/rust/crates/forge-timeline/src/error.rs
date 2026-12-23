@@ -12,8 +12,6 @@ pub enum TimelineError {
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
-    Json(#[from] serde_json::Error),
-    #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),

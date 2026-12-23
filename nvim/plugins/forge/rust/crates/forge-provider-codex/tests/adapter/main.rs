@@ -97,15 +97,27 @@ async fn open_version(
     if native_agents && let Reply::Result(settings_reply) = &mut resources {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, original).unwrap();
-        settings_reply.config.agents.insert("port-surveyor".into(), peer::Role { config_file: path.clone() });
-        settings.resources.agent_overrides.insert("port-surveyor".into(), forge_provider_api::AgentOverride {
-            source: Some(path.clone()),
-            model: Some("native-model".into()),
-            effort: Some("low".into()),
-            enabled: None,
-        });
+        settings_reply.config.agents.insert(
+            "port-surveyor".into(),
+            peer::Role {
+                config_file: path.clone(),
+            },
+        );
+        settings.resources.agent_overrides.insert(
+            "port-surveyor".into(),
+            forge_provider_api::AgentOverride {
+                source: Some(path.clone()),
+                model: Some("native-model".into()),
+                effort: Some("low".into()),
+                enabled: None,
+            },
+        );
     }
-    let method = if history.resume_id().is_some() { "thread/resume" } else { "thread/start" };
+    let method = if history.resume_id().is_some() {
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
     let request = SessionRequest {
         thread_id: forge_provider_api::testing::root_thread("continuation-test"),
         mode: forge_provider_api::SessionMode::Interactive,
@@ -147,11 +159,13 @@ async fn open_version(
                 .await;
             }
             answer_native_request(&mut socket, "model/list", peer::models()).await;
-            let start =
-                answer_native_request(&mut socket, method, opened(peer::THREAD)).await;
+            let start = answer_native_request(&mut socket, method, opened(peer::THREAD)).await;
             let config = start.parameters::<peer::ThreadSettings>().config;
             assert_eq!(config.dynamic_tools, native_agents.then_some(true));
-            assert_eq!(config.disable_native_tools, (!native_agents).then_some(true));
+            assert_eq!(
+                config.disable_native_tools,
+                (!native_agents).then_some(true)
+            );
             if native_agents {
                 let copy = &config.agents["port-surveyor"].config_file;
                 assert_ne!(copy, &path);
@@ -160,7 +174,10 @@ async fn open_version(
                 assert_eq!(role["model"].as_str(), Some("native-model"));
                 assert_eq!(role["model_reasoning_effort"].as_str(), Some("low"));
                 assert_eq!(role["service_tier"].as_str(), Some("fast"));
-                assert_eq!(role["developer_instructions"].as_str(), Some("Survey docks."));
+                assert_eq!(
+                    role["developer_instructions"].as_str(),
+                    Some("Survey docks.")
+                );
                 assert_eq!(role["sandbox_mode"].as_str(), Some("read-only"));
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             }
@@ -401,7 +418,7 @@ async fn reject_start(
         peer
     );
     assert!(
-        matches!(result, Err(ProviderError::PreparationFailed(_))),
+        matches!(result, Err(ProviderError::InputNotConsumed(Some(_)))),
         "{result:?}"
     );
     frame.parameters()

@@ -34,9 +34,12 @@ impl AcpProvider {
             ));
         }
         validate_configuration(&request.configuration.model, &request.configuration.access)?;
-        request.configuration.resources.native_agents &=
-            request.mode == forge_provider_api::SessionMode::Interactive
-                && matches!(request.history, forge_provider_api::SessionHistory::Durable { .. });
+        request.configuration.resources.native_agents &= request.mode
+            == forge_provider_api::SessionMode::Interactive
+            && matches!(
+                request.history,
+                forge_provider_api::SessionHistory::Durable { .. }
+            );
         let selection = &request.configuration.resources;
         let mcp_servers = crate::resources::mcp_launches(ProviderOperation::ThreadOpen, selection)?;
         let runtime = self
@@ -171,7 +174,7 @@ impl AcpProvider {
                 // A failed open has no public binding whose close can release its profile and lease.
                 return Err(match cleanup.shutdown().await {
                     Ok(()) => cause,
-                    Err(cleanup) => ProviderError::PreparationCleanup {
+                    Err(cleanup) => ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(cause),
                         cleanup: Box::new(cleanup),
                     },
@@ -348,7 +351,7 @@ pub(super) async fn thread_open(
                 Interruption::new(
                     interruption.failure(
                         ProviderOperation::ThreadOpen,
-                        ProviderPhase::Preparation,
+                        ProviderPhase::TransportSetup,
                         FailureDisposition::Uncertain,
                     ),
                     async move { interrupt_cleanup.shutdown().await },

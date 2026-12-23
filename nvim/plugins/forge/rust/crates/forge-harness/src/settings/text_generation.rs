@@ -1,0 +1,25 @@
+use std::path::PathBuf;
+
+/// Provider settings for one-shot generation without a conversation lease.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextGenerationConfig {
+    pub provider: crate::session::provider::ProviderLaunch,
+    pub model: String,
+    /// Explicit effort for the isolated request, independent of the active conversation.
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    /// Provider speed for Background requests, independent of the active conversation.
+    pub service_tier: crate::session::provider::ServiceTier,
+    /// Background default, overridden by saved per-session policy.
+    #[serde(default = "background_compaction")]
+    pub auto_compaction: crate::session::AutoCompaction,
+    pub data_root: PathBuf,
+}
+
+fn background_compaction() -> crate::session::AutoCompaction {
+    crate::session::AutoCompaction {
+        enabled: true,
+        ..Default::default()
+    }
+}

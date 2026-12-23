@@ -56,14 +56,14 @@ pub struct InitializeRequest {
 }
 ```
 
-## BrokerSnapshot
+## LiveSessionSnapshot
 
 Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Represents the complete client-visible state for one active session.
 #[derive(Clone, Debug, Serialize)]
-pub struct BrokerSnapshot {
+pub struct LiveSessionSnapshot {
     pub ask_model: crate::settings::AskModel,
     /// Saved access choices before provider capability limits are applied.
     pub access_preference: crate::session::AccessPolicy,

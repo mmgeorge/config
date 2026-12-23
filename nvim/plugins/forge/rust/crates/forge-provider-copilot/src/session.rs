@@ -1,11 +1,10 @@
 use super::workspace_config::CopilotConfig;
 use crate::failure::{Context, Result};
-use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
-use forge_provider_api::permissions::ProviderPermissions;
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use copilot_sdk::session_events::ReasoningSummary;
 use copilot_sdk::types::ToolSearchConfig;
-use copilot_sdk::{ResumeSessionOptions, CreateSessionOptions, SessionId, SystemMessageConfig};
+use copilot_sdk::{CreateSessionOptions, ResumeSessionOptions, SessionId, SystemMessageConfig};
+use forge_provider_api::control::ControlToolDefinition;
+use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,7 +32,11 @@ pub(crate) fn excluded_tools(native_agents: bool) -> Vec<String> {
     } else {
         DELEGATION_TOOLS
     };
-    EXCLUDED_NATIVE_TOOLS.iter().chain(delegation).map(|name| (*name).to_owned()).collect()
+    EXCLUDED_NATIVE_TOOLS
+        .iter()
+        .chain(delegation)
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// Collect only explicit exclusions. Native policy still controls inherited defaults.
@@ -48,7 +51,7 @@ pub(crate) fn excluded(
     (!names.is_empty()).then_some(names)
 }
 
-/// Prepared session settings without an SDK configuration or host workflow state.
+/// Inputs for creating or resuming a Copilot session.
 pub struct SessionOptions {
     /// Suppress every inherited source and persist no temporary history.
     pub isolated_text: bool,
@@ -67,8 +70,6 @@ pub struct SessionOptions {
 pub async fn open(
     client: &super::handle::CopilotClient,
     options: SessionOptions,
-    _permissions: Arc<dyn ProviderPermissions>,
-    _tools: Arc<dyn ProviderTools>,
     correlation_id: &str,
 ) -> Result<super::handle::CopilotSession, ProviderError> {
     super::operation::check()?;
@@ -76,11 +77,12 @@ pub async fn open(
     let generation = client.generation.clone();
     let disabled_mcp = if options.isolated_text {
         // Isolated generations must exclude inherited servers before any handshake.
-        let mut names = super::operation::wait(client.discover_mcp(&options.workspace.to_string_lossy()))
-            .await??
-            .into_iter()
-            .map(|server| server.name)
-            .collect::<Vec<_>>();
+        let mut names =
+            super::operation::wait(client.discover_mcp(&options.workspace.to_string_lossy()))
+                .await??
+                .into_iter()
+                .map(|server| server.name)
+                .collect::<Vec<_>>();
         names.sort();
         names.dedup();
         Some(names)
@@ -253,13 +255,13 @@ pub async fn open(
             start()
                 .await
                 .map_err(|error| match error.kind() {
-                    copilot_sdk::ErrorKind::Session(
-                        copilot_sdk::SessionErrorKind::NotFound(_),
-                    ) => crate::CopilotError::from(super::error::sdk_failure(
-                        ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::SessionMissing,
-                        error,
-                    )),
+                    copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(_)) => {
+                        crate::CopilotError::from(super::error::sdk_failure(
+                            ProviderOperation::ThreadOpen,
+                            ProviderFailureKind::SessionMissing,
+                            error,
+                        ))
+                    }
                     _ => error.into(),
                 })
                 .context("start prepared Copilot session")
@@ -273,10 +275,13 @@ pub async fn open(
             Ok(session) => session,
             Err(error) => {
                 let cause = error.into_provider().unwrap_or_else(|error| {
-                    generation.ensure_healthy().err().unwrap_or_else(|| startup_failure(error))
+                    generation
+                        .ensure_healthy()
+                        .err()
+                        .unwrap_or_else(|| startup_failure(error))
                 });
                 if let Err(cleanup) = events.close().await {
-                    return Err(ProviderError::PreparationCleanup {
+                    return Err(ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(cause),
                         cleanup: Box::new(super::error::subscription_cleanup_failure(cleanup)),
                     }
@@ -310,7 +315,7 @@ pub async fn open(
                 let cause = workspace_config_failure(error);
                 return match session.disconnect().await {
                     Ok(()) => Err(cause.into()),
-                    Err(cleanup) => Err(ProviderError::PreparationCleanup {
+                    Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(cause),
                         cleanup: Box::new(cleanup),
                     }
@@ -318,18 +323,22 @@ pub async fn open(
                 };
             }
         }
-        if options.resources.native_agents && !options.isolated_text
-            && let Err(cause) = session.apply_agents(
-                &options.resources.agent_overrides,
-                ProviderOperation::ThreadOpen,
-            ).await
+        if options.resources.native_agents
+            && !options.isolated_text
+            && let Err(cause) = session
+                .apply_agents(
+                    &options.resources.agent_overrides,
+                    ProviderOperation::ThreadOpen,
+                )
+                .await
         {
             return match session.disconnect().await {
                 Ok(()) => Err(cause.into()),
-                Err(cleanup) => Err(ProviderError::PreparationCleanup {
+                Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
                     cause: Box::new(cause),
                     cleanup: Box::new(cleanup),
-                }.into()),
+                }
+                .into()),
             };
         }
         Ok(session)
@@ -387,7 +396,7 @@ pub(super) async fn confirm_isolated_instructions(
         ProviderError::from_failure(
             ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Invalidated,
                 ),
             super::error::sdk_message(&error).map(str::to_owned),
@@ -397,7 +406,7 @@ pub(super) async fn confirm_isolated_instructions(
         return Err(ProviderError::from(
             ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Invalidated,
                 ),
         ));
@@ -409,37 +418,6 @@ pub(super) async fn confirm_isolated_instructions(
 mod tests {
     use super::*;
     use crate::{handle::CopilotClient, test_peer};
-
-    struct Host;
-
-    #[async_trait::async_trait]
-    impl ProviderPermissions for Host {
-        async fn authorize(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-            _: forge_provider_api::permissions::PermissionRequest,
-        ) -> forge_provider_api::permissions::PermissionResponse {
-            forge_provider_api::permissions::PermissionResponse::Cancelled
-        }
-
-        async fn before_tool(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-        ) -> Result<(), ProviderError> {
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ProviderTools for Host {
-        async fn call(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-            _: forge_provider_api::control::ToolCall,
-        ) -> Result<String, ProviderError> {
-            panic!("startup must not call a tool")
-        }
-    }
 
     /// Start with no selected resources or inherited workspace settings.
     fn options(workspace: PathBuf) -> SessionOptions {
@@ -467,18 +445,15 @@ mod tests {
         test_peer::SdkPeer,
     ) {
         let (reader, writer, peer) = test_peer::streams(handler);
-        let native =
-            copilot_sdk::Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, options.workspace.clone())
-                .unwrap();
-        let client = CopilotClient::new(native, None);
-        let session = open(
-            &client,
-            options,
-            Arc::new(Host),
-            Arc::new(Host),
-            "startup-fixture",
+        let native = copilot_sdk::Client::from_streams(
+            copilot_sdk::ClientMode::CodingAgent,
+            reader,
+            writer,
+            options.workspace.clone(),
         )
-        .await;
+        .unwrap();
+        let client = CopilotClient::new(native, None);
+        let session = open(&client, options, "startup-fixture").await;
         (session, client, peer)
     }
 
@@ -492,18 +467,30 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut options = options(root.path().to_owned());
         options.resources.native_agents = true;
-        let mut selection = std::collections::BTreeMap::from([("miller".to_owned(),
+        let mut selection = std::collections::BTreeMap::from([(
+            "miller".to_owned(),
             forge_provider_api::AgentOverride {
-                source: None, enabled: Some(false), model: Some("wheat".into()), effort: Some("low".into()),
-            })]);
+                source: None,
+                enabled: Some(false),
+                model: Some("wheat".into()),
+                effort: Some("low".into()),
+            },
+        )]);
         options.resources.agent_overrides = selection.clone();
         let original = SubagentSettingsConfig {
             max_depth: Some(3),
             disabled_subagents: Some(vec!["baker".into()]),
-            agents: Some([("miller".into(), SubagentSettingsEntry {
-                model: Some("rye".into()), auto_invoke: Some(false),
-                ..Default::default()
-            })].into()),
+            agents: Some(
+                [(
+                    "miller".into(),
+                    SubagentSettingsEntry {
+                        model: Some("rye".into()),
+                        auto_invoke: Some(false),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            ),
             ..Default::default()
         };
         let mut current = original.clone();
@@ -512,16 +499,34 @@ mod tests {
             vec![match request.method.as_str() {
                 "session.create" => test_peer::response(request, test_peer::opened(request, None)),
                 "session.agent.list" => {
-                    let hidden = current.disabled_subagents.as_ref().unwrap().iter().any(|name| name == "miller");
-                    test_peer::response(request, AgentList {
-                        agents: if hidden { vec![] } else { vec![AgentInfo {
-                            name: "miller".into(), id: "miller".into(), source: Some(AgentInfoSource::Builtin),
-                            ..Default::default()
-                        }] },
-                    })
+                    let hidden = current
+                        .disabled_subagents
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .any(|name| name == "miller");
+                    test_peer::response(
+                        request,
+                        AgentList {
+                            agents: if hidden {
+                                vec![]
+                            } else {
+                                vec![AgentInfo {
+                                    name: "miller".into(),
+                                    id: "miller".into(),
+                                    source: Some(AgentInfoSource::Builtin),
+                                    ..Default::default()
+                                }]
+                            },
+                        },
+                    )
                 }
-                "session.tools.getSubagentSettings" => test_peer::response(request,
-                    ToolsGetSubagentSettingsResult { subagents: Some(current.clone()) }),
+                "session.tools.getSubagentSettings" => test_peer::response(
+                    request,
+                    ToolsGetSubagentSettingsResult {
+                        subagents: Some(current.clone()),
+                    },
+                ),
                 "session.tools.updateSubagentSettings" => {
                     let change = request.params::<UpdateSubagentSettingsRequest>().subagents;
                     updates += 1;
@@ -536,7 +541,10 @@ mod tests {
                         assert_eq!(item.model_policy, Some(AgentModelPolicy::Required));
                         if updates == 1 {
                             assert_eq!(item.effort_level.as_deref(), Some("low"));
-                            assert_eq!(block.disabled_subagents.as_ref().unwrap(), &["baker", "miller"]);
+                            assert_eq!(
+                                block.disabled_subagents.as_ref().unwrap(),
+                                &["baker", "miller"]
+                            );
                         } else {
                             assert!(item.effort_level.is_none());
                             assert_eq!(block.disabled_subagents.as_ref().unwrap(), &["baker"]);
@@ -548,7 +556,8 @@ mod tests {
                 "session.detach" => test_peer::response(request, test_peer::success()),
                 _ => panic!("unexpected SDK method {}", request.method),
             }]
-        }).await;
+        })
+        .await;
         let session = session.unwrap();
         let mut roles = Vec::new();
         session.agent_settings.lock().await.describe(&mut roles);
@@ -558,7 +567,10 @@ mod tests {
         let choice = selection.get_mut("miller").unwrap();
         choice.effort = None;
         choice.enabled = None;
-        session.apply_agents(&selection, ProviderOperation::ThreadConfigure).await.unwrap();
+        session
+            .apply_agents(&selection, ProviderOperation::ThreadConfigure)
+            .await
+            .unwrap();
         old.observe("miller", "wheat".into(), Some("low".into()));
         let settings = session.agent_settings.lock().await;
         settings.describe(&mut roles);
@@ -567,11 +579,20 @@ mod tests {
         settings.describe(&mut roles);
         assert_eq!(roles[0].applied.as_ref(), selection.get("miller"));
         drop(settings);
-        session.apply_agents(&Default::default(), ProviderOperation::TurnStart).await.unwrap();
+        session
+            .apply_agents(&Default::default(), ProviderOperation::TurnStart)
+            .await
+            .unwrap();
         session.disconnect().await.unwrap();
         client.stop().await.unwrap();
         let requests = peer.collected().await;
-        assert_eq!(requests.iter().filter(|r| r.method == "session.tools.updateSubagentSettings").count(), 3);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == "session.tools.updateSubagentSettings")
+                .count(),
+            3
+        );
     }
 
     /// Apply explicit exclusions at startup while retaining native discovery for chat.
@@ -600,11 +621,8 @@ include = ["../../shared/.github/instructions"]
                 options.resources.native_agents = selected;
                 options.session_id = resumed.then(|| "saved-session".to_owned());
                 if selected {
-                    options.resources.mcp_overrides = [
-                        ("selected".into(), false),
-                        ("workspace-extra".into(), true),
-                    ]
-                    .into();
+                    options.resources.mcp_overrides =
+                        [("selected".into(), false), ("workspace-extra".into(), true)].into();
                     options.resources.skill_overrides = [("tidy".into(), false)].into();
                 }
                 if !isolated {
@@ -702,7 +720,13 @@ include = ["../../shared/.github/instructions"]
                 })
                 .await;
                 let session = session.unwrap();
-                assert!(!session.disabled_instruction_sources.lock().unwrap().contains("scoped"));
+                assert!(
+                    !session
+                        .disabled_instruction_sources
+                        .lock()
+                        .unwrap()
+                        .contains("scoped")
+                );
                 session.disconnect().await.unwrap();
                 client.stop().await.unwrap();
                 let requests = peer.collected().await;
@@ -742,15 +766,26 @@ include = ["../../shared/.github/instructions"]
                 }
                 let params = open.params::<Open>();
                 let excluded = params.tools.excluded_tools.unwrap();
-                for name in ["builtin:task", "builtin:read_agent", "builtin:search_code_subagent"] {
-                    assert_eq!(excluded.iter().any(|tool| tool == name), isolated || !selected);
+                for name in [
+                    "builtin:task",
+                    "builtin:read_agent",
+                    "builtin:search_code_subagent",
+                ] {
+                    assert_eq!(
+                        excluded.iter().any(|tool| tool == name),
+                        isolated || !selected
+                    );
                 }
                 assert!(excluded.iter().any(|tool| tool == "builtin:exit_plan_mode"));
                 let mcp = params.mcp;
                 let skills = params.skills.unwrap_or_default();
                 let instructions = params.instructions.unwrap_or_default();
                 let expected: Option<Vec<String>> = if isolated {
-                    Some(["github", "selected", "workspace-extra"].map(String::from).to_vec())
+                    Some(
+                        ["github", "selected", "workspace-extra"]
+                            .map(String::from)
+                            .to_vec(),
+                    )
                 } else {
                     selected.then(|| vec!["selected".to_owned()])
                 };
@@ -761,15 +796,25 @@ include = ["../../shared/.github/instructions"]
                     assert!(instructions.directories.is_none());
                 } else {
                     assert!(mcp.servers.is_none());
-                    assert_eq!(skills.disabled_skills, selected.then(|| vec!["tidy".to_owned()]));
-                    assert_eq!(instructions.directories, Some(vec![shared.to_string_lossy().into_owned()]));
+                    assert_eq!(
+                        skills.disabled_skills,
+                        selected.then(|| vec!["tidy".to_owned()])
+                    );
+                    assert_eq!(
+                        instructions.directories,
+                        Some(vec![shared.to_string_lossy().into_owned()])
+                    );
                     assert_eq!(instructions.on_demand_discovery, Some(true));
                     let update = requests
                         .iter()
                         .find(|request| request.method == "session.options.update")
                         .unwrap();
                     assert_eq!(
-                        update.params::<Update>().instructions.disabled_sources.unwrap(),
+                        update
+                            .params::<Update>()
+                            .instructions
+                            .disabled_sources
+                            .unwrap(),
                         ["root", "top"]
                     );
                 }

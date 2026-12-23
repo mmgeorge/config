@@ -7,10 +7,10 @@ use forge_harness::protocol::configuration::{
 };
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::{
-    generation::TextGenerationConfig,
     session::approvals::document::{
         PermissionDecision, PermissionDocument, serialize_permission_document, set_permission_rule,
     },
+    settings::TextGenerationConfig,
 };
 use forge_provider_api::{
     PromptRequest, TestMessageContent,
@@ -32,7 +32,7 @@ type Turn = (
 
 pub(super) fn capture(providers: &crate::MockProvider) -> Result<mpsc::UnboundedReceiver<Turn>> {
     let (native, turns) = capturing_provider();
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     Ok(turns)
 }
 
@@ -109,7 +109,10 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
                             ProviderOperation::TurnStart,
                             ProviderFailureKind::BindingInvalidated,
                         )
-                        .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                        .at_phase(
+                            ProviderPhase::TransportSetup,
+                            FailureDisposition::Invalidated,
+                        ),
                     );
                     request.receipt.record_rejected(error.clone()).await?;
                     return Err(error);
@@ -118,8 +121,11 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
             }
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let sections = |context: &forge_provider_api::forge::TurnContext| {
         (context.permissions.is_some(), context.task.is_some())
     };
@@ -196,7 +202,10 @@ async fn compaction_restores_standing_context_on_the_next_turn() -> Result<()> {
     use forge_provider_api::{AdapterActivity, Compaction, CompactionState, ThreadEvent};
     let providers = crate::MockProvider::default();
     let mut turns = capture(&providers)?;
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let submission = test.submit("First").await?;
     let (turn, sink, release) = turns.recv().await.context("missing first turn")?;
     sink.send_wait(AdapterActivity::Thread {
@@ -299,7 +308,10 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     let providers = crate::MockProvider::default();
     use std::io::Write;
     let mut turns = capture(&providers)?;
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.client
         .submit(&test.session, "inspect", "Read the diagnostic log")
         .await?;
@@ -443,7 +455,7 @@ fn naming_provider(
             ))
         }
     });
-    providers.generation(crate::with_models(native)?);
+    providers.generation(crate::with_models(native));
     Ok(prompts)
 }
 
@@ -452,7 +464,7 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
     use forge_harness::{
         harness::sessions::DocumentReply, session::presentation::session::PresentationRequest,
     };
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let mut prompts = naming_provider(&test.providers)?;
     test.provider().respond("Earlier response").await?;
     let first = test.chat("Review the parser").await?;
@@ -552,7 +564,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
             Ok(())
         }
     });
-    providers.generation(crate::with_models(native)?);
+    providers.generation(crate::with_models(native));
     Ok(GenerationProbe {
         opens,
         prompts,
@@ -634,7 +646,7 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
                 Ok(native_result(&request, TurnOutcome::Interrupted))
             }
         });
-    providers.generation(crate::with_models(native)?);
+    providers.generation(crate::with_models(native));
     let workspace = root.path().to_string_lossy();
     let config = generation_config(&root, None);
     let mut missing = config.clone();
@@ -1022,17 +1034,18 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
 #[tokio::test]
 async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let mut original = forge_test::Test::new().await?;
+    let mut original = forge_test::SessionFixture::builder().open().await?;
     let completed = original.chat("Recover deletion labels").await?;
     let root = original.state.clone();
     let session = original.session.clone();
     original.shutdown().await?;
     let other = private_session(&root).await?;
     let mut turns = capture(&providers)?;
-    let mut test = forge_test::Test::new()
+    let mut test = forge_test::SessionFixture::builder()
         .state(root)
         .resume(session)
         .provider(providers)
+        .open()
         .await?;
     let mut access = test
         .store
@@ -1155,7 +1168,10 @@ async fn private_session(root: &tempfile::TempDir) -> Result<String> {
 async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut turns = capture(&providers)?;
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let submission = test.submit("Inspect this exchange").await?;
     let (next, sink, release) = turns.recv().await.context("inspection never started")?;
     let mut commentary = message(

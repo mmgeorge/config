@@ -71,9 +71,6 @@ pub enum MockReply {
     Held {
         id: String,
     },
-    OwnerCancelled {
-        cancelled: bool,
-    },
     Scripted {
         scripted: bool,
     },
@@ -106,20 +103,13 @@ impl MockResponseControl {
             .submitted_inputs(&ThreadOwner::root(session_id).thread_id())
     }
 
-    /// Apply an explicit test operation for one visible Harness session.
-    /// Cancel every hold a session armed, because a session that never prompted has no native
-    /// binding whose close would release them before service shutdown waits for quiescence.
-    pub(crate) async fn cancel_session(&self, session_id: &str) -> Result<()> {
+    /// Cancel holds armed by this session, including holds without a native binding.
+    pub(crate) fn cancel_session(&self, session_id: &str) {
         self.control
-            .dispatch(
-                &ThreadOwner::root(session_id).thread_id(),
-                TestControlCommand::CancelOwner,
-            )
-            .await
-            .map_err(|error| crate::error::HarnessError::Rejected(error.to_string()))?;
-        Ok(())
+            .cancel_thread(Some(&ThreadOwner::root(session_id).thread_id()));
     }
 
+    /// Apply a test operation for this session.
     pub(crate) async fn dispatch(
         &self,
         session_id: &str,
@@ -181,7 +171,6 @@ impl MockResponseControl {
                 released: false,
                 cancelled: true,
             },
-            TestControlResult::OwnerCancelled => MockReply::OwnerCancelled { cancelled: true },
             TestControlResult::Scripted => MockReply::Scripted { scripted: true },
             TestControlResult::Configured => MockReply::Configured { configured: true },
             TestControlResult::History { checkpoints } => MockReply::History { checkpoints },

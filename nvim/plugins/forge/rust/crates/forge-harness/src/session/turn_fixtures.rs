@@ -1,7 +1,7 @@
 use crate::session::provider::HarnessEvent;
 use forge_exchange::turn::TurnOutcome;
 use forge_exchange::turn::test_support::{self as native, NativeEvent};
-use forge_provider_api::{AgentMessageRole, ItemEvent, TurnAddress};
+use forge_provider_api::{AgentMessageRole, TurnAddress};
 
 pub(crate) use native::{address, tool, tool_updates};
 
@@ -29,14 +29,6 @@ pub(crate) fn completed_event(
         crate::session::provider::test_support::completed_turn(address.scope.clone(), result)
             .unwrap();
     turn_event(address, forge_provider_api::TurnEvent::Completed(completed))
-}
-
-pub(crate) fn item_event(
-    address: &TurnAddress,
-    id: impl Into<String>,
-    event: ItemEvent,
-) -> HarnessEvent {
-    observation(native::item_event(address, id, event))
 }
 
 pub(crate) fn reasoning(

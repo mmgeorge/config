@@ -5,7 +5,7 @@ use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, TextChunk,
     TextPosition, TextRange,
 };
-use forge_buffer::document::{BufferDocument, LocalEditPreparation};
+use forge_buffer::document::{BufferDocument, EditDecision};
 use forge_buffer::editable::{EditAcknowledgement, LocalEdit};
 use forge_buffer::identity::{
     BlockId, DocumentId, EditSequence, FoldId, RegionId, RegionRevision, TargetId,
@@ -994,15 +994,15 @@ impl ReviewDocument {
         let mut projection = self.projection.take();
         let result = (|| {
             let prepared = if let Some(projection) = projection.as_mut() {
-                match projection.prepare_local_edit(LocalEdit {
+                match projection.validate_local_edit(LocalEdit {
                     document: edit.document.clone(),
                     region: edit.region.clone(),
                     base: edit.base,
                     sequence: edit.sequence,
                     text: BufferText::from_rows(edit.text.replace("\r\n", "\n").split('\n'))?,
                 })? {
-                    LocalEditPreparation::Prepared(prepared) => Some(prepared),
-                    LocalEditPreparation::Rejected(result) => {
+                    EditDecision::Ready(prepared) => Some(prepared),
+                    EditDecision::Rejected(result) => {
                         crate::error::bail!("review projection rejected local edit: {result:?}")
                     }
                 }

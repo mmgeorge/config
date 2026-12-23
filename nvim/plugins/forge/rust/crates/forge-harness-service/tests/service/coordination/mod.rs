@@ -8,5 +8,5 @@ use super::{Client, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::session::ExchangeState;
 use forge_provider_api::testing::root_thread;
-use forge_test::{Test, TestState};
+use forge_test::{SessionFixture, TestState};
 use std::{sync::Arc, time::Duration};

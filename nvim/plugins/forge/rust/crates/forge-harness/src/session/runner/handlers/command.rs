@@ -35,8 +35,8 @@ impl Session {
             return false;
         };
         let target = {
-            let mut broker = env.broker.lock().await;
-            let Some(parent) = broker
+            let session_state = env.session_state.lock().await;
+            let Some(parent) = session_state
                 .parent_input
                 .capture()
                 .filter(crate::session::provider::SteeringTarget::is_open)
@@ -45,7 +45,7 @@ impl Session {
             };
             SteeringRoute::parent(
                 parent,
-                broker.execution_registry(),
+                session_state.execution_registry(),
                 crate::session::provider::ThreadOwner::root(&env.session_id),
             )
         };
@@ -75,14 +75,14 @@ impl Session {
         wake: CommandEvent,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
         } = env;
         let task_delivery = self.admission(services, state, *closed).task_delivery;
         let RunnerState {
-            pending,
+            staged_turn,
             foreground,
             command,
             command_messages,
@@ -114,7 +114,7 @@ impl Session {
                 self.finish_input(
                     run,
                     prepared,
-                    broker,
+                    session_state,
                     command_messages.as_ref(),
                     env.context(step),
                 )
@@ -135,7 +135,7 @@ impl Session {
                     let applied = crate::session::configuration::apply_configuration(
                         &queued,
                         services,
-                        &mut *broker.lock().await,
+                        &mut *session_state.lock().await,
                     );
                     match applied {
                         Ok(outcome) => self.inbox.commands.finish(
@@ -182,11 +182,11 @@ impl Session {
                 };
                 let id = run.command.record.request.id.clone();
                 let (progress, catalog) = {
-                    let mut broker = broker.lock().await;
+                    let mut session_state = session_state.lock().await;
                     let progress = run.update(
                         event,
                         foreground_status.clone(),
-                        &mut broker,
+                        &mut session_state,
                         services,
                         !self.inbox.commands.storage_unavailable(),
                     );
@@ -194,8 +194,8 @@ impl Session {
                         &progress,
                         Ok(RollbackProgress::Finished { outcome: Ok(_), .. })
                     ) {
-                        services.provider.replace(broker.provider_handle());
-                        Some(broker.provider_session_settings())
+                        services.provider.replace(session_state.provider_handle());
+                        Some(session_state.provider_session_settings())
                     } else {
                         None
                     };
@@ -279,7 +279,7 @@ impl Session {
                     Ok(()) => run.update(
                         event,
                         foreground_status.clone(),
-                        &mut *broker.lock().await,
+                        &mut *session_state.lock().await,
                         services,
                         !self.inbox.commands.storage_unavailable(),
                         task_delivery == crate::session::task_command::TaskDeliveryGate::Open,
@@ -312,51 +312,17 @@ impl Session {
                 match progress {
                     Ok(TaskCommandProgress::DeliverInput(start)) => {
                         let start = *start;
-                        let output = command_messages.clone();
-                        let from_queue = start.message.route().is_some();
-                        let input = InputRevision {
-                            id: crate::session::command::InputId::new(start.message.id.clone())
-                                .expect("task input identity was validated before its claim"),
-                            revision: start.message.revision,
-                        };
-                        tracing::debug!(
-                            session_id,
-                            step,
-                            revision = input.revision,
-                            "delivering task input"
-                        );
                         services.cancellation.arm();
                         self.inputs.prompt = Some(InputSend::start(
                             start.message,
                             start.capabilities.execution,
                             start.capabilities.control,
-                            output.clone(),
+                            command_messages.clone(),
                             None,
                             services,
                         ));
                         // Publish the new task revision before reporting its confirmed dispatch.
                         publish_task_state(env, &id, step).await;
-                        if from_queue && let Ok(snapshot) = services.input.snapshot() {
-                            publish_input_observation(
-                                crate::session::input::InputUpdate {
-                                    revision: snapshot.revision,
-                                    suspended: snapshot.suspended,
-                                    control_revision: snapshot.control_revision,
-                                    snapshot: Some(snapshot),
-                                    operation_id: Some(id.as_str().into()),
-                                    upsert: Vec::new(),
-                                    removed: Vec::new(),
-                                    error: None,
-                                    error_code: None,
-                                    prepend: false,
-                                    retracted: None,
-                                },
-                                output.as_ref(),
-                                services,
-                                session_id,
-                                step,
-                            );
-                        }
                         *command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::SteerInput(start)) => {
@@ -421,7 +387,7 @@ impl Session {
                         if matches!(
                             &outcome,
                             Err(CommandFailure::TaskSynchronization {
-                                failure: crate::session::command::TaskSynchronizationFailure::InputPreparationUnavailable,
+                                failure: crate::session::command::TaskSynchronizationFailure::InputUnavailable,
                                 ..
                             })
                         )
@@ -456,7 +422,7 @@ impl Session {
                         }
                     }
                     Err(OperationFailure::Transition(TransitionFailure::Rejected(failure))) => {
-                        self.failed_parking_command = Some(id.clone());
+                        self.parked_failure = Some(ParkedExchangeFailure::new(id.clone()));
                         let (queued, retained) = run.into_retained();
                         drop(retained);
                         self.inbox
@@ -464,7 +430,7 @@ impl Session {
                             .finish(queued, Err(failure), session_id, step);
                     }
                     Err(error) => {
-                        self.failed_parking_command = Some(id.clone());
+                        let mut parked_failure = ParkedExchangeFailure::new(id.clone());
                         let checkpoint = run.checkpoint().cloned();
                         let preparation_overdue =
                             run.preparing() && matches!(&error, OperationFailure::JobDeadline);
@@ -478,10 +444,11 @@ impl Session {
                             OperationFailure::DispatchLost | OperationFailure::DispatchRefused(_)
                         );
                         if let OperationFailure::DispatchRefused(cause) = &error {
-                            self.failed_parking_reason = Some(format!(
+                            parked_failure.reason = Some(format!(
                                 "The turn was stopped to apply a task change, and the task's own turn failed before it started: {cause}"
                             ));
                         }
+                        self.parked_failure = Some(parked_failure);
                         if undispatched {
                             let _ = run.pause_undispatched_task(services);
                         }
@@ -489,13 +456,13 @@ impl Session {
                         self.execution_stop_begin(services);
                         if preparation_overdue {
                             self.inbox.commands.finish(
-                                    queued,
-                                    Err(CommandFailure::Task(
-                                        crate::session::command::TaskCommandFailure::PreparationTimedOut,
-                                    )),
-                                    session_id,
-                                    step,
-                                );
+                                queued,
+                                Err(CommandFailure::Task(
+                                    crate::session::command::TaskCommandFailure::CommandTimedOut,
+                                )),
+                                session_id,
+                                step,
+                            );
                         } else if let Some(committed) = checkpoint.filter(|_| undispatched) {
                             let failure = match &error {
                                 OperationFailure::DispatchRefused(cause) => {
@@ -570,7 +537,7 @@ impl Session {
                 };
                 let progress = match self.inputs.pending.observe_acceptance(services) {
                     Ok(()) => {
-                        let mut broker = broker.lock().await;
+                        let mut session_state = session_state.lock().await;
                         let running = foreground.as_ref().and_then(|turn| {
                             if !matches!(turn.transaction, TurnTransaction::Running { .. }) {
                                 return None;
@@ -581,7 +548,7 @@ impl Session {
                             event,
                             foreground_status.clone(),
                             running,
-                            &mut broker,
+                            &mut session_state,
                             services,
                             !self.inbox.commands.storage_unavailable(),
                         )
@@ -629,11 +596,10 @@ impl Session {
                             .await;
                             (id, outcome)
                         });
-                        pending.push_back(QueuedTurn {
+                        *staged_turn = Some(QueuedTurn {
                             id,
                             transaction: replacement.transaction,
                             messages,
-                            initial: None,
                             completion: ForegroundCompletion::Caller(completion),
                             updates: Some(replacement.updates),
                             execution: replacement.execution,
@@ -642,9 +608,11 @@ impl Session {
                     }
                     Ok(NativeCommandProgress::Finished(outcome)) => {
                         if outcome.configuration_resume_failed() {
-                            self.failed_parking_command = Some(id.clone());
-                            self.failed_parking_reason =
-                                Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into());
+                            self.parked_failure = Some(ParkedExchangeFailure {
+                                command: id.clone(),
+                                reason: Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into()),
+                                exchange: None,
+                            });
                         }
                         let run = *run;
                         self.inbox
@@ -703,13 +671,13 @@ impl Session {
                             failure,
                         )) = error
                         {
-                            self.failed_parking_command = Some(id.clone());
+                            self.parked_failure = Some(ParkedExchangeFailure::new(id.clone()));
                             let (queued, _) = run.into_retained();
                             self.inbox
                                 .commands
                                 .finish(queued, Err(failure), session_id, step);
                         } else {
-                            self.failed_parking_command = Some(id.clone());
+                            let mut parked_failure = ParkedExchangeFailure::new(id.clone());
                             self.execution_stop_begin(services);
                             let (queued, retained) = run.into_retained();
                             let command_id = queued.record.request.id.clone();
@@ -810,12 +778,12 @@ impl Session {
                                     if (steering_unsent || preparing_steering_replacement)
                                         && !crate::session::failure::storage_failure(&error) =>
                                 {
-                                    self.failed_steering_exchange = queued
+                                    parked_failure.exchange = queued
                                         .stop_target
                                         .as_ref()
                                         .and_then(|target| target.invocation.as_ref())
                                         .map(|scope| scope.exchange_id.clone());
-                                    self.failed_parking_reason = Some(
+                                    parked_failure.reason = Some(
                                         "The original turn settled, but the steer was not sent."
                                             .into(),
                                     );
@@ -845,6 +813,7 @@ impl Session {
                                     "preflight rejection is handled without fencing execution"
                                 ),
                             }
+                            self.parked_failure = Some(parked_failure);
                             stop_collect_spawn(running_stops, command_id, retained, services);
                         }
                     }

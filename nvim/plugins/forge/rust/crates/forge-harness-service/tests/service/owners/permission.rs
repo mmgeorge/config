@@ -54,7 +54,7 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
     initialization.permission_file = Some(path.display().to_string());
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     let (session, _store) = client.open_with(initialization).await?;
@@ -135,8 +135,11 @@ struct CheckEditing {
 async fn check_editing_refreshes_the_active_turn() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.submit("Review the orchard schedule").await?;
     let mut turn = turns.recv().await.context("missing first turn")?;
     let tool = "check_definition_edit";
@@ -194,8 +197,11 @@ async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
 
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.client
         .rpc(Some(&test.session), SetCheckEditing { enabled: true })
         .await?;
@@ -238,7 +244,7 @@ async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
 
 #[tokio::test]
 async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
@@ -264,7 +270,7 @@ async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Re
 
 #[tokio::test(start_paused = true)]
 async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.provider()
         .turn([
             TestPromptStep::CompactionStarted {
@@ -308,7 +314,7 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
 #[tokio::test(start_paused = true)]
 async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> Result<()> {
     use forge_harness::session::WriteScope;
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
@@ -368,7 +374,7 @@ fn running_tool(written: &std::path::Path) -> Result<Vec<TestPromptStep>> {
 #[tokio::test(start_paused = true)]
 async fn stop_during_write_drain_discards_earlier_submit_before_resuming() -> Result<()> {
     use forge_harness::protocol::input::{ApplyInput, GetInput, InputIntent};
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let written = test.state.path().join("written.txt");
     test.provider().turn(running_tool(&written)?).await?;
     test.submit("Hold an approved tool").await?;
@@ -425,7 +431,7 @@ async fn stop_during_write_drain_discards_earlier_submit_before_resuming() -> Re
 
 #[tokio::test(start_paused = true)]
 async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let written = test.state.path().join("written.txt");
     test.provider().turn(running_tool(&written)?).await?;
     let prompt = test.submit("Write before switching to read-only").await?;
@@ -454,7 +460,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_reply() -> Result<()>
 {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let attachment = test.state.path().join("input.txt");
     std::fs::write(&attachment, "attached evidence")?;
     let original = "Keep my original request";
@@ -533,8 +539,11 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
             Ok(())
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     let client = &mut test.client;
     client.submit(session, "original", "Hold this turn").await?;
@@ -579,8 +588,11 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
             }
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let client = &mut test.client;
     let first = test.session.as_str();
     let sibling = client

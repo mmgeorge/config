@@ -1,8 +1,8 @@
 //! Host publications retain their resolved owner independently of native transport.
 use crate::session::provider::ScopeOwner;
 
-use super::session_execution::{InputPresentation, QueueItem};
 use super::{EventScope, InvocationScope, ProviderEvent};
+use forge_exchange::input::InputRoute;
 pub use forge_provider_api::events::EventDeliveryError;
 
 /// Observe host state and derive host effects without granting native publication authority.
@@ -55,6 +55,114 @@ impl HarnessEvent {
         match self {
             Self::Native { event, .. } => event.observed_at_ms(fallback),
             Self::Host { .. } => fallback,
+        }
+    }
+}
+
+/// Deliver original-owner activity or an actually committed input receipt to the session owner.
+#[derive(Clone, Debug)]
+pub(crate) enum QueueItem {
+    /// Apply native or host activity through its canonical reducer.
+    Event(HarnessEvent),
+    /// Persist a committed physical child effect independently of native or foreground lifetimes.
+    HostFileChange {
+        binding_id: forge_provider_api::BindingId,
+        scope: InvocationScope,
+        change: crate::session::tools::lsp::HostFileChange,
+    },
+    /// Apply input presentation only after the original provider acceptance succeeded.
+    InputAcceptance {
+        scope: InvocationScope,
+        receipt: std::sync::Arc<super::submission::Submission>,
+        presentation: InputPresentation,
+    },
+}
+impl QueueItem {
+    /// Append `following` to this observation when both are adjacent output for one native item.
+    ///
+    /// Output deltas queue faster than the owner publishes them while a publication is in
+    /// flight. Merging neighbours there keeps the owner's work proportional to the publication
+    /// rate. The merged observation takes the later publication position.
+    pub fn coalesce_output(&mut self, following: &QueueItem) -> bool {
+        let (
+            Self::Event(HarnessEvent::Native {
+                source,
+                scope,
+                event,
+            }),
+            Self::Event(HarnessEvent::Native {
+                source: following_source,
+                scope: following_scope,
+                event: following_event,
+            }),
+        ) = (self, following)
+        else {
+            return false;
+        };
+        if source.binding_id != following_source.binding_id
+            || scope != following_scope
+            || !event.coalesce_output(following_event)
+        {
+            return false;
+        }
+        source.sequence = following_source.sequence;
+        true
+    }
+
+    /// Queue `observation`, merging it into the last queued output delta where it continues it.
+    pub fn retain_in(queue: &mut std::collections::VecDeque<Self>, observation: Self) {
+        if queue
+            .back_mut()
+            .is_some_and(|last| last.coalesce_output(&observation))
+        {
+            return;
+        }
+        queue.push_back(observation);
+    }
+
+    /// Get the immutable owner captured before input dispatch or event publication.
+    pub fn scope(&self) -> EventScope {
+        match self {
+            Self::Event(event) => event.scope().clone(),
+            Self::InputAcceptance { scope, .. } | Self::HostFileChange { scope, .. } => {
+                scope.clone().into()
+            }
+        }
+    }
+}
+
+/// Preserve the user-visible role of an accepted input independently of provider notifications.
+#[derive(Clone, Debug)]
+pub(crate) enum InputPresentation {
+    /// Append typed input delivered to the original active exchange.
+    Message {
+        turn: forge_provider_api::forge::TurnInput,
+        text: String,
+        delivery: InputRoute,
+    },
+    /// Append the accepted workflow entry and its original instruction.
+    TaskStarted {
+        start: crate::session::TaskStart,
+        prompt: String,
+    },
+}
+
+/// Carry native sequence evidence separately from host-generated publications.
+#[derive(Debug)]
+pub(crate) struct ProviderObservation {
+    pub(crate) event: QueueItem,
+    pub(crate) native: Option<(
+        forge_provider_api::BindingId,
+        forge_provider_api::EventSequence,
+    )>,
+}
+
+impl ProviderObservation {
+    /// Wrap a host publication without assigning a native stream position.
+    pub(crate) fn host(event: HarnessEvent) -> Self {
+        Self {
+            event: QueueItem::Event(event),
+            native: None,
         }
     }
 }
@@ -247,28 +355,19 @@ impl HarnessEventSink {
         }
         Ok(())
     }
-    /// Publish a resolved event and retain the existing asynchronous call contract.
-    pub async fn send_wait(&self, event: HarnessEvent) -> Result<(), EventDeliveryError> {
-        self.send(event)
-    }
-    /// Preserve direct acceptance receipts while forwarding owner publications.
-    pub async fn send_observation(&self, observation: QueueItem) -> Result<(), EventDeliveryError> {
-        self.try_send_observation(observation)
-            .map_err(EventDeliveryError::from)
-    }
     /// Publish durable native acceptance directly to the session input owner.
-    pub(crate) async fn send_acceptance(
+    pub(crate) fn send_acceptance(
         &self,
         scope: InvocationScope,
         receipt: std::sync::Arc<super::submission::Submission>,
         presentation: InputPresentation,
     ) -> Result<(), EventDeliveryError> {
-        self.send_observation(QueueItem::InputAcceptance {
+        self.try_send_observation(QueueItem::InputAcceptance {
             scope,
             receipt,
             presentation,
         })
-        .await
+        .map_err(EventDeliveryError::from)
     }
     /// Publish a host effect under this capability's immutable owner.
     pub async fn send_host(&self, event: HostEvent) -> Result<(), EventDeliveryError> {
@@ -292,18 +391,18 @@ pub struct HarnessEventStream {
 }
 impl HarnessEventStream {
     /// Receive the next original-owner publication.
-    pub async fn recv(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
+    pub(crate) async fn recv(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
         self.receiver.recv().await.transpose()
     }
     /// Drain one available publication.
-    pub fn try_recv(&mut self) -> Result<QueueItem, EventDeliveryError> {
+    pub(crate) fn try_recv(&mut self) -> Result<QueueItem, EventDeliveryError> {
         self.receiver.try_recv().map_err(|error| match error {
             tokio::sync::mpsc::error::TryRecvError::Empty => EventDeliveryError::Empty,
             tokio::sync::mpsc::error::TryRecvError::Disconnected => EventDeliveryError::Closed,
         })?
     }
     /// Distinguish no available publication from a delivery failure.
-    pub fn try_next(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
+    pub(crate) fn try_next(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
         match self.try_recv() {
             Ok(event) => Ok(Some(event)),
             Err(EventDeliveryError::Empty | EventDeliveryError::Closed) => Ok(None),

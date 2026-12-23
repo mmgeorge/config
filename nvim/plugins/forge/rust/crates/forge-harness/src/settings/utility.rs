@@ -205,17 +205,17 @@ mod tests {
         chosen.auto_compaction.enabled = false;
         let mut edit = request(directory.path(), defaults(), Some(chosen), Some(0));
         edit.scope = Some(SettingScope::User);
-        apply(forge_test::provider::catalog(), edit).unwrap();
+        apply(forge_provider_fixtures::catalog(), edit).unwrap();
         let mut global = defaults();
         global.models.get_mut("codex").unwrap().model = "orchard".into();
         apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(global), Some(1)),
         )
         .unwrap();
         let mut read = request(directory.path(), defaults(), None, None);
         let user = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), None, None),
         )
         .unwrap();
@@ -223,7 +223,7 @@ mod tests {
         assert!(!user.settings.auto_compaction.enabled);
         read.scope = Some(SettingScope::Global);
         assert!(
-            apply(forge_test::provider::catalog(), read)
+            apply(forge_provider_fixtures::catalog(), read)
                 .unwrap()
                 .settings
                 .auto_compaction
@@ -236,13 +236,13 @@ mod tests {
     fn commit_preferences_are_independent() {
         let directory = tempfile::tempdir().unwrap();
         let original = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(defaults()), Some(0)),
         )
         .unwrap();
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
-        let seeded = apply(forge_test::provider::catalog(), commit).unwrap();
+        let seeded = apply(forge_provider_fixtures::catalog(), commit).unwrap();
         assert_eq!(
             seeded.settings.models["codex"].model,
             original.settings.models["codex"].model
@@ -256,9 +256,9 @@ mod tests {
             Some(seeded.revision),
         );
         commit.purpose = Purpose::Commit;
-        apply(forge_test::provider::catalog(), commit).unwrap();
+        apply(forge_provider_fixtures::catalog(), commit).unwrap();
         let background = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), None, None),
         )
         .unwrap();
@@ -269,7 +269,7 @@ mod tests {
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
         assert_eq!(
-            apply(forge_test::provider::catalog(), commit)
+            apply(forge_provider_fixtures::catalog(), commit)
                 .unwrap()
                 .settings
                 .models["codex"]
@@ -291,7 +291,7 @@ mod tests {
             .insert("antigravity".into(), choice("default", None));
         let mut read = request(directory.path(), baseline.clone(), None, None);
         read.purpose = Purpose::Commit;
-        let mut snapshot = apply(forge_test::provider::catalog(), read).unwrap();
+        let mut snapshot = apply(forge_provider_fixtures::catalog(), read).unwrap();
         for provider in ["claude", "antigravity", "codex", "copilot"] {
             let mut selected = snapshot.settings.clone();
             selected.provider = Some(provider.into());
@@ -302,10 +302,10 @@ mod tests {
                 Some(snapshot.revision),
             );
             save.purpose = Purpose::Commit;
-            apply(forge_test::provider::catalog(), save).unwrap();
+            apply(forge_provider_fixtures::catalog(), save).unwrap();
             let mut read = request(directory.path(), baseline.clone(), None, None);
             read.purpose = Purpose::Commit;
-            snapshot = apply(forge_test::provider::catalog(), read).unwrap();
+            snapshot = apply(forge_provider_fixtures::catalog(), read).unwrap();
             assert_eq!(snapshot.settings.provider.as_deref(), Some(provider));
         }
     }
@@ -323,12 +323,12 @@ mod tests {
             provider: None,
         };
         apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(legacy), Some(0)),
         )
         .unwrap();
         let result = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), None, None),
         )
         .unwrap();
@@ -343,7 +343,7 @@ mod tests {
         let mut chosen = defaults();
         chosen.provider = Some("copilot".into());
         let saved = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(chosen), Some(0)),
         )
         .unwrap();
@@ -352,7 +352,7 @@ mod tests {
         changed.provider = None;
         let revision = Some(saved.revision);
         let result = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(changed), revision),
         )
         .unwrap();
@@ -366,7 +366,7 @@ mod tests {
         let mut chosen = defaults();
         chosen.provider = Some("antigravity".into());
         let error = apply(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             request(directory.path(), defaults(), Some(chosen), Some(0)),
         )
         .expect_err("antigravity cannot run Background sessions");

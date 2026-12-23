@@ -103,32 +103,32 @@ impl SessionControl {
             .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
         let (request, registry, pending_fork) = {
             let lock_started = Instant::now();
-            let mut broker = self.broker.lock().await;
+            let session_state = self.session_state.lock().await;
             tracing::info!(
                 event_name = "startup.provider",
                 session_id,
                 phase = "broker_lock_wait",
                 duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
             );
-            if !Arc::ptr_eq(&provider, &broker.provider_handle()) {
+            if !Arc::ptr_eq(&provider, &session_state.provider_handle()) {
                 return Err(ProviderLifecycleFailure::GenerationChanged);
             }
             let prepare_started = Instant::now();
-            let request = broker.interactive_open_request().map_err(|error| {
+            let request = session_state.interactive_open_request().map_err(|error| {
                 lifecycle_failure(
                     forge_provider_api::ProviderOperation::ThreadOpen,
                     forge_provider_api::ProviderFailureKind::Persistence,
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                     error,
                 )
             })?;
             let pending_fork = request
                 .as_ref()
-                .and_then(|target| broker.pending_native_fork(target));
-            let registry = broker.execution_registry();
+                .and_then(|target| session_state.pending_native_fork(target));
+            let registry = session_state.execution_registry();
             let prepared = (request, registry, pending_fork);
-            drop(broker);
+            drop(session_state);
             tracing::info!(
                 event_name = "startup.provider",
                 session_id,
@@ -147,7 +147,7 @@ impl SessionControl {
                 lifecycle_failure(
                     forge_provider_api::ProviderOperation::ThreadOpen,
                     forge_provider_api::ProviderFailureKind::Protocol,
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                     error,
                 )
@@ -157,7 +157,7 @@ impl SessionControl {
                 lifecycle_failure(
                     forge_provider_api::ProviderOperation::ThreadOpen,
                     forge_provider_api::ProviderFailureKind::Persistence,
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                     error,
                 )
@@ -213,7 +213,7 @@ impl SessionControl {
                 }
             }
             request.provider_session_id = Some(copied.provider_session_id.clone());
-            self.broker
+            self.session_state
                 .lock()
                 .await
                 .retain_native_fork_identity(copied.provider_session_id)
@@ -300,7 +300,7 @@ impl SessionControl {
             let session_id = controller.observer.session_id();
             let catalog_started = Instant::now();
             let inherited_model_catalog = controller
-                .broker
+                .session_state
                 .lock()
                 .await
                 .inherited_model_catalog()
@@ -410,7 +410,7 @@ impl SessionControl {
 
     /// Attach one listener to the current inbox, collecting the previous listener first.
     ///
-    /// The caller never waits on the broker; the listener installs the generation's root intake.
+    /// The caller never waits on the session state; the listener installs the generation's root intake.
     async fn attach_provider_events(
         self: &Arc<Self>,
         provider: &Arc<crate::session::provider::Provider>,
@@ -448,22 +448,22 @@ impl SessionControl {
         }
         let session_id = self.observer.session_id().to_owned();
         let controller = Arc::downgrade(self);
-        let broker = Arc::clone(&self.broker);
+        let session_state = Arc::clone(&self.session_state);
         let provider = Arc::clone(provider);
         let events = inbox.clone();
         let task = tokio::spawn(async move {
             let result: Result<()> = async {
                 // Routing attaches this listener before every session request, including local
-                // policy commands that must not wait on a busy session's broker. The listener
+                // policy commands that must not wait on a busy session's session state. The listener
                 // therefore installs root intake itself; the inbox buffers events meanwhile.
                 let registry = {
-                    let mut broker = broker.lock().await;
+                    let session_state = session_state.lock().await;
                     // A replaced generation installs its own intake through provider
                     // initialization, so a stale caller snapshot installs nothing.
-                    Arc::ptr_eq(&provider, &broker.provider_handle())
-                        .then(|| broker.execution_registry())
+                    Arc::ptr_eq(&provider, &session_state.provider_handle())
+                        .then(|| session_state.execution_registry())
                 };
-                drop(broker);
+                drop(session_state);
                 drop(provider);
                 if let Some(registry) = registry {
                     registry
@@ -531,10 +531,7 @@ impl SessionControl {
                     // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
                     if let Err(secondary) = controller.publications.publish(
                         ProviderNotice::error(
-                            format!(
-                                "Session observation failed: {}",
-                                crate::history::error_message(&primary)
-                            ),
+                            format!("Session observation failed: {}", primary.display_message()),
                             None,
                         )
                         .event(session_id),
@@ -627,7 +624,7 @@ mod tests {
         let failure = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
             forge_provider_api::ProviderFailureKind::Persistence,
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
         );
@@ -643,7 +640,7 @@ mod tests {
         let primary = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
             forge_provider_api::ProviderFailureKind::Persistence,
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
         );
@@ -674,7 +671,7 @@ mod tests {
         let failure = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
             forge_provider_api::ProviderFailureKind::Persistence,
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
         );

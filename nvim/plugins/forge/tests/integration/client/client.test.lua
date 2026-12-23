@@ -86,7 +86,7 @@ local function mock_host(on_request)
             provider_registry = host.provider_registry } })
         elseif request.method == "session.initialize" then
           host.initialize_params = request.params
-          host.emit({ id = request.id, result = {} })
+          host.emit({ id = request.id, result = host.initial_session or {} })
         elseif request.method == "host.shutdown" then
           if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
         elseif request.method ~= "host.transport.consumed" then
@@ -120,6 +120,30 @@ T["session initialization reports plugin source locations"] = function()
     forge_rust = vim.fs.joinpath(root, "rust"),
     documentation = vim.fs.joinpath(root, "contributing", "README.md"),
   })
+end
+
+T["warm initialization reads the current initial session"] = function()
+  local client = require("forge.client")
+  local resume
+  local host = mock_host(function(request)
+    eq(request.method, "session.resume")
+    eq(request.session_id, "greenhouse")
+    resume = request
+  end)
+  host.initial_session = { session = { id = "greenhouse" }, runtime_epoch = "garden-owner", snapshot_revision = 1 }
+  local opened, failure
+  client.session_initialize(function(result, err) opened, failure = result, err end)
+  wait_until(function() return opened or failure end, "initial session never opened")
+  eq(opened, host.initial_session)
+
+  local current
+  client.session_initialize(function(result, err) current, failure = result, err end)
+  wait_until(function() return resume or failure end, "warm initialization never requested the active session")
+  local latest = { session = { id = "greenhouse" }, runtime_epoch = "garden-owner", snapshot_revision = 2 }
+  host.emit({ id = resume.id, result = latest })
+  wait_until(function() return current or failure end, "warm initialization never completed")
+  eq(current, latest)
+  eq(host.launches, 1)
 end
 
 T["host startup rejects a missing provider registry"] = function()
@@ -449,12 +473,13 @@ T["a replaced session ignores the previous owner reply"] = function()
   session.harness_by_id.garden = snapshot("replacement", 1)
   host.emit({ id = requests[2].id, result = snapshot("active", 3) })
   wait_until(delayed, "previous owner reply never arrived")
-  eq(client._client.snapshot_by_id.garden.runtime_epoch, "cached")
+  eq(client._client.owner_by_session.garden.runtime_epoch, "cached")
   eq(session.harness_by_id.garden.runtime_epoch, "replacement")
 end
 
 T["partial history clearing retires only cleared views"] = function()
   local client, session = require("forge.client"), require("forge.session")
+  require("forge.views.harness")
   local navigation = require("forge.views.harness.session_navigation")
   local executable = "garden-history-fixture"
   local notices = notify.capture()
@@ -584,6 +609,7 @@ T["command_reconciliation"] = function()
   assert(continued == 1, "duplicate acknowledgement resumed twice")
 
   local command = require("forge.command")
+  local client = require("forge.client")
   local broker = mock_client.new()
   local requests, outcome = {}, {}
   vim.defer_fn = function() error("command recovery installed a polling timer") end
@@ -592,7 +618,7 @@ T["command_reconciliation"] = function()
     if sending then sending(broker.generation) end
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
-  command.dispatch(transport, "session", "session.active.rename", { name = "New name" },
+  command.dispatch(client, transport, "session", "session.active.rename", { name = "New name" },
     function(result, failure) outcome[#outcome + 1] = { result = result, failure = failure } end)
   requests[1].callback(nil, "lost acknowledgement")
   assert(requests[2].method == "session.active.command.status.get", "unknown delivery replayed the mutation")
@@ -605,12 +631,12 @@ T["command_reconciliation"] = function()
   requests[1].callback({ name = "New name" })
   broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
   assert(#outcome == 1 and #requests == 3 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
-  command.dispatch(transport, "session", "session.active.rename", { name = "Uncertain" },
+  command.dispatch(client, transport, "session", "session.active.rename", { name = "Uncertain" },
     function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
   broker.generation = 2
   requests[4].callback(nil, "host stopped")
   assert(#requests == 4 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
-  command.dispatch(transport, "session", "session.active.question.answer", {
+  command.dispatch(client, transport, "session", "session.active.question.answer", {
     command = { operation_id = "question-intent", question_id = "question", revision = 1, action = { kind = "skip" } },
   }, function() end)
   assert(requests[#requests].params._command.id == "question-intent", "question command changed recovery identity")
@@ -620,7 +646,7 @@ T["command_reconciliation"] = function()
   -- A recovered plan mutation may need one readback through its original review route.
   local offset = #requests
   local reviewed = {}
-  command.dispatch(transport, "session", "session.active.plan.entity.rename", {
+  command.dispatch(client, transport, "session", "session.active.plan.entity.rename", {
     review_document = { id = "review" }, plan_id = "plan", entity_id = "entity", name = "Renamed",
   }, function(result, failure) reviewed[#reviewed + 1] = { result = result, failure = failure } end, true)
   requests[offset + 1].callback(nil, "lost response")
@@ -634,7 +660,7 @@ T["command_reconciliation"] = function()
   -- Completion arriving during the status read must wake the retained waiter.
   offset = #requests
   local raced = 0
-  command.dispatch(transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
+  command.dispatch(client, transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
   requests[offset + 1].callback(nil, "lost response")
   broker:publish("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 }, "session")
   requests[offset + 2].callback({ state = "active" })
@@ -643,18 +669,15 @@ T["command_reconciliation"] = function()
   assert(raced == 1 and broker:subscriber_count() == 0)
 end
 
-T["active_stop_invalidates_the_matching_session_snapshot"] = function()
+T["active_stop_invalidates_the_matching_session_owner"] = function()
   local client = require("forge.client")
   local host
   local request_seen
-  local cached = {
-    session = { id = "stopped-session" },
-    runtime_epoch = "epoch-a",
-  }
+
   host = mock_host(function(request)
     request_seen = request
-    client._client.snapshot = cached
-    client._client.snapshot_by_id["stopped-session"] = cached
+    client._client.initial_session_id = "stopped-session"
+    client._client.owner_by_session["stopped-session"] = { runtime_epoch = "epoch-a", snapshot_revision = 1 }
     host.emit({ id = request.id, result = { stopped = request.session_id, runtime_epoch = "epoch-a" } })
   end)
   local completion
@@ -666,8 +689,8 @@ T["active_stop_invalidates_the_matching_session_snapshot"] = function()
   eq(request_seen.session_id, "stopped-session")
   eq(completion.failure, nil)
   eq(completion.result, { stopped = "stopped-session", runtime_epoch = "epoch-a" })
-  eq(client._client.snapshot, nil)
-  eq(client._client.snapshot_by_id["stopped-session"], nil)
+  eq(client.stopped_initial_session_id(), "stopped-session")
+  eq(client._client.owner_by_session["stopped-session"], nil)
 end
 
 return T

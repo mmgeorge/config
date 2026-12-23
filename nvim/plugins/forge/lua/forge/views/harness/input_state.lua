@@ -1,6 +1,6 @@
 local M = {}
 local client = require("forge.client")
-local input_rpc = require("forge.rpc.input")
+local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
 local command = require("forge.command")
 
@@ -266,7 +266,7 @@ function M.refresh(state)
   end
   if input.refreshing then return end
   input.refreshing = true
-  input_rpc.get(input.session_id, function(result, failure)
+  rpc.active.input_get(input.session_id, {}, function(result, failure)
     if state.input ~= input then return end
     input.refreshing = false
     if not owns_input(state, input) then return end
@@ -318,7 +318,7 @@ function M.perform(state, action, callback, target, restore, placement)
   -- A submission follows the queue control of the moment its key was pressed: the host resumes a
   -- paused queue only for a submission that follows the pause.
   local control = draft and input.submission_fence or input
-  input_rpc.apply(input.session_id, input_rpc.operation(control, action, target, id), function(result, failure, detail)
+  rpc.active.input_apply(input.session_id, command.input_request(control, action, target, id), function(result, failure, detail)
     if completed then return end
     completed = true
     local waiters = {}
@@ -528,11 +528,11 @@ end
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
 ---@param authored? ForgePromptDraft Exact composer draft when indexed delivery differs from it.
----@param placement? ForgeAttachmentPlacement[]
-function M.submit(state, text, attachments, intent, config, callback, restore, target, authored, placement)
-  local message = { id = command.identity(), text = text, attachments = attachments,
+---@param draft ForgePromptDraft
+function M.submit(state, draft, intent, config, callback, restore, authored, target)
+  local message = { id = command.identity(), text = draft.text, attachments = draft.attachments,
     purpose = { kind = "user" }, config = config, intent = intent, authored = state.prompt_recall and authored or nil }
-  M.perform(state, { kind = "submit", message = message }, callback, target, restore, placement)
+  M.perform(state, { kind = "submit", message = message }, callback, target, restore, draft.placement)
   return message.id
 end
 

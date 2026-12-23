@@ -15,16 +15,22 @@ pub(super) async fn route(
     operation: Route,
     repositories: &Arc<forge_git::store::RepositoryStore>,
     writer: &forge_git::writer::GitWriteService,
-    prepared: &forge_git::prepared::PreparedWrites,
+    reservations: &forge_git::reservations::WriteReservations,
     mut request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
     match operation {
         Route::RepositoryWrite => {
             let params = request.take_params()?;
-            let response =
-                crate::rpc::git::request(repositories, writer, prepared, params, request.id, sink)
-                    .await?;
+            let response = crate::rpc::git::request(
+                repositories,
+                writer,
+                reservations,
+                params,
+                request.id,
+                sink,
+            )
+            .await?;
             sink.send_response(response).await?;
         }
         Route::RepositoryRevisionList => {

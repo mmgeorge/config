@@ -274,7 +274,7 @@ impl SqliteStore {
         Ok(
             self.commit_question_answer(&permit, &request, &|answer, workspace, provider| {
                 answer.prepare_prompt(
-                    forge_test::provider::catalog(),
+                    forge_provider_fixtures::catalog(),
                     &data_root,
                     workspace,
                     session_id,

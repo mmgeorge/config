@@ -69,7 +69,7 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
             },
         )
         .await?;
-    let execution_registry = controller.broker.lock().await.execution_registry();
+    let execution_registry = controller.session_state.lock().await.execution_registry();
     let engine = execution_registry
         .owner(crate::session::provider::ThreadOwner::root(&session))
         .await?;

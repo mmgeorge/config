@@ -54,7 +54,10 @@ async fn start_goal(client: &mut Client, session: &str) -> Result<()> {
     Ok(())
 }
 
-async fn send_answer(test: &mut Test, question: &QuestionRecord) -> Result<QuestionSnapshot> {
+async fn send_answer(
+    test: &mut SessionFixture,
+    question: &QuestionRecord,
+) -> Result<QuestionSnapshot> {
     test.client.rpc(Some(&test.session), answer(question)).await
 }
 
@@ -77,7 +80,7 @@ fn answer(question: &QuestionRecord) -> AnswerBatch {
 #[tokio::test]
 async fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomically() -> Result<()>
 {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.provider().turn([ask(false)]).await?;
     test.chat("Discuss the point system").await?;
     let original = pending(&mut test.client, &test.session).await?;
@@ -129,7 +132,7 @@ async fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomic
 
 #[tokio::test]
 async fn required_goal_answer_is_delivered_once_and_replay_keeps_its_receipt() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.provider().turn([ask(true)]).await?;
     start_goal(&mut test.client, &test.session).await?;
     let question = pending(&mut test.client, &test.session).await?;
@@ -195,7 +198,7 @@ async fn plan(client: &mut Client, session: &str) -> Result<()> {
 async fn waiting_question_shows_the_answer_before_native_completion() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("answer & source.txt"), "Points policy")?;
-    let mut test = Test::new().state(root.into()).await?;
+    let mut test = SessionFixture::builder().state(root.into()).open().await?;
     let transcript = super::super::projection::Transcript::open(&test, Default::default()).await?;
     test.provider()
         .turn([
@@ -243,8 +246,8 @@ async fn waiting_question_shows_the_answer_before_native_completion() -> Result<
     test.shutdown().await
 }
 
-async fn plan_awaiting_answer() -> Result<(Test, QuestionRecord, String)> {
-    let mut test = Test::new().await?;
+async fn plan_awaiting_answer() -> Result<(SessionFixture, QuestionRecord, String)> {
+    let mut test = SessionFixture::builder().open().await?;
     test.provider()
         .turn([ask(false), step::response("I will plan once you answer.")])
         .await?;
@@ -310,7 +313,11 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
     let state = test.state.clone();
     let session = test.session.clone();
     test.shutdown().await?;
-    let mut test = Test::new().state(state).resume(session).await?;
+    let mut test = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let state = test.client.state(&test.session).await?;
     assert_eq!(state.task_status(), Some(TaskStatus::Paused));
     let timeline = test.store.list_session_event(&test.session)?;
@@ -336,7 +343,7 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
 
 #[tokio::test]
 async fn a_stopped_goals_answer_skips_chat_and_follows_the_resumed_goal_once() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.provider()
         .turn([ask(false), step::barrier("working")])
         .await?;

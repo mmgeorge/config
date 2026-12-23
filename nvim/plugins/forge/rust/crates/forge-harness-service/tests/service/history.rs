@@ -43,7 +43,7 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
 
 #[tokio::test]
 async fn an_empty_source_leaves_no_saved_fork() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = test.session.as_str();
     assert!(
         test.client
@@ -57,7 +57,7 @@ async fn an_empty_source_leaves_no_saved_fork() -> Result<()> {
 
 #[tokio::test]
 async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let source = test.session.as_str();
     let hold = test.client.hold_turn(source).await?;
     for aside in [false, true] {
@@ -102,7 +102,7 @@ async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
 
 #[tokio::test]
 async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.chat("Catalog the seed stock").await?;
     let source = test.session.as_str();
     test.client
@@ -133,7 +133,7 @@ async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
 
 #[tokio::test]
 async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let session = test.session.as_str();
     let store = &test.store;
@@ -170,7 +170,7 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
 
 #[tokio::test]
 async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let first = test.chat("First prompt").await?;
     undo(&mut test.client, &test.session, &first.id, &first.id).await?;
     test.chat("Different prompt").await?;
@@ -190,7 +190,7 @@ async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
 
 #[tokio::test]
 async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let session = test.session.as_str();
     let store = &test.store;
@@ -250,7 +250,7 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
 #[tokio::test]
 async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> Result<()> {
     for target in [0, 1] {
-        let mut test = forge_test::Test::new().await?;
+        let mut test = forge_test::SessionFixture::builder().open().await?;
         test.chat("A settled exchange").await?;
         let client = &mut test.client;
         let session = test.session.as_str();
@@ -288,7 +288,7 @@ async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> R
 
 #[tokio::test]
 async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.chat("An ordinary prompt").await?;
     let session = &test.session;
     let store = &test.store;

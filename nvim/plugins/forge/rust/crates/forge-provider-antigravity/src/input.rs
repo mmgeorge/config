@@ -179,9 +179,11 @@ impl AcpConnection {
                     });
                 }
                 if let Some(receipt) = receipt {
-                    receipt.record_rejected(ProviderError::NotConsumed).await?;
+                    receipt
+                        .record_rejected(ProviderError::InputNotConsumed(None))
+                        .await?;
                 }
-                return Err(ProviderError::NotConsumed);
+                return Err(ProviderError::InputNotConsumed(None));
             }
             Err(error) => Err(crate::error::acp(error, operation)),
         };

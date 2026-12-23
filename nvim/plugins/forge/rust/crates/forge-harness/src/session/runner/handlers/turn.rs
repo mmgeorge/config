@@ -57,7 +57,7 @@ impl Session {
         wake: ForegroundInput,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -117,7 +117,7 @@ impl Session {
                     Ok(()) => {
                         runtime
                             .update(
-                                broker,
+                                session_state,
                                 *signal,
                                 publication,
                                 if self.inbox.commands.storage_unavailable() {
@@ -160,11 +160,11 @@ impl Session {
                         } = runtime;
                         // Settlement commits the turn's final state, so it runs on the blocking pool.
                         let (outcome, catalog) = {
-                            let mut broker = broker.clone().lock_owned().await;
+                            let mut session_state = session_state.clone().lock_owned().await;
                             let settled = tokio::task::spawn_blocking(move || {
                                 (
-                                    broker.finish_foreground(transaction),
-                                    broker.provider_session_settings(),
+                                    session_state.finish_foreground(transaction),
+                                    session_state.provider_session_settings(),
                                 )
                             })
                             .await;
@@ -232,7 +232,7 @@ impl Session {
                 }
                 // Keep reading inputs while the worker retires approvals and outstanding effects.
                 self.execution_stop_begin(services);
-                let permissions = broker.lock().await.permission_coordinator();
+                let permissions = session_state.lock().await.permission_coordinator();
                 failed_foregrounds.spawn(collect_failed_foreground(
                     Some(runtime),
                     error,
@@ -255,7 +255,7 @@ impl Session {
         wake: Option<Result<FailedForeground, tokio::task::JoinError>>,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -280,7 +280,7 @@ impl Session {
                 } = collected;
                 let mut finalization = Vec::new();
                 if let Some(settlement) = stopped_settlement
-                    && let Err(error) = broker
+                    && let Err(error) = session_state
                         .lock()
                         .await
                         .release_failed_host_settlement(&settlement)
@@ -291,15 +291,15 @@ impl Session {
                     }
                 }
                 if stop.is_some() {
-                    if broker.lock().await.stopped_close_pending() {
-                        let checkpoint = broker.lock().await.prepare_stopped_checkpoint();
+                    if session_state.lock().await.stopped_close_pending() {
+                        let checkpoint = session_state.lock().await.prepare_stopped_checkpoint();
                         let result = match checkpoint {
                             Ok(checkpoint) => {
                                 let captured = match checkpoint {
                                     Some(job) => Some(job.run().await),
                                     None => None,
                                 };
-                                broker.lock().await.finish_stopped_close(
+                                session_state.lock().await.finish_stopped_close(
                                     captured,
                                     runtime.as_mut().map(|runtime| &mut runtime.transaction),
                                 )
@@ -318,7 +318,7 @@ impl Session {
                             }
                         }
                     } else if let Some(runtime) = runtime.as_mut()
-                        && let Err(error) = broker
+                        && let Err(error) = session_state
                             .lock()
                             .await
                             .record_stopped_native_checkpoint(&mut runtime.transaction)
@@ -419,7 +419,7 @@ impl Session {
                         cause = code,
                         "reject prompts waiting on failed interruption"
                     );
-                    for queued in state.pending.drain(..) {
+                    if let Some(queued) = state.staged_turn.take() {
                         notify(
                             queued.completion,
                             queued.id,
@@ -448,52 +448,6 @@ impl Session {
                 );
             }
             None => {}
-        }
-        WakeEnd::Finished
-    }
-
-    /// Receive one owner event, or record that the owner inbox closed.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::runner) async fn event_wake(
-        &mut self,
-        env: &RunnerContext,
-        state: &mut RunnerState,
-        step: u64,
-        closed: &mut bool,
-        wake: Option<OwnerEvent>,
-    ) -> WakeEnd {
-        let RunnerContext { broker, .. } = env;
-        let checks_pending = state.checks_pending();
-        let RunnerState {
-            pending,
-            foreground,
-            command,
-            command_messages,
-            ..
-        } = state;
-        match wake {
-            Some(event) => {
-                self.receive(
-                    event,
-                    pending,
-                    OwnerIntake {
-                        checks_pending,
-                        active: command.as_mut(),
-                        foreground_target: foreground.as_ref().map(|turn| {
-                            crate::session::queue::StopTarget {
-                                foreground: turn.id,
-                                invocation: turn.transaction.invocation_scope().ok().flatten(),
-                            }
-                        }),
-                        steering: SteeringAdmission::from(foreground.as_ref()),
-                    },
-                    command_messages,
-                    broker,
-                    env.context(step),
-                )
-                .await
-            }
-            None => *closed = true,
         }
         WakeEnd::Finished
     }

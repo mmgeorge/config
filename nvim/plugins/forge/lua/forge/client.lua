@@ -17,6 +17,7 @@ local perf = require("forge.infra.perf")
 local launcher_for_test = nil
 local shutdown_autocmd = false
 local exiting = false
+local lsp_event, close_lsp
 local history_clearing = false
 local host_drain_timeout_ms = 3000
 local host_unix_collection_timeout_ms = 1000
@@ -27,21 +28,6 @@ local max_active_requests, reserved_control_requests = 256, 4
 
 ---@alias ForgeCallback fun(result?: any, error?: string, error_detail?: table)
 ---@alias ForgeSubscriber fun(event: string, payload: any, session_id?: string)
-
----@class ForgeBackgroundSelection
----@field provider? string Background provider; omitted means the active chat's provider.
----@field model string
----@field reasoning_effort? string
----@field service_tier? 'default'|'fast'|'ultrafast'
----@field auto_compaction? {enabled: boolean, threshold_tokens: integer}
-
----@class ForgeTextGenerationConfig
----@field provider {kind: string, command: string[]}
----@field model string
----@field reasoning_effort? string
----@field service_tier? 'default'|'fast'|'ultrafast'
----@field auto_compaction? {enabled: boolean, threshold_tokens: integer}
----@field data_root string
 
 ---@class ForgePendingRequest
 ---@field runtime_epoch? string Session owner observed when the request entered transport.
@@ -93,9 +79,9 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field runtime_ready boolean
 ---@field runtime_starting boolean
 ---@field runtime_initialize_callback ForgeCallback[]
----@field snapshot_by_id table<string, table>
----@field snapshot table?
----@field stopped_initial_session_id? string Initial session whose cached startup snapshot was retired.
+---@field owner_by_session table<string, {runtime_epoch?: string, snapshot_revision: integer}>
+---@field initial_session_id? string
+---@field initial_session_stopped? boolean
 ---@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
 ---@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
 ---@field observed_live_by_session table<string, {epoch: string, sequence: integer, timeline_revision: integer}>
@@ -130,8 +116,7 @@ local function host_state()
     draining = false,
     stop_callback = {},
     initialize_callback = {},
-    snapshot = nil,
-    snapshot_by_id = {},
+    owner_by_session = {},
     publication_by_session = {},
     live_publication_by_session = {},
     observed_live_by_session = {},
@@ -355,7 +340,7 @@ function M.provider_map()
 end
 
 ---@return string? failure
-local function ensure_provider_registry()
+function M.ensure_provider_registry()
   local client = host_state()
   local adoption = current_provider_registry(client)
   if not adoption then return "Forge host handshake did not provide a provider registry" end
@@ -402,6 +387,13 @@ local function session_fail_initialization(client, failure)
   end
 end
 
+--- Receive requests from this host for editor-owned language server work.
+---@param handle fun(event: string, payload: table, session_id: string, generation: integer)
+---@param close fun()
+function M.register_lsp(handle, close)
+  lsp_event, close_lsp = handle, close
+end
+
 ---Stop editor admission. Closing stdin hands accepted Status writes back to the host.
 local function host_stop_for_exit()
   exiting = true
@@ -409,6 +401,7 @@ local function host_stop_for_exit()
   if client.process and not client.draining then
     client.draining = true
     client.stop_reason = "Forge editor exited"
+    if close_lsp then close_lsp() end
     local ok, failure = pcall(client.process.write, client.process, nil)
     if not ok then require("forge.startup_log").write("host.disconnect.error", { error = tostring(failure) }) end
   end
@@ -616,21 +609,13 @@ local function accept_publication(client, message)
   return true
 end
 
----@param result table?
-local function retained_session_snapshot(result)
-  if not result or not result.attachment then return result end
-  local snapshot = vim.tbl_extend("force", {}, result)
-  snapshot.attachment = nil
-  return snapshot
-end
-
 ---@param client ForgeClient
 ---@param session_id? string
 ---@return string?
 local function session_epoch(client, session_id)
   if not session_id then return end
   local active = session.harness_by_id[session_id]
-  local cached = client.snapshot_by_id[session_id]
+  local cached = client.owner_by_session[session_id]
   return active and active.runtime_epoch or cached and cached.runtime_epoch
 end
 
@@ -773,7 +758,7 @@ local function host_dispatch_message(message, timing, replayed)
   end
   if message.event and not accept_publication(client, message) then return end
   if message.event == "lsp.request" or message.event == "lsp.cancel" or message.event == "lsp.mutation" then
-    require("forge.lsp.bridge").handle(message.event, message.payload, message.session_id, client.generation)
+    if lsp_event then lsp_event(message.event, message.payload, message.session_id, client.generation) end
     return
   end
   if message.event == "background_error" then
@@ -786,20 +771,6 @@ local function host_dispatch_message(message, timing, replayed)
     return
   end
   if message.event then
-    local event_snapshot = client.snapshot_by_id[message.session_id]
-    if event_snapshot and message.event == "questions_changed" then
-      local previous = event_snapshot.questions
-      if not previous or (message.payload.revision or 0) >= (previous.revision or 0) then
-        event_snapshot.questions = vim.deepcopy(message.payload)
-      end
-    elseif event_snapshot and (message.event == "plan_question" or message.event == "plan_question_updated") then
-      local plan = message.payload and message.payload.plan
-        event_snapshot.active_plan = plan and vim.deepcopy(plan) or nil
-    elseif event_snapshot and (message.event == "question" or message.event == "question_updated") then
-      event_snapshot.active_elicitation = vim.deepcopy(message.payload)
-    elseif event_snapshot and message.event == "question_answered" then
-      event_snapshot.active_elicitation = nil
-    end
     for _, subscriber in pairs(client.subscriber) do
       local ok, err = pcall(perf.trace, "harness", "ui.session.event", {
         event_type = message.event, session_id = message.session_id }, function()
@@ -831,24 +802,15 @@ local function host_dispatch_message(message, timing, replayed)
   else
     if message.result and pending.method == "session.active.stop" then
       local stopped_id = message.result.stopped
-      local cached = stopped_id and client.snapshot_by_id[stopped_id]
+      local cached = stopped_id and client.owner_by_session[stopped_id]
       if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then
-        client.snapshot_by_id[stopped_id] = nil
-        if client.snapshot and client.snapshot.session and client.snapshot.session.id == stopped_id then
-          client.snapshot = nil
-          client.stopped_initial_session_id = stopped_id
-        end
-      end
-    end
-    if pending.method == "session.active.prompt.history.record" then
-      local snapshot = pending.session_id and client.snapshot_by_id[pending.session_id]
-      if snapshot and not snapshot.prompt_recall and (message.result == nil or vim.islist(message.result)) then
-        snapshot.prompt_history = vim.deepcopy(message.result or {})
+        client.owner_by_session[stopped_id] = nil
+        if stopped_id == client.initial_session_id then client.initial_session_stopped = true end
       end
     end
     local result_session_id = message.result and message.result.session and message.result.session.id
     if result_session_id and pending.method ~= "session.transcript.get" then
-      local cached = client.snapshot_by_id[result_session_id]
+      local cached = client.owner_by_session[result_session_id]
       local current_epoch = session_epoch(client, result_session_id)
       local result_epoch = message.result.runtime_epoch
       local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
@@ -858,11 +820,12 @@ local function host_dispatch_message(message, timing, replayed)
         M.replay_publication(message.result)
         if not cached or cached.runtime_epoch ~= result_epoch
           or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
-          client.snapshot_by_id[result_session_id] = retained_session_snapshot(message.result)
+          client.owner_by_session[result_session_id] = {
+            runtime_epoch = result_epoch, snapshot_revision = message.result.snapshot_revision or 0,
+          }
         end
-        if pending.method == "session.resume" and client.stopped_initial_session_id == result_session_id then
-          client.snapshot = retained_session_snapshot(message.result)
-          client.stopped_initial_session_id = nil
+        if pending.method == "session.resume" and client.initial_session_id == result_session_id then
+          client.initial_session_stopped = nil
         end
       end
     end
@@ -957,15 +920,11 @@ local function session_send_initialize(callback, initialize_options, startup)
     end
     if result and result.storage_notice then vim.notify(result.storage_notice, vim.log.levels.WARN, { title = "Forge storage reset" }) end
     client.runtime_ready = true
-    local retained = retained_session_snapshot(result)
     if mode == "harness" then
-      client.snapshot = retained
-      client.stopped_initial_session_id = nil
+      client.initial_session_id = result and result.session and result.session.id
+      client.initial_session_stopped = nil
     end
-    local initialized_session_id = result and result.session and result.session.id
-    if initialized_session_id then client.snapshot_by_id[initialized_session_id] = retained end
     client[mode .. "_ready"] = true
-    if mode == "harness" then session.harness.ready = true end
     session_finish_initialize(mode, callback, result, nil)
   end
   local provider_launch_by_provider = {}
@@ -1098,11 +1057,11 @@ local function host_spawn(binary, callback, launch_token, lease)
     current.ready = false
     current.harness_ready = false
     current.runtime_ready = false
-    current.snapshot = nil
-    current.stopped_initial_session_id = nil
+    current.initial_session_id, current.initial_session_stopped = nil, nil
+    current.owner_by_session = {}
     current.starting = false
     current.draining = true
-    session.harness.ready = false
+    if close_lsp and not current.stop_reason then close_lsp() end
     local stop_reason = current.stop_reason or ("Forge host stopped (exit " .. tostring(result.code) .. ")")
     for _, subscriber in pairs(current.subscriber) do
       local ok, failure = pcall(subscriber, "host_stopped", { message = stop_reason, expected = current.stop_reason ~= nil })
@@ -1275,7 +1234,7 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
   local client = host_state()
   local mode = initialize_options and initialize_options.services_only and "runtime" or "harness"
   if client[mode .. "_ready"] and client.process then
-    local registry_failure = ensure_provider_registry()
+    local registry_failure = M.ensure_provider_registry()
     if registry_failure then callback(nil, registry_failure) return end
     if mode == "harness" then
       initialize_options = initialize_options or {}
@@ -1283,8 +1242,7 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
         M.session_create({ name = initialize_options.new_session_name, attachment = initialize_options.attachment }, callback)
         return
       end
-      local target = initialize_options.session_id or client.stopped_initial_session_id
-        or (initialize_options.attachment and client.snapshot and client.snapshot.session and client.snapshot.session.id)
+      local target = initialize_options.session_id or client.initial_session_id
       if target then
         M.request({ method = "session.resume", session_id = target,
           params = { session_id = target, attachment = initialize_options.attachment } }, callback)
@@ -1296,7 +1254,7 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
     vim.schedule(function()
       if generation ~= client.generation or not client[mode .. "_ready"] or not client.process then
         callback(nil, "Forge host generation changed during Harness startup", { code = "not_admitted" })
-      else callback(mode == "runtime" and { initialized = true } or client.snapshot or {}, nil) end
+      else callback(mode == "runtime" and { initialized = true } or {}, nil) end
     end)
     return
   end
@@ -1332,7 +1290,7 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
   M.host_start(function(_, failure, detail)
     if startup then startup.mark("host.ready", { error = failure }) end
     if failure then session_finish_initialize(mode, callback, nil, failure, detail) return end
-    local registry_failure = ensure_provider_registry()
+    local registry_failure = M.ensure_provider_registry()
     if registry_failure then session_finish_initialize(mode, callback, nil, registry_failure)
     else session_send_initialize(callback, initialize_options, startup) end
   end, true)
@@ -1341,95 +1299,8 @@ end
 ---Get the stopped initial session that the next explicit Harness open will resume.
 ---@return string?
 function M.stopped_initial_session_id()
-  return M._client and M._client.stopped_initial_session_id
-end
-
---- Resolve isolated generation launch settings from the loaded provider registry.
----@param selection? ForgeBackgroundSelection
----@return ForgeTextGenerationConfig? generation
----@return string? failure
-function M.generation_get_config(selection)
-  local harness_config = config.options.harness
-  local selected = session.harness.session
-  local provider = selection and selection.provider or selected and selected.provider or harness_config.provider
-  local configured = M.provider_map()[provider]
-  if not provider or not configured then return nil, "Unknown Harness provider: " .. tostring(provider) end
-  selection = selection or (config.options.background_generation or {})[provider]
-  if selection and (type(selection) ~= "table" or type(selection.model) ~= "string" or vim.trim(selection.model) == "") then
-    return nil, "Invalid Background-generation model for provider: " .. provider
-  end
-  ---@type ForgeTextGenerationConfig
-  local generation = {
-    provider = { kind = provider, command = vim.deepcopy(configured.command or {}) },
-    model = selection and selection.model
-      or (selected and selected.provider == provider and selected.model or harness_config.model),
-    reasoning_effort = selection and selection.reasoning_effort,
-    service_tier = selection and selection.service_tier or "default",
-    auto_compaction = selection and selection.auto_compaction,
-    data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
-  }
-  return generation
-end
-
---- Load registry defaults before resolving Background settings, without opening a conversation.
----@param callback fun(generation?: ForgeTextGenerationConfig, failure?: string)
----@param selection? ForgeBackgroundSelection
-function M.generation_config(callback, selection)
-  M.host_start(function(_, startup_failure)
-    if startup_failure then callback(nil, startup_failure) return end
-    local registry_failure = ensure_provider_registry()
-    if registry_failure then callback(nil, registry_failure) return end
-    callback(M.generation_get_config(selection))
-  end)
-end
-
----@param params table
----@param callback ForgeCallback
----@param on_model? fun(model: string) Receives the configured generation model before request dispatch.
----@param selection? ForgeBackgroundSelection
----@return fun() cancel Cancels this generation without stopping the shared host.
-function M.generation_request(params, callback, on_model, selection)
-  local repositories = require("forge.rpc")
-  local owner, finished, request_id = host_state(), false, nil
-  M.generation_config(function(generation, failure)
-    if finished then return end
-    if not generation then finished = true callback(nil, failure) return end
-    local effort = generation.reasoning_effort and (" · thinking " .. generation.reasoning_effort) or ""
-    local label = generation.model .. effort
-    if on_model then on_model(label .. " (" .. generation.provider.kind .. ")") end
-    request_id = repositories.repository_generation(vim.tbl_extend("force", params, { generation = generation }), function(...)
-      finished = true
-      callback(...)
-    end, function(progress)
-      if finished then return end
-      local event = progress.event
-      if not on_model or type(event) ~= "table" then return end
-      if event.kind == "runtime_resolved" and event.data then
-        label = (type(event.data.model) == "string" and event.data.model or generation.model) .. effort
-        on_model(label)
-      elseif event.kind == "reasoning_summary" and type(event.text) == "string" then
-        on_model(label .. "\n" .. event.text)
-      elseif event.kind == "status" and event.data and type(event.data.reasoning_summary) == "string" then
-        on_model(label .. "\n" .. event.data.reasoning_summary)
-      end
-    end)
-  end, selection)
-  return function()
-    if finished then return end
-    finished = true
-    if not request_id then callback(nil, "Background generation cancelled") return end
-    if host_state() ~= owner then return end
-    local pending = owner.pending[request_id]
-    if not pending then return end
-    if not pending.dispatched then
-      release_request(owner, request_id)
-      callback(nil, "Background generation cancelled")
-      return
-    end
-    repositories.repository_generation({ operation = "cancel", request_id = request_id }, function(_, cancel_failure)
-      if cancel_failure then notifications.error("Could not cancel Background generation: " .. cancel_failure) end
-    end)
-  end
+  local client = M._client
+  return client and client.initial_session_stopped and client.initial_session_id or nil
 end
 
 ---@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, fork?: boolean, attachment?: ForgeHarnessAttachmentRequest}
@@ -1494,6 +1365,19 @@ send_request = function(session_id, method, params, callback, sending, progress)
   return id
 end
 
+--- Cancel a queued request or report that it already belongs to the host.
+---@param id integer
+---@param generation integer
+---@return "cancelled"|"sent"?
+function M.cancel_before_dispatch(id, generation)
+  local client = host_state()
+  local pending = client.generation == generation and client.pending[id]
+  if not pending then return end
+  if pending.dispatched then return "sent" end
+  release_request(client, id)
+  return "cancelled"
+end
+
 ---@class ForgeRequestSpec
 ---@field method string Exact method from the shared contract.
 ---@field params? table Method-owned parameters.
@@ -1515,7 +1399,7 @@ local function dispatch_request(spec, callback, progress, owned_command)
     return send_request(session_id, method, params, receive, sending, progress)
   end
   if (owned_command or policy.recovery == "session_command") and spec.session_id then
-    require("forge.command").dispatch(transport, spec.session_id, spec.method, spec.params, callback, owned_command)
+    require("forge.command").dispatch(M, transport, spec.session_id, spec.method, spec.params, callback)
   else
     return transport(spec.session_id, spec.method, spec.params, callback)
   end
@@ -1591,7 +1475,6 @@ end
 ---@param reason string?
 ---@param on_stopped fun()?
 function M.host_stop(reason, on_stopped)
-  if package.loaded["forge.lsp.bridge"] then require("forge.lsp.bridge").close() end
   reason = reason or "Forge host stopped"
   local client = host_state()
   if on_stopped then
@@ -1610,10 +1493,10 @@ function M.host_stop(reason, on_stopped)
     entry.request.callback(nil, reason, { code = "not_admitted", request_id = entry.id, method = entry.request.method })
   end
   client.stop_reason = reason
+  if close_lsp then close_lsp() end
   client.ready = false
   client.harness_ready = false
   client.runtime_ready = false
-  session.harness.ready = false
   if process then
     local generation = client.generation
     local launch_token = client.launch_token
@@ -1658,10 +1541,9 @@ function M.host_stop(reason, on_stopped)
   client.ready = false
   client.harness_ready = false
   client.runtime_ready = false
-  client.snapshot = nil
-  client.stopped_initial_session_id = nil
+  client.initial_session_id, client.initial_session_stopped = nil, nil
+  client.owner_by_session = {}
   client.starting = false
-  session.harness.ready = false
   local pending_list = client.pending
   client.pending = {}
   client.admission_queue = {}
@@ -1704,8 +1586,8 @@ function M.history_clear(callback, clear_views)
     history_clearing = false
     if current_cleared then
       local client = host_state()
-      client.snapshot, client.snapshot_by_id, client.publication_by_session = nil, {}, {}
-      client.stopped_initial_session_id = nil
+      client.initial_session_id, client.initial_session_stopped = nil, nil
+      client.owner_by_session, client.publication_by_session = {}, {}
       client.live_publication_by_session = {}
       client.observed_live_by_session = {}
       if clear_views then

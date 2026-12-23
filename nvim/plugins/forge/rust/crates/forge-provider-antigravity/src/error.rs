@@ -123,14 +123,14 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         ),
         AcpConnectionError::Process { .. } | AcpConnectionError::Startup { .. } => (
             ProviderFailureKind::Runtime,
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
         ),
         AcpConnectionError::StartupExit { reason } => {
             message = Some(reason.to_string());
             (
                 ProviderFailureKind::Runtime,
-                forge_provider_api::ProviderPhase::Preparation,
+                forge_provider_api::ProviderPhase::TransportSetup,
                 forge_provider_api::FailureDisposition::Unchanged,
             )
         }
@@ -214,9 +214,9 @@ mod startup_diagnostic_tests {
             AcpConnectionError::Collection {
                 process: Some(std::io::Error::other("private process path")),
                 reader: Some(reader),
-                driver: Some(Box::new(agent_client_protocol::Error::internal_error().data(
-                    "private driver detail",
-                ))),
+                driver: Some(Box::new(
+                    agent_client_protocol::Error::internal_error().data("private driver detail"),
+                )),
                 stderr: Some(stderr),
             },
             ProviderOperation::ThreadClose,

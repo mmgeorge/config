@@ -411,7 +411,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
             }
         }
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let (session, store) = attach_interactive(&mut client, &root).await?;
@@ -523,7 +523,7 @@ async fn provider_mcp_answer_takes_precedence_over_workspace_and_global_files() 
         let _ = sent.send(request.configuration.resources);
         async { Ok(()) }
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let mut options = initialize(&fixture)?;
     options.workspace = workspace.to_str().context("invalid workspace path")?.into();
     options.config_dir = Some(root.to_str().context("invalid config path")?.into());

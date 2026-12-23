@@ -1,4 +1,4 @@
-//! Plan documents, captured declarations, validation, scheduling and durable planning evidence.
+//! Plan documents, captured declarations, validation and durable planning evidence.
 
 use forge_protocol::codec;
 use sha2::{Digest, Sha256};
@@ -36,23 +36,17 @@ pub mod implementation_report;
 pub mod references;
 pub mod resolution;
 pub mod resolution_deadline;
-pub mod scheduler;
 
 pub mod validation;
 pub use design::{CapturedSourceChanged, PlanSourceDrift};
 
-pub use audit::{
-    PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
-};
+pub use audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use calls::{CallKind, FunctionBehavior, FunctionBody};
 pub use design::{DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations};
 pub use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use design_document::DesignWalkthroughComment;
 pub use design_document::{PlanSection, PlanTestScope};
-pub use deviation::{
-    EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
-    PlanDeviationRequest, build_effective_plan,
-};
+pub use deviation::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
 pub use document::*;
 pub use edit::{
     PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
@@ -60,14 +54,7 @@ pub use edit::{
     apply_plan_mutation,
 };
 pub use graph::{PlanGraph, ResolvedPlanEntity};
-pub use resolution::{
-    PlanResolutionEvidence, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary,
-    PlanTestSummary, build_plan_resolution,
-};
-pub use scheduler::{
-    PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
-    PlanTestResult, PlanTestStatus,
-};
+pub use resolution::{PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary};
 pub use test_selection::{
     PlanTestChange, PlanTestFile, PlanTestSelection, validate as validate_plan_tests,
 };

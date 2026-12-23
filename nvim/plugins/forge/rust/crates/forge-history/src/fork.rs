@@ -52,13 +52,37 @@ pub struct NativeBoundary {
 
 /// Hold the chosen lineage and a fully configured target before persisting it.
 #[derive(Clone)]
-pub struct Preparation<Task, Settings> {
+pub struct SelectedFork<Task, Settings> {
     pub child: SessionRow<Task, Settings>,
     pub native: Option<NativeBoundary>,
     /// Exchange that ends at this pin, if the presentation can reuse its complete rendering.
     pub rendered_boundary: Option<i64>,
     /// The selected pin carries the parent's entire inherited prefix.
     pub keep_inherited_prefix: bool,
+}
+
+impl<Task, Settings> SelectedFork<Task, Settings> {
+    /// Read the lineage for a child whose session row has not been committed.
+    pub fn lineage(
+        &self,
+        notice: Option<fork_lineage::ForkNotice>,
+    ) -> Option<fork_lineage::ForkLineage> {
+        if notice.is_none() && self.child.source_turn_id.is_none() {
+            return None;
+        }
+        Some(fork_lineage::ForkLineage {
+            parent_id: self.child.parent.history_source()?.to_owned(),
+            source_turn_id: self.child.source_turn_id,
+            created_at_ms: self.child.created_at_ms,
+            notice,
+        })
+    }
+
+    /// Get the last reusable exchange and whether its prefix includes all inherited history.
+    pub fn rendered_boundary(&self) -> Option<(i64, bool)> {
+        self.rendered_boundary
+            .map(|exchange| (exchange, self.keep_inherited_prefix))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,12 +99,12 @@ struct SelectedTurn {
 }
 
 /// Resolve an exact checkpoint against the requested parent's own native conversation.
-pub fn prepare<Task: DeserializeOwned, Settings: SessionConfiguration + DeserializeOwned>(
+pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + DeserializeOwned>(
     connection: &Connection,
     source_id: &str,
     mut child: SessionRow<Task, Settings>,
     boundary: Boundary<'_>,
-) -> Result<Preparation<Task, Settings>> {
+) -> Result<SelectedFork<Task, Settings>> {
     let source = session::get::<Task, Settings>(connection, source_id)?
         .context("fork source is unavailable")?;
     ensure!(
@@ -243,7 +267,7 @@ pub fn prepare<Task: DeserializeOwned, Settings: SessionConfiguration + Deserial
     child.task = None;
     child.provider_thread_id = None;
     child.settings.inherit(source.settings.overrides());
-    Ok(Preparation {
+    Ok(SelectedFork {
         child,
         native,
         rendered_boundary,
@@ -275,24 +299,24 @@ fn invalid_historical_boundary(
 /// Persist the target only after any requested native copy has succeeded.
 pub fn commit<Task: Serialize, Settings: SessionConfiguration>(
     transaction: &Connection,
-    mut prepared: Preparation<Task, Settings>,
+    mut fork: SelectedFork<Task, Settings>,
     native_id: Option<&str>,
 ) -> Result<SessionRow<Task, Settings>> {
     ensure!(
-        prepared.native.is_some() == native_id.is_some()
+        fork.native.is_some() == native_id.is_some()
             && native_id.is_none_or(|id| !id.trim().is_empty()),
         "fork result disagrees with its selected boundary"
     );
-    let parent = prepared
+    let parent = fork
         .child
         .parent
         .history_source()
         .context("fork parent is missing")?;
-    let native_source = prepared
+    let native_source = fork
         .native
         .as_ref()
         .map(|native| native.provider_session_id.as_str());
-    let native_checkpoint = prepared
+    let native_checkpoint = fork
         .native
         .as_ref()
         .and_then(|native| native.checkpoint_id.as_deref());
@@ -308,11 +332,11 @@ pub fn commit<Task: Serialize, Settings: SessionConfiguration>(
             )))",
         params![
             parent,
-            prepared.child.workspace_path,
+            fork.child.workspace_path,
             native_source,
-            prepared.child.provider,
+            fork.child.provider,
             native_checkpoint,
-            prepared.child.source_turn_id
+            fork.child.source_turn_id
         ],
         |row| row.get::<_, bool>(0),
     )?;
@@ -320,13 +344,13 @@ pub fn commit<Task: Serialize, Settings: SessionConfiguration>(
         source_current,
         "source conversation changed while its history was copied"
     );
-    prepared.child.provider_thread_id = native_id.map(str::to_owned);
+    fork.child.provider_thread_id = native_id.map(str::to_owned);
     session::insert(
         transaction,
-        &prepared.child,
-        prepared.child.repository_id.as_deref(),
+        &fork.child,
+        fork.child.repository_id.as_deref(),
     )?;
-    Ok(prepared.child)
+    Ok(fork.child)
 }
 
 /// Get the last compaction that could invalidate a native checkpoint.

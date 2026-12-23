@@ -33,7 +33,7 @@ fn block(text: &str) -> Result<BufferBlock> {
     })
 }
 
-fn open() -> Result<OpenPresentation<()>> {
+fn open() -> Result<OpenPresentation> {
     let id = DocumentId("transcript".into());
     let view = ViewId("first".into());
     let width = WidthProfile::default();
@@ -127,8 +127,9 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
         })
     };
     let changes = history.merge(
-        &view,
+        &view.transcript,
         vec![insert("earlier")?, insert("exchange")?, insert("later")?],
+        |_| None,
         |id| {
             Some(LivePosition {
                 rank: ["earlier", "exchange", "later"]

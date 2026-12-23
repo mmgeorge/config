@@ -24,8 +24,13 @@ pub(super) fn invocation_roles(agents: &[AgentInfo]) -> BTreeSet<&str> {
         let name = agent.name.as_str();
         if !seen.insert(name) {
             eligible.remove(name);
-        } else if !name.is_empty() && name.trim() == name && name != "fork"
-            && agent.description.as_deref().is_some_and(|text| !text.trim().is_empty())
+        } else if !name.is_empty()
+            && name.trim() == name
+            && name != "fork"
+            && agent
+                .description
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
         {
             eligible.insert(name);
         }
@@ -70,10 +75,17 @@ impl ClaudeProvider {
                         observed = session.state.observed_agent_settings().await;
                         session.conversation.agents().await
                     }
-                    QueryContext::Workspace(workspace) => provider
-                        .workspace_catalog(&context, &workspace.workspace, cleanup, SessionStart::AgentCatalog)
-                        .await?
-                        .agents,
+                    QueryContext::Workspace(workspace) => {
+                        provider
+                            .workspace_catalog(
+                                &context,
+                                &workspace.workspace,
+                                cleanup,
+                                SessionStart::AgentCatalog,
+                            )
+                            .await?
+                            .agents
+                    }
                 };
                 Ok(agents.map(|agents| {
                     let roles = invocation_roles(&agents);
@@ -120,23 +132,17 @@ impl ClaudeProvider {
         let interrupt_cleanup = cleanup.clone();
         let work = fetch(self.clone(), context.clone(), query.clone(), cleanup);
         store
-            .observe(
-                context,
-                operation,
-                query,
-                work,
-                move |interruption| {
-                    interrupt_cleanup.close_admission();
-                    Interruption::new(
-                        interruption.failure(
-                            operation,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async move { interrupt_cleanup.shutdown().await },
-                    )
-                },
-            )
+            .observe(context, operation, query, work, move |interruption| {
+                interrupt_cleanup.close_admission();
+                Interruption::new(
+                    interruption.failure(
+                        operation,
+                        ProviderPhase::Observation,
+                        FailureDisposition::Unchanged,
+                    ),
+                    async move { interrupt_cleanup.shutdown().await },
+                )
+            })
             .await
     }
 
@@ -230,14 +236,17 @@ impl ClaudeProvider {
     ) -> Result<InitializeResponse, ProviderError> {
         self.validate_runtime(context).await?;
         let result = crate::transport::conversation::workspace_catalog(
-            &*self.launcher, workspace, &cleanup, start,
+            &*self.launcher,
+            workspace,
+            &cleanup,
+            start,
         )
         .await;
         match (result, cleanup.shutdown().await) {
             (Ok(catalog), Ok(())) => Ok(catalog),
             (Err(cause), Ok(())) => Err(cause),
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(ProviderError::PreparationCleanup {
+            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
                 cause: Box::new(cause),
                 cleanup: Box::new(cleanup),
             }),

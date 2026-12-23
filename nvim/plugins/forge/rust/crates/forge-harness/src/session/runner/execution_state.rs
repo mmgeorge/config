@@ -76,7 +76,7 @@ impl Session {
         stage: &str,
         error: &crate::error::HarnessError,
     ) {
-        let reason = format!("{stage}: {}", crate::history::error_message(error));
+        let reason = format!("{stage}: {}", error.display_message());
         if self.failure_reason.is_none() {
             self.failure_reason = Some(reason);
         }

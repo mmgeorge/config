@@ -13,7 +13,7 @@ impl Session {
         wake: crate::session::shutdown::ShutdownEvent,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -26,7 +26,7 @@ impl Session {
             .update(
                 event,
                 foreground_status.clone(),
-                &mut *broker.lock().await,
+                &mut *session_state.lock().await,
                 services,
             );
         if let Some(input) = progress.input {

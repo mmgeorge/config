@@ -12,7 +12,7 @@ The binding reads the session policy from `protocol_contract.json` and calls the
 
 ## Input queue
 
-Use `require("forge.rpc.input")` for queue operations. Call `get(session_id, callback)` to read the queue. Build an operation with `operation(queue, action, target, id)` and submit it with `apply(session_id, operation, callback)`. The operation captures the control revision and copies the action and target. Reuse that operation if delivery is uncertain so a retry preserves its identity.
+Read the queue with `rpc.active.input_get(session_id, {}, callback)`. Build the request with `command.input_request(queue, action, target, id)` and submit it with `rpc.active.input_apply(session_id, request, callback)`. The request captures the control revision and copies the action and target. Reuse it if delivery is uncertain so a retry preserves its identity.
 
 ## Internal transport `request(spec, callback, progress)`
 

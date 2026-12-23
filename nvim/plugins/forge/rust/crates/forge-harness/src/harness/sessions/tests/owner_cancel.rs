@@ -1,5 +1,5 @@
 //! Races at admission, commit, and shutdown that a service client cannot pause.
-use super::super::{HarnessBroker, SessionControl};
+use super::super::{SessionControl, SessionState};
 use crate::error::{Context, Result};
 use crate::history::SqliteStore;
 use forge_protocol::message::Request;
@@ -22,8 +22,8 @@ impl MockOwnerFixture {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(root.path());
-        let controller = SessionControl::start(HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let controller = SessionControl::start(SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             super::super::mock_session(root.path(), client_id),
         )?)?;
         let session = controller.observer.session_id().to_owned();
@@ -181,7 +181,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     assert!(matches!(
         receipt.completion(),
         Some(Err(CommandFailure::Task(
-            TaskCommandFailure::PreparationStopped
+            TaskCommandFailure::CommandStopped
         )))
     ));
     assert!(fixture.controller.task_controller.current()?.is_none());
@@ -203,9 +203,9 @@ fn write_scope_command(operation_id: &str) -> Result<crate::session::command::Co
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
     {
-        let broker = fixture.controller.broker.lock().await;
+        let session_state = fixture.controller.session_state.lock().await;
         crate::session::state::test::execute_owner_fixture_sql(
-            &broker,
+            &session_state,
             "CREATE TEMP TRIGGER reject_write_scope
              BEFORE UPDATE OF configuration_operation_json ON session
              WHEN OLD.configuration_operation_json IS NULL AND NEW.configuration_operation_json IS NOT NULL
@@ -258,7 +258,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     // A rolled-back owner command fences normal intake. Use the replacement owner's cleanup
     // path, which releases that failed generation without another domain commit.
     tokio::time::timeout(Duration::from_secs(2), async {
-        fixture.control()?.cancel_session(&fixture.session).await?;
+        fixture.control()?.cancel_session(&fixture.session);
         fixture.controller.stop_failed_owner(false).await?;
         fixture.finish().await
     })
@@ -285,7 +285,7 @@ async fn exit_during_input_preparation_keeps_the_unsent_prompt_queued() -> Resul
     while fixture
         .controller
         .executor
-        .input_ready(fixture.sink.clone())
+        .schedule_next_message(fixture.sink.clone())
         .await
         .is_ok()
     {}

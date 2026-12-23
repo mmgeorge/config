@@ -8,7 +8,7 @@ impl SessionControl {
     ///
     /// A provider's model list can take tens of seconds on a loaded machine, and opening a
     /// session, which every provider switch waits on, must not depend on it. The catalog query
-    /// therefore runs after the open without holding the broker, and a configuration committed
+    /// therefore runs after the open without holding the session state, and a configuration committed
     /// meanwhile wins over the late catalog. Until the catalog answers, the provider binding
     /// validates the inherited values when it opens. A catalog that cannot be read leaves the
     /// values as saved. Admission retries discovery before sending the first prompt.
@@ -44,7 +44,8 @@ impl SessionControl {
                 Ok(catalog) => catalog,
                 Err(_) => return,
             };
-            let applied = HarnessBroker::apply_startup_catalog(&controller.broker, catalog).await;
+            let applied =
+                SessionState::apply_startup_catalog(&controller.session_state, catalog).await;
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,

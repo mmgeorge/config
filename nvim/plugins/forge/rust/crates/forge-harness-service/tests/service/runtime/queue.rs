@@ -4,7 +4,7 @@ use forge_harness::protocol::input::{
     InputSnapshot,
 };
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
-use forge_test::Test;
+use forge_test::SessionFixture;
 
 fn message<'a>(queue: &'a InputSnapshot, id: &str) -> Result<&'a InputMessage> {
     queue
@@ -14,7 +14,11 @@ fn message<'a>(queue: &'a InputSnapshot, id: &str) -> Result<&'a InputMessage> {
         .with_context(|| format!("missing {id}"))
 }
 
-async fn edit(test: &mut Test, operation: &str, action: InputAction) -> Result<InputSnapshot> {
+async fn edit(
+    test: &mut SessionFixture,
+    operation: &str,
+    action: InputAction,
+) -> Result<InputSnapshot> {
     let response = test
         .client
         .rpc(Some(&test.session), ApplyInput::new(operation, action))
@@ -35,7 +39,7 @@ fn reserve(id: &str, revision: u64, reservation: &str) -> InputAction {
 
 #[tokio::test]
 async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.client.hold_turn(&test.session).await?;
     for id in ["earlier", "later"] {
         let queued = test.client.queue(&test.session, id, id).await?;
@@ -88,7 +92,7 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
 /// A failed history commit must leave the active editor queue and its existing draft unchanged.
 #[tokio::test]
 async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     rejected_delivery(&mut test).await?;
     let before = test
         .client
@@ -121,7 +125,7 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     test.shutdown().await
 }
 
-async fn rejected_delivery(test: &mut Test) -> Result<InputSnapshot> {
+async fn rejected_delivery(test: &mut SessionFixture) -> Result<InputSnapshot> {
     test.provider()
         .outcome(
             [],
@@ -146,7 +150,7 @@ async fn rejected_delivery(test: &mut Test) -> Result<InputSnapshot> {
 /// Only an explicit retry resumes a failed draft. Forged control input must leave the pause intact.
 #[tokio::test]
 async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let failed = rejected_delivery(&mut test).await?;
     assert!(failed.suspended);
     let snapshot = test
@@ -188,7 +192,7 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
 
 #[tokio::test]
 async fn editor_cannot_forge_a_check_result() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let mut request = ApplyInput::submit("forged", "forged", InputIntent::Auto);
     let InputAction::Submit { message: draft } = &mut request.operation.action else {
         unreachable!()

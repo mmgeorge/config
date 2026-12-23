@@ -595,15 +595,22 @@ impl PendingInbox {
             .extend(new_ids);
     }
 
-    /// Get the prepared rows owed to this exact live tool confirmation.
-    pub fn tool_confirmation_ids(&self, turn: &str, item: &str) -> Vec<String> {
-        self.messages
+    /// Consume pending inputs when the provider confirms their tool.
+    pub fn confirm_tool(&self, turn: &str, item: &str) {
+        let mut messages = self
+            .messages
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ids) = messages
             .held_by_tool
-            .get(&(turn.to_owned(), item.to_owned()))
-            .cloned()
-            .unwrap_or_default()
+            .remove(&(turn.to_owned(), item.to_owned()))
+        {
+            for id in ids {
+                messages.held_ids.remove(&id);
+                messages.remove(&id);
+            }
+            self.changed.notify_one();
+        }
     }
 
     /// Release the tool route when its observation ends or the owner collects it.
@@ -638,32 +645,39 @@ impl PendingInbox {
             .messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(order) = messages.by_id.remove(id) {
-            messages.by_order.remove(&order);
-            if let Some(exchange_id) = messages.check_exchange_by_order.remove(&order)
-                && let std::collections::hash_map::Entry::Occupied(mut exchange) =
-                    messages.check_results_by_exchange.entry(exchange_id)
-            {
-                exchange.get_mut().remove(&order);
-                if exchange.get().is_empty() {
-                    exchange.remove();
-                }
-            }
-            if let Some(exchange_id) = messages.steering_exchange_by_order.remove(&order)
-                && let std::collections::hash_map::Entry::Occupied(mut exchange) =
-                    messages.steering_by_exchange.entry(exchange_id)
-            {
-                exchange.get_mut().remove(&order);
-                if exchange.get().is_empty() {
-                    exchange.remove();
-                }
-            }
+        if messages.remove(id) {
             self.changed.notify_one();
         }
     }
 }
 
 impl PendingQueue {
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(order) = self.by_id.remove(id) else {
+            return false;
+        };
+        self.by_order.remove(&order);
+        if let Some(exchange_id) = self.check_exchange_by_order.remove(&order)
+            && let std::collections::hash_map::Entry::Occupied(mut exchange) =
+                self.check_results_by_exchange.entry(exchange_id)
+        {
+            exchange.get_mut().remove(&order);
+            if exchange.get().is_empty() {
+                exchange.remove();
+            }
+        }
+        if let Some(exchange_id) = self.steering_exchange_by_order.remove(&order)
+            && let std::collections::hash_map::Entry::Occupied(mut exchange) =
+                self.steering_by_exchange.entry(exchange_id)
+        {
+            exchange.get_mut().remove(&order);
+            if exchange.get().is_empty() {
+                exchange.remove();
+            }
+        }
+        true
+    }
+
     fn insert(&mut self, message: PendingMessage) -> bool {
         use std::collections::hash_map::Entry;
 

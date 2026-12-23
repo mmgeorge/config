@@ -1,39 +1,10 @@
 use crate::error::Result;
 use forge_buffer::block::{BufferBlock, ContentLayout};
-use forge_buffer::identity::{BlockId, TargetId};
+use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
 use forge_markdown::markdown::MarkdownSuffixReplacement;
 use forge_transcript::message::MessageTail;
-use std::collections::{HashMap, HashSet};
-/// Record the vacant response slot at the end of a transcript entry.
-pub struct ResponseTail {
-    pub section_id: String,
-    /// The admitted turn that can place its first answer in this slot.
-    pub turn_id: Option<String>,
-    pub order: usize,
-}
 
-/// A terminal activity section that accepts source-tail prose without displacing siblings.
-pub struct ActivityTail {
-    pub section_id: String,
-    pub next_order: usize,
-}
-
-/// Live entry positions and retained tails. Harness supplies the heading measurements.
-pub struct EntryPresentation<Activity> {
-    pub streams: HashMap<BlockId, forge_markdown::markdown::stream::MarkdownStream>,
-    pub order: Option<forge_exchange::timeline::order::DisplayOrder>,
-    pub prompt: Vec<forge_buffer::identity::BlockId>,
-    pub response: Vec<forge_buffer::identity::BlockId>,
-    pub response_exchange: Option<bool>,
-    pub response_tail: Option<ResponseTail>,
-    pub activity_tail: Option<ActivityTail>,
-    pub target: HashSet<TargetId>,
-    pub syntax: HashSet<TargetId>,
-    pub tool: Vec<forge_transcript::identity::DisplayId>,
-    pub activity: Activity,
-    pub message_tail: HashMap<forge_buffer::identity::BlockId, RenderedTail>,
-}
 /// A Markdown continuation certified against the last block published at this width.
 pub struct RenderedTail {
     id: BlockId,

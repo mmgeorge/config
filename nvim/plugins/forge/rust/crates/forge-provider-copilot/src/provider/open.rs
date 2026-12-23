@@ -4,9 +4,7 @@ use super::callbacks::{CallbackRouter, NativeCallbackRouter};
 use super::configure::resolve_model_selection;
 use super::{BindingState, CopilotProvider, InterruptedResource, OpeningSessions};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
-use forge_provider_api::control::ProviderTools;
 use forge_provider_api::events;
-use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_api::{
     OpenedSession, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
@@ -234,17 +232,13 @@ impl CopilotProvider {
         let capability = self.descriptor().capability;
         let model_catalog = self.model_catalog.clone();
         let client = async move {
-            let client = client_runtime
-                .client(&workspace)
-                .await?;
+            let client = client_runtime.client(&workspace).await?;
             let models = model_catalog.get_or_load(client.models()).await?;
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
         };
         let lease = request.resource_lease.clone();
         let options = super::profile::options(&request, callbacks.clone());
-        let permissions: Arc<dyn ProviderPermissions> = callbacks.clone();
-        let provider_tools: Arc<dyn ProviderTools> = callbacks.clone();
         let selection = SessionSelection {
             execution_owner: request.thread_id.clone(),
             correlation_id: request.thread_id.to_string(),
@@ -263,8 +257,6 @@ impl CopilotProvider {
             .acquire(
                 client,
                 selection,
-                permissions,
-                provider_tools,
                 move || async move { Ok(PreparedSession { options, lease }) },
                 |_| Ok(()),
             )

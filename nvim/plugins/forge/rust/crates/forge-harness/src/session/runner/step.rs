@@ -100,7 +100,7 @@ impl Session {
             return;
         }
         refresh_idle_status(
-            &mut *env.broker.lock().await,
+            &mut *env.session_state.lock().await,
             &env.services,
             &env.session_id,
             step,
@@ -119,14 +119,14 @@ impl Session {
         foreground_at_entry: bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
         } = env;
         if !foreground_at_entry
             && self.admission(services, state, closed).start_turn
-            && let Some(prepared) = state.pending.pop_front()
+            && let Some(prepared) = state.staged_turn.take()
         {
             tracing::debug!(session_id, step, "starting queued turn");
             state.foreground = Some(if closed {
@@ -149,7 +149,9 @@ impl Session {
             } else {
                 gate
             };
-            runtime.dispatch_live_effects(broker, live_gate).await;
+            runtime
+                .dispatch_live_effects(session_state, live_gate)
+                .await;
             runtime.run_effects(gate);
         }
     }
@@ -162,10 +164,10 @@ impl Session {
         state: &mut RunnerState,
         step: u64,
         closed: bool,
-        broker_deferred: &mut bool,
+        waiting_for_state: &mut bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -184,9 +186,9 @@ impl Session {
                         .is_some_and(|receipt| Some(receipt) != deferred.after)
                 })
         {
-            match broker.try_lock() {
-                Ok(broker) => {
-                    let retry = broker.pending_configuration_retry(
+            match session_state.try_lock() {
+                Ok(session_state) => {
+                    let retry = session_state.retry_patch(
                         &self
                             .deferred_configuration
                             .as_ref()
@@ -194,10 +196,10 @@ impl Session {
                             .patch,
                     );
                     match retry {
-                        Ok(crate::session::state::PendingConfigurationRetry::Obsolete) => {
+                        Ok(None) => {
                             self.deferred_configuration = None;
                         }
-                        Ok(crate::session::state::PendingConfigurationRetry::Ready(patch)) => {
+                        Ok(Some(patch)) => {
                             let (reply, _response) = oneshot::channel();
                             let request = CommandRequest {
                                 id: CommandId::new(uuid::Uuid::new_v4().to_string())
@@ -222,7 +224,7 @@ impl Session {
                         }
                     }
                 }
-                Err(_) => *broker_deferred = true,
+                Err(_) => *waiting_for_state = true,
             }
         }
     }
@@ -238,28 +240,31 @@ impl Session {
         state: &mut RunnerState,
         step: u64,
     ) {
-        if self.failed_parking_command.is_none()
+        if self.parked_failure.is_none()
             || state.foreground.is_some()
-            || !state.pending.is_empty()
+            || state.staged_turn.is_some()
             || state.command.is_some()
             || !state.tasks.stops.is_empty()
         {
             return;
         }
-        let command = self
-            .failed_parking_command
+        let ParkedExchangeFailure {
+            command,
+            reason,
+            exchange,
+        } = self
+            .parked_failure
             .take()
             .expect("failed parking command selected above");
-        let reason = self.failed_parking_reason.take().unwrap_or_else(|| {
+        let reason = reason.unwrap_or_else(|| {
             "The turn was stopped to apply a change that then failed, so it did not run again."
                 .into()
         });
-        let target = self.failed_steering_exchange.take();
         let released = env
-            .broker
+            .session_state
             .lock()
             .await
-            .owner_fail_parked_exchange(&reason, target.as_ref());
+            .owner_fail_parked_exchange(&reason, exchange.as_ref());
         if let Ok(events) = released {
             publish_control(events, None, env.context(step), &command);
         }
@@ -463,7 +468,7 @@ impl Session {
         };
 
         let RunnerContext {
-            broker,
+            session_state,
             services,
             session_id,
             ..
@@ -478,7 +483,7 @@ impl Session {
             Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command)),
             _ => unreachable!("only explicit stop and task pause reach this boundary"),
         };
-        let provider = broker.lock().await.provider_handle();
+        let provider = session_state.lock().await.provider_handle();
         let owner = crate::session::provider::ThreadOwner::root(session_id);
         let opening = provider.opening_pending(&owner).await;
         let mut provider_work = state.foreground.is_some()
@@ -486,7 +491,7 @@ impl Session {
             || !self.inputs.steering.is_empty()
             || opening;
         let active = provider_work
-            || !state.pending.is_empty()
+            || state.staged_turn.is_some()
             || !state.check_runs.is_empty()
             || state.automatic_checks.is_some()
             || state.automatic_repair.is_some()
@@ -497,7 +502,7 @@ impl Session {
             || !self.question_waits.is_idle()
             || self.pending_approval_timeout.is_some()
             || state.command.as_ref().is_some_and(ActiveCommand::can_stop);
-        let mut broker = broker.lock().await;
+        let mut session_state = session_state.lock().await;
         let mut stops_work = false;
         let mut collect_stop = false;
         let mut background_interrupt = None;
@@ -514,7 +519,7 @@ impl Session {
                     .resident_exchange()
                     .and_then(crate::session::Exchange::background_interrupt_scope)
                     .cloned(),
-                None => broker.owner_background_interrupt_scope()?,
+                None => session_state.owner_background_interrupt_scope()?,
             }
             .map(Box::new);
             provider_work |= background_interrupt.is_some();
@@ -540,7 +545,7 @@ impl Session {
                 && (active
                     || provider_work
                     || task_has_work
-                    || broker.exchange_waits_for_deliverables()?);
+                    || session_state.exchange_waits_for_deliverables()?);
             if stops_work && provider_work {
                 services.cancellation.request();
                 collect_stop = true;
@@ -568,7 +573,7 @@ impl Session {
                     )
                 {
                     input.push(services.input.suspend(true, Some(id.as_str()))?);
-                    let (prior, paused) = broker.owner_cancel_local(None)?;
+                    let (prior, paused) = session_state.owner_cancel_local(None)?;
                     debug_assert!(prior.is_none());
                     observed.extend(paused);
                     return Ok((
@@ -600,7 +605,7 @@ impl Session {
                         .inputs
                         .prompt
                         .as_ref()
-                        .and_then(InputSend::preparing_user_prompt)
+                        .and_then(InputSend::unsent_user_prompt)
                 {
                     if let Some(retracted) = services.input.retract_for_stop(
                         preparing.id.as_str(),
@@ -656,7 +661,7 @@ impl Session {
                     .foreground
                     .as_ref()
                     .is_some_and(|runtime| runtime.transaction.stop_unrecorded_provider_work());
-                broker.owner_commit_stop(
+                session_state.owner_commit_stop(
                     state
                         .foreground
                         .as_ref()
@@ -671,10 +676,10 @@ impl Session {
                     Vec::new(),
                 )
             };
-            collect_stop |= broker.stopped_close_pending();
+            collect_stop |= session_state.stopped_close_pending();
             let outcome = if let Some(pause) = pause {
                 let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
-                CommandOutcome::Task(broker.owner_commit_task_pause(
+                CommandOutcome::Task(session_state.owner_commit_task_pause(
                     &id,
                     pause,
                     task,
@@ -682,7 +687,7 @@ impl Session {
                 )?)
             } else {
                 if stops_work {
-                    let (prior, paused) = broker.owner_cancel_local(None)?;
+                    let (prior, paused) = session_state.owner_cancel_local(None)?;
                     debug_assert!(prior.is_none());
                     events.extend(paused);
                 }
@@ -692,12 +697,12 @@ impl Session {
             Ok((outcome, observed, input))
         })();
         let engine = if collect_stop {
-            broker.execution_registry().existing_owner(&owner)
+            session_state.execution_registry().existing_owner(&owner)
         } else {
             Ok(None)
         };
-        let settlement = broker.host_settlement();
-        drop(broker);
+        let settlement = session_state.host_settlement();
+        drop(session_state);
         if stops_work {
             self.execution_retire(services);
         }
@@ -739,8 +744,8 @@ impl Session {
                     step,
                 );
             }
-            queued_turns_reject(
-                &mut state.pending,
+            staged_turn_reject(
+                &mut state.staged_turn,
                 "the conversation was stopped",
                 env.context(step),
             );
@@ -854,7 +859,9 @@ impl Session {
         closed: bool,
     ) {
         let RunnerContext {
-            broker, services, ..
+            session_state,
+            services,
+            ..
         } = env;
         // A closed observation stream ends its provider generation, and a failed one reports its
         // failure to every later reader. Restart now rather than on the next prompt, so queued
@@ -881,7 +888,7 @@ impl Session {
                 self.execution_fail(services);
                 Ok(false)
             } else if admission.restart_idle || self.restart.started() {
-                let mut state = broker.lock().await;
+                let mut state = session_state.lock().await;
                 self.restart
                     .advance(admission.restart_idle, &mut state, services)
             } else {
@@ -921,7 +928,7 @@ impl Session {
         closed: bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -979,7 +986,8 @@ impl Session {
             Ok(None) => {}
             Err(error) => tracing::warn!(session_id, step, %error, "publication delivery failed"),
         }
-        self.advance_reconnect(broker, env.context(step)).await;
+        self.advance_reconnect(session_state, env.context(step))
+            .await;
         if steering_ready.is_none()
             && !matches!(
                 &pending_wake,
@@ -1031,13 +1039,13 @@ impl Session {
         closed: bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
         } = env;
         let RunnerState {
-            pending,
+            staged_turn,
             foreground,
             command,
             command_messages,
@@ -1091,7 +1099,7 @@ impl Session {
                 }
             }
             self.execution_stop_begin(services);
-            let permissions = broker.lock().await.permission_coordinator();
+            let permissions = session_state.lock().await.permission_coordinator();
             failed_foregrounds.spawn(collect_failed_foreground(
                 Some(runtime),
                 crate::error::HarnessError::Rejected(
@@ -1114,8 +1122,8 @@ impl Session {
             {
                 self.execution_fail(services);
             }
-            queued_turns_reject(
-                pending,
+            staged_turn_reject(
+                staged_turn,
                 "foreground admission is unavailable after owner storage failure",
                 env.context(step),
             );
@@ -1196,45 +1204,17 @@ impl Session {
         continuing_event_phase: bool,
         closed: &mut bool,
     ) -> bool {
-        let RunnerContext { broker, .. } = env;
-        let checks_pending = state.checks_pending();
-        let RunnerState {
-            pending,
-            foreground,
-            command,
-            command_messages,
-            pending_wake,
-            ..
-        } = state;
-        let intake = if continuing_event_phase || pending_wake.is_some() {
+        let intake = if continuing_event_phase || state.pending_wake.is_some() {
             0
         } else {
-            OWNER_INTAKE_BUDGET.min(OWNER_QUEUE_CAPACITY - pending.len())
+            OWNER_INTAKE_BUDGET
         };
         let mut received = false;
         for _ in 0..intake {
             match self.inbox.receiver.try_recv() {
                 Ok(event) => {
                     received = true;
-                    self.receive(
-                        event,
-                        pending,
-                        OwnerIntake {
-                            checks_pending,
-                            active: command.as_mut(),
-                            foreground_target: foreground.as_ref().map(|turn| {
-                                crate::session::queue::StopTarget {
-                                    foreground: turn.id,
-                                    invocation: turn.transaction.invocation_scope().ok().flatten(),
-                                }
-                            }),
-                            steering: SteeringAdmission::from(foreground.as_ref()),
-                        },
-                        command_messages,
-                        broker,
-                        env.context(step),
-                    )
-                    .await
+                    self.handle_event(event, env, state, step).await
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1271,7 +1251,7 @@ impl Session {
             ..
         } = env;
         let RunnerState {
-            pending,
+            staged_turn,
             foreground,
             command,
             shutdown,
@@ -1299,7 +1279,7 @@ impl Session {
             ExecutionState::Ready
                 if foreground.is_some()
                     || command.is_some()
-                    || !pending.is_empty()
+                    || staged_turn.is_some()
                     || self.inbox.commands.has_pending()
                     || self.inputs.prompt.is_some()
                     || !self.inputs.steering.is_empty()

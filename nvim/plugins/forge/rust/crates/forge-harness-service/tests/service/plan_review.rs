@@ -11,7 +11,7 @@ use forge_harness::{
 
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
 
-pub(super) async fn submit_plan(test: &mut forge_test::Test) -> Result<PlanRecord> {
+pub(super) async fn submit_plan(test: &mut forge_test::SessionFixture) -> Result<PlanRecord> {
     submit_plan_for(&mut test.client, &test.session, &test.store).await
 }
 
@@ -42,14 +42,17 @@ async fn plan_submission_preserves_cargo_check_scopes() -> Result<()> {
          [[checks]]\nname = 'lint'\nbuiltin = 'rust-clippy'\n\
          [[checks]]\nname = 'typecheck'\nbuiltin = 'rust-check'\n",
     )?;
-    let mut test = forge_test::Test::new().state(state).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .state(state)
+        .open()
+        .await?;
     submit_plan(&mut test).await?;
     test.shutdown().await
 }
 
 #[tokio::test]
 async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -90,7 +93,7 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
 
 #[tokio::test]
 async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let owner = Some(test.session.as_str());
     let client = &mut test.client;
@@ -130,7 +133,7 @@ async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> R
 /// Preserve slash spellings as ordinary prompt text on direct and queued submissions.
 #[tokio::test]
 async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
 
     let session = &test.session;
     let store = &test.store;
@@ -158,7 +161,10 @@ async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
     test.shutdown().await
 }
 
-async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Result<PlanRecord> {
+async fn exhaust_revision(
+    test: &mut forge_test::SessionFixture,
+    plan: &PlanRecord,
+) -> Result<PlanRecord> {
     let budget = &plan.generation.budget;
     for _ in 0..budget
         .max_turn_count
@@ -191,7 +197,10 @@ async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Res
 
 #[tokio::test]
 async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<()> {
-    let mut test = forge_test::Test::new().goal_max_turns(1).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .goal_max_turns(1)
+        .open()
+        .await?;
     let plan = submit_plan(&mut test).await?;
     let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
     let working_digest = forge_plan::digest(&std::fs::read(&working)?);
@@ -213,7 +222,10 @@ async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<(
 #[tokio::test]
 async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
     use forge_harness::{session::ExchangeOpening, session::planning::PlanLifecycleKind};
-    let mut test = forge_test::Test::new().goal_max_turns(1).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .goal_max_turns(1)
+        .open()
+        .await?;
     let plan = submit_plan(&mut test).await?;
     let rows = test
         .client
@@ -278,7 +290,7 @@ use forge_harness::session::presentation::session::PresentationRequest;
 
 /// Save a real review comment against the currently displayed draft.
 pub(super) async fn save_comment(
-    test: &forge_test::Test,
+    test: &forge_test::SessionFixture,
     plan: &PlanRecord,
     body: &str,
 ) -> Result<()> {
@@ -313,7 +325,7 @@ pub(super) async fn save_comment(
 }
 
 async fn open_review(
-    test: &forge_test::Test,
+    test: &forge_test::SessionFixture,
     plan: &PlanRecord,
     name: &str,
     revision: Option<u32>,
@@ -367,7 +379,7 @@ fn file_heading(snapshot: &BufferSnapshot, viewed: bool) -> &forge_buffer::block
 }
 
 async fn mark_file(
-    test: &forge_test::Test,
+    test: &forge_test::SessionFixture,
     snapshot: &BufferSnapshot,
     heading: &forge_buffer::block::BufferBlock,
     action: &str,
@@ -408,7 +420,7 @@ async fn mark_file(
 
 #[tokio::test]
 async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = test.session.clone();
     let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
@@ -425,7 +437,11 @@ async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() ->
     let state = test.state.clone();
     test.shutdown().await?;
 
-    let test = forge_test::Test::new().state(state).resume(session).await?;
+    let test = forge_test::SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let history = open_review(&test, &plan, "history", Some(1))
         .await?
         .snapshot;

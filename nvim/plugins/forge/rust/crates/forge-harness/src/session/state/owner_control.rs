@@ -44,7 +44,7 @@ enum ContinuationAuthority {
     Preserve,
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture queued input and committed configuration without borrowing an earlier foreground's context.
     /// Native admission seals any later task or question overrides into the same receipt.
     pub(crate) fn input_submission_request(
@@ -137,7 +137,7 @@ impl HarnessBroker {
         };
         let delivery =
             self.prepare_provider_delivery(super::AppliedProviderEvent::Effects(vec![
-                super::AppliedProviderEvent::Timeline(thought_patch),
+                super::AppliedProviderEvent::Timeline(thought_patch.into_change()),
                 super::AppliedProviderEvent::Update(
                     super::publication::SessionUpdate::Configuration {
                         snapshot: Box::new(snapshot),
@@ -353,9 +353,7 @@ impl HarnessBroker {
             ExchangeState::Running => {
                 let outcome = crate::session::ExchangeOutcome::Cancelled;
                 let now = self.clock.now_ms();
-                {
-                    self.persist_finalization_entry(&mut exchange, outcome, now)?;
-                }
+                exchange.begin_finalization(outcome, now)?;
                 Ok((Some(self.retain_prior_finalization(exchange)), events))
             }
             ExchangeState::Finalizing => {

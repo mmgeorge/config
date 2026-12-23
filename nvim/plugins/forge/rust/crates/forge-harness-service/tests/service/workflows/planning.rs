@@ -25,7 +25,7 @@ fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::Pa
 async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Result<()> {
     use super::super::projection::{Transcript, text};
 
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = test.session.clone();
     let state = test.state.clone();
@@ -60,7 +60,11 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
     let fold = format!("{revision}:results:plan-edits");
     test.shutdown().await?;
 
-    let resumed = Test::new().state(state).resume(session).await?;
+    let resumed = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains(heading), "{}", text(&frame));
@@ -135,7 +139,7 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
 
 #[tokio::test]
 async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -191,7 +195,7 @@ async fn acceptance_keeps_a_pause_set_during_review() -> Result<()> {
 }
 
 async fn check_paused_acceptance(before: bool) -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -285,7 +289,7 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
 
 #[tokio::test]
 async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -342,7 +346,7 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
     )?;
     std::fs::write(root.path().join("review-source.txt"), "Selected evidence")?;
     std::fs::write(root.path().join("replacement.txt"), "Replacement evidence")?;
-    let mut test = Test::new().state(root).await?;
+    let mut test = SessionFixture::builder().state(root).open().await?;
     // Review annotations are text-only. Supply their expansion source explicitly.
     let preview = PreviewImport {
         target: Default::default(),
@@ -429,7 +433,7 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
 
 #[tokio::test]
 async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -481,7 +485,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
         forge_harness::session::ApprovalMode::Allow
     };
 
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -592,7 +596,7 @@ async fn rejecting_an_amendment_restarts_the_original_contract() -> Result<()> {
     amendment(Decision::Rejected).await
 }
 async fn amendment(decision: Decision) -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -725,7 +729,7 @@ async fn amendment(decision: Decision) -> Result<()> {
 
 #[tokio::test]
 async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposals() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let client = &mut test.client;
@@ -807,7 +811,7 @@ async fn automatic_acceptance_requests_revision_for_a_saved_comment() -> Result<
 }
 
 async fn check_commented_acceptance(automatic: bool) -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     super::super::plan_review::save_comment(&test, &plan, "Rename the callable to compute_total")
         .await?;
@@ -834,7 +838,7 @@ async fn check_commented_acceptance(automatic: bool) -> Result<()> {
 
 #[tokio::test]
 async fn undo_preserves_a_review_until_the_plan_start_is_removed() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -879,7 +883,7 @@ async fn effort_change_restarts_implementation_in_the_original_exchange() -> Res
 }
 
 async fn restart_plan_turn(revision: bool) -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -932,7 +936,7 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
 
 #[tokio::test]
 async fn undoing_a_check_selection_does_not_revise_the_accepted_contract() -> Result<()> {
-    let mut test = Test::new().checks(["build"]).await?;
+    let mut test = SessionFixture::builder().checks(["build"]).open().await?;
     let mut plan = submit_plan(&mut test).await?;
     use forge_protocol::checks::{Invocation, Operation, Selector};
     let build = Invocation {

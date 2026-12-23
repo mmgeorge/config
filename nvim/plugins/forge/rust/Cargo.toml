@@ -33,6 +33,7 @@ members = [
   "crates/forge-provider-antigravity/definition",
   "crates/forge-provider-api",
   "crates/forge-provider-bindings",
+  "crates/forge-provider-fixtures",
   "crates/forge-provider-claude",
   "crates/forge-provider-claude/definition",
   "crates/forge-provider-codex",
@@ -113,7 +114,7 @@ forge-spelling = { path = "crates/forge-spelling" }
 forge-output = { path = "crates/forge-output" }
 forge-syntax = { path = "crates/forge-syntax" }
 forge-thread-identity = { path = "crates/forge-thread-identity" }
-forge-test = { path = "crates/forge-test" }
+forge-provider-fixtures = { path = "crates/forge-provider-fixtures" }
 forge-test-support = { path = "crates/forge-test-support" }
 forge-tools = { path = "crates/forge-tools" }
 forge-trace = { path = "crates/forge-trace" }

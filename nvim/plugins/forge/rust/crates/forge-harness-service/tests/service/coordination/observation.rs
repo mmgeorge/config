@@ -25,8 +25,8 @@ const COMPLETED: TurnOutcome = TurnOutcome::Completed {
 async fn goal_continues_after_retry_and_reuses_the_original_item_id() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(crate::descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     allow_operations(&mut test).await?;
     test.client
         .rpc(
@@ -61,16 +61,16 @@ async fn goal_continues_after_retry_and_reuses_the_original_item_id() -> Result<
 /// Preserve a late original result after the retry while implementing an accepted plan.
 #[tokio::test]
 async fn implementation_accepts_late_completion_after_the_former_deadline() -> Result<()> {
-    let mut planner = Test::new().await?;
+    let mut planner = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut planner).await?;
-    let setup = Test::new()
+    let setup = SessionFixture::builder()
         .state(planner.state.clone())
         .resume(planner.session.clone());
     planner.shutdown().await?;
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(crate::descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = setup.provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = setup.provider(providers).open().await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -100,7 +100,7 @@ async fn implementation_accepts_late_completion_after_the_former_deadline() -> R
 }
 
 /// Use the normal authorization callback without a pending approval.
-async fn allow_operations(test: &mut Test) -> Result<()> {
+async fn allow_operations(test: &mut SessionFixture) -> Result<()> {
     test.client
         .rpc(
             Some(&test.session),
@@ -173,7 +173,7 @@ async fn succeed(turn: &HeldTurn, item: &ItemId) -> Result<()> {
 }
 
 /// Verify that the owner kept the same workflow active across settlement.
-async fn assert_running(test: &mut Test, kind: TaskKind) -> Result<()> {
+async fn assert_running(test: &mut SessionFixture, kind: TaskKind) -> Result<()> {
     let state = test.client.state(&test.session).await?;
     let task = state.session.active_task.context("missing active task")?;
     assert_eq!(task.kind(), kind);
@@ -182,7 +182,7 @@ async fn assert_running(test: &mut Test, kind: TaskKind) -> Result<()> {
 }
 
 /// Check that the retry and subsequent work each have one successful record.
-fn saved_retry(test: &Test, id: &str) -> Result<Exchange> {
+fn saved_retry(test: &SessionFixture, id: &str) -> Result<Exchange> {
     let exchange = test.store.load_exchange(id)?.context("missing exchange")?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert!(exchange.tool_timeout.is_empty());

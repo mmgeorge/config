@@ -41,7 +41,11 @@ impl RetainedTurn {
         address: TurnAddress,
     ) -> Result<Self, ProviderError> {
         let span = turn_span(&sink, &address);
-        Ok(Self::spawn_owned(driver, sink.turn_publisher(address)?, span))
+        Ok(Self::spawn_owned(
+            driver,
+            sink.turn_publisher(address)?,
+            span,
+        ))
     }
 
     /// Retain an explicitly observed child's independent foreground work on its original binding.
@@ -51,7 +55,11 @@ impl RetainedTurn {
         address: TurnAddress,
     ) -> Result<Self, ProviderError> {
         let span = turn_span(&sink, &address);
-        Ok(Self::spawn_owned(driver, sink.observed_turn_publisher(address)?, span))
+        Ok(Self::spawn_owned(
+            driver,
+            sink.observed_turn_publisher(address)?,
+            span,
+        ))
     }
 
     /// Spawn one lifecycle worker after its original publication authority has been validated.
@@ -136,7 +144,10 @@ impl RetainedTurn {
             let collected_at_ms = now_ms();
             publisher.completed(result, collected_at_ms).await
         };
-        let worker = RetainedTask::new(ProviderOperation::TurnStart, tokio::spawn(work.instrument(span)));
+        let worker = RetainedTask::new(
+            ProviderOperation::TurnStart,
+            tokio::spawn(work.instrument(span)),
+        );
         Self {
             driver,
             worker,
@@ -183,7 +194,7 @@ impl RetainedTurn {
 /// as cancelled, or was cancelled before dispatch meets that: a pre-dispatch cancellation wrote
 /// nothing to the provider, so no native turn exists to stop. The host retires a prepared
 /// submission before it interrupts the turn, so the journal refuses the adapter's own rejection
-/// record and the turn settles as `PreparationCleanup`; that refusal leaves the binding unchanged
+/// record and the turn settles as `OperationAndCleanupFailed`; that refusal leaves the binding unchanged
 /// and is not an interrupt failure. Every other settlement stays the interrupt's error.
 pub fn interrupt_outcome<Settled>(
     settlement: Result<Settled, ProviderError>,
@@ -209,7 +220,7 @@ fn turn_span(sink: &ProviderEventSink, address: &TurnAddress) -> tracing::Span {
 /// Identify a settlement whose turn stopped cleanly or never reached the provider.
 fn left_no_native_work(error: &ProviderError) -> bool {
     match error {
-        ProviderError::PreparationCleanup { cause, cleanup } => {
+        ProviderError::OperationAndCleanupFailed { cause, cleanup } => {
             cause.is_clean_cancellation() && !invalidates_binding(cleanup)
         }
         error => error.is_clean_cancellation(),
@@ -229,15 +240,15 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         ProviderError::Combined { primary, secondary } => {
             invalidates_binding(primary) || secondary.iter().any(invalidates_binding)
         }
-        ProviderError::PreparationFailed(cause)
+        ProviderError::InputNotConsumed(Some(cause))
         | ProviderError::WithSource { error: cause, .. } => invalidates_binding(cause),
-        ProviderError::PreparationCleanup { cause, cleanup } => {
+        ProviderError::OperationAndCleanupFailed { cause, cleanup } => {
             invalidates_binding(cause) || invalidates_binding(cleanup)
         }
         ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::Unsupported(_)
-        | ProviderError::NotConsumed
+        | ProviderError::InputNotConsumed(None)
         | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
@@ -251,24 +262,22 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
         ProviderError::Failure { failure, .. } => *failure,
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
-        | ProviderError::PreparationFailed(_)
-        | ProviderError::PreparationCleanup { .. } => {
+        | ProviderError::InputNotConsumed(Some(_))
+        | ProviderError::OperationAndCleanupFailed { .. } => {
             unreachable!("primary cause unwraps preparation and combined errors")
         }
         ProviderError::Execution(fault) => {
             ProviderFailure::new(ProviderOperation::TurnStart, fault.provider_kind())
                 .at_phase(phase, FailureDisposition::Invalidated)
         }
-        ProviderError::Delivery(_)
-        | ProviderError::Contract(_)
-        | ProviderError::Cleanup(_) => {
+        ProviderError::Delivery(_) | ProviderError::Contract(_) | ProviderError::Cleanup(_) => {
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                 .at_phase(phase, FailureDisposition::Invalidated)
         }
         ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::Unsupported(_)
-        | ProviderError::NotConsumed
+        | ProviderError::InputNotConsumed(None)
         | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted

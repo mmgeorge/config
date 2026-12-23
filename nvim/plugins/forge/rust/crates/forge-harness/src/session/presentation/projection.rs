@@ -1,3 +1,4 @@
+use super::saved_diff::{DiffSource, SavedCheckpoint};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -68,23 +69,10 @@ pub enum TranscriptAction {
         call_id: super::identity::DisplayId,
     },
     Diff {
-        text: String,
+        #[serde(skip)]
+        source: DiffSource,
         #[serde(skip)]
         syntax: bool,
-        #[serde(skip)]
-        checkpoint: Option<SavedCheckpoint>,
-    },
-    CheckpointDiff {
-        #[serde(skip)]
-        source: crate::history::IndexedCheckpointDiff,
-    },
-    ProviderChanges {
-        #[serde(skip)]
-        source: crate::history::IndexedFileChanges,
-    },
-    IndexedPlanPatch {
-        #[serde(skip)]
-        source: crate::history::IndexedPlanPatch,
     },
     File {
         path: String,
@@ -143,14 +131,17 @@ pub enum TranscriptAction {
     },
 }
 
-use forge_history::question::display::HistoricalQuestion;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedCheckpoint {
-    pub session_id: String,
-    pub before: String,
-    pub after: String,
+impl TranscriptAction {
+    /// Borrow the saved source when this action opens a comparison.
+    pub(crate) fn diff_source(&self) -> Option<&DiffSource> {
+        match self {
+            Self::Diff { source, .. } => Some(source),
+            _ => None,
+        }
+    }
 }
+
+use forge_history::question::display::HistoricalQuestion;
 
 pub struct ProjectedEntry {
     pub(crate) order: Option<crate::session::updates::order::DisplayOrder>,
@@ -176,7 +167,20 @@ pub struct ProjectedEntry {
     pub(super) suggestion: HashMap<BlockId, Arc<forge_markdown::suggestion::SuggestionTarget>>,
 }
 
-pub(super) use forge_timeline::entry::{ActivityTail, RenderedTail, ResponseTail};
+use forge_timeline::entry::RenderedTail;
+
+/// A response slot reserved for the admitted turn.
+pub(super) struct ResponseTail {
+    pub(super) section_id: String,
+    pub(super) turn_id: Option<String>,
+    pub(super) order: usize,
+}
+
+/// The last activity section that accepts appended prose.
+pub(super) struct ActivityTail {
+    pub(super) section_id: String,
+    pub(super) next_order: usize,
+}
 impl ProjectedEntry {
     /// Reuse immutable rendered rows and text while giving the child independent navigation.
     pub(super) fn fork_copy(
@@ -266,7 +270,10 @@ impl ProjectedEntry {
             label,
             source.subject(),
             stats,
-            TranscriptAction::IndexedPlanPatch { source },
+            TranscriptAction::Diff {
+                source: DiffSource::PlanPatch(source),
+                syntax: false,
+            },
         )
     }
 
@@ -296,7 +303,10 @@ impl ProjectedEntry {
         summary: crate::history::EditsSummary,
         source: crate::history::IndexedFileChanges,
     ) -> Result<Self> {
-        let action = TranscriptAction::ProviderChanges { source };
+        let action = TranscriptAction::Diff {
+            source: DiffSource::Reported(source),
+            syntax: false,
+        };
         match summary {
             crate::history::EditsSummary::Compared {
                 files,
@@ -1056,13 +1066,6 @@ pub(super) struct ActivityHeadings {
 
 /// Report whether the exchange heading's figure advances with the clock.
 ///
-/// The heading counts the execution clock while a turn runs and the compaction's own interval
-/// while a compaction runs; a compaction stops the turn it interrupts, so either clock alone
-/// can drive it. The timeline uses these clocks to retain entries that need periodic refresh.
-pub(crate) fn heading_clock_runs(exchange: &Exchange) -> bool {
-    exchange.execution_started_at_ms().is_some() || exchange.compaction_started_at_ms().is_some()
-}
-
 /// Give a previously empty activity heading its first materialized child.
 pub(super) fn activity_heading_with_child(
     previous: &BufferBlock,
@@ -1366,7 +1369,10 @@ impl<'profile> TimelineRenderer<'profile> {
                         || matches!(
                             action,
                             TranscriptAction::Tool { .. }
-                                | TranscriptAction::Diff { .. }
+                                | TranscriptAction::Diff {
+                                    source: DiffSource::Patch { .. },
+                                    ..
+                                }
                                 | TranscriptAction::File { .. }
                                 | TranscriptAction::Url { .. }
                                 | TranscriptAction::SourceLine { .. }
@@ -3057,13 +3063,15 @@ impl<'profile> TimelineRenderer<'profile> {
             stats,
             suffix,
             action: TranscriptAction::Diff {
-                text: comparison.text().into(),
+                source: DiffSource::Patch {
+                    text: Arc::new(comparison.text().into()),
+                    checkpoint: Some(SavedCheckpoint {
+                        session_id: comparison.session_id.into(),
+                        before: comparison.before.into(),
+                        after: comparison.after.into(),
+                    }),
+                },
                 syntax: false,
-                checkpoint: Some(SavedCheckpoint {
-                    session_id: comparison.session_id.into(),
-                    before: comparison.before.into(),
-                    after: comparison.after.into(),
-                }),
             },
         }
     }

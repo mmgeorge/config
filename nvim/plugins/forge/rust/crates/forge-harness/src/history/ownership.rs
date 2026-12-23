@@ -94,6 +94,7 @@ impl SqliteStore {
     }
 
     /// Commit rollback history and the replacement provider identity together.
+    #[cfg(test)]
     pub(crate) fn record_rollback(
         &mut self,
         session: &crate::session::HarnessSession,
@@ -170,7 +171,7 @@ impl SqliteStore {
         } = owner
         {
             let exchange = if *node_count != 0 {
-                self.load_event_exchange_with_message_nodes(exchange_id)?
+                self.load_exchange(exchange_id)?
             } else {
                 self.load_exchange_metadata(exchange_id)?
             }

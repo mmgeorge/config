@@ -393,12 +393,10 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
         operation: None,
         invocation: None,
         resolved: None,
-        preparation: Some(
-            forge_exchange::checks::model::PreparationSnapshot::Captured {
-                before: Box::new(manifest(&before)),
-                after: Box::new(manifest(&after)),
-            },
-        ),
+        preparation: Some(forge_exchange::checks::model::SetupCheckpoints::Captured {
+            before: Box::new(manifest(&before)),
+            after: Box::new(manifest(&after)),
+        }),
     });
     run.commands.push(command);
     assert!(

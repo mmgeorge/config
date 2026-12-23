@@ -88,10 +88,10 @@ pub struct PermissionStatus {
     pub pending_restart: Option<String>,
 }
 
-/// Read the opened session and effective settings from the full broker snapshot.
+/// Read the opened session and effective settings from the full session state snapshot.
 #[derive(Debug, Deserialize)]
 pub struct SessionSnapshot {
-    /// Persisted session created by the broker.
+    /// Persisted session created by the session state.
     pub session: HarnessSession,
     /// Identity of the live session owner.
     pub runtime_epoch: String,
@@ -150,7 +150,7 @@ impl SessionPreviewRequest {
 /// Rename the addressed conversation, optionally checking the previously observed name.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RenameSession {
-    /// Match the target to the broker that owns the session.
+    /// Match the target to the session state that owns the session.
     pub session_id: String,
     /// Replace the current display name.
     pub name: String,

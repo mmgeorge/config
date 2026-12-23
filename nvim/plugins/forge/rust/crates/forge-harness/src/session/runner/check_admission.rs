@@ -11,17 +11,17 @@ impl Session {
         state: &mut RunnerState,
         step: u64,
         closed: bool,
-        broker_deferred: &mut bool,
+        waiting_for_state: &mut bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
         } = env;
         let admission = self.admission(services, state, closed);
         let RunnerState {
-            pending,
+            staged_turn,
             command_messages,
             deferred_publications,
             pending_automatic_checks,
@@ -59,14 +59,14 @@ impl Session {
             // permit from staging through settlement. Without it, queued input would see an idle
             // owner and start a second foreground delivery that collects the continuation.
             let staged = match services.execution.clone().try_acquire_owned() {
-                Ok(execution) => match broker.try_lock() {
-                    Ok(mut broker) => match broker.approval_timeout_ready(revision) {
+                Ok(execution) => match session_state.try_lock() {
+                    Ok(mut session_state) => match session_state.approval_timeout_ready(revision) {
                         Ok(true) => {
                             let (sink, updates) = crate::session::state::publication::channel();
                             Some(
-                                broker
-                                    .with_publication_sink(&sink, |broker| {
-                                        broker.begin_approval_timeout_dispatch(sink.clone())
+                                session_state
+                                    .with_publication_sink(&sink, |session_state| {
+                                        session_state.begin_approval_timeout_dispatch(sink.clone())
                                     })
                                     .map(|(transaction, delivery)| {
                                         (transaction, delivery, updates, execution)
@@ -78,7 +78,7 @@ impl Session {
                     },
                     Err(_) => {
                         self.pending_approval_timeout = Some(revision);
-                        *broker_deferred = true;
+                        *waiting_for_state = true;
                         None
                     }
                 },
@@ -101,11 +101,10 @@ impl Session {
                 )
                 .await;
                 if let Some(transaction) = transaction {
-                    pending.push_back(QueuedTurn {
+                    *staged_turn = Some(QueuedTurn {
                         id: uuid::Uuid::new_v4(),
                         transaction,
                         messages: command_messages.clone(),
-                        initial: None,
                         completion: ForegroundCompletion::Retained {
                             publications: services.publications.clone(),
                             messages: command_messages.clone(),
@@ -119,14 +118,14 @@ impl Session {
         if automatic_checks.is_none()
             && automatic_publication.is_none()
             && automatic_available
-            && pending.is_empty()
+            && staged_turn.is_none()
             && let Some(request) = pending_automatic_checks.pop_front()
         {
-            match broker.try_lock() {
-                Ok(mut broker) => {
+            match session_state.try_lock() {
+                Ok(mut session_state) => {
                     let (sink, updates) = crate::session::state::publication::channel();
                     if let Ok(checks) = crate::session::state::OwnedCheckCompletion::start(
-                        &mut broker,
+                        &mut session_state,
                         request,
                         sink.clone(),
                     ) {
@@ -139,7 +138,7 @@ impl Session {
                 }
                 Err(_) => {
                     pending_automatic_checks.push_front(request);
-                    *broker_deferred = true;
+                    *waiting_for_state = true;
                 }
             }
         }
@@ -220,9 +219,9 @@ impl Session {
             match action {
                 crate::session::state::OwnedCheckProgress::Revalidate => {
                     if let Some(checks) = automatic_checks.as_mut() {
-                        match broker.try_lock() {
-                            Ok(mut broker) => {
-                                if let Err(error) = checks.revalidate(&mut broker) {
+                        match session_state.try_lock() {
+                            Ok(mut session_state) => {
+                                if let Err(error) = checks.revalidate(&mut session_state) {
                                     checks.fail(error);
                                     let _ = checks.cancel();
                                 }
@@ -230,7 +229,7 @@ impl Session {
                             Err(_) => {
                                 *automatic_action =
                                     Some(crate::session::state::OwnedCheckProgress::Revalidate);
-                                *broker_deferred = true;
+                                *waiting_for_state = true;
                             }
                         }
                     }
@@ -239,21 +238,20 @@ impl Session {
                     prompt,
                     change_owner,
                 } => match services.execution.clone().try_acquire_owned() {
-                    Ok(execution) => match broker.try_lock() {
-                        Ok(mut broker) => {
+                    Ok(execution) => match session_state.try_lock() {
+                        Ok(mut session_state) => {
                             let sink = automatic_publication
                                 .as_ref()
                                 .and_then(AutomaticPublication::sink)
                                 .expect("repair retains its open publication stream")
                                 .clone();
-                            match broker.begin_check_repair(0, prompt, change_owner, sink) {
+                            match session_state.begin_check_repair(0, prompt, change_owner, sink) {
                                 Ok(transaction) => {
                                     let (completion, response) = oneshot::channel();
-                                    pending.push_back(QueuedTurn {
+                                    *staged_turn = Some(QueuedTurn {
                                         id: uuid::Uuid::new_v4(),
                                         transaction,
                                         messages: command_messages.clone(),
-                                        initial: None,
                                         completion: ForegroundCompletion::Caller(completion),
                                         updates: None,
                                         execution,
@@ -274,7 +272,7 @@ impl Session {
                                     prompt,
                                     change_owner,
                                 });
-                            *broker_deferred = true;
+                            *waiting_for_state = true;
                         }
                     },
                     Err(_) => {
@@ -302,10 +300,10 @@ impl Session {
         state: &mut RunnerState,
         step: u64,
         closed: bool,
-        broker_deferred: &mut bool,
+        waiting_for_state: &mut bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -325,9 +323,9 @@ impl Session {
             if !admission.open_check_tools {
                 request.reject(crate::session::checks::owner::CheckOwnerFailure::Unavailable);
             } else {
-                match broker.try_lock() {
-                    Ok(mut broker) => {
-                        match broker.owner_control_view() {
+                match session_state.try_lock() {
+                    Ok(mut session_state) => {
+                        match session_state.owner_control_view() {
                             Ok(view) => {
                                 // The check request and the provider's turn observation travel on
                                 // separate channels, so a fast tool call can precede the observed
@@ -382,7 +380,7 @@ impl Session {
                     }
                     Err(_) => {
                         pending_check_tools.push_front(request);
-                        *broker_deferred = true;
+                        *waiting_for_state = true;
                     }
                 }
             }

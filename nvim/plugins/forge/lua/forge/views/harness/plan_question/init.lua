@@ -62,7 +62,7 @@ local function option_list(question, elicitation)
     }
   end
   local selected = answer and result[selected_index]
-  result = require("forge.views.harness.question_presentation").ordered_options(result)
+  result = require("forge.views.harness.question_options").ordered_options(result)
   for index, option in ipairs(result) do
     if option == selected then return result, index end
   end

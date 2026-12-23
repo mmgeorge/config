@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::Notify;
 
-use super::QueueItem;
+use crate::session::provider::events::QueueItem;
 use crate::session::provider::tool_admission::ToolAdmission;
 use crate::session::provider::{HarnessEvent, ProviderError};
 use forge_provider_bindings::inbox::{InboxReceipts, inbox_poisoned};
@@ -12,7 +12,7 @@ pub(crate) use forge_provider_bindings::inbox::{NativeAvailabilityReceipt, Obser
 
 type Result<T> = std::result::Result<T, ProviderError>;
 
-/// Retain provider session events while the foreground request owns the broker.
+/// Retain provider session events while the foreground request owns the session state.
 #[derive(Default)]
 pub(crate) struct EventQueue {
     pending: Mutex<VecDeque<QueueItem>>,
@@ -98,7 +98,7 @@ impl EventQueue {
         self.ready.notify_waiters();
     }
 
-    /// Queue a complete event before notifying either idle or active broker delivery.
+    /// Queue a complete event before notifying either idle or active session state delivery.
     pub(crate) fn push(&self, event: HarnessEvent) -> Result<()> {
         self.push_observation(QueueItem::Event(event))
     }
@@ -224,7 +224,7 @@ impl EventQueue {
         Ok(self.is_closed() && empty && settled)
     }
 
-    /// Check for work before the idle collector waits for broker ownership.
+    /// Check for work before the idle collector waits for session state ownership.
     pub(crate) fn has_pending(&self) -> Result<bool> {
         let pending = !self
             .pending

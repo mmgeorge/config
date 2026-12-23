@@ -245,7 +245,7 @@ impl AcpConversation {
                 transport.retain_failure(cause.clone()).await;
                 match transport.shutdown().await {
                     Ok(()) => Err(cause),
-                    Err(cleanup) => Err(ProviderError::PreparationCleanup {
+                    Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(cause),
                         cleanup: Box::new(crate::error::acp(
                             cleanup,
@@ -571,7 +571,11 @@ impl AcpConversation {
 
     /// Check for negotiated session updates independently of MCP tool registration.
     pub(super) fn reports_children(&self) -> bool {
-        self.initialized.agent_capabilities.session_capabilities.subagents.is_some()
+        self.initialized
+            .agent_capabilities
+            .session_capabilities
+            .subagents
+            .is_some()
     }
 
     /// Refine the host descriptor using negotiated native capabilities.

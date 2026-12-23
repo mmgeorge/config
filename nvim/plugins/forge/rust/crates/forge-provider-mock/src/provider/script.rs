@@ -106,7 +106,7 @@ async fn run_prompt_inner(
         .clone()
         .record_sending(Some(token))
         .await
-        .map_err(|error| ProviderError::PreparationFailed(Box::new(error)))?;
+        .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
     ensure_open(&session, ProviderOperation::TurnStart)?;
     request.dispatch.confirm();
     progress.delivery = PromptDelivery::Dispatched;
@@ -736,7 +736,10 @@ async fn retain_terminal(
             message,
         ),
         (outcome, None) => (outcome, None),
-        (TurnOutcome::Completed { .. } | TurnOutcome::Interrupted | TurnOutcome::Unknown, Some(_)) => {
+        (
+            TurnOutcome::Completed { .. } | TurnOutcome::Interrupted | TurnOutcome::Unknown,
+            Some(_),
+        ) => {
             unreachable!("only a failed prompt supplies a scripted failure")
         }
     };

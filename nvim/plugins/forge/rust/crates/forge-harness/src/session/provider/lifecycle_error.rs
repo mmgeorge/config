@@ -68,8 +68,10 @@ pub(crate) fn diagnostic(
         ProviderError::Failure { failure, .. } => return *failure,
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
-        | ProviderError::PreparationFailed(_)
-        | ProviderError::PreparationCleanup { .. } => unreachable!("primary cause is unwrapped"),
+        | ProviderError::InputNotConsumed(Some(_))
+        | ProviderError::OperationAndCleanupFailed { .. } => {
+            unreachable!("primary cause is unwrapped")
+        }
         ProviderError::Contract(_) => ProviderFailureKind::Protocol,
         ProviderError::Cleanup(_)
         | ProviderError::Execution(_)
@@ -77,7 +79,7 @@ pub(crate) fn diagnostic(
         | ProviderError::MutationUnconfirmed
         | ProviderError::Retryable(_) => ProviderFailureKind::Transport,
         ProviderError::Unsupported(_)
-        | ProviderError::NotConsumed
+        | ProviderError::InputNotConsumed(None)
         | ProviderError::Cancelled
         | ProviderError::Interrupted => ProviderFailureKind::Rejected,
         ProviderError::RuntimeVersion(_) | ProviderError::RuntimeLaunch { .. } => {

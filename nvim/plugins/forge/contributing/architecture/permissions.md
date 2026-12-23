@@ -8,9 +8,9 @@ The provider reports an operation, Harness evaluates it against the invoking ses
 
 Filesystem access bounds what a session can read and write. Approval mode controls how Harness handles undecided requests. Ask prompts the user, Deny rejects the request and Allow grants it once. Changing approval mode leaves filesystem scope intact.
 
-The broker keeps read scope, write scope and approval mode in the session record. Session settings hold the check-editing and TUI-test gates and the sandbox override. The editor uses the confirmed policy to populate `/permissions`. It derives the YOLO indicator from full reads, full writes, Allow and sandbox off.
+Harness keeps read scope, write scope and approval mode in the session record. Session settings hold the check-editing and TUI-test gates and the sandbox override. The editor uses the confirmed policy to populate `/permissions`. It derives the YOLO indicator from full reads, full writes, Allow and sandbox off.
 
-The configuration files supply directory grants, timeouts, Windows isolation mode, tool availability and default sandbox enablement. Clearing the sandbox override makes the session follow that default again. On same-workspace resume, the broker combines the saved session choices with current inherited settings. Forks and workspace moves resolve permissions for the destination and discard the source session's permission choices.
+The configuration files supply directory grants, timeouts, Windows isolation mode, tool availability and default sandbox enablement. Clearing the sandbox override makes the session follow that default again. On same-workspace resume, Harness combines the saved session choices with current inherited settings. Forks and workspace moves resolve permissions for the destination and discard the source session's permission choices.
 
 Planning restricts writes to the active authoring directory. Implementation adds the workspace and designated amendment and report locations within the user's write authority.
 

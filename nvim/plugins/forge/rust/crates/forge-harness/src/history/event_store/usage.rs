@@ -3,11 +3,11 @@ use super::turn::addressed_owner;
 use crate::error::Result;
 use crate::history::SqliteStore;
 use forge_exchange::ThreadUsageBaseline;
+#[cfg(test)]
+pub(in crate::history) use forge_history::usage::SettledUsage;
 pub(in crate::history) use forge_history::usage::{
     SessionTokenSpend, UsageTurn, commit_resident_usage, retain_baseline,
 };
-#[cfg(test)]
-pub(in crate::history) use forge_history::usage::{SettledUsage, commit_completion};
 #[cfg(test)]
 use forge_provider_api::{TurnAddress, TurnUsageReport};
 impl SqliteStore {

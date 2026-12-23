@@ -169,7 +169,7 @@ impl CopilotTurnEvent {
             Err(error) => {
                 if matches!(
                     error.provider(),
-                    Some(forge_provider_api::ProviderError::NotConsumed)
+                    Some(forge_provider_api::ProviderError::InputNotConsumed(None))
                 ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
                 {
                     pending.reject();
@@ -507,7 +507,7 @@ impl CopilotTurnEvent {
         let delivery = match &state.delivery {
             TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => delivery,
             TurnDelivery::Idle => {
-                return Err(forge_provider_api::ProviderError::NotConsumed.into());
+                return Err(forge_provider_api::ProviderError::InputNotConsumed(None).into());
             }
         };
         if expected_scope.is_some_and(|expected| {
@@ -534,7 +534,7 @@ impl CopilotTurnEvent {
             return Err(ProviderError::Cancelled.into());
         }
         if delivery.admission == SendAdmission::Closed {
-            return Err(forge_provider_api::ProviderError::NotConsumed.into());
+            return Err(forge_provider_api::ProviderError::InputNotConsumed(None).into());
         }
         state.pending_sends += 1;
         Ok(PendingSend {
@@ -1151,7 +1151,7 @@ impl CopilotTurnEventGuard<'_> {
             Err(error) => {
                 if matches!(
                     error.provider(),
-                    Some(forge_provider_api::ProviderError::NotConsumed)
+                    Some(forge_provider_api::ProviderError::InputNotConsumed(None))
                 ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
                 {
                     pending.reject();
@@ -1186,7 +1186,7 @@ impl NativeSendAuthority<'_> {
             TurnDelivery::Idle => false,
         };
         if state.cancelled || !open {
-            return Err(forge_provider_api::ProviderError::NotConsumed);
+            return Err(forge_provider_api::ProviderError::InputNotConsumed(None));
         }
         Ok(handoff())
     }
@@ -1250,7 +1250,9 @@ impl PendingSend<'_> {
         let failure = error
             .provider()
             .cloned()
-            .unwrap_or(ProviderError::Execution(ExecutionFault::InvalidRequiredEvent));
+            .unwrap_or(ProviderError::Execution(
+                ExecutionFault::InvalidRequiredEvent,
+            ));
         self.release(failure);
     }
 

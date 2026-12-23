@@ -113,7 +113,7 @@ impl OwnerShutdown {
         &mut self,
         event: ShutdownEvent,
         foreground: TurnStatus,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
         services: &ExecutionServices,
     ) -> ShutdownProgress {
         match event {
@@ -121,7 +121,7 @@ impl OwnerShutdown {
                 let ShutdownState::Collecting(transition) = &mut self.state else {
                     unreachable!("shutdown transition retains its evidence owner")
                 };
-                let result = transition.update(event, foreground, broker, services);
+                let result = transition.update(event, foreground, session_state, services);
                 while let Some(signal) = transition.take_collection_signal() {
                     self.signals.push_back(signal);
                 }
@@ -135,7 +135,7 @@ impl OwnerShutdown {
                         // Runtime shutdown may only know the initial generation. Rollback
                         // installs a replacement, whose observer must also be retired here.
                         let retirement = ShutdownRetirement {
-                            registry: broker.execution_registry(),
+                            registry: session_state.execution_registry(),
                             owner: crate::session::provider::ThreadOwner::root(
                                 services.observer.session_id(),
                             ),

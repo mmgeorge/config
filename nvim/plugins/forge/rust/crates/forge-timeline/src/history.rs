@@ -1,8 +1,7 @@
-use crate::document::{TranscriptDocument, TranscriptEntry};
+use crate::document::{TranscriptChange, TranscriptDocument, TranscriptEntry};
 use crate::error::{Context, Result};
 use crate::sections::{self, SectionProjection};
 use crate::source_excerpt::{ExcerptCache, MessageProjection};
-use crate::{document::TranscriptChange, presentation::OpenPresentation};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::{
     block::BufferBlock,
@@ -430,21 +429,22 @@ pub struct LivePosition {
 
 impl<TextBody> IndexedHistory<TextBody> {
     /// Merge incoming live rows into the same chronology as indexed history.
-    pub fn merge<Activity>(
+    pub fn merge(
         &mut self,
-        view: &OpenPresentation<Activity>,
+        transcript: &TranscriptDocument,
         changes: Vec<TranscriptChange>,
+        retained_order: impl Fn(&str) -> Option<DisplayOrder>,
         position: impl Fn(&str) -> Option<LivePosition>,
     ) -> Result<Vec<TranscriptChange>> {
         let read_order = || {
-            view.transcript
+            transcript
                 .entry_ids()
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
         let index_of = |order: Option<&[String]>, id: &str| {
             order.map_or_else(
-                || view.transcript.entry_position(id),
+                || transcript.entry_position(id),
                 |entries| entries.iter().position(|entry| entry == id),
             )
         };
@@ -466,10 +466,7 @@ impl<TextBody> IndexedHistory<TextBody> {
                     }
                     let live = position(&entry.id).context("new live entry is missing")?;
                     let precedes = |existing: &str| {
-                        let previous = view
-                            .entry
-                            .get(existing)
-                            .and_then(|entry| entry.order)
+                        let previous = retained_order(existing)
                             .or_else(|| position(existing).and_then(|other| other.order));
                         match (previous, live.order) {
                             (Some(previous), Some(key)) => previous <= key,
@@ -479,7 +476,7 @@ impl<TextBody> IndexedHistory<TextBody> {
                     // A single insertion can search the document directly. Only subsequent
                     // changes in the same patch need a working copy of the shifted positions.
                     let position = if order.is_none() && changes.len() == 0 {
-                        view.transcript.insertion_index(precedes)
+                        transcript.insertion_index(precedes)
                     } else {
                         let entries = order.get_or_insert_with(read_order);
                         let position = entries.partition_point(|id| precedes(id));
@@ -520,7 +517,7 @@ impl<TextBody> IndexedHistory<TextBody> {
         for id in &removed_history {
             self.entries.remove(id);
             self.expanded.remove(id);
-            for block in view.transcript.source_entry(id)?.block {
+            for block in transcript.source_entry(id)?.block {
                 self.text_body.remove(&block.id);
                 self.body.remove(&block.id.0);
             }

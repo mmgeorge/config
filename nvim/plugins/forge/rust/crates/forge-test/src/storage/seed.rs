@@ -1,6 +1,6 @@
 //! Arrange recovery states in disposable history without running external commands.
 use super::archive;
-use crate::Test;
+use crate::SessionFixture;
 use forge_harness::session::Exchange;
 use forge_harness::{ensure, error::Result};
 use forge_history::{
@@ -8,7 +8,7 @@ use forge_history::{
     exchange::ExchangeOwner,
 };
 
-impl Test {
+impl SessionFixture {
     /// Keep a saved fork boundary whose provider-side checkpoint has disappeared.
     pub fn seed_missing_native_checkpoint(&self) -> Result<()> {
         let database = archive(&self.state.path().join("data"))?;

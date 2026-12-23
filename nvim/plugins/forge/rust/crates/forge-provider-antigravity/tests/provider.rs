@@ -49,7 +49,10 @@ async fn wire_invalid_accounting_does_not_erase_prompt_completion() {
         .turn_start(operation_context(), &opened.binding.id, request)
         .await
         .unwrap();
-    assert!(matches!(turn_outcome(&mut opened).await, TurnOutcome::Completed { .. }));
+    assert!(matches!(
+        turn_outcome(&mut opened).await,
+        TurnOutcome::Completed { .. }
+    ));
     assert_eq!(prompt_count(&fixture), 1);
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -95,7 +98,10 @@ async fn wire_live_fork_releases_only_the_child() {
         .collect();
     assert_eq!(
         fork_and_close,
-        [("session/fork", "fixture"), ("session/close", "orchard-copy")]
+        [
+            ("session/fork", "fixture"),
+            ("session/close", "orchard-copy")
+        ]
     );
 }
 
@@ -149,27 +155,39 @@ fn live_fork_request(
 #[tokio::test]
 async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
     use forge_provider_api::turn::TurnOutcome;
-    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity, TurnEvent};
+    use forge_provider_api::{
+        ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity, TurnEvent,
+    };
 
     let (fixture, _provider, mut opened) = start_observation_prompt("elicitation").await;
     let mut rejected = false;
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
-            ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => {
+            ProviderEvent::Provider {
+                event: ProviderConnectionEvent::Warning(warning),
+            } => {
                 assert_eq!(warning.severity, ProviderNoticeSeverity::Error);
                 rejected = warning.message.as_str().contains("elicitation");
             }
-            ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } => {
-                assert!(matches!(completed.result().outcome(), TurnOutcome::Completed { .. }));
+            ProviderEvent::Turn {
+                event: TurnEvent::Completed(completed),
+                ..
+            } => {
+                assert!(matches!(
+                    completed.result().outcome(),
+                    TurnOutcome::Completed { .. }
+                ));
                 break;
             }
             _ => {}
         }
     }
     assert!(rejected);
-    let response = fixture.peer.requests().into_iter().find_map(|request| {
-        request.error.map(|error| (request.id, error.code))
-    });
+    let response = fixture
+        .peer
+        .requests()
+        .into_iter()
+        .find_map(|request| request.error.map(|error| (request.id, error.code)));
     assert_eq!(
         response,
         Some((
@@ -187,7 +205,10 @@ async fn wire_subagent_metadata_reaches_the_observed_child() {
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Agent {
-                event: AgentEvent::Lifecycle { event: AgentLifecycleEvent::Updated { agent, .. } },
+                event:
+                    AgentEvent::Lifecycle {
+                        event: AgentLifecycleEvent::Updated { agent, .. },
+                    },
                 ..
             } => {
                 assert_eq!(agent.nickname.as_deref(), Some("Orchard survey"));
@@ -198,7 +219,10 @@ async fn wire_subagent_metadata_reaches_the_observed_child() {
                 );
                 break;
             }
-            ProviderEvent::Turn { event: TurnEvent::Completed(_), .. } => {
+            ProviderEvent::Turn {
+                event: TurnEvent::Completed(_),
+                ..
+            } => {
                 panic!("turn completed without reporting child metadata");
             }
             _ => {}
@@ -208,17 +232,25 @@ async fn wire_subagent_metadata_reaches_the_observed_child() {
 
 #[tokio::test]
 async fn wire_rewind_leaves_the_turn_without_a_diagnostic() {
-    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, TurnEvent};
     use forge_provider_api::turn::TurnOutcome;
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, TurnEvent};
 
     let (_fixture, _provider, mut opened) = start_observation_prompt("rewind").await;
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
-            ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => {
+            ProviderEvent::Provider {
+                event: ProviderConnectionEvent::Warning(warning),
+            } => {
                 panic!("rewind unexpectedly emitted {warning:?}");
             }
-            ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } => {
-                assert!(matches!(completed.result().outcome(), TurnOutcome::Completed { .. }));
+            ProviderEvent::Turn {
+                event: TurnEvent::Completed(completed),
+                ..
+            } => {
+                assert!(matches!(
+                    completed.result().outcome(),
+                    TurnOutcome::Completed { .. }
+                ));
                 break;
             }
             _ => {}
@@ -554,10 +586,7 @@ async fn instance_termination_reaps_unresponsive_native_prompt() {
     }
 
     let termination = operation_context();
-    provider
-        .terminate(termination)
-        .await
-        .unwrap();
+    provider.terminate(termination).await.unwrap();
     assert!(prompt.await.is_err());
     assert!(interrupt.await.is_err());
     {
@@ -641,10 +670,7 @@ async fn terminating_an_active_turn_allows_adapter_shutdown() {
     let request = fixture_prompt_with_receipt(&opened, "Check the forecast", receipt.clone());
     let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
     accepted_while_running(&receipt, &mut prompt).await;
-    provider
-        .terminate(operation_context())
-        .await
-        .unwrap();
+    provider.terminate(operation_context()).await.unwrap();
     assert!(prompt.await.is_err());
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -667,10 +693,7 @@ async fn prompt_reaped_before_agent_activity_stays_uncertain() {
         result = &mut prompt => panic!("held prompt returned early: {result:?}"),
     }
 
-    provider
-        .terminate(operation_context())
-        .await
-        .unwrap();
+    provider.terminate(operation_context()).await.unwrap();
     assert!(prompt.await.is_err());
     {
         let receipt = receipt.state.lock().unwrap();
@@ -736,10 +759,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
     }
     assert_eq!(prompt_count(&fixture), 2,);
 
-    provider
-        .terminate(operation_context())
-        .await
-        .unwrap();
+    provider.terminate(operation_context()).await.unwrap();
     assert!(steer.await.is_err());
     assert!(prompt.await.is_err());
     assert!(root_receipt.state.lock().unwrap().accepted);
@@ -884,7 +904,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
         .await;
     assert!(matches!(
         rejected,
-        Err(ProviderError::PreparationFailed(cause)) if matches!(
+        Err(ProviderError::InputNotConsumed(Some(cause))) if matches!(
             *cause, ProviderError::Unsupported(_)
         ),
     ));
@@ -1083,19 +1103,30 @@ async fn native_delegation_requires_an_interactive_profile_and_reopen() {
         request.mode = mode;
         request.configuration.resources.native_agents = true;
         let mut configuration = request.configuration.clone();
-        let opened = provider.thread_open(operation_context(), request).await.unwrap();
+        let opened = provider
+            .thread_open(operation_context(), request)
+            .await
+            .unwrap();
         let id = &opened.binding.id;
         let report = provider.capabilities(Some(id)).await.unwrap();
         assert_eq!(report.supports(CapabilityId::NativeSpawn), enabled);
-        assert_eq!(report.supports(CapabilityId::ChildActivity), enabled && handshake == "children");
+        assert_eq!(
+            report.supports(CapabilityId::ChildActivity),
+            enabled && handshake == "children"
+        );
         if enabled {
             configuration.resources.native_agents = false;
             assert!(matches!(
-                provider.thread_configure(operation_context(), id, configuration).await,
+                provider
+                    .thread_configure(operation_context(), id, configuration)
+                    .await,
                 Err(ProviderError::Unsupported(_))
             ));
         }
-        provider.thread_close(operation_context(), id).await.unwrap();
+        provider
+            .thread_close(operation_context(), id)
+            .await
+            .unwrap();
         provider.shutdown(operation_context()).await.unwrap();
     }
 }
@@ -1228,7 +1259,7 @@ async fn provider_error_message_acp_configuration() {
     let failure = error.primary_failure().unwrap();
     assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
     assert_eq!(failure.kind(), ProviderFailureKind::Protocol);
-    assert_eq!(failure.phase(), ProviderPhase::Preparation);
+    assert_eq!(failure.phase(), ProviderPhase::TransportSetup);
     assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
     assert_eq!(error.message(), Some("No quota for other"));
     assert!(!error.to_string().contains("fixture-private"));
@@ -1377,10 +1408,7 @@ async fn close_after_forced_termination_only_retries_the_retained_profile() {
     let binding = &opened.binding.id;
     let obstruction = obstruct_profile_link(&fixture);
     let profile = obstruction.parent().unwrap().to_owned();
-    provider
-        .terminate(operation_context())
-        .await
-        .unwrap();
+    provider.terminate(operation_context()).await.unwrap();
     assert!(profile.exists(), "the obstructed profile was removed");
 
     let retained = provider
@@ -1517,7 +1545,9 @@ async fn custom_connector_cannot_advertise_local_files_as_provider_resources() {
         .unwrap();
     assert!(agents.is_none());
     assert!(matches!(
-        provider.skill_list(operation_context(), context.clone()).await,
+        provider
+            .skill_list(operation_context(), context.clone())
+            .await,
         Err(ProviderError::Unsupported(_))
     ));
     let query = McpQuery::Details {

@@ -2,7 +2,7 @@
 
 use super::CodexProvider;
 use super::input::{
-    fence_unobserved_acceptance, joined, native_input_id, record_receipt_failure, user_text,
+    interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text,
 };
 use super::recovery::delivery_token;
 use crate::error::failure;
@@ -33,7 +33,7 @@ impl CodexProvider {
         }
         let _admission = session.admission.lock().await;
         session.check_input_admission(ProviderOperation::TurnSteer)?;
-        let (initial_turn, submissions, prompt_request) = {
+        let (initial_turn, submissions) = {
             let active = session.active.lock().await;
             let Some(execution) = active.as_ref() else {
                 return Err(failure(
@@ -56,7 +56,6 @@ impl CodexProvider {
             (
                 execution.native_turn_id.clone(),
                 execution.submissions.clone(),
-                execution.request.clone(),
             )
         };
         let submission_id = request.delivery.submission_id().cloned();
@@ -123,20 +122,14 @@ impl CodexProvider {
                 if let Some(receipt) = receipt {
                     receipt.record_rejected(error.clone()).await?;
                 }
-                return Err(ProviderError::PreparationFailed(Box::new(error)));
+                return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
             }
             let primary = if let Some(receipt) = receipt {
                 record_receipt_failure(receipt, error).await
             } else {
                 error
             };
-            return Err(fence_unobserved_acceptance(
-                &session,
-                &prompt_request,
-                Some(&expected_turn_id),
-                primary,
-            )
-            .await);
+            return Err(interrupt_and_fence(&session, &expected_turn_id, primary).await);
         }
         if let (Some(receipt), Some(submission_id)) = (receipt, submission_id) {
             let accepted_token = match delivery_token(
@@ -150,24 +143,12 @@ impl CodexProvider {
             ) {
                 Ok(token) => token,
                 Err(error) => {
-                    return Err(fence_unobserved_acceptance(
-                        &session,
-                        &prompt_request,
-                        Some(&expected_turn_id),
-                        error,
-                    )
-                    .await);
+                    return Err(interrupt_and_fence(&session, &expected_turn_id, error).await);
                 }
             };
             if let Err(error) = receipt.clone().record_accepted(Some(accepted_token)).await {
                 let primary = record_receipt_failure(receipt, error).await;
-                return Err(fence_unobserved_acceptance(
-                    &session,
-                    &prompt_request,
-                    Some(expected_turn_id.as_str()),
-                    primary,
-                )
-                .await);
+                return Err(interrupt_and_fence(&session, &expected_turn_id, primary).await);
             }
             let input = covered_input
                 .expect("tracked steering retained its checked receipt identity before dispatch");

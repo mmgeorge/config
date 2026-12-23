@@ -8,10 +8,11 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::session::presentation::projection::ProjectedEntry;
+use forge_timeline::sections::PAGE_BYTES;
 use forge_transcript::heading::HeadingDisplay;
 
 use crate::history::SqliteStore;
-pub(crate) use display::render_resident_compaction;
+pub(crate) use display::{DisplayView, render_resident_compaction};
 use forge_transcript::transcript::TranscriptRenderer;
 
 use super::{activity, fork_lineage};
@@ -23,6 +24,28 @@ mod saved_transcript;
 pub use saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod summary_plan;
 pub use summary_plan::IndexedPlanPatch;
+
+/// Source of ancestor rows for a saved timeline.
+#[derive(Clone, Copy)]
+pub(crate) enum HistorySource<'lineage> {
+    Recorded,
+    Root,
+    Provisional(&'lineage fork_lineage::ForkLineage),
+}
+
+impl<'lineage> HistorySource<'lineage> {
+    /// Select the captured lineage, skipping stored lineage for a known root.
+    pub(crate) fn for_attachment(
+        known_root: bool,
+        lineage: Option<&'lineage fork_lineage::ForkLineage>,
+    ) -> Self {
+        match (lineage, known_root) {
+            (Some(lineage), _) => Self::Provisional(lineage),
+            (None, true) => Self::Root,
+            (None, false) => Self::Recorded,
+        }
+    }
+}
 
 /// Local entries and source location for an indexed history document.
 pub(crate) struct DocumentPage {
@@ -75,11 +98,7 @@ impl DocumentTextBody {
     }
 
     fn preview(connection: &Connection, body: Body<'_>, role: DocumentTextRole) -> Result<Self> {
-        let page = body.read(
-            connection,
-            0,
-            crate::session::presentation::sections::PAGE_BYTES,
-        )?;
+        let page = body.read(connection, 0, PAGE_BYTES)?;
         Ok(Self {
             stream_id: body.stream_id.to_owned(),
             byte_end: page.total,
@@ -111,7 +130,7 @@ impl DocumentTextBody {
     }
 
     pub(crate) fn release_prefix(&mut self) -> bool {
-        let preview = crate::session::presentation::sections::PAGE_BYTES;
+        let preview = PAGE_BYTES;
         if self.bytes.len() <= preview {
             return false;
         }
@@ -131,11 +150,7 @@ impl DocumentTextBody {
             stream_id: &self.stream_id,
             byte_end: Some(self.byte_end),
         };
-        let page = source.read(
-            &snapshot,
-            self.bytes.len(),
-            crate::session::presentation::sections::PAGE_BYTES,
-        )?;
+        let page = source.read(&snapshot, self.bytes.len(), PAGE_BYTES)?;
         snapshot.commit()?;
         let mut bytes = self.bytes.to_vec();
         bytes.extend_from_slice(&page.content);
@@ -194,9 +209,17 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
         heading_display: HeadingDisplay,
-    ) -> Result<Option<DocumentPage>> {
-        self.collapsed_document(session_id, width, heading_display, false)
-            .map(Some)
+    ) -> Result<DocumentPage> {
+        self.history_window(
+            DisplayView {
+                session_id,
+                width,
+                heading_display,
+            },
+            HistorySource::Recorded,
+            None,
+            None,
+        )
     }
 
     /// Project a standalone compaction under the same identity as in the collapsed transcript.
@@ -313,7 +336,7 @@ impl SqliteStore {
                     connection: &self.connection,
                     objects: &self.objects,
                 },
-                display::DisplayView {
+                DisplayView {
                     session_id,
                     width,
                     heading_display,
@@ -323,27 +346,6 @@ impl SqliteStore {
                 checks,
             )
         })
-    }
-
-    /// Translate explicitly opened live Thought and Tools folds to their durable addresses.
-    pub(crate) fn indexed_transcript_fold_aliases(
-        &self,
-        exchange: &crate::session::Exchange,
-        chosen: &HashSet<FoldId>,
-    ) -> Result<HashSet<FoldId>> {
-        let mut aliases = chosen.clone();
-        let initial = format!("{}:initial", exchange.id);
-        if chosen.iter().any(|fold| {
-            fold.0 == initial
-                || exchange.turn.iter().any(|turn| {
-                    fold.0
-                        .strip_prefix(turn.id())
-                        .is_some_and(|suffix| suffix.starts_with(":content:"))
-                })
-        }) {
-            aliases.insert(FoldId(format!("{}:exchange", exchange.id)));
-        }
-        Ok(aliases)
     }
 
     /// Get the saved tool identity for its exact owner and provider item.
@@ -356,70 +358,37 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    fn collapsed_document(
+    /// Read a merged page of exchanges, notices and compactions from the selected lineage.
+    pub(crate) fn history_window(
         &self,
-        session_id: &str,
-        width: &WidthProfile,
-        heading_display: HeadingDisplay,
-        known_root: bool,
-    ) -> Result<DocumentPage> {
-        self.collapsed_document_window(session_id, width, heading_display, known_root, None, None)
-    }
-
-    /// Read a merged page with separately bounded exchange, standalone notice, and compaction streams.
-    pub(crate) fn collapsed_document_window(
-        &self,
-        session_id: &str,
-        width: &WidthProfile,
-        heading_display: HeadingDisplay,
-        known_root: bool,
+        view: DisplayView<'_>,
+        source: HistorySource<'_>,
         before: Option<DisplayOrder>,
         limit: Option<usize>,
     ) -> Result<DocumentPage> {
-        self.collapsed_document_window_with_lineage(
+        let DisplayView {
             session_id,
             width,
             heading_display,
-            known_root,
-            before,
-            limit,
-            None,
-        )
-    }
-
-    /// Resolve a provisional fork against its selected parent pin before its session row exists.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "same page cursor and display contract with a provisional lineage"
-    )]
-    pub(crate) fn collapsed_document_window_with_lineage(
-        &self,
-        session_id: &str,
-        width: &WidthProfile,
-        heading_display: HeadingDisplay,
-        known_root: bool,
-        before: Option<DisplayOrder>,
-        limit: Option<usize>,
-        lineage: Option<&fork_lineage::PreparedLineage>,
-    ) -> Result<DocumentPage> {
+        } = view;
         let (mut records, mut notices, mut compactions, fork_notice) =
             self.read_snapshot(|| {
                 let sample = limit.map(|limit| limit.saturating_add(1));
-                let (inherited_ids, fork_notice) = if let Some(lineage) = lineage {
-                    (
+                let (inherited_ids, fork_notice) = match source {
+                    HistorySource::Provisional(lineage) => (
                         lineage.exchange_window(&self.connection, before, sample)?,
                         lineage.notice.clone(),
-                    )
-                } else if known_root {
-                    (Vec::new(), None)
-                } else {
-                    let lineage = fork_lineage::timeline_lineage(
-                        &self.connection,
-                        session_id,
-                        before,
-                        sample,
-                    )?;
-                    (lineage.exchange_ids, lineage.notice)
+                    ),
+                    HistorySource::Root => (Vec::new(), None),
+                    HistorySource::Recorded => {
+                        let lineage = fork_lineage::timeline_lineage(
+                            &self.connection,
+                            session_id,
+                            before,
+                            sample,
+                        )?;
+                        (lineage.exchange_ids, lineage.notice)
+                    }
                 };
                 // Reuse the local streams' seek when paging entirely within inherited history.
                 let local_before = before.map(|order| match order.1 {
@@ -434,7 +403,7 @@ impl SqliteStore {
                         &self.connection,
                         session_id,
                         &inherited_ids,
-                        crate::session::presentation::sections::PAGE_BYTES,
+                        PAGE_BYTES,
                         local_before,
                         Some(sample),
                         fork_notice.is_some(),
@@ -629,15 +598,26 @@ impl SqliteStore {
         heading_display: HeadingDisplay,
         viewport_rows: usize,
     ) -> Result<DocumentPage> {
-        let rows = viewport_rows.max(1);
-        let mut page = self.collapsed_document_window(
-            session_id,
-            width,
-            heading_display,
-            false,
-            None,
-            Some(rows),
-        )?;
+        self.history_viewport(
+            DisplayView {
+                session_id,
+                width,
+                heading_display,
+            },
+            HistorySource::Recorded,
+            Some(viewport_rows.max(1)),
+        )
+    }
+
+    /// Read enough saved rows to fill the viewport, or all rows when no viewport was supplied.
+    pub(crate) fn history_viewport(
+        &self,
+        view: DisplayView<'_>,
+        source: HistorySource<'_>,
+        rows: Option<usize>,
+    ) -> Result<DocumentPage> {
+        let mut page = self.history_window(view, source, None, rows)?;
+        let Some(rows) = rows else { return Ok(page) };
         while let Some(before) = page.before {
             let visible_rows = page
                 .entries
@@ -648,14 +628,7 @@ impl SqliteStore {
             if visible_rows >= rows {
                 break;
             }
-            let mut older = self.collapsed_document_window(
-                session_id,
-                width,
-                heading_display,
-                false,
-                Some(before),
-                Some(rows),
-            )?;
+            let mut older = self.history_window(view, source, Some(before), Some(rows))?;
             older.entries.append(&mut page.entries);
             page = older;
         }

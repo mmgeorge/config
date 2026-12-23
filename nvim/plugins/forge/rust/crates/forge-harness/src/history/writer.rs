@@ -6,17 +6,18 @@ use rusqlite::Connection;
 use std::{path::Path, sync::LazyLock};
 
 pub(crate) use forge_history::writer::{HistoryTransaction, HistoryWriteFailure, WriteScope};
-pub(crate) type HistoryWriter = forge_history::writer::HistoryWriter<SessionHistory>;
+pub(crate) type HistoryWriter = forge_history::writer::HistoryWriter<HarnessHistoryOwner>;
 
 /// Attach session caches only when a writer or pooled reader opens a new handle.
 #[derive(Clone, Default)]
-pub(crate) struct SessionHistory;
+pub(crate) struct HarnessHistoryOwner;
 
-impl HistoryOwner for SessionHistory {
+impl HistoryOwner for HarnessHistoryOwner {
     type Store = SqliteStore;
 
     fn registry() -> &'static WriterRegistry<Self> {
-        static WRITERS: LazyLock<WriterRegistry<SessionHistory>> = LazyLock::new(Default::default);
+        static WRITERS: LazyLock<WriterRegistry<HarnessHistoryOwner>> =
+            LazyLock::new(Default::default);
         &WRITERS
     }
 

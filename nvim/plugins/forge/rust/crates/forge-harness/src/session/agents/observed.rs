@@ -165,7 +165,7 @@ impl ObservedAgent {
             "native child binding mismatch"
         );
         // Stop freezes the displayed clock before collection. Keep accepting
-        // ordered evidence from the original binding until the broker retires it.
+        // ordered evidence from the original binding until the session state retires it.
         if let Some(last) = self.head.publication
             && source.sequence <= last.sequence
         {

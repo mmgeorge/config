@@ -50,6 +50,8 @@ local slash_command = require("forge.shared.prompt.slash_command")
 ---@field text string
 ---@field saved_text? string Last submitted edit, retained until the host publishes it.
 ---@field revision? integer Revision reported by the host, absent for local drafts.
+---@field local_only? boolean Editor draft without a confirmed host entry.
+---@field draft_state? "pending"|"rejected"|"unknown"
 ---@field purpose? table
 ---@field config? table
 ---@field attachments? ForgeAttachmentSelection[]
@@ -389,7 +391,7 @@ function M.finish(state, draft, unqueue, resolve_model)
           local config = edit.commit_config and edit.commit_config[entry] or entry.config
           local placement = attachment.placement_for_text({ text = updated, attachments = selected,
             placement = edit.placement and edit.placement[entry] }, text)
-          input_state.submit(state, text, selected, "queue", config, nil, nil, nil, nil, placement)
+          input_state.submit(state, { text = text, attachments = selected, placement = placement }, "queue", config)
         end
       end
     end

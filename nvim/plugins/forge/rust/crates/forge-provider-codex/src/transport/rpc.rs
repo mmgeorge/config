@@ -237,16 +237,26 @@ pub(crate) struct RoutingWindow(RouteCandidate);
 
 impl Drop for RoutingWindow {
     fn drop(&mut self) {
-        self.0.runtime.routes.lock().expect("Codex routes are not poisoned")
+        self.0
+            .runtime
+            .routes
+            .lock()
+            .expect("Codex routes are not poisoned")
             .end_candidate(&self.0.socket);
     }
 }
 
 impl RouteCandidate {
     fn retire(&self) {
-        let mut routes = self.runtime.routes.lock().expect("Codex routes are not poisoned");
+        let mut routes = self
+            .runtime
+            .routes
+            .lock()
+            .expect("Codex routes are not poisoned");
         routes.end_candidate(&self.socket);
-        routes.owners.retain(|_, route| !route.socket.ptr_eq(&Arc::downgrade(&self.socket)));
+        routes
+            .owners
+            .retain(|_, route| !route.socket.ptr_eq(&Arc::downgrade(&self.socket)));
     }
 }
 
@@ -256,22 +266,28 @@ impl ThreadRoutes {
         let method = value.get("method").and_then(Value::as_str);
         let params = &value["params"];
         let metadata = (method == Some("thread/started")).then(|| &params["thread"]);
-        let thread = metadata.and_then(|thread| thread["id"].as_str())
+        let thread = metadata
+            .and_then(|thread| thread["id"].as_str())
             .or_else(|| params["threadId"].as_str())
             .or_else(|| params["thread_id"].as_str())
             .or_else(|| params["thread"]["id"].as_str())
             .filter(|thread| !thread.trim().is_empty());
         let Some(thread) = thread else {
             // Connection notifications stay local. Unaddressed callbacks have no binding authority.
-            if value.get("id").is_none() || method.is_some_and(|name| {
-                name.starts_with("account/") || name.starts_with("auth/")
-            }) {
+            if value.get("id").is_none()
+                || method
+                    .is_some_and(|name| name.starts_with("account/") || name.starts_with("auth/"))
+            {
                 reader.deliver(frame);
             }
             return;
         };
         let key = reader.key(thread);
-        if let Some(owner) = self.owners.get(&key).and_then(|route| route.socket.upgrade()) {
+        if let Some(owner) = self
+            .owners
+            .get(&key)
+            .and_then(|route| route.socket.upgrade())
+        {
             if Arc::ptr_eq(&owner, reader) {
                 let children = if self.candidates.contains(&reader.id()) {
                     self.observe_lineage(&key, method, value)
@@ -300,13 +316,22 @@ impl ThreadRoutes {
             }
             return;
         }
-        self.early.entry(key).or_default().push((reader.id(), frame));
+        self.early
+            .entry(key)
+            .or_default()
+            .push((reader.id(), frame));
     }
 
-    fn observe_lineage(&mut self, key: &RouteKey, method: Option<&str>, value: &Value) -> Vec<String> {
+    fn observe_lineage(
+        &mut self,
+        key: &RouteKey,
+        method: Option<&str>,
+        value: &Value,
+    ) -> Vec<String> {
         let route = self.owners.get_mut(key).expect("resolved binding route");
         if matches!(method, Some("turn/started" | "turn/completed")) {
-            let turn = value["params"]["turn"]["id"].as_str()
+            let turn = value["params"]["turn"]["id"]
+                .as_str()
                 .or_else(|| value["params"]["turnId"].as_str());
             if method == Some("turn/started") {
                 route.turn = turn.map(str::to_owned);
@@ -316,18 +341,28 @@ impl ThreadRoutes {
             return Vec::new();
         }
         if !matches!(method, Some("item/started" | "item/completed"))
-            || !matches!(value["params"]["item"]["type"].as_str(), Some("collabAgentToolCall" | "subAgentActivity"))
+            || !matches!(
+                value["params"]["item"]["type"].as_str(),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             || value["params"]["turnId"].as_str() != route.turn.as_deref()
             || route.turn.is_none()
         {
             return Vec::new();
         }
         use crate::events::decode::{NativeAddress, agent_lifecycle_list};
-        let Ok(message) = NativeMessage::deserialize(value) else { return Vec::new() };
-        let Ok(address) = NativeAddress::deserialize(&message.params) else { return Vec::new() };
+        let Ok(message) = NativeMessage::deserialize(value) else {
+            return Vec::new();
+        };
+        let Ok(address) = NativeAddress::deserialize(&message.params) else {
+            return Vec::new();
+        };
         agent_lifecycle_list(&message, &message.method, &address, &mut Vec::new())
-            .unwrap_or_default().into_iter()
-            .filter(|event| event.starts_child && event.parent_thread_id.as_deref() == Some(key.1.as_str()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|event| {
+                event.starts_child && event.parent_thread_id.as_deref() == Some(key.1.as_str())
+            })
             .filter_map(|event| event.provider_thread_id)
             .collect()
     }
@@ -336,7 +371,9 @@ impl ThreadRoutes {
         if parent == child || child.trim().is_empty() {
             return false;
         }
-        let parent_owned = self.owners.get(&reader.key(parent))
+        let parent_owned = self
+            .owners
+            .get(&reader.key(parent))
             .is_some_and(|owner| owner.socket.ptr_eq(&Arc::downgrade(reader)));
         parent_owned && self.claim(reader, child, Some(parent))
     }
@@ -348,13 +385,19 @@ impl ThreadRoutes {
         {
             return Arc::ptr_eq(&owner, reader) && route.parent.as_deref() == parent;
         }
-        self.owners.insert(key.clone(), ThreadRoute {
-            socket: Arc::downgrade(reader),
-            parent: parent.map(str::to_owned),
-            turn: None,
-        });
+        self.owners.insert(
+            key.clone(),
+            ThreadRoute {
+                socket: Arc::downgrade(reader),
+                parent: parent.map(str::to_owned),
+                turn: None,
+            },
+        );
         if let Some(frames) = self.early.remove(&key) {
-            for (_, frame) in frames.into_iter().filter(|(source, _)| *source == reader.id()) {
+            for (_, frame) in frames
+                .into_iter()
+                .filter(|(source, _)| *source == reader.id())
+            {
                 reader.deliver(frame);
             }
         }
@@ -364,7 +407,11 @@ impl ThreadRoutes {
     fn end_candidate(&mut self, reader: &SocketRoute) {
         self.candidates.remove(&reader.id());
         let socket = std::ptr::from_ref(reader);
-        for route in self.owners.values_mut().filter(|route| route.socket.as_ptr() == socket) {
+        for route in self
+            .owners
+            .values_mut()
+            .filter(|route| route.socket.as_ptr() == socket)
+        {
             route.turn = None;
         }
         self.early.retain(|_, frames| {
@@ -383,7 +430,9 @@ impl SocketRoute {
         }
         if method == Some("mcpServer/startupStatus/updated") {
             if let Ok(update) = Notification::<McpStartup>::deserialize(value) {
-                update.params.apply(&mut self.mcp.lock().expect("Codex MCP state is not poisoned"));
+                update
+                    .params
+                    .apply(&mut self.mcp.lock().expect("Codex MCP state is not poisoned"));
             }
             return;
         }
@@ -394,7 +443,10 @@ impl SocketRoute {
     }
 
     fn watches_close(&self, thread: &str) -> bool {
-        self.closures.lock().expect("thread closure registry is not poisoned").iter()
+        self.closures
+            .lock()
+            .expect("thread closure registry is not poisoned")
+            .iter()
             .any(|(id, signal)| id.as_str() == thread && signal.strong_count() > 0)
     }
 
@@ -412,13 +464,19 @@ fn observe_close(
     watches: &ThreadCloseWatches,
     mcp: &SyncMutex<HashMap<String, Arc<McpStatuses>>>,
 ) {
-    if let Ok(Notification { params: ClosedThread { thread_id } }) =
-        Notification::<ClosedThread>::deserialize(value)
+    if let Ok(Notification {
+        params: ClosedThread { thread_id },
+    }) = Notification::<ClosedThread>::deserialize(value)
         && let Ok(id) = forge_provider_api::ProviderSessionId::try_from(thread_id)
     {
-        mcp.lock().expect("Codex MCP state is not poisoned").remove(id.as_str());
-        if let Some(signal) = watches.lock().expect("thread closure registry is not poisoned")
-            .remove(&id).and_then(|watch| watch.upgrade())
+        mcp.lock()
+            .expect("Codex MCP state is not poisoned")
+            .remove(id.as_str());
+        if let Some(signal) = watches
+            .lock()
+            .expect("thread closure registry is not poisoned")
+            .remove(&id)
+            .and_then(|watch| watch.upgrade())
         {
             signal.send_replace(true);
         }
@@ -575,7 +633,11 @@ impl NativeRpc {
                     model_updates.invalidate();
                 }
                 if let Some(route) = &reader_route {
-                    route.runtime.routes.lock().expect("Codex routes are not poisoned")
+                    route
+                        .runtime
+                        .routes
+                        .lock()
+                        .expect("Codex routes are not poisoned")
                         .route(&route.socket, received);
                 } else if method == Some("thread/closed") {
                     observe_close(value, &thread_updates, &mcp_updates);
@@ -605,17 +667,30 @@ impl NativeRpc {
     /// Retain early binding events during a native open or foreground turn.
     pub(crate) fn route_candidates(&self) -> Option<RoutingWindow> {
         let route = self.route.clone()?;
-        route.runtime.routes.lock().expect("Codex routes are not poisoned")
-            .candidates.insert(route.socket.id());
+        route
+            .runtime
+            .routes
+            .lock()
+            .expect("Codex routes are not poisoned")
+            .candidates
+            .insert(route.socket.id());
         Some(RoutingWindow(route))
     }
 
     /// Register the confirmed root before publishing its native binding.
-    pub(crate) fn bind_root(&self, thread: &str, operation: ProviderOperation) -> Result<(), ProviderError> {
+    pub(crate) fn bind_root(
+        &self,
+        thread: &str,
+        operation: ProviderOperation,
+    ) -> Result<(), ProviderError> {
         let Some(route) = &self.route else {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
         };
-        let mut routes = route.runtime.routes.lock().expect("Codex routes are not poisoned");
+        let mut routes = route
+            .runtime
+            .routes
+            .lock()
+            .expect("Codex routes are not poisoned");
         if self.transport_lost() {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
         }
@@ -628,7 +703,11 @@ impl NativeRpc {
     /// Correlate native lineage with the original acknowledged turn.
     pub(crate) fn bind_turn(&self, thread: &str, turn: &str) {
         if let Some(route) = &self.route {
-            let mut routes = route.runtime.routes.lock().expect("Codex routes are not poisoned");
+            let mut routes = route
+                .runtime
+                .routes
+                .lock()
+                .expect("Codex routes are not poisoned");
             if let Some(owner) = routes.owners.get_mut(&route.socket.key(thread))
                 && owner.socket.ptr_eq(&Arc::downgrade(&route.socket))
             {
@@ -640,7 +719,11 @@ impl NativeRpc {
     /// Add the child of a validated native invocation to this socket's delivery routes.
     pub(crate) fn bind_child(&self, parent: &str, child: &str) -> bool {
         self.route.as_ref().is_some_and(|route| {
-            route.runtime.routes.lock().expect("Codex routes are not poisoned")
+            route
+                .runtime
+                .routes
+                .lock()
+                .expect("Codex routes are not poisoned")
                 .claim_child(&route.socket, parent, child)
         })
     }
@@ -657,7 +740,9 @@ impl NativeRpc {
         &self,
         operation: ProviderOperation,
     ) -> Result<Vec<crate::catalog::CatalogModel>, ProviderError> {
-        self.models.get_or_read(|| self.read_models(operation)).await
+        self.models
+            .get_or_read(|| self.read_models(operation))
+            .await
     }
 
     /// Perform the native read after the launch catalog reserves its initialization.
@@ -666,7 +751,11 @@ impl NativeRpc {
         operation: ProviderOperation,
     ) -> Result<Vec<crate::catalog::CatalogModel>, ProviderError> {
         let response = self
-            .request_typed("model/list", crate::transport::requests::Empty {}, operation)
+            .request_typed(
+                "model/list",
+                crate::transport::requests::Empty {},
+                operation,
+            )
             .await?;
         Ok(crate::catalog::parse_model_catalog(response))
     }
@@ -689,7 +778,11 @@ impl NativeRpc {
         native_name: String,
         row: &forge_provider_api::catalog::McpDefinition,
     ) {
-        if let Some(current) = self.mcp.lock().expect("Codex MCP state is not poisoned").get_mut(thread)
+        if let Some(current) = self
+            .mcp
+            .lock()
+            .expect("Codex MCP state is not poisoned")
+            .get_mut(thread)
             && Arc::ptr_eq(current, before)
         {
             Arc::make_mut(current).insert(native_name, (row.status, row.status_detail.clone()));
@@ -1287,7 +1380,7 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
     };
     let failure = if kind == ProviderFailureKind::ResourceConflict {
         ProviderFailure::new(operation, kind).at_phase(
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
         )
     } else {
@@ -1328,7 +1421,7 @@ mod tests {
     use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
     use forge_provider_api::{
         FailureDisposition::{self, Uncertain, Unchanged},
-        ProviderPhase::{self, Observation, Preparation},
+        ProviderPhase::{self, Observation, TransportSetup},
     };
 
     #[derive(Serialize)]
@@ -1449,7 +1542,7 @@ mod tests {
                 method,
                 -32600,
                 conflict,
-                (ResourceConflict, Preparation, Unchanged),
+                (ResourceConflict, TransportSetup, Unchanged),
             );
         }
         for (method, code) in [("thread/resume", -32602), ("thread/read", -32600)] {

@@ -1,6 +1,5 @@
 local rpc = require("forge.rpc")
 local command = require("forge.command")
-local input = require("forge.rpc.input")
 local discussions = require("forge.shared.inline_thread")
 local sessions = require("forge.session")
 
@@ -85,7 +84,7 @@ function M.submit(scope, thread_id, source_scope, anchor, context, draft, attemp
   local destination = attempt.session_id or sessions.active_session_id()
   if not destination then done(nil, "Activate a Harness session before sending a review prompt.") return end
   local function submit(request)
-    input.apply(destination, request, function(result, failure, detail)
+    rpc.active.input_apply(destination, request, function(result, failure, detail)
       if failure or not result or result.error then
         if not (detail and detail.code == "outcome_unknown") then
           attempt.request, attempt.session_id = nil, nil
@@ -99,10 +98,10 @@ function M.submit(scope, thread_id, source_scope, anchor, context, draft, attemp
     end)
   end
   if attempt.request then submit(attempt.request) return end
-  input.get(destination, function(queue, failure)
+  rpc.active.input_get(destination, {}, function(queue, failure)
     if not queue or failure then done(nil, failure or "Harness input state is unavailable.") return end
     local text = context ~= "" and (draft.text .. "\n\nSource context\n" .. context) or draft.text
-    local request = input.operation(queue, { kind = "submit", message = {
+    local request = command.input_request(queue, { kind = "submit", message = {
       id = command.identity(), intent = "queue", text = text, attachments = draft.attachments, authored = draft,
     } })
     attempt.session_id, attempt.request = destination, request

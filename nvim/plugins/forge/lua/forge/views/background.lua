@@ -1,7 +1,7 @@
 local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = { views = {} }
-local client = require("forge.client")
+local generation = require("forge.integrations.generation")
 local notifications = require("forge.infra.notifications")
 
 --- Open a provider-free inspection view of a durable Background conversation.
@@ -9,7 +9,7 @@ local notifications = require("forge.infra.notifications")
 ---@param workspace? string
 function M.open(session_id, workspace)
   workspace = workspace or vim.fn.getcwd()
-  client.generation_config(function(generation, failure)
+  generation.config(function(generation, failure)
     if not generation then notifications.error(failure or "Background configuration unavailable", "Background timeline") return end
     local function request(extra, callback)
       rpc.background_session_document(vim.tbl_extend("force", {

@@ -1,147 +1,11 @@
-#[cfg(test)]
-use crate::clock::{Clock as _, SystemClock};
 use crate::error::Result;
-#[cfg(test)]
-use crate::error::ensure;
 use forge_provider_api::turn::TurnOutcome;
-#[cfg(test)]
-use forge_provider_api::{CompletedTurn, TurnAddress};
 use rusqlite::Connection;
-#[cfg(test)]
-use rusqlite::TransactionBehavior;
-
-#[cfg(test)]
-use crate::{
-    history::{SqliteStore, history_turn_metadata::SettledTurnMetadata},
-    session::Exchange,
-};
-#[cfg(test)]
-use forge_exchange::turn::{TurnMetadataChange, TurnMetadataEdit, TurnState};
 
 use super::notice::{self, NoticeOwner, StatusNotice};
 #[cfg(test)]
-use forge_history::turn::metadata::write_metadata;
-
-#[cfg(test)]
 pub(super) use forge_history::turn::addressed_owner;
 pub(super) use forge_history::turn::{InterruptionCause, TurnFinish, TurnOwner, record};
-#[cfg(test)]
-impl SqliteStore {
-    /// Append the accepted metadata edit under the exact executing or finished request.
-    #[cfg(test)]
-    pub(in crate::history) fn save_event_turn_metadata(
-        &mut self,
-        exchange: &Exchange,
-        edit: &TurnMetadataEdit,
-    ) -> Result<()> {
-        let owner = addressed_owner(&exchange.session_id, &edit.address)?;
-        ensure!(
-            owner.exchange_id == exchange.id,
-            "turn metadata changed its owning exchange"
-        );
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = SystemClock.now_ms();
-        write_metadata(owner, &transaction, edit, now)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(in crate::history) fn save_event_settled_turn_metadata(
-        &mut self,
-        session_id: &str,
-        address: &TurnAddress,
-        event: &forge_provider_api::TurnEvent,
-        now_ms: i64,
-    ) -> Result<SettledTurnMetadata> {
-        let owner = addressed_owner(session_id, address)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(finish) = owner.retained_finish(&transaction)? else {
-            return Ok(SettledTurnMetadata::Unresolved);
-        };
-        if owner.acknowledged_id(&transaction)?.is_none() {
-            return Ok(SettledTurnMetadata::Unresolved);
-        }
-        let state = TurnState::Finished {
-            outcome: finish.outcome,
-        };
-        let (model, errors) = owner.metadata(&transaction)?;
-        let Some(change) = TurnMetadataChange::prepare(state, model.as_ref(), &errors, event)?
-        else {
-            return Ok(SettledTurnMetadata::Duplicate);
-        };
-        let edit = TurnMetadataEdit {
-            address: address.clone(),
-            state,
-            elapsed_ms: finish.observed_duration_ms.unwrap_or_default(),
-            change,
-        };
-        write_metadata(owner, &transaction, &edit, now_ms)?;
-        transaction.commit()?;
-        Ok(SettledTurnMetadata::Committed {
-            edit: Box::new(edit),
-        })
-    }
-
-    #[cfg(test)]
-    pub(in crate::history) fn event_settled_turn_owner(
-        &self,
-        session_id: &str,
-        address: &TurnAddress,
-    ) -> Result<Option<String>> {
-        let owner = addressed_owner(session_id, address)?;
-        self.read_snapshot(|| {
-            Ok((owner.native_started_at(&self.connection)?.is_some()
-                && owner.retained_finish(&self.connection)?.is_some())
-            .then(|| owner.exchange_id.to_owned()))
-        })
-    }
-
-    #[cfg(test)]
-    pub(in crate::history) fn event_native_start_replay(
-        &self,
-        session_id: &str,
-        address: &TurnAddress,
-        started_at_ms: i64,
-    ) -> Result<bool> {
-        let owner = addressed_owner(session_id, address)?;
-        let Some(native_start) = owner.native_started_at(&self.connection)? else {
-            // Stop can settle an admitted request while the native start is still in flight.
-            return Ok(owner
-                .retained_finish(&self.connection)?
-                .is_some_and(|finish| finish.cause == Some(InterruptionCause::Stopped)));
-        };
-        ensure!(
-            native_start == started_at_ms,
-            "native start timestamp cannot change"
-        );
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(in crate::history) fn event_terminal_replay(
-        &self,
-        session_id: &str,
-        address: &TurnAddress,
-        received: &CompletedTurn,
-    ) -> Result<bool> {
-        let owner = addressed_owner(session_id, address)?;
-        self.read_snapshot(|| {
-            if record::completion_matches(&self.connection, owner, received)? {
-                return Ok(true);
-            }
-            let Some(finish) = owner.retained_finish(&self.connection)? else {
-                return Ok(false);
-            };
-            Ok(finish.cause == Some(InterruptionCause::Stopped)
-                && owner.native_started_at(&self.connection)?.is_none())
-        })
-    }
-}
 
 /// Save a provider stop-reason notice under the committed native turn.
 pub(super) fn retain_terminal_notice(
@@ -179,7 +43,8 @@ pub(super) fn retain_terminal_notice(
 
 #[cfg(test)]
 pub(super) mod fixture {
-    use super::{Connection, Result, TurnOwner, ensure};
+    use super::{Connection, Result, TurnOwner};
+    use crate::error::ensure;
 
     /// Create a collected receipt for fixtures that seed indexed terminal rows directly.
     pub(in crate::history::event_store) fn collected(

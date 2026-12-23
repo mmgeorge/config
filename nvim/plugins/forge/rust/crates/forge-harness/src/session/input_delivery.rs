@@ -1,4 +1,4 @@
-//! Own queued input preparation, captured steering, native work, and receipt settlement in the driver.
+//! Apply queued settings, send input or steering, and settle provider receipts.
 
 use crate::session::input::InputPurposeExt as _;
 use std::sync::Arc;
@@ -28,43 +28,17 @@ use crate::{
     session::provider::submission::{SendAttemptState, Submission},
     session::receipts::ExecutionPermit,
     session::state::{
-        ForegroundResult, HarnessBroker, TurnTransaction,
+        ForegroundResult, SessionState, TurnTransaction,
         publication::{SessionUpdate, SessionUpdateStream},
     },
 };
 
-/// Retain owner-acquired root capabilities until a queue claim installs its delivery stages.
-pub(crate) struct PromptOffer {
-    /// Exact queued revision selected at the owner mutation boundary.
-    pub(crate) input: InputRevision,
-    /// Pending work selected directly from its owning domain state.
-    pub(crate) direct: Option<Box<InputMessage>>,
-    /// Exclude overlapping root execution before the owner claims the input.
-    pub(crate) execution: ExecutionPermit,
-    /// Preserve control-before-generation lock order during the remaining migration.
-    pub(crate) control: OwnedSemaphorePermit,
-}
-
-/// Retain owner-acquired steering capabilities until its claimed input is installed.
-pub(crate) struct SteeringOffer {
-    /// Exact queued revision selected at the owner mutation boundary.
-    pub(crate) input: InputRevision,
-    pub(crate) direct: Option<Box<InputMessage>>,
-    /// Preserve control-before-generation ordering throughout preparation.
-    pub(crate) control: OwnedSemaphorePermit,
-    /// Keep admission ordered until the selected queue owns this steering message.
-    pub(crate) order: OwnedSemaphorePermit,
-}
-
-/// Capture a steering destination without selecting a newer invocation after asynchronous preparation.
+/// Keep steering addressed to the same turn while settings and attachments load.
 #[derive(Clone)]
 pub(super) struct SteeringRoute {
     parent: crate::session::provider::SteeringTarget,
     registry: Arc<crate::session::provider::session_execution::ThreadRegistry>,
     owner: crate::session::provider::ThreadOwner,
-    engine: Arc<
-        tokio::sync::OnceCell<Arc<crate::session::provider::session_execution::ThreadExecution>>,
-    >,
 }
 
 impl SteeringRoute {
@@ -78,28 +52,15 @@ impl SteeringRoute {
             parent: target,
             registry,
             owner,
-            engine: Default::default(),
         }
     }
 
-    /// Deliver to the captured receiver/scope using one retained engine for dispatch and collection.
+    /// Deliver to the captured receiver while retaining its execution owner.
     async fn steer(
         &self,
         generation: &GenerationGuard,
         input: crate::session::provider::SteeringInput,
     ) -> Result<(), crate::session::provider::ProviderError> {
-        self.execution(generation).await?;
-        self.parent.steer(input).await
-    }
-
-    /// Get one immutable engine binding under the admitted provider generation.
-    async fn execution(
-        &self,
-        generation: &GenerationGuard,
-    ) -> Result<
-        &Arc<crate::session::provider::session_execution::ThreadExecution>,
-        crate::session::provider::ProviderError,
-    > {
         if !self.registry.matches(generation.provider()) {
             return Err(crate::session::provider::ProviderError::from(
                 forge_provider_api::ProviderFailure::new(
@@ -108,9 +69,8 @@ impl SteeringRoute {
                 ),
             ));
         }
-        self.engine
-            .get_or_try_init(|| self.registry.owner(self.owner.clone()))
-            .await
+        let _owner = self.registry.owner(self.owner.clone()).await?;
+        self.parent.steer(input).await
     }
 }
 
@@ -126,14 +86,11 @@ enum InputDestination {
 
 impl InputDestination {
     /// Query exact activity only when a prepared receipt could safely reenter the queue.
-    fn receipt_activity(
-        &self,
-        delivery: &SendAttemptState,
-    ) -> Result<InputDispatchActivity, OperationFailure> {
+    fn receipt_activity(&self, delivery: &SendAttemptState) -> InputDispatchActivity {
         if !matches!(delivery, SendAttemptState::Prepared) {
-            return Ok(InputDispatchActivity::Active);
+            return InputDispatchActivity::Active;
         }
-        Ok(match self {
+        match self {
             Self::Foreground { .. } => InputDispatchActivity::Active,
             Self::Steering { target, .. } => {
                 if target.parent.is_open() {
@@ -142,20 +99,20 @@ impl InputDestination {
                     InputDispatchActivity::Idle
                 }
             }
-        })
+        }
     }
 }
 
-/// Retain one claimed input from preparation through its final receipt application.
+/// Own a claimed input through provider dispatch and receipt settlement.
 pub(super) struct InputSend {
     pub(super) input: InputRevision,
     pub(super) messages: Option<MessageSender>,
     message: InputMessage,
     pending: Option<Arc<crate::history::pending_messages::PendingMessage>>,
     kind: DeliveryKind,
-    work: PreparationWork,
+    change: Option<SettingsOrCompaction>,
     stage: DeliveryStage,
-    observation: InputObservation,
+    event_pending: bool,
     transition: Option<ExchangeStop>,
     selected: Option<crate::session::provider::ExchangeId>,
     collected: bool,
@@ -199,7 +156,7 @@ impl InputSend {
         Ok(())
     }
 
-    /// Install identified delivery and owned capabilities before starting preparation I/O.
+    /// Claim the right to start a turn with the selected message.
     pub(super) fn start(
         message: InputMessage,
         execution: ExecutionPermit,
@@ -208,7 +165,7 @@ impl InputSend {
         check_owner: Option<crate::session::provider::ExchangeId>,
         services: &ExecutionServices,
     ) -> Self {
-        Self::start_preparation(
+        Self::start_with_destination(
             message,
             Some(execution),
             control,
@@ -218,7 +175,7 @@ impl InputSend {
         )
     }
 
-    /// Install steering under the same owner preparation and native receipt pipeline as queued prompts.
+    /// Send the selected message to an already-running turn.
     pub(super) fn start_steering(
         message: InputMessage,
         control: OwnedSemaphorePermit,
@@ -227,7 +184,7 @@ impl InputSend {
         messages: MessageSender,
         services: &ExecutionServices,
     ) -> Self {
-        Self::start_preparation(
+        Self::start_with_destination(
             message,
             None,
             control,
@@ -240,8 +197,8 @@ impl InputSend {
         )
     }
 
-    /// Retain one input's preparation resources before any asynchronous work begins.
-    fn start_preparation(
+    /// Validate queued settings and acquire the provider generation before sending.
+    fn start_with_destination(
         message: InputMessage,
         execution: Option<ExecutionPermit>,
         control: OwnedSemaphorePermit,
@@ -284,13 +241,11 @@ impl InputSend {
                     .transpose()
                     .map_err(|error| OperationFailure::Validation(error.into()))
             });
-        let (work, stage) = match configured {
+        let (change, stage) = match configured {
             Ok(settings) => {
                 let provider = services.provider.clone();
                 (
-                    settings
-                        .map(|run| PreparationWork::Settings(Box::new(run)))
-                        .unwrap_or(PreparationWork::None),
+                    settings.map(|run| SettingsOrCompaction::Settings(Box::new(run))),
                     DeliveryStage::Observation {
                         task: tokio::spawn(
                             async move { GenerationGuard::observe(&provider).await },
@@ -298,7 +253,7 @@ impl InputSend {
                     },
                 )
             }
-            Err(error) => (PreparationWork::None, DeliveryStage::Rejected(Some(error))),
+            Err(error) => (None, DeliveryStage::Rejected(Some(error))),
         };
         Self {
             input,
@@ -306,9 +261,9 @@ impl InputSend {
             message,
             pending,
             kind,
-            work,
+            change,
             stage,
-            observation: InputObservation::Waiting,
+            event_pending: false,
             transition: None,
             selected: None,
             collected: false,
@@ -320,8 +275,8 @@ impl InputSend {
         }
     }
 
-    /// Keep configuration effects exclusive only through finite preparation, never through the answer.
-    pub(super) fn preparing(&self) -> bool {
+    /// Check whether this input still needs control of session settings before native dispatch.
+    pub(super) fn needs_session_control(&self) -> bool {
         !matches!(
             self.stage,
             DeliveryStage::Foreground { .. }
@@ -332,17 +287,17 @@ impl InputSend {
         )
     }
 
-    /// Capture an ordinary opening prompt whose preparation has not reached native delivery.
-    pub(super) fn preparing_user_prompt(&self) -> Option<&InputRevision> {
-        (self.preparing()
+    /// Find an ordinary user prompt whose first dispatch has yet to start.
+    pub(super) fn unsent_user_prompt(&self) -> Option<&InputRevision> {
+        (self.needs_session_control()
             && self.message.is_direct_prompt()
             && matches!(self.destination, InputDestination::Foreground { .. }))
         .then_some(&self.input)
     }
 
     /// Prevent later input from overtaking this input's initial native handoff.
-    pub(super) fn blocks_input_admission(&self) -> bool {
-        self.preparing()
+    pub(super) fn blocks_next_send(&self) -> bool {
+        self.needs_session_control()
             || matches!(
                 self.stage,
                 DeliveryStage::Foreground {
@@ -354,13 +309,13 @@ impl InputSend {
 
     /// Await owned I/O or foreground completion without blocking owner intake and native events.
     pub(super) async fn next(&mut self, foreground: TurnStatus) -> InputDeliveryEvent {
-        if matches!(self.observation, InputObservation::Pending) {
+        if self.event_pending {
             return std::future::pending().await;
         }
         let event = self.poll_next(foreground).await;
         // The owner can buffer this event while applying other ready facts.
         // Its completed worker must stay unpolled until the event is applied.
-        self.observation = InputObservation::Pending;
+        self.event_pending = true;
         event
     }
 
@@ -368,13 +323,16 @@ impl InputSend {
     async fn poll_next(&mut self, foreground: TurnStatus) -> InputDeliveryEvent {
         match &mut self.stage {
             DeliveryStage::Observation { task } => InputDeliveryEvent::Observation(task.await),
-            DeliveryStage::Work => match &mut self.work {
-                PreparationWork::Settings(run) => InputDeliveryEvent::Settings(run.next().await),
-                PreparationWork::Compaction(run) => {
-                    InputDeliveryEvent::Compaction(run.next().await)
+            DeliveryStage::ChangingSession => {
+                match self.change.as_mut().expect("pending session change") {
+                    SettingsOrCompaction::Settings(run) => {
+                        InputDeliveryEvent::Settings(run.next().await)
+                    }
+                    SettingsOrCompaction::Compaction(run) => {
+                        InputDeliveryEvent::Compaction(run.next().await)
+                    }
                 }
-                PreparationWork::None => InputDeliveryEvent::Ready,
-            },
+            }
             DeliveryStage::Collecting => InputDeliveryEvent::Transition(
                 self.transition
                     .as_mut()
@@ -412,7 +370,7 @@ impl InputSend {
         }
     }
 
-    /// Release preparation only after this input's exact foreground work confirms native handoff.
+    /// Record handoff only for the foreground started by this input.
     pub(super) fn observe_dispatch(&mut self, id: uuid::Uuid) {
         if let DeliveryStage::Replacement {
             work, confirmed, ..
@@ -431,13 +389,13 @@ impl InputSend {
         &mut self,
         event: InputDeliveryEvent,
         foreground: TurnStatus,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         services: &ExecutionServices,
         receipts: &mut PendingInputs,
         admission: InputEffectAdmission,
     ) -> Result<InputDeliveryProgress, OperationFailure> {
         let can_commit = admission.can_commit;
-        self.observation = InputObservation::Waiting;
+        self.event_pending = false;
         match event {
             InputDeliveryEvent::Observation(result) => {
                 self.stage = DeliveryStage::Consumed;
@@ -445,21 +403,19 @@ impl InputSend {
                 if !can_commit {
                     return Err(OperationFailure::StorageUncommitted);
                 }
-                if let Some(reason) = self.steering_block_reason(services)? {
-                    return self.finish_unprepared_steering(reason, services);
-                }
                 if let Some(reason) = self.interruption(services, admission.owner_closed)? {
                     return self.finish_interrupted(reason, None, receipts, services);
                 }
-                self.stage = DeliveryStage::Work;
-                if matches!(self.work, PreparationWork::None) {
+                if self.change.is_some() {
+                    self.stage = DeliveryStage::ChangingSession;
+                } else {
                     self.after_settings(services);
                 }
                 Ok(InputDeliveryProgress::waiting())
             }
             InputDeliveryEvent::Settings(event) => {
-                let PreparationWork::Settings(run) = &mut self.work else {
-                    unreachable!("settings fact belongs to input settings preparation")
+                let Some(SettingsOrCompaction::Settings(run)) = &mut self.change else {
+                    unreachable!("settings event requires a pending settings change")
                 };
                 if admission.owner_closed && can_commit && run.can_abandon_before_apply(&event) {
                     return self.finish_interrupted(
@@ -469,7 +425,7 @@ impl InputSend {
                         services,
                     );
                 }
-                match run.update(event, broker, can_commit)? {
+                match run.update(event, session_state, can_commit)? {
                     SettingsProgress::Waiting => Ok(InputDeliveryProgress::waiting()),
                     SettingsProgress::Collect(checks) => {
                         self.collect(checks, services);
@@ -479,11 +435,11 @@ impl InputSend {
                         unreachable!("queued model settings cannot change access")
                     }
                     SettingsProgress::Committed { mut updates } => {
-                        let configured = broker
+                        let configured = session_state
                             .owner_finish_configuration(None, None, None)
                             .map_err(OperationFailure::Domain)?;
                         updates.extend(configured.delivery.into_updates());
-                        self.work = PreparationWork::None;
+                        self.change = None;
                         if admission.owner_closed {
                             self.stage = match self.kind {
                                 DeliveryKind::ConfigurationOnly => DeliveryStage::Local,
@@ -503,7 +459,7 @@ impl InputSend {
                 }
             }
             InputDeliveryEvent::Compaction(event) => {
-                let PreparationWork::Compaction(run) = &mut self.work else {
+                let Some(SettingsOrCompaction::Compaction(run)) = &mut self.change else {
                     unreachable!("compaction fact belongs to queued compaction")
                 };
                 if admission.owner_closed && can_commit && run.can_abandon_before_dispatch(&event) {
@@ -514,7 +470,7 @@ impl InputSend {
                         services,
                     );
                 }
-                match run.update(event, broker, can_commit, self.selected.as_ref())? {
+                match run.update(event, session_state, can_commit, self.selected.as_ref())? {
                     CompactionProgress::Collect(checks) => {
                         self.collect(checks, services);
                         Ok(InputDeliveryProgress::waiting())
@@ -529,7 +485,7 @@ impl InputSend {
                         Ok(_) => unreachable!("an unsuccessful compaction reports its failure"),
                     },
                     CompactionProgress::Committed { mut updates } => {
-                        let completed = broker
+                        let completed = session_state
                             .owner_finish_configuration(None, self.selected.as_ref(), None)
                             .map_err(OperationFailure::Domain)?;
                         updates.extend(completed.delivery.into_updates());
@@ -538,7 +494,7 @@ impl InputSend {
                         {
                             let (publication, stream) =
                                 crate::session::state::publication::channel();
-                            if let Some(transaction) = broker
+                            if let Some(transaction) = session_state
                                 .begin_selected_continuation_dispatch(
                                     self.selected
                                         .as_ref()
@@ -556,7 +512,7 @@ impl InputSend {
                                     response,
                                     confirmed: false,
                                 };
-                                self.release_preparation();
+                                self.release_input_guards();
                                 return Ok(InputDeliveryProgress::Foreground(
                                     InputForegroundStart {
                                         id,
@@ -588,7 +544,7 @@ impl InputSend {
                     .transition
                     .as_mut()
                     .expect("input collection retains its state")
-                    .update(event, foreground, broker, services)?;
+                    .update(event, foreground, session_state, services)?;
                 if !can_commit {
                     return Err(OperationFailure::StorageUncommitted);
                 }
@@ -609,13 +565,15 @@ impl InputSend {
                         if admission.owner_closed {
                             self.stage = DeliveryStage::Closing;
                         } else {
-                            match &mut self.work {
-                                PreparationWork::Settings(run) => run.collected(),
-                                PreparationWork::Compaction(run) => run.collected(),
-                                PreparationWork::None => self.after_settings(services),
-                            }
-                            if !matches!(self.work, PreparationWork::None) {
-                                self.stage = DeliveryStage::Work;
+                            match &mut self.change {
+                                Some(change) => {
+                                    match change {
+                                        SettingsOrCompaction::Settings(run) => run.collected(),
+                                        SettingsOrCompaction::Compaction(run) => run.collected(),
+                                    }
+                                    self.stage = DeliveryStage::ChangingSession;
+                                }
+                                None => self.after_settings(services),
                             }
                         }
                         Ok(InputDeliveryProgress::Waiting {
@@ -627,7 +585,7 @@ impl InputSend {
                     TransitionProgress::Finished {
                         outcome: TransitionOutcome::Cancelled,
                         ..
-                    } => unreachable!("input preparation does not issue user cancellation"),
+                    } => unreachable!("input collection does not issue user cancellation"),
                 }
             }
             InputDeliveryEvent::Attachments(result) => {
@@ -650,16 +608,13 @@ impl InputSend {
                 if !can_commit {
                     return Err(OperationFailure::StorageUncommitted);
                 }
-                if let Some(reason) = self.steering_block_reason(services)? {
-                    return self.finish_unprepared_steering(reason, services);
-                }
                 if let Some(reason) = self.interruption(services, admission.owner_closed)? {
                     return self.finish_interrupted(reason, None, receipts, services);
                 }
                 let provider = self
                     .generation
                     .as_ref()
-                    .expect("input preparation owns its generation")
+                    .expect("input send owns its provider generation")
                     .provider()
                     .descriptor()
                     .kind
@@ -712,7 +667,7 @@ impl InputSend {
                     };
                     (input, attachments)
                 };
-                let request = broker
+                let request = session_state
                     .input_submission_request(input, crate::session::provider::PromptMode::Chat)
                     .map_err(OperationFailure::Domain)?;
                 if matches!(self.destination, InputDestination::Steering { .. })
@@ -749,7 +704,7 @@ impl InputSend {
                 let DeliveryStage::Receipt { attachments, .. } =
                     std::mem::replace(&mut self.stage, DeliveryStage::Consumed)
                 else {
-                    unreachable!("receipt result belongs to its attachment preparation")
+                    unreachable!("receipt result requires resolved attachments")
                 };
                 let result = result.map_err(OperationFailure::JobObservationLost)?;
                 let submission = match result {
@@ -823,31 +778,12 @@ impl InputSend {
                         Vec::new(),
                         None,
                     );
-                    self.release_preparation();
+                    self.release_input_guards();
                     self.execution.take();
                     return Ok(InputDeliveryProgress::Waiting {
                         events: Vec::new(),
                         updates: Vec::new(),
                         input,
-                    });
-                }
-                if matches!(self.destination, InputDestination::Steering { .. })
-                    && let Some(reason) = self.steering_block_reason(services)?
-                {
-                    let changed = receipts
-                        .apply(
-                            InputOutcome::Abandoned {
-                                submission: submission.receipt_id().clone(),
-                                reason,
-                            },
-                            services,
-                        )
-                        .map_err(|error| OperationFailure::Domain(error.into()))?;
-                    self.release_steering_order(services);
-                    return Ok(InputDeliveryProgress::Finished {
-                        events: Vec::new(),
-                        input: changed,
-                        completion: None,
                     });
                 }
                 if let Some(reason) = self.interruption(services, admission.owner_closed)? {
@@ -862,7 +798,7 @@ impl InputSend {
                         generation: self
                             .generation
                             .as_ref()
-                            .expect("steering preparation owns a provider generation")
+                            .expect("steering owns its provider generation")
                             .clone(),
                         _receipt: submission.begin_steering().map_err(|error| {
                             OperationFailure::InputObservation(
@@ -932,7 +868,7 @@ impl InputSend {
                 let InputDestination::Foreground { check_owner } = &self.destination else {
                     unreachable!("steering retains its own delivery stage");
                 };
-                let transaction = broker
+                let transaction = session_state
                     .begin_queued_input_dispatch(
                         message,
                         submission.clone(),
@@ -950,7 +886,7 @@ impl InputSend {
                     submission,
                     confirmed: false,
                 };
-                self.release_preparation();
+                self.release_input_guards();
                 services.cancellation.arm();
                 Ok(InputDeliveryProgress::Foreground(InputForegroundStart {
                     id,
@@ -1064,7 +1000,9 @@ impl InputSend {
                     matches!(
                         (&outcome, &delivery),
                         (
-                            Err(crate::session::provider::ProviderError::NotConsumed),
+                            Err(crate::session::provider::ProviderError::InputNotConsumed(
+                                None
+                            )),
                             SendAttemptState::Prepared
                         )
                     ) && (matches!(
@@ -1136,7 +1074,7 @@ impl InputSend {
                     return Err(OperationFailure::StorageUncommitted);
                 }
                 let record = submission.record().map_err(OperationFailure::Domain)?;
-                let activity = self.destination.receipt_activity(&record.delivery)?;
+                let activity = self.destination.receipt_activity(&record.delivery);
                 // Stop already retired these sends, so their later failures need no notice.
                 if let Some(error) = steering_failure
                     && !record.retired_for_stop()
@@ -1169,7 +1107,7 @@ impl InputSend {
                 if matches!(record.delivery, SendAttemptState::Accepted { .. })
                     && self.message.purpose.task_receipt().is_some()
                 {
-                    match services.observer.publish_resident(broker) {
+                    match services.observer.publish_resident(session_state) {
                         Ok(snapshot) => events.push(
                             SessionEvent::new(
                                 services.observer.session_id().into(),
@@ -1220,24 +1158,12 @@ impl InputSend {
                             )
                             .map_err(OperationFailure::Domain)?;
                         let completion =
-                            match std::mem::replace(&mut self.stage, DeliveryStage::Consumed) {
-                                DeliveryStage::Local => None,
-                                DeliveryStage::Replacement { work, response, .. } => {
-                                    Some(InputDeliveryCompletion { work, response })
-                                }
-                                DeliveryStage::Observation { .. }
-                                | DeliveryStage::Work
-                                | DeliveryStage::Collecting
-                                | DeliveryStage::Attachments { .. }
-                                | DeliveryStage::Receipt { .. }
-                                | DeliveryStage::Foreground { .. }
-                                | DeliveryStage::Steering { .. }
-                                | DeliveryStage::Settling { .. }
-                                | DeliveryStage::Closing
-                                | DeliveryStage::Rejected(_)
-                                | DeliveryStage::Consumed => unreachable!(
-                                    "only local or confirmed replacement input completes here"
-                                ),
+                            if let DeliveryStage::Replacement { work, response, .. } =
+                                std::mem::replace(&mut self.stage, DeliveryStage::Consumed)
+                            {
+                                Some(InputDeliveryCompletion { work, response })
+                            } else {
+                                None
                             };
                         Ok(InputDeliveryProgress::Finished {
                             events: Vec::new(),
@@ -1245,19 +1171,8 @@ impl InputSend {
                             completion,
                         })
                     }
-                    DeliveryStage::Work => {
-                        if admission.owner_closed {
-                            return self.finish_interrupted(
-                                InputAbandonment::Shutdown,
-                                None,
-                                receipts,
-                                services,
-                            );
-                        }
-                        self.after_settings(services);
-                        Ok(InputDeliveryProgress::waiting())
-                    }
                     DeliveryStage::Observation { .. }
+                    | DeliveryStage::ChangingSession
                     | DeliveryStage::Collecting
                     | DeliveryStage::Attachments { .. }
                     | DeliveryStage::Receipt { .. }
@@ -1286,42 +1201,26 @@ impl InputSend {
             .map(ExchangeStop::into_retained)
             .unwrap_or_else(|| RetainedTransition::configuration(self.control));
         retained.retain_generation(self.generation);
-        match self.work {
-            PreparationWork::Settings(run) => {
+        match self.change {
+            Some(SettingsOrCompaction::Settings(run)) => {
                 if let Some(job) = (*run).into_collection_job() {
                     retained.retain_job(job);
                 }
             }
-            PreparationWork::Compaction(run) => run.retain(&mut retained),
-            PreparationWork::None => {}
+            Some(SettingsOrCompaction::Compaction(run)) => run.retain(&mut retained),
+            None => {}
         }
         match self.stage {
-            DeliveryStage::Observation { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }))
-            }
-            DeliveryStage::Attachments { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }))
-            }
-            DeliveryStage::Receipt { task, .. } => retained.retain_job(tokio::spawn(async move {
-                task.await
-                    .map(drop)
-                    .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-            })),
+            DeliveryStage::Observation { task, .. } => retained.retain_worker(task),
+            DeliveryStage::Attachments { task, .. } => retained.retain_worker(task),
+            DeliveryStage::Receipt { task, .. } => retained.retain_worker(task),
             DeliveryStage::Steering { task, .. } => {
                 retained.retain_job(tokio::spawn(async move {
                     task.await
                         .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)?
                 }));
             }
-            DeliveryStage::Work
+            DeliveryStage::ChangingSession
             | DeliveryStage::Collecting
             | DeliveryStage::Foreground { .. }
             | DeliveryStage::Settling { .. }
@@ -1376,43 +1275,7 @@ impl InputSend {
         .then_some(InputAbandonment::Paused))
     }
 
-    /// Preserve an unsent draft or retire obsolete authority only at its original claim revision.
-    fn finish_unprepared_steering(
-        &mut self,
-        reason: InputAbandonment,
-        services: &ExecutionServices,
-    ) -> Result<InputDeliveryProgress, OperationFailure> {
-        let delivery = match reason {
-            InputAbandonment::FollowUp
-            | InputAbandonment::Paused
-            | InputAbandonment::Retracted
-            | InputAbandonment::ReturnToQueue
-            | InputAbandonment::Shutdown => Some(InputDelivery::Queued),
-            InputAbandonment::Cancelled | InputAbandonment::Superseded => None,
-        };
-        let input = if self.direct_source() {
-            None
-        } else {
-            services
-                .input
-                .delivery_if_current(
-                    self.input.id.as_str(),
-                    InputDeliveryGuard::Claimed(self.input.revision),
-                    delivery,
-                    None,
-                    None,
-                )
-                .map_err(OperationFailure::Domain)?
-        };
-        self.release_steering_order(services);
-        Ok(InputDeliveryProgress::Finished {
-            events: Vec::new(),
-            input,
-            completion: None,
-        })
-    }
-
-    /// Settle deliberate preparation interruption without classifying it as failed acceptance.
+    /// Retire or release a claimed input when it is interrupted before dispatch.
     fn finish_interrupted(
         &mut self,
         reason: InputAbandonment,
@@ -1458,7 +1321,7 @@ impl InputSend {
             .map_err(OperationFailure::Domain)?
         };
         self.release_steering_order(services);
-        self.release_preparation();
+        self.release_input_guards();
         Ok(InputDeliveryProgress::Finished {
             events: Vec::new(),
             input,
@@ -1472,6 +1335,9 @@ impl InputSend {
         services: &ExecutionServices,
         owner_closed: bool,
     ) -> Result<Option<InputAbandonment>, OperationFailure> {
+        if let Some(reason) = self.steering_block_reason(services)? {
+            return Ok(Some(reason));
+        }
         let snapshot = (!self.direct_source())
             .then(|| services.input.snapshot())
             .transpose()
@@ -1507,7 +1373,7 @@ impl InputSend {
         Ok(None)
     }
 
-    /// Reuse root collection without waiting for this input preparation to collect itself.
+    /// Collect the current turn without waiting for this unsent input.
     fn collect(&mut self, checks: CheckCollectionPolicy, services: &ExecutionServices) {
         let control = self.control.take().or_else(|| {
             self.transition
@@ -1528,8 +1394,8 @@ impl InputSend {
     fn after_settings(&mut self, services: &ExecutionServices) {
         match self.kind {
             DeliveryKind::Compact => {
-                self.work = PreparationWork::Compaction(ContextCompactionRun::new());
-                self.stage = DeliveryStage::Work;
+                self.change = Some(SettingsOrCompaction::Compaction(ContextCompactionRun::new()));
+                self.stage = DeliveryStage::ChangingSession;
             }
             DeliveryKind::ConfigurationOnly => self.stage = DeliveryStage::Local,
             DeliveryKind::Prompt => {
@@ -1575,8 +1441,8 @@ impl InputSend {
         }
     }
 
-    /// Release preparation-only gates before native foreground or continuation dispatch.
-    fn release_preparation(&mut self) {
+    /// Release collection and settings guards after the send owns its invocation.
+    fn release_input_guards(&mut self) {
         self.transition.take();
         self.control.take();
         self.generation.take();
@@ -1675,7 +1541,7 @@ pub(super) struct InputEffectAdmission {
     pub(super) can_commit: bool,
 }
 
-/// Correlate a retained input job or preparation stage with its unique delivery owner.
+/// Report the next fact from a send, its session changes, or its receipt.
 pub(super) enum InputDeliveryEvent {
     Observation(Result<GenerationGuard, tokio::task::JoinError>),
     Settings(SettingsEvent),
@@ -1708,28 +1574,23 @@ enum DeliveryKind {
     Compact,
 }
 
-enum InputObservation {
-    Waiting,
-    Pending,
-}
-enum PreparationWork {
+enum SettingsOrCompaction {
     Settings(Box<SettingsRun>),
     Compaction(ContextCompactionRun),
-    None,
 }
 
 /// Retain the actual send's generation and receipt flight, independently of any waiting observer.
 struct SteeringFlight {
     target: SteeringRoute,
     generation: GenerationGuard,
-    _receipt: crate::session::provider::submission::SubmissionFlight,
+    _receipt: crate::session::provider::submission::DispatchGuard,
 }
 
 enum DeliveryStage {
     Observation {
         task: JoinHandle<GenerationGuard>,
     },
-    Work,
+    ChangingSession,
     Collecting,
     Attachments {
         task: JoinHandle<crate::error::Result<Vec<crate::attachment::InputAttachment>>>,
@@ -1762,7 +1623,7 @@ enum DeliveryStage {
         confirmed: bool,
     },
     Local,
-    /// Publish retained preparation facts before returning the unsent input to the queue.
+    /// Publish committed changes before returning the unsent input to the queue.
     Closing,
     Rejected(Option<OperationFailure>),
     Consumed,

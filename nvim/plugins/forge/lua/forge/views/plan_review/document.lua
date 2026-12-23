@@ -818,7 +818,7 @@ function M.attach(options, callback)
     if options.configure_view then options.configure_view(owner.view, owner) end
     vim.bo[options.buffer].buftype = "acwrite"
     if options.plan.historical_revision then vim.bo[options.buffer].modifiable = false end
-    owner.gutter_selection = require("forge.document_commands").attach_selection(owner.replica, { normalize = true })
+    owner.gutter_selection = require("forge.document_selection").attach_selection(owner.replica, { normalize = true })
     owner.group = vim.api.nvim_create_augroup("ForgePlanDocument" .. options.buffer, { clear = true })
     vim.api.nvim_create_autocmd("BufWriteCmd", { group = owner.group, buffer = options.buffer, callback = function() save() end })
     vim.api.nvim_create_autocmd("BufWinEnter", { group = owner.group, buffer = options.buffer, callback = function()
@@ -1158,7 +1158,7 @@ function M.attach(options, callback)
     if not view then return nil, "Plan review window is no longer available" end
     local mode = vim.fn.mode(1)
     if mode ~= "v" and mode ~= "V" and mode ~= "\22" then return nil, "Select the planned tests first" end
-    local first, last = require("forge.document_commands").visual_row_range(view.window)
+    local first, last = require("forge.document_selection").visual_row_range(view.window)
     local selected, seen, checks = {}, {}, {}
     for row = first, last do
       local metadata = owner.projection.line_meta_list[row + 1]

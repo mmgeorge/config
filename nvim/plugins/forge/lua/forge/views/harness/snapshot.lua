@@ -1,5 +1,13 @@
 local HarnessSnapshot = {}
 
+local observe_plan
+
+---Register the view that follows newly submitted plan revisions.
+---@param observe fun(plan: table)
+function HarnessSnapshot.observe_plan_with(observe)
+  observe_plan = observe
+end
+
 local prompt_history = require("forge.views.harness.prompt_history")
 local activity = require("forge.views.harness.activity")
 
@@ -107,7 +115,6 @@ function HarnessSnapshot.apply(state, result)
   end
   if previous_session_id ~= (result.session and result.session.id or nil) then
     state.restore_applying = nil
-    state.activity_expanded = {}
     require("forge.views.harness.recap").clear(state)
   end
   state.capability = result.capability or {}
@@ -146,12 +153,13 @@ function HarnessSnapshot.apply(state, result)
   state.no_checkpoint = result.no_checkpoint == true
   state.restore_recovery = result.restore_recovery
   state.active_plan = result.active_plan
-  if result.active_plan then
+  if observe_plan and result.active_plan then
     -- The review module follows a newly submitted revision outside snapshot application: an open
     -- review reloads in place, and a closed one gets a single notice that the revision is ready.
     local plan = result.active_plan
+    local observe = observe_plan
     vim.schedule(function()
-      if state.active_plan == plan then require("forge.views.plan_review.native_controller").observe(plan) end
+      if state.active_plan == plan then observe(plan) end
     end)
   end
   require("forge.views.harness.questions").receive(state, result.questions)

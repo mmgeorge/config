@@ -13,7 +13,7 @@ mod task_state;
 
 use super::*;
 use bootstrap::{initialize, service};
-use forge_test::response_for;
+use output::response_for;
 
 /// Deliver direct request document changes through the idle session publisher.
 #[tokio::test]
@@ -113,10 +113,10 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
     let detail_count = Arc::new(AtomicUsize::new(0));
     let reading = Arc::new(tokio::sync::Notify::new());
     let answer = Arc::new(tokio::sync::Notify::new());
-    let fixture_id = forge_test::provider::catalog()
+    let fixture_id = forge_provider_fixtures::catalog()
         .nonselectable_id()
         .context("mock provider id missing")?;
-    let descriptor = forge_test::provider::catalog().descriptor(&fixture_id)?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&fixture_id)?;
     let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
         panic!("context inspection must not start a turn")
     })
@@ -168,11 +168,11 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
     controller.provider.replace(provider.clone());
     controller
-        .broker
+        .session_state
         .lock()
         .await
         .set_provider_for_test(provider.clone());
-    let request = controller.broker.lock().await.provider_request(
+    let request = controller.session_state.lock().await.provider_request(
         crate::session::provider::ProviderInput::from_user_text(""),
         crate::session::provider::PromptMode::Chat,
     )?;

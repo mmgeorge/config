@@ -138,7 +138,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
         ProviderOperation::TurnStart,
         ProviderFailureKind::ResourceConflict,
     )
-    .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged);
+    .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged);
     let cleanup = ProviderError::from_failure(
         ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
         Some("close refused".into()),
@@ -146,7 +146,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
     for message in [None, Some("writer busy")] {
         let cause = ProviderError::from_failure(failure, message.map(String::from));
         let error = ProviderError::Combined {
-            primary: Box::new(ProviderError::PreparationFailed(Box::new(cause))),
+            primary: Box::new(ProviderError::InputNotConsumed(Some(Box::new(cause)))),
             secondary: vec![cleanup.clone()],
         }
         .for_operation(ProviderOperation::ThreadOpen);
@@ -157,7 +157,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
         assert_eq!(
             error.to_string(),
             format!(
-                "provider preparation failed: provider ThreadOpen failed: {primary}; cleanup: provider ThreadClose failed: close refused"
+                "provider did not consume input: provider ThreadOpen failed: {primary}; cleanup: provider ThreadClose failed: close refused"
             )
         );
 
@@ -168,7 +168,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
             None,
         )
         .with_origin(error);
-        let wrapped = ProviderError::PreparationCleanup {
+        let wrapped = ProviderError::OperationAndCleanupFailed {
             cause: Box::new(ProviderError::Cleanup(report.into())),
             cleanup: Box::new(cleanup.clone()),
         }
@@ -245,7 +245,10 @@ fn observation_notice_preserves_operation_and_safe_reason() {
     assert!(message.contains("result decoding [TurnStart, Protocol, Observation, Uncertain]"));
     assert!(message.ends_with("missing result owner"));
     assert!(!message.contains("private transport bytes"));
-    assert_eq!(observation.diagnostics().collect::<Vec<_>>(), ["result decoding"]);
+    assert_eq!(
+        observation.diagnostics().collect::<Vec<_>>(),
+        ["result decoding"]
+    );
     assert_eq!(
         serde_json::to_value(observation).unwrap(),
         serde_json::json!({"kind":"invalid_required_event"})
@@ -255,8 +258,10 @@ fn observation_notice_preserves_operation_and_safe_reason() {
 /// Reclassifying a lower-level loss must preserve its reason and original category.
 #[test]
 fn observation_notice_preserves_nested_stage_without_repeating_header() {
-    let inner = forge_provider_api::ExecutionFault::EventStreamClosed
-        .with_cause("stream ended before acknowledgement", std::io::Error::other("private"));
+    let inner = forge_provider_api::ExecutionFault::EventStreamClosed.with_cause(
+        "stream ended before acknowledgement",
+        std::io::Error::other("private"),
+    );
     let outer = forge_provider_api::ExecutionFault::InvalidRequiredEvent
         .at_provider_stage("fixture event intake", &ProviderError::Execution(inner));
     assert_eq!(

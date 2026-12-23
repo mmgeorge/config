@@ -30,10 +30,11 @@ pub(super) mod recovery;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) use forge_provider_bindings::binding::BindingCollection;
-pub(crate) use forge_provider_bindings::binding::NativeBindingStatus;
+use super::events::{ProviderObservation, QueueItem};
+use forge_provider_bindings::binding::BindingCollection;
+use forge_provider_bindings::ownership::NativeBindingStatus;
 use forge_provider_bindings::{
-    binding::{is_native_child_observation, retire_failed_observer},
+    binding::is_native_child_observation,
     delivery::{DeliveryReceipt, SteeringHandoff, input_rejection},
     observation::{ObservationState, WatermarkProgress, binding_metadata},
 };
@@ -71,7 +72,8 @@ struct ProviderThread {
     initialized: OnceCell<BoundSession>,
     endpoint: OnceCell<BindingEndpoint>,
     open_operation: super::session_opening::SessionOpening,
-    preparation: Mutex<()>,
+    /// Serialize turn dispatch and fork adoption for this owner.
+    dispatch_gate: Mutex<()>,
     closing: std::sync::atomic::AtomicBool,
     sender: mpsc::UnboundedSender<Result<ProviderObservation, EventDeliveryError>>,
     /// Set once the owner stopped reading `sender`'s stream on purpose; see [`OwnerStop`].
@@ -82,7 +84,6 @@ struct ProviderThread {
     receiver: Mutex<Option<HostEventStream>>,
     invocations:
         Mutex<HashMap<forge_provider_api::TurnId, Arc<super::host_invocation::HostInvocation>>>,
-    request: Mutex<Option<ProviderRequest>>,
     /// Context sections this binding's native conversation already sees.
     context_delivery: std::sync::Mutex<super::context_delivery::ContextDelivery>,
 }
@@ -95,7 +96,7 @@ impl ProviderThread {
             || self
                 .initialized
                 .get()
-                .is_some_and(|bound| bound.retiring.load(Ordering::Acquire))
+                .is_some_and(|bound| bound.lifetime.retiring.load(Ordering::Acquire))
         {
             return Err(failure(
                 ProviderOperation::Inspect,
@@ -121,8 +122,7 @@ struct BoundSession {
     registrations: forge_provider_api::TurnRegistrationReader,
     relay: Mutex<Option<tokio::task::JoinHandle<Result<(), ProviderError>>>>,
     relay_stop: tokio::sync::watch::Sender<Option<forge_provider_api::EventSequence>>,
-    retiring: Arc<std::sync::atomic::AtomicBool>,
-    retired: Arc<Mutex<bool>>,
+    lifetime: Arc<NativeBindingLifetime>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,9 +132,66 @@ pub(super) struct LockPoisoned(pub(super) &'static str);
 /// Retain retirement and quarantine authority for exactly one native generation.
 struct NativeBindingLifetime {
     binding: BindingId,
-    retiring: Arc<std::sync::atomic::AtomicBool>,
-    retired: Arc<Mutex<bool>>,
+    retiring: std::sync::atomic::AtomicBool,
+    retired: Mutex<bool>,
     collection: Arc<BindingCollection>,
+}
+
+impl NativeBindingLifetime {
+    fn new(binding: BindingId, retiring: bool, collection: Arc<BindingCollection>) -> Self {
+        Self {
+            binding,
+            retiring: std::sync::atomic::AtomicBool::new(retiring),
+            retired: Mutex::new(false),
+            collection,
+        }
+    }
+
+    /// End the relay when the owner disappears without announcing that it will collect the binding.
+    async fn owner_closed(&self, host: &ProviderThread) -> Result<(), ProviderError> {
+        if host
+            .owner_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.retire_failed_observer(EventDeliveryError::Closed.into())
+            .await
+    }
+
+    /// Fence native work and collect it while retaining the original observation failure.
+    async fn retire_failed_observer(&self, primary: ProviderError) -> Result<(), ProviderError> {
+        if self.collection.collected() || self.collection.lost() {
+            return Ok(());
+        }
+        if self.collection.ambiguous(&self.binding) {
+            self.collection.wait_for_collection().await;
+            return Ok(());
+        }
+        self.retiring
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut errors = Vec::new();
+        let mut retired = self.retired.lock().await;
+        if !*retired && !self.collection.lost() {
+            match self
+                .collection
+                .session(&self.binding)
+                .thread_close(OperationControl::fresh(ProviderOperation::ThreadClose)?.context())
+                .await
+            {
+                Ok(()) => *retired = true,
+                Err(error) => errors.push(error),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary: errors,
+            })
+        }
+    }
 }
 
 /// Retain an admitted host query across a dropped caller while allowing close to revoke native work.
@@ -185,14 +242,14 @@ impl PreparedPrompt {
         self,
         submission: Arc<super::submission::Submission>,
     ) -> Result<AdmittedPrompt, ProviderError> {
-        let prepare = |error| ProviderError::PreparationFailed(Box::new(error));
+        let prepare = |error| ProviderError::InputNotConsumed(Some(Box::new(error)));
         if self.request.submission_id != *submission.receipt_id() {
             return Err(prepare(failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::WrongInvocation,
             )));
         }
-        let flight = submission.begin_prompt().map_err(|error| {
+        let dispatch_guard = submission.begin_prompt().map_err(|error| {
             prepare(super::lifecycle_error::classify(
                 ProviderOperation::TurnStart,
                 error,
@@ -205,17 +262,17 @@ impl PreparedPrompt {
             binding: self.binding,
             request: self.request,
             context: operation.context(),
-            flight,
+            dispatch_guard,
         })
     }
 }
 
-/// Own a successfully admitted journal flight and its immutable native operation context.
+/// Own a prompt's dispatch slot and native operation context.
 struct AdmittedPrompt {
     binding: BindingId,
     request: Box<forge_provider_api::PromptRequest>,
     context: forge_provider_api::OperationContext,
-    flight: super::submission::SubmissionFlight,
+    dispatch_guard: super::submission::DispatchGuard,
 }
 
 /// Distinguish unopened policy from a configuration applied to one retained binding generation.
@@ -341,7 +398,10 @@ impl ConfiguredBindingReceipt {
         let bound = host.initialized.get().ok_or_else(closed)?;
         if provider_closed.load(std::sync::atomic::Ordering::Acquire)
             || host.closing.load(std::sync::atomic::Ordering::Acquire)
-            || bound.retiring.load(std::sync::atomic::Ordering::Acquire)
+            || bound
+                .lifetime
+                .retiring
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(closed());
         }
@@ -352,23 +412,6 @@ impl ConfiguredBindingReceipt {
             ));
         }
         Ok(host)
-    }
-}
-
-/// Carry native sequence evidence separately from host-generated publications.
-#[derive(Debug)]
-pub(crate) struct ProviderObservation {
-    pub(crate) event: super::session_execution::QueueItem,
-    pub(crate) native: Option<(BindingId, forge_provider_api::EventSequence)>,
-}
-
-impl ProviderObservation {
-    /// Wrap a host publication without assigning a native stream position.
-    pub(crate) fn host(event: super::events::HarnessEvent) -> Self {
-        Self {
-            event: super::session_execution::QueueItem::Event(event),
-            native: None,
-        }
     }
 }
 
@@ -428,6 +471,30 @@ impl HostEventStream {
     }
 }
 
+/// Retain the settings to apply to an existing provider thread.
+pub(crate) struct ThreadConfiguration {
+    pub(crate) workspace: String,
+    pub(crate) model: forge_provider_api::ModelSelection,
+    pub(crate) access: crate::session::AccessPolicy,
+    pub(crate) approval: crate::session::ApprovalMode,
+}
+
+impl From<&crate::session::HarnessSession> for ThreadConfiguration {
+    fn from(session: &crate::session::HarnessSession) -> Self {
+        Self {
+            workspace: session.workspace.clone(),
+            model: super::contract::model_selection(
+                &session.model,
+                &session.effort,
+                session.context_window.as_deref(),
+                session.service_tier,
+            ),
+            access: session.access.clone(),
+            approval: session.approval_mode,
+        }
+    }
+}
+
 impl Provider {
     /// Join the retiring binding's relay after the registry stops native publication.
     /// The execution owner must continue consuming observations while awaiting this.
@@ -441,6 +508,7 @@ impl Provider {
             return Ok(());
         };
         bound
+            .lifetime
             .retiring
             .store(true, std::sync::atomic::Ordering::Release);
         bound
@@ -604,7 +672,7 @@ impl Provider {
         }
     }
 
-    /// The broker's resolved settings and the native resource open share this
+    /// The session state's resolved settings and the native resource open share this
     /// captured version through the final startup admission boundary.
     pub(crate) fn check_startup_resources(&self, owner: &ThreadOwner) -> crate::error::Result<()> {
         let startup = self
@@ -754,37 +822,38 @@ impl Provider {
         // pending open before it waits for the gate.
         let _admission = self.provider_shared().await;
         let _owner = self.owner_shared(&owner).await;
-        self.binding_under_admission(request).await
+        self.admit_binding_open(&owner)?;
+        let host = self.session(owner.clone()).await;
+        let bound = self.open_binding(&owner, &host, request).await?;
+        Ok(bound.binding.clone())
     }
 
-    /// Initialize while the caller retains the provider gate and the owner's shared admission
-    /// against closure and shutdown.
-    async fn binding_under_admission(
-        &self,
-        request: &ProviderRequest,
-    ) -> Result<SessionBinding, ProviderError> {
+    /// Check whether the owner can reserve a native binding.
+    fn admit_binding_open(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
-        let owner = request.owner().map_err(|error| {
-            failure_with_source(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
-                error,
-            )
-        })?;
         if !owner.is_root() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
             ));
         }
-        self.check_startup_resources(&owner).map_err(|error| {
+        self.check_startup_resources(owner).map_err(|error| {
             failure_with_source(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Persistence,
                 error,
             )
-        })?;
-        let session = self.session(owner.clone()).await;
+        })
+    }
+
+    /// Initialize while the caller retains the provider gate and the owner's shared admission
+    /// against closure and shutdown.
+    async fn open_binding<'host>(
+        &self,
+        owner: &ThreadOwner,
+        session: &'host Arc<ProviderThread>,
+        request: &ProviderRequest,
+    ) -> Result<&'host BoundSession, ProviderError> {
         if session.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -807,7 +876,7 @@ impl Provider {
                     session.open_operation.cancel();
                 }
                 let (opening_request, resources) =
-                    self.prepare_binding_open(&owner, &session, request).await?;
+                    self.prepare_binding_open(owner, session, request).await?;
                 let (opened, resources) = session
                     .open_operation
                     .open(
@@ -818,8 +887,8 @@ impl Provider {
                     )
                     .await?;
                 Ok::<_, ProviderError>(self.install_session(
-                    &owner,
-                    &session,
+                    owner,
+                    session,
                     opened,
                     Some(resources),
                 ))
@@ -843,6 +912,7 @@ impl Provider {
                 && initialized.binding.provider_session_id != request.provider_session_id)
         {
             initialized
+                .lifetime
                 .retiring
                 .store(true, std::sync::atomic::Ordering::Release);
             return Err(ProviderFailure::new(
@@ -862,6 +932,7 @@ impl Provider {
             ));
         }
         if initialized
+            .lifetime
             .retiring
             .load(std::sync::atomic::Ordering::Acquire)
         {
@@ -870,7 +941,7 @@ impl Provider {
                 ProviderFailureKind::BindingClosed,
             ));
         }
-        Ok(initialized.binding.clone())
+        Ok(initialized)
     }
 
     /// Prepare the same tools, permissions and process ownership for opened and forked bindings.
@@ -950,7 +1021,7 @@ impl Provider {
                 resume: request.provider_session_id.clone(),
             },
             configuration: forge_provider_api::SessionConfiguration {
-                model: model_selection(request),
+                model: request.model_selection(),
                 access: request.provider_access(),
                 approval: request.approval_mode,
                 resources: resources.selection(),
@@ -995,6 +1066,11 @@ impl Provider {
             let _ = session.sender.send(Err(EventDeliveryError::Execution(
                 forge_provider_api::ExecutionFault::ownership_conflict(),
             )));
+            let lifetime = Arc::new(NativeBindingLifetime::new(
+                binding.id.clone(),
+                true,
+                self.binding_collection.clone(),
+            ));
             return BoundSession {
                 binding,
                 resources: None,
@@ -1002,8 +1078,7 @@ impl Provider {
                 rejected_events: Some(Mutex::new(Some(events))),
                 relay: Mutex::new(None),
                 relay_stop,
-                retiring: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                retired: Arc::new(Mutex::new(false)),
+                lifetime,
             };
         };
         {
@@ -1034,21 +1109,16 @@ impl Provider {
                 },
             })));
         let registrations = events.registrations();
-        let retiring = Arc::new(std::sync::atomic::AtomicBool::new(
+        let lifetime = Arc::new(NativeBindingLifetime::new(
+            binding.id.clone(),
             session.closing.load(std::sync::atomic::Ordering::Acquire),
+            self.binding_collection.clone(),
         ));
-        let retired = Arc::new(Mutex::new(false));
-        let lifetime = NativeBindingLifetime {
-            binding: binding.id.clone(),
-            retiring: retiring.clone(),
-            retired: retired.clone(),
-            collection: self.binding_collection.clone(),
-        };
         let relay = tokio::spawn(relay_events(
             owner.clone(),
             events,
             session.clone(),
-            lifetime,
+            lifetime.clone(),
             stopping,
         ));
         BoundSession {
@@ -1058,8 +1128,7 @@ impl Provider {
             registrations,
             relay: Mutex::new(Some(relay)),
             relay_stop,
-            retiring,
-            retired,
+            lifetime,
         }
     }
 
@@ -1071,42 +1140,35 @@ impl Provider {
     ) -> Result<(), ProviderError> {
         let _dispatch_observation = request.dispatch.observe_worker();
         let owner = request.owner().map_err(|error| {
-            ProviderError::PreparationFailed(Box::new(failure_with_source(
+            ProviderError::InputNotConsumed(Some(Box::new(failure_with_source(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
                 error,
-            )))
+            ))))
         })?;
         let _admission = self.provider_shared().await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ProviderError::PreparationFailed(Box::new(failure(
+            return Err(ProviderError::InputNotConsumed(Some(Box::new(failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
-            ))));
+            )))));
         }
         let _owner = self.owner_shared(&owner).await;
-        let host = self.session(owner).await;
-        let _preparation = host.preparation.lock().await;
-        let submission = request.submission.clone();
-        let prepared = self
-            .prepare_dispatch(request, scope)
+        let host = self.session(owner.clone()).await;
+        let dispatch = host.dispatch_gate.lock().await;
+        let (prepared, submission) = self
+            .build_prompt(&owner, &host, &request, scope)
             .await
-            .map_err(|error| ProviderError::PreparationFailed(Box::new(error)))?;
-        let submission = submission.ok_or_else(|| {
-            ProviderError::PreparationFailed(Box::new(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
-            )))
-        })?;
+            .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
         let AdmittedPrompt {
             binding,
             request,
             context,
-            flight: _flight,
+            dispatch_guard,
         } = prepared.admit(submission.clone())?;
         let delivered_context = request.context.clone();
-        drop(_preparation);
-        // The journal flight and the invocation's cancellation now guard the native send, so
+        drop(dispatch);
+        // The dispatch slot and the invocation's cancellation now guard the native send, so
         // configuration, close, and shutdown need not wait for the provider's reply.
         drop(_owner);
         drop(_admission);
@@ -1124,8 +1186,8 @@ impl Provider {
         .map_err(|error| input_rejection(ProviderOperation::TurnStart, error));
         let accepted = match result {
             Ok(accepted) => accepted,
-            Err(primary @ (ProviderError::NotConsumed | ProviderError::PreparationFailed(_))) => {
-                drop(_flight);
+            Err(primary @ ProviderError::InputNotConsumed(_)) => {
+                drop(dispatch_guard);
                 // Negative delivery evidence does not prove an allocated native scope has collected.
                 let collected = self
                     .collect_unconsumed_invocation(
@@ -1141,7 +1203,7 @@ impl Provider {
                             ProviderFailureKind::Rejected,
                         );
                         let failure = match &primary {
-                            ProviderError::PreparationFailed(cause) => match cause.as_ref() {
+                            ProviderError::InputNotConsumed(Some(cause)) => match cause.as_ref() {
                                 ProviderError::Failure { failure, .. } => *failure,
                                 _ => rejected,
                             },
@@ -1182,12 +1244,14 @@ impl Provider {
         Ok(())
     }
 
-    /// Complete all host preparation before a native operation can consume input.
-    async fn prepare_dispatch(
+    /// Build the native prompt, opening its binding and registering callback ownership.
+    async fn build_prompt(
         &self,
-        request: ProviderRequest,
+        owner: &ThreadOwner,
+        host: &Arc<ProviderThread>,
+        request: &ProviderRequest,
         scope: forge_provider_api::InvocationScope,
-    ) -> Result<PreparedPrompt, ProviderError> {
+    ) -> Result<(PreparedPrompt, Arc<super::submission::Submission>), ProviderError> {
         let authority = match request.control_context.as_ref() {
             Some(context) if context.permission_required => {
                 context.session_permissions.as_ref().ok_or_else(|| {
@@ -1198,24 +1262,15 @@ impl Provider {
                 .and_then(|context| context.session_permissions.as_ref())
                 .unwrap_or(&self.permissions),
         };
-        let owner = request.owner().map_err(|error| {
-            failure_with_source(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
-                error,
-            )
-        })?;
-        if owner != scope.owner() {
+        if owner != &scope.owner() {
             return Err(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch.into());
         }
         let submission = request
             .submission
             .as_ref()
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
-        let invocation = request.submission_invocation();
         submission
-            .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
-            .await
+            .validate_dispatch(&request.submission_scope())
             .map_err(super::submission::journal_failure)?;
         let prepared_attachments = prepare_attachments(
             request.input.clone(),
@@ -1244,14 +1299,9 @@ impl Provider {
                 .await?,
             });
         }
-        let binding = self.binding_under_admission(&request).await?;
-        let host = self.session(owner.clone()).await;
-        let bound = host.initialized.get().ok_or_else(|| {
-            ProviderError::from(ProviderFailure::new(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::SessionMissing,
-            ))
-        })?;
+        self.admit_binding_open(owner)?;
+        let bound = self.open_binding(owner, host, request).await?;
+        let binding = &bound.binding;
 
         let previous = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(previous) = previous {
@@ -1273,7 +1323,7 @@ impl Provider {
             })?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare(scope.clone())?;
+            .register_turn(scope.clone())?;
         let (sink, events) = super::events::channel(scope.clone());
         let (skills, agent_overrides) = if self.descriptor().capability.integration.native_resources
         {
@@ -1288,14 +1338,14 @@ impl Provider {
                     crate::settings::SessionResources::load(
                         self.providers,
                         &self.root,
-                        (&request).into(),
+                        request.into(),
                         self.descriptor(),
                     )
                     .map_err(resource_error)?,
                 )
             };
             let skills = authority
-                .skills(&request, &resources.selected_skill)
+                .skills(request, &resources.selected_skill)
                 .map_err(resource_error)?;
             // Retained skill and server catalogs need not freeze per-turn role choices.
             let overrides = if !scope.owner().is_root()
@@ -1340,7 +1390,7 @@ impl Provider {
         }
         context.bind_task_authority_progress();
         let directories = authority
-            .directories(Some(&self.root), &request, &scope)
+            .directories(Some(&self.root), request, &scope)
             .map_err(|error| {
                 super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
             })?;
@@ -1390,7 +1440,7 @@ impl Provider {
             })?;
         permissions
             .configure(
-                owner,
+                owner.clone(),
                 request.approval_mode,
                 request.workspace.clone(),
                 Some(sink.clone()),
@@ -1423,15 +1473,11 @@ impl Provider {
         let endpoint = Arc::new(ControlSession::new(tools.clone()));
         endpoint.begin(context.clone(), sink).await;
         let binding_control = host.endpoint.get().map(|binding| binding.control.clone());
-        let relay = super::host_invocation::HostEventRelay::start(
-            binding.id.clone(),
-            events,
-            host.sender.clone(),
-        );
+        let relay = super::host_invocation::HostEventRelay::start(events, host.sender.clone());
         let effects = Arc::new(super::host_invocation::HostInvocation::new(
             binding.id.clone(),
             scope.clone(),
-            &request,
+            request,
             context.clone(),
             &tools,
             super::host_invocation::HostInvocationResources {
@@ -1447,27 +1493,23 @@ impl Provider {
         ));
         let delegated: Arc<dyn forge_provider_api::control::ProviderTools> = effects.clone();
         endpoint.bind_host(scope.clone(), Arc::downgrade(&delegated));
-        *host.request.lock().await = Some(request.clone());
         host.invocations
             .lock()
             .await
             .insert(scope.turn_id.clone(), effects.clone());
         let configuration = forge_provider_api::InvocationConfiguration {
             agent_overrides,
-            model: model_selection(&request),
+            model: request.model_selection(),
             access: request.provider_access(),
             approval: request.approval_mode,
         };
-        let receipt = request
-            .submission
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
-        let native_receipt = receipt.receipt_for_attempt()?;
+        let native_receipt = submission.receipt_for_attempt()?;
         let submission_id = native_receipt.id().clone();
         let attempt_id = native_receipt.attempt_id()?;
         let dispatch =
-            receipt.prepare_dispatch(&request.dispatch, binding.id.clone(), scope.clone())?;
-        Ok(PreparedPrompt {
-            binding: binding.id,
+            submission.track_dispatch(&request.dispatch, binding.id.clone(), scope.clone())?;
+        let prepared = PreparedPrompt {
+            binding: binding.id.clone(),
             effects: effects.clone(),
             request: Box::new(forge_provider_api::PromptRequest {
                 configuration,
@@ -1498,7 +1540,8 @@ impl Provider {
                 turn_control: effects.clone(),
                 host_effects: effects,
             }),
-        })
+        };
+        Ok((prepared, submission.clone()))
     }
 
     /// Borrow the selected provider's baseline identity and registry capabilities.
@@ -1532,9 +1575,9 @@ impl Provider {
             self.prepare_steering(owner, scope, input)
                 .await
                 .map_err(|error| {
-                    ProviderError::PreparationFailed(Box::new(
+                    ProviderError::InputNotConsumed(Some(Box::new(
                         error.for_operation(ProviderOperation::TurnSteer),
-                    ))
+                    )))
                 })?;
         let handoff = SteeringHandoff::attach(&binding, &mut request, publication)?;
         let operation = OperationControl::fresh(ProviderOperation::TurnSteer)?;
@@ -1601,15 +1644,13 @@ impl Provider {
             .get(&scope.turn_id)
             .cloned()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
-        let invocation = invocation.submission_invocation(&scope)?;
+        invocation.require_scope(&scope)?;
         let receipt = input
             .submission()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
         let (delivery, normalized, attachments) = {
-            let invocation = invocation.clone();
             receipt
-                .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
-                .await
+                .validate_dispatch(&invocation.submission_scope)
                 .map_err(super::submission::journal_failure)?;
             let record = receipt.record().map_err(|error| {
                 failure_with_source(
@@ -1667,7 +1708,9 @@ impl Provider {
             forge_provider_api::lifecycle::ExecutionFault::ownership_conflict(),
         );
         let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-        let span = self.register_binding_operation(&context, binding).await?;
+        let span = self
+            .register_binding_operation(&context, binding, None)
+            .await?;
         let close = self
             .binding_collection
             .session(binding)
@@ -1739,7 +1782,7 @@ impl Provider {
         if host
             .as_ref()
             .is_some_and(|host| host.closing.load(Ordering::Acquire))
-            || binding.is_some_and(|bound| bound.retiring.load(Ordering::Acquire))
+            || binding.is_some_and(|bound| bound.lifetime.retiring.load(Ordering::Acquire))
         {
             return Err(closed());
         }
@@ -1767,7 +1810,7 @@ impl Provider {
             (None, None) if report.source == CapabilitySource::Registration => Ok(report),
             (Some(original), Some(active))
                 if std::ptr::eq(original, active)
-                    && !active.retiring.load(Ordering::Acquire)
+                    && !active.lifetime.retiring.load(Ordering::Acquire)
                     && report.source == CapabilitySource::Binding =>
             {
                 // The UI observes only metadata already consumed by the same owner as admission.
@@ -1838,7 +1881,12 @@ impl Provider {
         let sessions = self.sessions.lock().await;
         Ok(
             match sessions.get(&owner).and_then(|host| host.initialized.get()) {
-                Some(bound) if !bound.retiring.load(std::sync::atomic::Ordering::Acquire) => {
+                Some(bound)
+                    if !bound
+                        .lifetime
+                        .retiring
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+                {
                     forge_provider_api::QueryContext::Binding(bound.binding.id.clone())
                 }
                 Some(_) => {
@@ -2029,25 +2077,19 @@ impl Provider {
     /// Apply host-selected resources through the normalized configuration boundary.
     pub(crate) async fn thread_configure(
         &self,
-        desired: ProviderRequest,
+        owner: &ThreadOwner,
+        desired: ThreadConfiguration,
         selection: &crate::settings::PortableSettings,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ConfigureReceipt, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadConfigure)?;
-        let owner = desired.owner().map_err(|error| {
-            failure_with_source(
-                ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Rejected,
-                error,
-            )
-        })?;
         // Configuration excludes only this owner's operations, and it waits for them no longer
         // than its own deadline: a configure the user already gave up on must not stay queued.
         let _admission = self
             .provider_shared_before(ProviderOperation::ThreadConfigure, deadline)
             .await?;
         let _owner = self
-            .owner_exclusive(ProviderOperation::ThreadConfigure, &owner, deadline)
+            .owner_exclusive(ProviderOperation::ThreadConfigure, owner, deadline)
             .await?;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -2055,7 +2097,7 @@ impl Provider {
                 ProviderFailureKind::Rejected,
             ));
         }
-        let host = self.sessions.lock().await.get(&owner).cloned();
+        let host = self.sessions.lock().await.get(owner).cloned();
         let Some(host) = host else {
             return Ok(ConfigureReceipt::Deferred);
         };
@@ -2069,7 +2111,11 @@ impl Provider {
         let Some(bound) = host.initialized.get() else {
             return Ok(ConfigureReceipt::Deferred);
         };
-        if bound.retiring.load(std::sync::atomic::Ordering::Acquire) {
+        if bound
+            .lifetime
+            .retiring
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::BindingClosed,
@@ -2111,7 +2157,10 @@ impl Provider {
                 crate::settings::SessionResources::load_with_selection(
                     self.providers,
                     &self.root,
-                    (&desired).into(),
+                    super::ResourceCatalogScope {
+                        workspace: &desired.workspace,
+                        session_id: owner.session_id().as_str(),
+                    },
                     descriptor,
                     Some(selection),
                 )
@@ -2126,9 +2175,9 @@ impl Provider {
             (None, false) => Default::default(),
         };
         let configuration = forge_provider_api::SessionConfiguration {
-            model: model_selection(&desired),
-            access: desired.access.clone(),
-            approval: desired.approval_mode,
+            model: desired.model,
+            access: desired.access,
+            approval: desired.approval,
             resources: resources.selection(),
         };
         let configured = super::operation::observe(
@@ -2155,6 +2204,7 @@ impl Provider {
                     host.closing
                         .store(true, std::sync::atomic::Ordering::Release);
                     bound
+                        .lifetime
                         .retiring
                         .store(true, std::sync::atomic::Ordering::Release);
                     for invocation in host.invocations.lock().await.values() {
@@ -2164,7 +2214,7 @@ impl Provider {
                 return Err(error);
             }
         };
-        self.wait_watermark(&owner, configured.watermark).await?;
+        self.wait_watermark(owner, configured.watermark).await?;
         let after_history = {
             let mut state = host
                 .observation
@@ -2195,7 +2245,6 @@ impl Provider {
                     error,
                 )
             })?;
-        *host.request.lock().await = Some(desired);
         let receipt = ConfiguredBindingReceipt {
             operation: context.id().clone(),
             owner: owner.clone(),
@@ -2257,21 +2306,14 @@ impl Provider {
         let owner = request.owner().map_err(|error| {
             failure_with_source(operation, ProviderFailureKind::Rejected, error)
         })?;
-        let (binding, observation) = self.observe_binding(operation, &owner).await?;
-        if binding != expected {
-            return Err(failure(operation, ProviderFailureKind::BindingClosed));
-        }
-        let context = OperationControl::fresh(operation)?.context();
-        let span = self.register_binding_operation(&context, &binding).await?;
-        let native = self.binding_collection.session(&binding);
-        let reading = tokio::spawn(async move {
-            let _observation = observation;
-            trace(operation, native.usage_read(context))
-                .instrument(span)
-                .await
-        })
-        .await
-        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
+        let reading = self
+            .retain_binding_operation(
+                operation,
+                &owner,
+                Some(&expected),
+                |native, context| async move { native.usage_read(context).await },
+            )
+            .await?;
         if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
         {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -2296,21 +2338,19 @@ impl Provider {
         let owner = request.owner().map_err(|error| {
             failure_with_source(operation, ProviderFailureKind::Rejected, error)
         })?;
-        let (binding, observation) = self.observe_binding(operation, &owner).await?;
-        if binding != expected {
-            return Err(failure(operation, ProviderFailureKind::BindingClosed));
-        }
-        let context = OperationControl::fresh(operation)?.context();
-        let span = self.register_binding_operation(&context, &binding).await?;
-        let native = self.binding_collection.session(&binding);
         let target = target.cloned();
-        let reading = tokio::spawn(async move {
-            let _observation = observation;
-            let read = native.usage_breakdown(context, target.as_ref(), include_token_credits);
-            trace(operation, read).instrument(span).await
-        })
-        .await
-        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
+        let reading = self
+            .retain_binding_operation(
+                operation,
+                &owner,
+                Some(&expected),
+                move |native, context| async move {
+                    native
+                        .usage_breakdown(context, target.as_ref(), include_token_credits)
+                        .await
+                },
+            )
+            .await?;
         if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
         {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -2421,21 +2461,14 @@ impl Provider {
         let operation = ProviderOperation::Inspect;
         self.ensure_admission(operation)?;
         let owner = request.inspection_owner()?;
-        let (binding, observation) = self.observe_binding(operation, &owner).await?;
-        if &binding != expected {
-            return Err(failure(operation, ProviderFailureKind::BindingClosed));
-        }
-        let context = OperationControl::fresh(operation)?.context();
-        let span = self.register_binding_operation(&context, &binding).await?;
-        let native = self.binding_collection.session(&binding);
-        let reading = tokio::spawn(async move {
-            let _observation = observation;
-            trace(operation, native.context_breakdown(context))
-                .instrument(span)
-                .await
-        })
-        .await
-        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
+        let reading = self
+            .retain_binding_operation(
+                operation,
+                &owner,
+                Some(expected),
+                |native, context| async move { native.context_breakdown(context).await },
+            )
+            .await?;
         if self.query_context(request).await?
             != forge_provider_api::QueryContext::Binding(expected.clone())
         {
@@ -2469,19 +2502,26 @@ impl Provider {
         &self,
         context: &forge_provider_api::OperationContext,
         binding: &BindingId,
+        expected_owner: Option<&ThreadOwner>,
     ) -> Result<tracing::Span, ProviderError> {
         let sessions = self.sessions.lock().await;
-        let owner = sessions
-            .iter()
-            .find_map(|(owner, host)| {
-                host.initialized
-                    .get()
-                    .filter(|bound| &bound.binding.id == binding)
-                    .map(|_| owner.clone())
-            })
-            .ok_or_else(|| {
-                ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
-            })?;
+        let matches_binding = |host: &ProviderThread| {
+            host.initialized
+                .get()
+                .is_some_and(|bound| &bound.binding.id == binding)
+        };
+        let owner = match expected_owner {
+            Some(owner) => sessions
+                .get(owner)
+                .filter(|host| matches_binding(host))
+                .map(|_| owner),
+            None => sessions
+                .iter()
+                .find_map(|(owner, host)| matches_binding(host).then_some(owner)),
+        }
+        .ok_or_else(|| {
+            ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
+        })?;
         self.operations.register(
             context.id().clone(),
             forge_provider_api::EventScope::Binding {
@@ -2489,8 +2529,7 @@ impl Provider {
             },
             Some(binding.clone()),
         )?;
-        drop(sessions);
-        Ok(self.operation_span(Some(context), Some(&owner), Some(binding), "binding"))
+        Ok(self.operation_span(Some(context), Some(owner), Some(binding), "binding"))
     }
 
     /// Register discovery only when its explicit query targets an existing binding.
@@ -2501,7 +2540,9 @@ impl Provider {
     ) -> Result<tracing::Span, ProviderError> {
         match query {
             forge_provider_api::QueryContext::Binding(binding) => {
-                let span = self.register_binding_operation(context, binding).await?;
+                let span = self
+                    .register_binding_operation(context, binding, None)
+                    .await?;
                 self.binding_collection
                     .lease()
                     .admit(ProviderOperation::Inspect, Some(binding))?;
@@ -2530,6 +2571,43 @@ impl Provider {
         )
     }
 
+    /// Keep an observed binding operation alive even when its caller drops.
+    /// Return the native result separately so discovery can validate its binding after the read.
+    async fn retain_binding_operation<T, F>(
+        &self,
+        operation: ProviderOperation,
+        owner: &ThreadOwner,
+        expected: Option<&BindingId>,
+        work: impl FnOnce(
+            forge_provider_api::registry::ProviderSession,
+            forge_provider_api::OperationContext,
+        ) -> F
+        + Send
+        + 'static,
+    ) -> Result<Result<T, ProviderError>, ProviderError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
+    {
+        let (binding, observation) = self.observe_binding(operation, owner).await?;
+        if expected.is_some_and(|expected| expected != &binding) {
+            return Err(failure(operation, ProviderFailureKind::BindingClosed));
+        }
+        let context = OperationControl::fresh(operation)?.context();
+        let span = self
+            .register_binding_operation(&context, &binding, Some(owner))
+            .await?;
+        let native = self.binding_collection.session(&binding);
+        tokio::spawn(async move {
+            let _observation = observation;
+            trace(operation, work(native, context))
+                .instrument(span)
+                .await
+        })
+        .await
+        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))
+    }
+
     /// Retain a read operation without delaying immediate native admission revocation.
     async fn observe_binding(
         &self,
@@ -2554,7 +2632,10 @@ impl Provider {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if host.closing.load(std::sync::atomic::Ordering::Acquire)
-                || bound.retiring.load(std::sync::atomic::Ordering::Acquire)
+                || bound
+                    .lifetime
+                    .retiring
+                    .load(std::sync::atomic::Ordering::Acquire)
             {
                 return Err(failure(operation, ProviderFailureKind::BindingClosed));
             }
@@ -2579,7 +2660,9 @@ impl Provider {
         }
         let read = TodoRead(OperationControl::fresh(operation)?);
         let context = read.0.context();
-        let span = self.register_binding_operation(&context, binding).await?;
+        let span = self
+            .register_binding_operation(&context, binding, Some(owner))
+            .await?;
         let read = self.binding_collection.session(binding).get_todos(context);
         trace(operation, read).instrument(span).await
     }
@@ -2603,36 +2686,31 @@ impl Provider {
         let Some(bound) = host.as_ref().and_then(|host| host.initialized.get()) else {
             return Ok(super::terminal::TerminalInventory::observed(Vec::new()));
         };
-        if bound.retiring.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(if bound.retired.try_lock().is_ok_and(|retired| *retired) {
-                super::terminal::TerminalInventory::observed(Vec::new())
-            } else {
-                super::terminal::TerminalInventory::opening()
-            });
+        if bound
+            .lifetime
+            .retiring
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(
+                if bound
+                    .lifetime
+                    .retired
+                    .try_lock()
+                    .is_ok_and(|retired| *retired)
+                {
+                    super::terminal::TerminalInventory::observed(Vec::new())
+                } else {
+                    super::terminal::TerminalInventory::opening()
+                },
+            );
         }
-        let (binding, permit) = self
-            .observe_binding(ProviderOperation::TerminalList, &owner)
-            .await?;
-        let context = OperationControl::fresh(ProviderOperation::TerminalList)?.context();
-        let span = self.register_binding_operation(&context, &binding).await?;
-        let native = self.binding_collection.session(&binding);
-        tokio::spawn(async move {
-            let _permit = permit;
-            trace(
-                ProviderOperation::TerminalList,
-                native.terminal_list(context),
-            )
-            .instrument(span)
-            .await
-        })
-        .await
-        .map_err(|error| {
-            failure_with_source(
-                ProviderOperation::TerminalList,
-                ProviderFailureKind::Runtime,
-                error,
-            )
-        })?
+        self.retain_binding_operation(
+            ProviderOperation::TerminalList,
+            &owner,
+            None,
+            |native, context| async move { native.terminal_list(context).await },
+        )
+        .await?
     }
 
     /// Stop an opaque terminal only in the explicitly selected live binding.
@@ -2649,28 +2727,14 @@ impl Provider {
                 error,
             )
         })?;
-        let (binding, permit) = self
-            .observe_binding(ProviderOperation::TerminalTerminate, &owner)
-            .await?;
-        let context = OperationControl::fresh(ProviderOperation::TerminalTerminate)?.context();
-        let span = self.register_binding_operation(&context, &binding).await?;
-        let native = self.binding_collection.session(&binding);
         let terminal = terminal.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let stop = native.terminal_terminate(context, &terminal);
-            trace(ProviderOperation::TerminalTerminate, stop)
-                .instrument(span)
-                .await
-        })
-        .await
-        .map_err(|error| {
-            failure_with_source(
-                ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::Runtime,
-                error,
-            )
-        })?
+        self.retain_binding_operation(
+            ProviderOperation::TerminalTerminate,
+            &owner,
+            None,
+            move |native, context| async move { native.terminal_terminate(context, &terminal).await },
+        )
+        .await?
     }
 
     /// Cancel the fork's native operation when its target session closes.
@@ -2877,8 +2941,11 @@ impl Provider {
             .map_err(|error| rejected().with_source(error))?;
         let _admission = self.provider_shared().await;
         let _owner = self.owner_shared(&owner).await;
-        let binding = self.binding_under_admission(&request).await?;
-        self.rewind_at_binding(owner, binding.id, after).await
+        self.admit_binding_open(&owner)?;
+        let host = self.session(owner.clone()).await;
+        let bound = self.open_binding(&owner, &host, &request).await?;
+        self.rewind_at_binding(owner, bound.binding.id.clone(), after)
+            .await
     }
 
     async fn rewind_at_binding(
@@ -2927,30 +2994,14 @@ impl Provider {
         let id = forge_provider_api::OperationId::new(request.id)?;
         self.history_operations
             .compact(&self.binding_collection, &self.operations, id, async {
-                let binding = self.binding_under_admission(&request.request).await?;
-                let owner = request.request.owner().map_err(|error| {
-                    failure_with_source(
-                        ProviderOperation::ThreadCompact,
-                        ProviderFailureKind::Rejected,
-                        error,
-                    )
-                })?;
-                let host = self
-                    .sessions
-                    .lock()
-                    .await
-                    .get(&owner)
-                    .cloned()
-                    .ok_or_else(|| {
-                        failure(
-                            ProviderOperation::ThreadCompact,
-                            ProviderFailureKind::SessionMissing,
-                        )
-                    })?;
+                self.admit_binding_open(&owner)?;
+                let host = self.session(owner.clone()).await;
+                let bound = self.open_binding(&owner, &host, &request.request).await?;
+                let binding = bound.binding.id.clone();
                 // Compaction summarizes delivered context, so the next turn sends it again.
                 host.clear_context();
                 Ok(history_operation::CompactionTarget::new(
-                    host, owner, binding.id,
+                    host, owner, binding,
                 ))
             })
             .await
@@ -3030,7 +3081,7 @@ impl Provider {
         })?;
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
-            invocation.submission_invocation(&scope)?;
+            invocation.require_scope(&scope)?;
             if invocation.foreground_pending() {
                 invocation.cancel();
             }
@@ -3135,7 +3186,7 @@ impl Provider {
         };
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         let native_input = if let Some(invocation) = invocation {
-            invocation.submission_invocation(scope)?;
+            invocation.require_scope(scope)?;
             invocation.cancel()
         } else {
             super::host_invocation::NativeInputAdmission::Preparing
@@ -3144,7 +3195,11 @@ impl Provider {
             (native_input, host.initialized.get())
         {
             let span = self
-                .register_binding_operation(&collection.context(), &bound.binding.id)
+                .register_binding_operation(
+                    &collection.context(),
+                    &bound.binding.id,
+                    Some(&scope.owner()),
+                )
                 .await?;
             if let Some(progress) = &progress {
                 progress.send_replace(super::NativeInterrupt::Pending {
@@ -3220,7 +3275,7 @@ impl Provider {
         };
         let invocation = host.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
-            invocation.submission_invocation(scope)?;
+            invocation.require_scope(scope)?;
         }
         collect_selected_invocations(invocation.into_iter().collect()).await
     }
@@ -3253,6 +3308,7 @@ impl Provider {
             host.open_operation.cancel();
             if let Some(bound) = host.initialized.get() {
                 bound
+                    .lifetime
                     .retiring
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -3299,6 +3355,7 @@ impl Provider {
             }
             if let Some(bound) = session.initialized.get() {
                 bound
+                    .lifetime
                     .retiring
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -3440,16 +3497,17 @@ impl Provider {
                 ));
             }
             if self.binding_collection.collected() {
-                *native.retired.lock().await = true;
+                *native.lifetime.retired.lock().await = true;
                 if let Some(events) = &native.rejected_events {
                     events.lock().await.take();
                 }
             }
             native
+                .lifetime
                 .retiring
                 .store(true, std::sync::atomic::Ordering::Release);
             {
-                let mut retired = native.retired.lock().await;
+                let mut retired = native.lifetime.retired.lock().await;
                 if !*retired {
                     let context =
                         OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
@@ -3472,7 +3530,7 @@ impl Provider {
                     }
                 }
             }
-            let native_collected = *native.retired.lock().await;
+            let native_collected = *native.lifetime.retired.lock().await;
             if native_collected {
                 native
                     .relay_stop
@@ -3548,9 +3606,9 @@ impl Provider {
         sessions.remove(owner);
         if let Some(binding) = &retired_binding {
             self.binding_collection.retire(binding);
+            self.binding_collection
+                .record_retired(owner, binding.clone());
         }
-        self.binding_collection
-            .record_retired(owner, retired_binding.clone());
         Ok(retired_binding)
     }
 
@@ -3775,7 +3833,7 @@ impl Provider {
             .selection(),
             false => Default::default(),
         };
-        let model = model_selection(&request.source);
+        let model = request.source.model_selection();
         // The forked target opens with its own binding and delivery record.
         let system_instructions = request
             .source
@@ -3865,7 +3923,7 @@ impl Provider {
                     open_operation: Default::default(),
                     sender,
                     owner_stopped: owner_stopped.clone(),
-                    preparation: Mutex::new(()),
+                    dispatch_gate: Mutex::new(()),
                     closing: std::sync::atomic::AtomicBool::new(false),
                     receiver: Mutex::new(Some(HostEventStream {
                         invalidated: self.binding_collection.lease().invalidation(),
@@ -3873,7 +3931,6 @@ impl Provider {
                         owner_stopped,
                     })),
                     invocations: Mutex::new(HashMap::new()),
-                    request: Mutex::new(None),
                     context_delivery: std::sync::Mutex::new(
                         super::context_delivery::ContextDelivery::new(),
                     ),
@@ -3900,19 +3957,6 @@ fn fork_operation_id(
         request.target.thread_id(),
         request.attempt_id
     ))?)
-}
-
-fn model_selection(request: &ProviderRequest) -> forge_provider_api::ModelSelection {
-    forge_provider_api::ModelSelection {
-        model: (request.model != "default").then(|| request.model.clone()),
-        reasoning: if request.effort == "default" {
-            forge_provider_api::ReasoningSelection::Default
-        } else {
-            forge_provider_api::ReasoningSelection::Level(request.effort.clone())
-        },
-        context_window: request.context_window.clone(),
-        service_tier: request.service_tier,
-    }
 }
 
 /// Disarm `<forge>` markers in the user's own words before they reach a provider.
@@ -3948,13 +3992,13 @@ async fn prepare_attachments(
             .iter()
             .map(|attachment| {
                 labels.prepare(attachment, image_delivery).map_err(|error| {
-                    ProviderError::PreparationFailed(Box::new(ProviderError::from_failure(
+                    ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from_failure(
                         ProviderFailure::new(operation, ProviderFailureKind::Rejected).at_phase(
-                            forge_provider_api::ProviderPhase::Preparation,
+                            forge_provider_api::ProviderPhase::TransportSetup,
                             forge_provider_api::FailureDisposition::Unchanged,
                         ),
                         Some(format!("{error:#}")),
-                    )))
+                    ))))
                 })
             })
             .collect::<Result<Arc<[_]>, ProviderError>>()
@@ -3998,15 +4042,11 @@ async fn relay_events(
     owner: ThreadOwner,
     mut events: ProviderEventStream,
     host: Arc<ProviderThread>,
-    lifetime: NativeBindingLifetime,
+    lifetime: Arc<NativeBindingLifetime>,
     mut stopping: tokio::sync::watch::Receiver<Option<forge_provider_api::EventSequence>>,
 ) -> Result<(), ProviderError> {
-    let NativeBindingLifetime {
-        binding,
-        retiring,
-        retired,
-        collection,
-    } = lifetime;
+    let binding = &lifetime.binding;
+    let collection = &lifetime.collection;
     struct ClosedObservation(Arc<ProviderThread>);
     impl Drop for ClosedObservation {
         fn drop(&mut self) {
@@ -4053,7 +4093,7 @@ async fn relay_events(
             {
                 return Ok(());
             }
-            Ok(Some(observation)) if observation.binding_id == binding => {
+            Ok(Some(observation)) if &observation.binding_id == binding => {
                 let child = is_native_child_observation(&owner, &observation.event);
                 let registration = match &observation.event {
                     ProviderEvent::Agent {
@@ -4196,14 +4236,7 @@ async fn relay_events(
                     }
                     Err(error) => {
                         let _ = sender.send(Err(error.clone()));
-                        return retire_failed_observer(
-                            &binding,
-                            &retired,
-                            &retiring,
-                            &collection,
-                            error.into(),
-                        )
-                        .await;
+                        return lifetime.retire_failed_observer(error.into()).await;
                     }
                 };
                 let invocation = if let Some(scope) = scope.invocation() {
@@ -4218,14 +4251,7 @@ async fn relay_events(
                     Ok(events) => events,
                     Err(error) => {
                         let _ = sender.send(Err(error.clone()));
-                        return retire_failed_observer(
-                            &binding,
-                            &retired,
-                            &retiring,
-                            &collection,
-                            error.into(),
-                        )
-                        .await;
+                        return lifetime.retire_failed_observer(error.into()).await;
                     }
                 };
                 // Publish the position and its metadata only now, after every fallible step, so
@@ -4241,22 +4267,19 @@ async fn relay_events(
                 }
                 if sender
                     .send(Ok(ProviderObservation {
-                        event: super::session_execution::QueueItem::Event(
-                            super::events::HarnessEvent::Native {
-                                source: super::events::NativeEventSource {
-                                    binding_id: binding.clone(),
-                                    sequence: observation.sequence,
-                                },
-                                scope: scope.clone(),
-                                event: Box::new(observation.event),
+                        event: QueueItem::Event(super::events::HarnessEvent::Native {
+                            source: super::events::NativeEventSource {
+                                binding_id: binding.clone(),
+                                sequence: observation.sequence,
                             },
-                        ),
+                            scope: scope.clone(),
+                            event: Box::new(observation.event),
+                        }),
                         native: Some((binding.clone(), observation.sequence)),
                     }))
                     .is_err()
                 {
-                    return retire_closed_owner(&host, &binding, &retired, &retiring, &collection)
-                        .await;
+                    return lifetime.owner_closed(&host).await;
                 }
                 host.observation
                     .lock()
@@ -4265,14 +4288,7 @@ async fn relay_events(
                 host.changed.notify_waiters();
                 for event in additional {
                     if sender.send(Ok(ProviderObservation::host(event))).is_err() {
-                        return retire_closed_owner(
-                            &host,
-                            &binding,
-                            &retired,
-                            &retiring,
-                            &collection,
-                        )
-                        .await;
+                        return lifetime.owner_closed(&host).await;
                     }
                 }
             }
@@ -4280,77 +4296,31 @@ async fn relay_events(
                 let failure = forge_provider_api::lifecycle::ExecutionFault::ownership_conflict();
                 let error = EventDeliveryError::Execution(failure);
                 let _ = sender.send(Err(error.clone()));
-                return retire_failed_observer(
-                    &binding,
-                    &retired,
-                    &retiring,
-                    &collection,
-                    error.into(),
-                )
-                .await;
+                return lifetime.retire_failed_observer(error.into()).await;
             }
             Ok(None)
-                if collection.lost() || retiring.load(std::sync::atomic::Ordering::Acquire) =>
+                if collection.lost()
+                    || lifetime.retiring.load(std::sync::atomic::Ordering::Acquire) =>
             {
                 return Ok(());
             }
             Ok(None) => {
                 let error = EventDeliveryError::Closed;
                 let _ = sender.send(Err(error.clone()));
-                return retire_failed_observer(
-                    &binding,
-                    &retired,
-                    &retiring,
-                    &collection,
-                    error.into(),
-                )
-                .await;
+                return lifetime.retire_failed_observer(error.into()).await;
             }
             Err(EventDeliveryError::Closed)
-                if collection.lost() || retiring.load(std::sync::atomic::Ordering::Acquire) =>
+                if collection.lost()
+                    || lifetime.retiring.load(std::sync::atomic::Ordering::Acquire) =>
             {
                 return Ok(());
             }
             Err(error) => {
                 let _ = sender.send(Err(error.clone()));
-                return retire_failed_observer(
-                    &binding,
-                    &retired,
-                    &retiring,
-                    &collection,
-                    error.into(),
-                )
-                .await;
+                return lifetime.retire_failed_observer(error.into()).await;
             }
         }
     }
-}
-
-/// End the relay after the owner's receiver closed.
-///
-/// An owner that announced its stop collects the binding itself. The relay closes
-/// the binding only when the receiver disappeared without an [`OwnerStop`].
-async fn retire_closed_owner(
-    host: &ProviderThread,
-    binding: &BindingId,
-    retired: &Mutex<bool>,
-    retiring: &std::sync::atomic::AtomicBool,
-    collection: &BindingCollection,
-) -> Result<(), ProviderError> {
-    if host
-        .owner_stopped
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return Ok(());
-    }
-    retire_failed_observer(
-        binding,
-        retired,
-        retiring,
-        collection,
-        EventDeliveryError::Closed.into(),
-    )
-    .await
 }
 
 /// Join retained host event producers before forgetting their invocation authority.

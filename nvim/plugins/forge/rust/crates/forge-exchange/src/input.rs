@@ -32,24 +32,12 @@ pub enum InputIntent {
     Queue,
 }
 
-/// Selects whether admission starts a queued turn or adds input to the active turn.
+/// A refused steer may be retried as a new turn. Each attempt records its own route.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InputRoute {
     Turn,
     Steering,
-}
-
-/// How accepted typed input reached its provider, which decides what proves it was read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AcceptedInputDelivery {
-    /// The input joined a running native turn, which reports when the model reads it.
-    Steering,
-    /// The input is the prompt of the invocation that carried it, as when a steer the provider
-    /// refused before dispatch is resent as the next turn's prompt. The model reads a turn's
-    /// prompt when that turn starts, and no provider echoes it, so acceptance is the evidence.
-    TurnPrompt,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]

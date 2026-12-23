@@ -34,22 +34,6 @@ struct StagedExchangeFinish {
 }
 
 impl ExchangeFinishUndo {
-    fn receipt<'a>(&'a self, exchange: &'a Exchange) -> Option<CheckpointSettlement<'a>> {
-        let Self::Staged(undo) = self else {
-            return None;
-        };
-        if !undo.turns.is_empty()
-            || !undo.tools.is_empty()
-            || !matches!(
-                undo.previous.phase,
-                super::ExchangePhase::Running | super::ExchangePhase::Finalizing(_)
-            )
-        {
-            return None;
-        }
-        exchange.checkpoint_settlement(&undo.previous, undo.collection, &undo.input)
-    }
-
     fn restore(self, exchange: &mut Exchange) {
         let undo = match self {
             Self::AlreadyFinished(retry) => {
@@ -104,67 +88,6 @@ pub struct ApprovalObservationEdit {
     pub terminal_count: usize,
 }
 
-/// Describe the durable lifecycle rows settled before or with a checkpoint.
-pub struct CheckpointSettlement<'a> {
-    pub phase: &'a super::ExchangePhase,
-    pub clock: super::ExchangeClock,
-    pub collection: Option<ExchangeCollection>,
-    pub waiting: bool,
-    input: &'a [(SourcePosition, InputConsumption)],
-    activity: &'a super::metrics::ActivityBeforeSettlement,
-    retry: Option<&'a crate::ProviderRetry>,
-}
-
-/// Retain the committed cleanup's predecessor for one managed child projection.
-pub struct ChildSettlementProjection {
-    phase: ExchangePhase,
-    pub clock: ExchangeClock,
-    collection: Option<ExchangeCollection>,
-    waiting: bool,
-    retry: Option<crate::ProviderRetry>,
-    activity: super::metrics::ActivityBeforeSettlement,
-    input: Vec<(String, InputConsumption)>,
-    file_count: usize,
-    file_edit: Vec<HostFileChangeEdit>,
-    finalization_error: Option<String>,
-}
-
-impl CheckpointSettlement<'_> {
-    /// Visit each input whose consumption changed while its source identity stayed in place.
-    pub fn settled_inputs<'exchange>(
-        &'exchange self,
-        exchange: &'exchange Exchange,
-    ) -> impl Iterator<Item = (&'exchange str, &'exchange InputConsumption)> {
-        self.input
-            .iter()
-            .map(move |(position, previous)| (exchange.node_list[position.handle].id(), previous))
-    }
-
-    pub fn child_projection(
-        &self,
-        exchange: &Exchange,
-        file_count: usize,
-        file_edit: Vec<HostFileChangeEdit>,
-        finalization_error: Option<String>,
-    ) -> ChildSettlementProjection {
-        ChildSettlementProjection {
-            phase: self.phase.clone(),
-            clock: self.clock,
-            collection: self.collection,
-            waiting: self.waiting,
-            retry: self.retry.cloned(),
-            activity: (*self.activity).clone(),
-            input: self
-                .settled_inputs(exchange)
-                .map(|(id, consumption)| (id.to_owned(), consumption.clone()))
-                .collect(),
-            file_count,
-            file_edit,
-            finalization_error,
-        }
-    }
-}
-
 /// Identify the one staged record changed by a committed host file effect.
 #[derive(Clone, Copy)]
 pub enum HostFileChangeEdit {
@@ -201,10 +124,10 @@ impl PreparedInput {
     /// Retain the same attachments used by the acknowledged native steer.
     pub fn retain_steering_attachments(
         &mut self,
-        delivery: crate::input::AcceptedInputDelivery,
+        delivery: crate::input::InputRoute,
         attachments: &[crate::input::InputAttachment],
     ) {
-        if matches!(delivery, crate::input::AcceptedInputDelivery::Steering)
+        if matches!(delivery, crate::input::InputRoute::Steering)
             && let PreparedInputRecord::New { prompt, .. } = &mut self.0
         {
             prompt.steering_attachments = attachments.to_vec();
@@ -1496,32 +1419,6 @@ impl Exchange {
         Ok(())
     }
 
-    /// Commit the transition into finalization and restore the prior state on failure.
-    pub fn commit_begin_finalization<T, E: From<crate::error::ExchangeError>>(
-        &mut self,
-        outcome: ExchangeOutcome,
-        now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T, E>,
-    ) -> crate::error::Result<T, E> {
-        self.validate_finalization(outcome)?;
-        let tools = self.stage_tool_settlement(now_ms);
-        let previous =
-            self.stage_exchange_settlement(super::ExchangePhase::Finalizing(outcome), now_ms);
-        let receipt = (tools.is_empty()
-            && matches!(
-                previous.phase,
-                super::ExchangePhase::Running | super::ExchangePhase::Finalizing(_)
-            ))
-        .then(|| self.checkpoint_settlement(&previous, self.collection, &[]))
-        .flatten();
-        let result = commit(self, receipt);
-        if result.is_err() {
-            self.restore_exchange_settlement(previous);
-            self.restore_tool_settlement(tools);
-        }
-        result
-    }
-
     fn validate_finalization(&self, outcome: ExchangeOutcome) -> crate::error::Result<()> {
         crate::error::ensure!(
             outcome == ExchangeOutcome::Failed
@@ -1790,34 +1687,8 @@ impl Exchange {
         Ok(Some(HostFileChangeEdit::Append { position }))
     }
 
-    /// Install the exact file records committed for an observed invocation.
-    pub fn project_observed_file_changes(
-        &mut self,
-        prior_count: usize,
-        changes: &[crate::HostFileChange],
-    ) -> crate::error::Result<bool> {
-        if self.host_file_changes.len() != prior_count {
-            return Ok(false);
-        }
-        let mut edits = Vec::new();
-        for change in changes {
-            let result: crate::error::Result<bool> =
-                self.commit_host_file_change(change, |_, edit| {
-                    edits.push(edit);
-                    Ok(())
-                });
-            if !matches!(result, Ok(true)) {
-                for edit in edits.into_iter().rev() {
-                    self.restore_host_file_record(edit);
-                }
-                return result;
-            }
-        }
-        Ok(true)
-    }
-
-    /// Roll back an uncommitted host effect in reverse preparation order.
-    pub fn restore_host_file_record(&mut self, edit: HostFileChangeEdit) {
+    /// Roll back the file effect if its commit fails.
+    fn restore_host_file_record(&mut self, edit: HostFileChangeEdit) {
         match edit {
             HostFileChangeEdit::Correlate { position } => {
                 self.host_file_changes[position].native_item_id = None
@@ -2928,7 +2799,10 @@ impl Exchange {
             let turn = &mut self.turn[index];
             if turn.state() == crate::turn::TurnState::Running {
                 crate::error::ensure!(
-                    !matches!(outcome, ExchangeOutcome::Complete | ExchangeOutcome::Unknown),
+                    !matches!(
+                        outcome,
+                        ExchangeOutcome::Complete | ExchangeOutcome::Unknown
+                    ),
                     "exchange completion requires settled provider turns"
                 );
                 let streaming: Vec<_> = turn.streaming_message_ids().map(str::to_owned).collect();
@@ -2998,11 +2872,9 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T, E>,
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
     ) -> crate::error::Result<T, E> {
-        self.commit_finish_with(outcome, now_ms, |exchange, undo| {
-            commit(exchange, undo.receipt(exchange))
-        })
+        self.commit_finish_with(outcome, now_ms, |exchange, _| commit(exchange))
     }
 
     /// Commit Stop with only the turn and message edits that it staged.
@@ -3095,99 +2967,6 @@ impl Exchange {
         self.set_awaiting_input(previous.waiting);
         self.provider_retry = previous.retry;
         self.metrics.restore_activity(previous.activity);
-    }
-
-    fn checkpoint_settlement<'a>(
-        &'a self,
-        previous: &'a ExchangeSettlementUndo,
-        collection: Option<ExchangeCollection>,
-        input: &'a [(SourcePosition, InputConsumption)],
-    ) -> Option<CheckpointSettlement<'a>> {
-        self.turn.last()?.completed()?;
-        let (active_tool_count, _) = previous.activity.counts();
-        let preserves_active_tools = active_tool_count == 0
-            || self
-                .running_tools()
-                .filter(|(turn, item, _)| previous.activity.has_tool(turn.id(), item.as_str()))
-                .count()
-                == active_tool_count;
-        preserves_active_tools.then_some(CheckpointSettlement {
-            phase: &previous.phase,
-            clock: previous.clock,
-            collection,
-            waiting: previous.waiting,
-            input,
-            activity: &previous.activity,
-            retry: previous.retry.as_ref(),
-        })
-    }
-
-    /// Apply only the lifecycle and records that changed during committed managed cleanup.
-    pub fn project_child_settlement(
-        &mut self,
-        source: &Exchange,
-        previous: &ChildSettlementProjection,
-    ) -> crate::error::Result<bool> {
-        let Some(completed_at_ms) = source.completed_at_ms().filter(|_| source.is_finished())
-        else {
-            return Ok(false);
-        };
-        let count = source.source_node_count();
-        if self.id != source.id
-            || self.agent_id != source.agent_id
-            || self.session_id != source.session_id
-            || self.phase != previous.phase
-            || self.clock != previous.clock
-            || self.collection != previous.collection
-            || self.awaiting_input() != previous.waiting
-            || self.finalization_error != previous.finalization_error
-            || self.provider_retry != previous.retry
-            || self.cancellation_requested
-            || source.cancellation_requested
-            || !previous.activity.matches(&self.metrics)
-            || self.turn.len() != source.turn.len()
-            || self
-                .turn
-                .last()
-                .map(|turn| (turn.id(), turn.provider(), turn.completed()))
-                != source
-                    .turn
-                    .last()
-                    .map(|turn| (turn.id(), turn.provider(), turn.completed()))
-            || self.source_node_count() != count
-            || count.checked_sub(1).is_some_and(|tail| {
-                self.source_node(tail).map(ExchangeNode::id)
-                    != source.source_node(tail).map(ExchangeNode::id)
-            })
-            || self.content_index.awaiting_input.len() != previous.input.len()
-            || previous.input.iter().any(|(id, consumption)| {
-                self.input_node(id)
-                    .is_none_or(|input| input.consumption != *consumption)
-            })
-        {
-            return Ok(false);
-        }
-        let file_changes = previous
-            .file_edit
-            .iter()
-            .map(|edit| source.host_file_changes.get(edit.position()).cloned())
-            .collect::<Option<Vec<_>>>();
-        let Some(file_changes) = file_changes else {
-            return Ok(false);
-        };
-        if !self.project_observed_file_changes(previous.file_count, &file_changes)? {
-            return Ok(false);
-        }
-        self.settle_input_consumption();
-        self.clock = source.clock;
-        self.metrics.settle(self.elapsed(completed_at_ms));
-        self.phase = source.phase.clone();
-        self.collection = source.collection;
-        self.finalization_error
-            .clone_from(&source.finalization_error);
-        self.provider_retry = None;
-        self.set_awaiting_input(source.awaiting_input());
-        Ok(true)
     }
 
     /// Append one acknowledged steering prompt at the current timeline tail.
@@ -3367,13 +3146,13 @@ impl Exchange {
         submission: forge_provider_api::SubmissionId,
         intent: InputIntent,
         text: String,
-        delivery: crate::input::AcceptedInputDelivery,
+        delivery: crate::input::InputRoute,
         now_ms: i64,
     ) -> crate::error::Result<PreparedInput> {
-        use crate::input::AcceptedInputDelivery;
+        use crate::input::InputRoute;
         let admission = match delivery {
-            AcceptedInputDelivery::Steering => InputAppend::Acknowledged(invocation.clone()),
-            AcceptedInputDelivery::TurnPrompt => InputAppend::Dispatched(invocation.clone()),
+            InputRoute::Steering => InputAppend::Acknowledged(invocation.clone()),
+            InputRoute::Turn => InputAppend::Dispatched(invocation.clone()),
         };
         self.prepare_input(
             admission,

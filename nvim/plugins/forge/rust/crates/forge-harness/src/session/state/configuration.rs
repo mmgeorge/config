@@ -15,7 +15,7 @@ pub(super) fn delegation_requires_startup(
     )
 }
 
-/// Select affected execution from the effective candidate, never request labels or provider names.
+/// Select affected execution from the resolved configuration.
 ///
 /// The provider's capability manifest declares how each changed capability applies, so this
 /// effect follows the adapter's declaration rather than per-field rules. Running children are
@@ -71,14 +71,6 @@ impl ResourceSelection {
     }
 }
 
-/// Resolve a retained configuration intent without launching work or replacing a live child.
-pub(crate) enum PendingConfigurationRetry {
-    /// Discard an intent whose newest desired revision is already confirmed applied.
-    Obsolete,
-    /// Rebuild a fresh owned command from the exact raw patch or newest desired revision.
-    Ready(Box<crate::session::command::SessionConfigurationPatch>),
-}
-
 /// Retain the exact permission authority selected before a short host commit.
 pub(crate) struct PermissionConfiguration {
     session_id: String,
@@ -89,7 +81,6 @@ pub(crate) struct PermissionConfiguration {
     expected_task: Option<crate::session::tasks::Task>,
     selected_access: Option<crate::session::AccessPolicy>,
     selected_approval: crate::session::ApprovalMode,
-    operation_id: Option<String>,
 }
 
 /// Execution policy committed before a permission change, kept to describe that change on resume.
@@ -119,19 +110,13 @@ impl PolicyBaseline {
     }
 }
 
-/// Return a committed permission change's presentation and session snapshot to its caller.
-pub(crate) struct CommittedPermission {
-    pub(crate) delivery: PendingProviderDelivery,
-    pub(crate) value: BrokerSnapshot,
-}
-
 /// Return owned presentation and any continuation prompt to the service driver.
 pub(crate) struct PermissionConfigurationResult {
-    pub(crate) delivery: PendingProviderDelivery,
+    pub(crate) delivery: PendingUpdates,
     pub(crate) resume: Option<String>,
 }
 
-/// Capture provider catalog work without retaining the broker across I/O.
+/// Capture provider catalog work without retaining the session state across I/O.
 pub(crate) struct ConfigurationCatalogJob {
     deadline: Option<tokio::time::Instant>,
     provider: Arc<Provider>,
@@ -165,7 +150,7 @@ impl InheritedModelSettings {
     }
 }
 
-/// Capture the inherited-tuning catalog query without retaining the broker across discovery.
+/// Capture the inherited-tuning catalog query without retaining the session state across discovery.
 pub(crate) struct InheritedModelCatalog {
     provider: Arc<Provider>,
     request: ProviderSessionSettings,
@@ -194,14 +179,14 @@ impl InheritedModelCatalog {
     }
 }
 
-/// Own a provider settings reconciliation independently of the broker lock.
+/// Own a provider settings reconciliation independently of the session state lock.
 pub(crate) struct ConfigurationReconcileJob {
     deadline: Option<tokio::time::Instant>,
     provider: Arc<Provider>,
-    request: ProviderRequest,
+    configuration: crate::session::provider::ThreadConfiguration,
     selection: crate::settings::PortableSettings,
     authority: Box<ConfigurationAuthority>,
-    completed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
     registry: Arc<crate::session::provider::session_execution::ThreadRegistry>,
     owner: crate::session::provider::ThreadOwner,
     controller: Arc<crate::session::tasks::SessionTaskController>,
@@ -209,8 +194,8 @@ pub(crate) struct ConfigurationReconcileJob {
 
 pub(crate) struct ConfigurationReconcileResult {
     authority: Box<ConfigurationAuthority>,
-    completed: Option<Arc<std::sync::atomic::AtomicBool>>,
-    uncertainty: Option<ConfigurationWriteGuard>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+    uncertainty: ConfigurationWriteGuard,
     receipt: crate::session::provider::ConfigureReceipt,
 }
 
@@ -256,7 +241,7 @@ pub(super) struct ConfigurationAuthority {
 }
 
 /// The validated host configuration held across provider reconciliation.
-pub(crate) struct ConfigurationCandidate {
+pub(crate) struct ValidatedSettings {
     authority: Box<ConfigurationAuthority>,
     params: SettingsFields,
     configured: Box<crate::session::HarnessSession>,
@@ -323,7 +308,8 @@ impl ConfigurationChange {
     }
 }
 
-pub(crate) struct ConfigurationPreparation {
+/// Requested settings and the session authority needed to validate them.
+pub(crate) struct SettingsDraft {
     change: ConfigurationChange,
     changed_resources: Vec<CapabilityId>,
     authority: Box<ConfigurationAuthority>,
@@ -331,7 +317,7 @@ pub(crate) struct ConfigurationPreparation {
     defaults: Option<crate::settings::PortableSettings>,
 }
 
-impl ConfigurationCandidate {
+impl ValidatedSettings {
     fn portable_patch(&self) -> Option<crate::settings::PortableSettings> {
         use crate::settings::PortableSettings;
         if self.change == ConfigurationChange::ApplyRevision {
@@ -371,12 +357,12 @@ impl ConfigurationCandidate {
         self.commit_deadline = Some(deadline);
     }
 
-    /// Report whether this candidate applies a resource selection that needs fresh launch notices.
+    /// Check whether the validated settings require fresh resource launch notices.
     pub(crate) fn has_resource_selection(&self) -> bool {
         self.resources_changed
     }
 
-    /// Preserve observations committed after preparation while applying only configuration fields.
+    /// Preserve recent observations while applying only configuration fields.
     fn rebase(&mut self, current: &crate::session::HarnessSession) {
         let mut rebased = current.clone();
         let selected = self.configured.as_ref();
@@ -472,7 +458,7 @@ fn access_changes(
 }
 
 pub(crate) struct ConfigurationMcpNotices {
-    pub(crate) deliveries: Vec<PendingProviderDelivery>,
+    pub(crate) deliveries: Vec<PendingUpdates>,
     authority: Box<ConfigurationAuthority>,
     notices: std::collections::HashMap<String, String>,
 }
@@ -511,7 +497,7 @@ impl ConfigurationReconcileJob {
             ProviderError::Combined { primary, secondary } => {
                 Self::unchanged_failure(primary) && secondary.iter().all(Self::unchanged_failure)
             }
-            ProviderError::PreparationFailed(cause)
+            ProviderError::InputNotConsumed(Some(cause))
             | ProviderError::WithSource { error: cause, .. } => Self::unchanged_failure(cause),
             ProviderError::Unsupported(_) => true,
             ProviderError::Contract(_)
@@ -519,8 +505,8 @@ impl ConfigurationReconcileJob {
             | ProviderError::Execution(_)
             | ProviderError::RuntimeVersion(_)
             | ProviderError::RuntimeLaunch { .. }
-            | ProviderError::PreparationCleanup { .. }
-            | ProviderError::NotConsumed
+            | ProviderError::OperationAndCleanupFailed { .. }
+            | ProviderError::InputNotConsumed(None)
             | ProviderError::MutationUnconfirmed
             | ProviderError::Cancelled
             | ProviderError::Interrupted
@@ -550,13 +536,19 @@ impl ConfigurationReconcileJob {
         // cancelled, so generation recovery cannot race a late provider write.
         let receipt = Arc::new(std::sync::Mutex::new(None));
         let retained_receipt = receipt.clone();
+        let guard_owner = guard.owner.clone();
         let worker = guard.registry.retain_cleanup(
             crate::session::provider::session_execution::CleanupWorkKind::ConfigurationWrite,
             async move {
                 let _lane = lane;
                 let configured = self
                     .provider
-                    .thread_configure(self.request, &self.selection, self.deadline)
+                    .thread_configure(
+                        &guard_owner,
+                        self.configuration,
+                        &self.selection,
+                        self.deadline,
+                    )
                     .await;
                 // A completed native rejection is a result, not failed task collection.
                 // Keep it outside the cleanup ledger so it cannot poison later commands.
@@ -599,7 +591,7 @@ impl ConfigurationReconcileJob {
         Ok(ConfigurationReconcileResult {
             authority: self.authority,
             completed: self.completed,
-            uncertainty: Some(guard),
+            uncertainty: guard,
             receipt,
         })
     }
@@ -615,7 +607,7 @@ pub(crate) enum SelectedContinuation {
     },
 }
 
-impl ConfigurationPreparation {
+impl SettingsDraft {
     pub(crate) fn needs_catalog(&self) -> bool {
         let fields = &self.params;
         fields.plan_executor_model.is_some()
@@ -631,21 +623,22 @@ impl ConfigurationPreparation {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Validate and commit explicit Background model controls before creating its input exchange.
     pub(crate) async fn configure_background_model(
         &mut self,
-        config: &crate::generation::TextGenerationConfig,
+        config: &crate::settings::TextGenerationConfig,
     ) -> Result<crate::settings::ValidatedModelSelection> {
         crate::error::ensure!(
             self.session.background,
             "Background request requires a Background session"
         );
         let context = self
+            .provider_runtime
             .provider
             .query_context(&self.provider_session_settings()?)
             .await?;
-        let catalog = self.provider.model_list(context).await?;
+        let catalog = self.provider_runtime.provider.model_list(context).await?;
         let selection = crate::settings::ValidatedModelSelection::background(
             config,
             &self.capability,
@@ -662,7 +655,7 @@ impl HarnessBroker {
     }
 
     /// Capture the catalog query that validates inherited tuning, so discovery runs without the
-    /// broker: a provider whose model list answers late must not hold the session's open.
+    /// session state: a provider whose model list answers late must not hold the session's open.
     pub(crate) fn inherited_model_catalog(&self) -> Result<Option<InheritedModelCatalog>> {
         if self.new_session_model_verified {
             return Ok(None);
@@ -673,28 +666,28 @@ impl HarnessBroker {
     /// Capture a model catalog read for foreground admission or startup.
     pub(super) fn prepare_model_catalog(&self) -> Result<InheritedModelCatalog> {
         Ok(InheritedModelCatalog {
-            provider: Arc::clone(&self.provider),
+            provider: Arc::clone(&self.provider_runtime.provider),
             request: self.provider_session_settings()?,
             inherited: InheritedModelSettings::of(&self.session),
         })
     }
 
     /// Let an in-flight edit finish before correcting its model. Recheck under the
-    /// broker lock because another edit can start while the catalog task wakes.
+    /// session state lock because another edit can start while the catalog task wakes.
     pub(crate) async fn apply_startup_catalog(
-        broker: &tokio::sync::Mutex<Self>,
+        session_state: &tokio::sync::Mutex<Self>,
         catalog: ModelCatalogResult,
     ) -> Result<Option<SessionEvent>> {
         loop {
             let readers = {
-                let mut broker = broker.lock().await;
-                if broker.configuration_readers.is_closed() {
-                    return broker.apply_inherited_model_settings(
+                let mut session_state = session_state.lock().await;
+                if session_state.configuration_readers.is_closed() {
+                    return session_state.apply_inherited_model_settings(
                         &catalog.inherited,
                         catalog.models.as_deref(),
                     );
                 }
-                broker.configuration_readers.clone()
+                session_state.configuration_readers.clone()
             };
             readers.closed().await;
         }
@@ -795,7 +788,10 @@ impl HarnessBroker {
     }
 
     /// Encode the committed snapshot through the same contract as owner configuration.
-    pub(super) fn configuration_event(&self, snapshot: BrokerSnapshot) -> Result<SessionEvent> {
+    pub(super) fn configuration_event(
+        &self,
+        snapshot: LiveSessionSnapshot,
+    ) -> Result<SessionEvent> {
         let update = SessionUpdate::Configuration {
             snapshot: Box::new(snapshot),
             operation_id: None,
@@ -837,13 +833,15 @@ impl HarnessBroker {
             Ok(true)
         })
     }
-    /// Revalidate a retained configuration intent against the current applied revision.
-    pub(crate) fn pending_configuration_retry(
+    /// Get the retained patch or newest unapplied settings revision without starting work.
+    ///
+    /// An already applied revision has no patch to retry.
+    pub(crate) fn retry_patch(
         &self,
         captured: &crate::session::command::SessionConfigurationPatch,
-    ) -> Result<PendingConfigurationRetry> {
+    ) -> Result<Option<Box<crate::session::command::SessionConfigurationPatch>>> {
         if captured.application_revision().is_none() {
-            return Ok(PendingConfigurationRetry::Ready(Box::new(captured.clone())));
+            return Ok(Some(Box::new(captured.clone())));
         }
         let store = crate::settings::SettingsStore::read_only(&self.data_root)?;
         let snapshot = store.get(
@@ -852,9 +850,9 @@ impl HarnessBroker {
             &self.session.provider,
         )?;
         if store.application(&self.session.id)?.applied_revision == Some(snapshot.revision) {
-            return Ok(PendingConfigurationRetry::Obsolete);
+            return Ok(None);
         }
-        Ok(PendingConfigurationRetry::Ready(Box::new(
+        Ok(Some(Box::new(
             crate::session::command::SessionConfigurationPatch::application(snapshot.revision),
         )))
     }
@@ -996,10 +994,8 @@ impl HarnessBroker {
         Ok(())
     }
 
-    pub(crate) fn prepare_configuration(
-        &self,
-        mut params: SettingsFields,
-    ) -> Result<Box<ConfigurationPreparation>> {
+    /// Capture a settings patch with resolved defaults and the current session authority.
+    pub(crate) fn draft_settings(&self, mut params: SettingsFields) -> Result<Box<SettingsDraft>> {
         crate::error::ensure!(
             self.store
                 .pending_configuration_intent(&self.session.id)?
@@ -1027,7 +1023,7 @@ impl HarnessBroker {
         });
         let mut authority = self.capture_configuration_authority()?;
         authority.settings_revision = params.settings_revision;
-        Ok(Box::new(ConfigurationPreparation {
+        Ok(Box::new(SettingsDraft {
             change,
             changed_resources,
             authority,
@@ -1064,19 +1060,20 @@ impl HarnessBroker {
         Ok(Some(desired))
     }
 
-    pub(crate) fn build_configuration_candidate(
+    /// Validate a draft against the current owner and provider model catalog.
+    pub(crate) fn validate_settings(
         &self,
-        preparation: Box<ConfigurationPreparation>,
+        draft: Box<SettingsDraft>,
         models: &[crate::session::provider::ProviderModel],
-    ) -> Result<Box<ConfigurationCandidate>> {
-        self.validate_configuration_authority(&preparation.authority)?;
-        let ConfigurationPreparation {
+    ) -> Result<Box<ValidatedSettings>> {
+        self.validate_configuration_authority(&draft.authority)?;
+        let SettingsDraft {
             change,
             changed_resources,
             authority,
             params,
             defaults,
-        } = *preparation;
+        } = *draft;
         let mut configured = Box::new(self.session.clone());
         if let Some(policy) = params.auto_compaction.clone() {
             policy
@@ -1290,7 +1287,7 @@ impl HarnessBroker {
                 *selection = resolved;
             }
         }
-        // The candidate persists the requested policy as the saved preference, while the session
+        // Save the requested policy as the preference, while the session
         // runs with the subset this provider can enforce, so an unsupported sandbox stays selected.
         // Isolation modes come only from the provider's advertised list, so an unknown mode is a
         // malformed request rather than a preference and still rejects before commit.
@@ -1313,7 +1310,7 @@ impl HarnessBroker {
             Some(manifest) => manifest,
             None => {
                 baseline = forge_provider_api::CapabilityManifest::from_descriptor(
-                    self.provider.descriptor().clone(),
+                    self.provider_runtime.provider.descriptor().clone(),
                 );
                 &baseline
             }
@@ -1334,7 +1331,7 @@ impl HarnessBroker {
             ),
             "This change requires restarting the host"
         );
-        Ok(Box::new(ConfigurationCandidate {
+        Ok(Box::new(ValidatedSettings {
             effect,
             update_model_preference,
             authority,
@@ -1352,20 +1349,21 @@ impl HarnessBroker {
         }))
     }
 
-    pub(crate) fn prepare_candidate_reconcile(
+    /// Capture provider work when the validated change affects the native binding.
+    pub(crate) fn settings_reconcile_job(
         &self,
-        candidate: &ConfigurationCandidate,
+        validated: &ValidatedSettings,
     ) -> Result<Option<ConfigurationReconcileJob>> {
-        self.validate_configuration_authority(&candidate.authority)?;
+        self.validate_configuration_authority(&validated.authority)?;
         if matches!(
-            candidate.effect,
+            validated.effect,
             ConfigurationEffect::Local | ConfigurationEffect::WriteScope
         ) {
             return Ok(None);
         }
-        self.validate_native_configuration_authority(&candidate.authority)?;
-        let configured = &candidate.configured;
-        let selection = match &candidate.defaults {
+        self.validate_native_configuration_authority(&validated.authority)?;
+        let configured = validated.configured.as_ref();
+        let selection = match &validated.defaults {
             Some(selection) => selection.clone(),
             None => {
                 crate::settings::SettingsStore::open(&self.data_root)?
@@ -1373,77 +1371,60 @@ impl HarnessBroker {
                     .desired
             }
         };
-        let request = ProviderRequest {
-            dispatch: Default::default(),
-            execution_owner: None,
-            harness_session_id: configured.id.clone(),
-            workspace: configured.workspace.clone(),
-            input: ProviderInput::from_user_text(""),
-            mode: if configured.background {
-                PromptMode::Background
-            } else {
-                PromptMode::Chat
-            },
-            model: configured.model.clone(),
-            effort: configured.effort.clone(),
-            context_window: configured.context_window.clone(),
-            service_tier: configured.service_tier,
-            access: configured.access.clone(),
-            approval_mode: configured.approval_mode,
-            provider_session_id: configured
-                .provider_session_id
-                .clone()
-                .map(TryInto::try_into)
-                .transpose()?,
-            submission: None,
-            pending_inputs: Default::default(),
-            pending_message_ids: Vec::new(),
-            control_context: None,
-        };
-        let mut job = self.prepare_configuration_reconcile(request, selection)?;
-        job.completed = Some(Arc::clone(&candidate.reconciled));
-        Ok(Some(job))
+        self.task_controller.ensure_configuration_certain()?;
+        Ok(Some(ConfigurationReconcileJob {
+            deadline: None,
+            provider: Arc::clone(&self.provider_runtime.provider),
+            configuration: configured.into(),
+            selection,
+            authority: self.capture_configuration_authority()?,
+            completed: Arc::clone(&validated.reconciled),
+            registry: Arc::clone(&self.provider_runtime.execution),
+            owner: crate::session::provider::ThreadOwner::root(&self.session.id),
+            controller: Arc::clone(&self.task_controller),
+        }))
     }
 
-    pub(crate) fn commit_configuration_candidate(
+    /// Commit validated settings once any required provider reconciliation has completed.
+    pub(crate) fn commit_settings(
         &mut self,
-        mut candidate: Box<ConfigurationCandidate>,
+        mut validated: Box<ValidatedSettings>,
     ) -> Result<HarnessSession> {
         crate::error::ensure!(
-            candidate.reconciled.load(Ordering::Acquire),
+            validated.reconciled.load(Ordering::Acquire),
             "configuration provider reconciliation has not completed"
         );
-        if let Err(error) = self.validate_configuration_authority(&candidate.authority) {
-            if candidate.uncertainty.is_some() {
+        if let Err(error) = self.validate_configuration_authority(&validated.authority) {
+            if validated.uncertainty.is_some() {
                 return Err(
                     error.context(crate::session::provider::ProviderError::MutationUnconfirmed)
                 );
             }
             return Err(error);
         }
-        if candidate.uncertainty.is_some() {
+        if validated.uncertainty.is_some() {
             self.validate_reconciled_configuration_authority(
-                &candidate.authority,
-                candidate
+                &validated.authority,
+                validated
                     .receipt
                     .as_ref()
                     .context("configuration has no binding receipt")?,
             )?;
         }
-        if candidate.params.auto_compaction.is_some() {
-            candidate
+        if validated.params.auto_compaction.is_some() {
+            validated
                 .configured
                 .auto_compaction
                 .validate(self.session.context_usage.as_ref())?;
         }
-        candidate.rebase(&self.session);
+        validated.rebase(&self.session);
         if let Some(crate::session::provider::ConfigureReceipt::Applied(receipt)) =
-            &candidate.receipt
+            &validated.receipt
         {
-            candidate.configured.provider_session_id =
+            validated.configured.provider_session_id =
                 receipt.after_history().map(|id| id.as_str().to_owned());
         }
-        let identity_receipt = candidate
+        let identity_receipt = validated
             .receipt
             .as_ref()
             .and_then(|receipt| match receipt {
@@ -1452,29 +1433,29 @@ impl HarnessBroker {
                 }
                 crate::session::provider::ConfigureReceipt::Deferred => None,
             });
-        let refresh_check_policy = candidate.params.automatic_checks.is_some()
-            || candidate.authority.settings_revision.is_some();
-        let resource_selection = candidate
+        let refresh_check_policy = validated.params.automatic_checks.is_some()
+            || validated.authority.settings_revision.is_some();
+        let resource_selection = validated
             .defaults
             .as_ref()
-            .filter(|_| candidate.resources_changed)
+            .filter(|_| validated.resources_changed)
             .map(ResourceSelection::from);
-        let mut uncertainty = candidate.uncertainty.take();
-        let commit_deadline = candidate.commit_deadline;
-        let previous_approval = candidate.authority.session.approval_mode;
-        let expected_task = candidate.authority.task.clone();
+        let mut uncertainty = validated.uncertainty.take();
+        let commit_deadline = validated.commit_deadline;
+        let previous_approval = validated.authority.session.approval_mode;
+        let expected_task = validated.authority.task.clone();
         let controller = self.task_controller.clone();
-        let expected_revision = candidate.authority.settings_revision;
-        let workspace = candidate.configured.workspace.clone();
-        let session_id = candidate.configured.id.clone();
-        let provider_id = candidate.configured.provider.clone();
-        let scope = candidate.change.scope();
-        let portable = candidate.portable_patch();
+        let expected_revision = validated.authority.settings_revision;
+        let workspace = validated.configured.workspace.clone();
+        let session_id = validated.configured.id.clone();
+        let provider_id = validated.configured.provider.clone();
+        let scope = validated.change.scope();
+        let portable = validated.portable_patch();
         // Remember deliberate main model choices independently of configuration edits.
         let remember_model =
-            candidate.params.settings_revision.is_none() && candidate.update_model_preference;
-        let provider_setting = if candidate.params.settings_revision.is_none() {
-            candidate
+            validated.params.settings_revision.is_none() && validated.update_model_preference;
+        let provider_setting = if validated.params.settings_revision.is_none() {
+            validated
                 .question_model
                 .clone()
                 .map(crate::settings::ProviderPreferences::question)
@@ -1522,7 +1503,7 @@ impl HarnessBroker {
                     retry_until: commit_deadline,
                 }),
                 || {
-                    let ConfigurationCandidate {
+                    let ValidatedSettings {
                         configured,
                         defaults,
                         params:
@@ -1530,7 +1511,7 @@ impl HarnessBroker {
                                 status_thoughts, ..
                             },
                         ..
-                    } = *candidate;
+                    } = *validated;
                     // Prepare and persist the configured session before it replaces the owned one, so a
                     // failure in any step leaves memory equal to the last durable session.
                     let mut session = *configured;
@@ -1698,12 +1679,12 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture catalog work and the authority that must still own its result.
     pub(crate) fn prepare_configuration_catalog(&self) -> Result<ConfigurationCatalogJob> {
         Ok(ConfigurationCatalogJob {
             deadline: None,
-            provider: Arc::clone(&self.provider),
+            provider: Arc::clone(&self.provider_runtime.provider),
             request: self.provider_session_settings()?,
             authority: self.capture_configuration_authority()?,
         })
@@ -1718,55 +1699,28 @@ impl HarnessBroker {
         Ok(result.models)
     }
 
-    pub(crate) fn prepare_configuration_reconcile(
-        &self,
-        request: ProviderRequest,
-        selection: crate::settings::PortableSettings,
-    ) -> Result<ConfigurationReconcileJob> {
-        self.task_controller.ensure_configuration_certain()?;
-        Ok(ConfigurationReconcileJob {
-            deadline: None,
-            provider: Arc::clone(&self.provider),
-            request,
-            selection,
-            authority: self.capture_configuration_authority()?,
-            completed: None,
-            registry: Arc::clone(&self.provider_runtime.execution),
-            owner: crate::session::provider::ThreadOwner::root(&self.session.id),
-            controller: Arc::clone(&self.task_controller),
-        })
-    }
-
     /// Hold a successful provider write fenced until the corresponding host commit succeeds.
-    pub(crate) fn certify_candidate_reconcile(
+    pub(crate) fn record_settings_reconciliation(
         &self,
-        candidate: &mut ConfigurationCandidate,
-        mut result: ConfigurationReconcileResult,
+        validated: &mut ValidatedSettings,
+        result: ConfigurationReconcileResult,
     ) -> Result<()> {
         if let Err(error) =
             self.validate_reconciled_configuration_authority(&result.authority, &result.receipt)
         {
             return Err(error.context(crate::session::provider::ProviderError::MutationUnconfirmed));
         }
-        self.validate_reconciled_configuration_authority(&candidate.authority, &result.receipt)
+        self.validate_reconciled_configuration_authority(&validated.authority, &result.receipt)
             .map_err(|error| {
                 error.context(crate::session::provider::ProviderError::MutationUnconfirmed)
             })?;
         crate::error::ensure!(
-            result.uncertainty.is_some(),
-            "configuration reconciliation has no write guard"
+            Arc::ptr_eq(&result.completed, &validated.reconciled),
+            "provider reconciliation belongs to a different settings change"
         );
-        let completed = result
-            .completed
-            .take()
-            .context("configuration reconciliation has no candidate receipt")?;
-        crate::error::ensure!(
-            Arc::ptr_eq(&completed, &candidate.reconciled),
-            "configuration reconciliation belongs to another candidate"
-        );
-        completed.store(true, Ordering::Release);
-        candidate.uncertainty = result.uncertainty.take();
-        candidate.receipt = Some(result.receipt);
+        result.completed.store(true, Ordering::Release);
+        validated.uncertainty = Some(result.uncertainty);
+        validated.receipt = Some(result.receipt);
         Ok(())
     }
 
@@ -1775,7 +1729,7 @@ impl HarnessBroker {
             _model_guard: self.configuration_readers.subscribe(),
             session: self.session.clone(),
             task: self.task_controller.current()?,
-            provider: Arc::clone(&self.provider),
+            provider: Arc::clone(&self.provider_runtime.provider),
             settings_revision: None,
         }))
     }
@@ -1788,7 +1742,7 @@ impl HarnessBroker {
         let current = &self.session;
         crate::error::ensure!(
             current.id == expected.id
-                && Arc::ptr_eq(&self.provider, &authority.provider)
+                && Arc::ptr_eq(&self.provider_runtime.provider, &authority.provider)
                 && current.workspace == expected.workspace
                 && current.provider == expected.provider
                 && current.model == expected.model
@@ -1910,8 +1864,6 @@ impl HarnessBroker {
     pub(crate) fn prepare_permission_configuration(
         &self,
         change: crate::session::tasks::PermissionChange,
-        selection: Option<crate::session::tasks::PermissionSelection>,
-        operation_id: Option<String>,
     ) -> Result<PermissionConfiguration> {
         crate::error::ensure!(
             self.store
@@ -1921,36 +1873,21 @@ impl HarnessBroker {
         );
         let mut access = self.session.access.clone();
         let mut approval = self.session.approval_mode;
-        if let Some(selection) = selection {
-            access.sandbox = selection.sandbox;
-            access.read_access = selection.read_access;
-            access.write_access = selection.write_access;
-            approval = selection.approval_mode;
-        } else {
-            change.apply(
-                &mut access,
-                &mut approval,
-                self.providers
-                    .resolve(&self.providers.select(&self.session.provider)?)?
-                    .capability
-                    .supports_sandbox(),
-            );
-        }
+        change.apply(
+            &mut access,
+            &mut approval,
+            self.providers
+                .resolve(&self.providers.select(&self.session.provider)?)?
+                .capability
+                .supports_sandbox(),
+        );
         let selected_access = if matches!(
             change,
             crate::session::tasks::PermissionChange::SetApproval { .. }
         ) {
             None
         } else {
-            let access = access.validate()?;
-            if selection.is_some() {
-                self.capability
-                    .validate_access(&access)
-                    .context(ConfigurationRejection::AccessPolicyInvalid)?;
-                Some(access)
-            } else {
-                Some(self.capability.resolve_access(access))
-            }
+            Some(self.capability.resolve_access(access.validate()?))
         };
         Ok(PermissionConfiguration {
             session_id: self.session.id.clone(),
@@ -1961,7 +1898,6 @@ impl HarnessBroker {
             expected_task: self.task_controller.current()?,
             selected_access,
             selected_approval: approval,
-            operation_id: operation_id.or_else(|| self.active_operation_id.clone()),
         })
     }
 
@@ -1998,7 +1934,7 @@ impl HarnessBroker {
         &self,
         change: crate::session::tasks::PermissionChange,
     ) -> Result<crate::session::command::SessionConfigurationPatch> {
-        let captured = self.prepare_permission_configuration(change, None, None)?;
+        let captured = self.prepare_permission_configuration(change)?;
         Ok(
             crate::session::command::SessionConfigurationPatch::execution_policy(
                 captured.selected_access,
@@ -2011,7 +1947,7 @@ impl HarnessBroker {
     pub(crate) fn commit_permission_configuration(
         &mut self,
         captured: PermissionConfiguration,
-    ) -> Result<CommittedPermission> {
+    ) -> Result<PendingUpdates> {
         let controller = self.task_controller.clone();
         controller.with_task_snapshot(|current| {
             crate::error::ensure!(
@@ -2072,16 +2008,14 @@ impl HarnessBroker {
             }
             let update = SessionUpdate::Configuration {
                 snapshot: Box::new(self.snapshot()?),
-                operation_id: captured.operation_id,
+                operation_id: None,
                 catalog: Box::new(self.provider_session_settings()?),
             };
-            let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
-            let value = self.snapshot()?;
-            Ok(CommittedPermission { delivery, value })
+            self.prepare_provider_delivery(AppliedProviderEvent::Update(update))
         })
     }
 
-    /// Stage the existing paused exchange without polling provider work under the broker.
+    /// Stage the existing paused exchange without polling provider work under the session state.
     pub(crate) fn prepare_selected_continuation(
         &mut self,
         selected: &crate::session::provider::ExchangeId,
@@ -2205,8 +2139,8 @@ mod owned_tests {
         use forge_provider_api::capability::{CapabilityRestriction, FeatureLimitation, Support};
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
-        let integration = &mut broker.capability.integration;
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
+        let integration = &mut session_state.capability.integration;
         integration.native_delegation = true;
         integration.native_agent_suppression = true;
         integration.limitations.push(FeatureLimitation {
@@ -2216,7 +2150,7 @@ mod owned_tests {
             },
         });
         let mut settings = crate::settings::SettingsStore::open(data.path())?;
-        let session = &broker.session;
+        let session = &session_state.session;
         let current = settings.get(&session.workspace, &session.id, &session.provider)?;
         let revision = settings.update(
             current.revision,
@@ -2228,18 +2162,18 @@ mod owned_tests {
                 ..Default::default()
             },
         )?;
-        let prepared = broker.prepare_configuration(SettingsFields {
+        let draft = session_state.draft_settings(SettingsFields {
             settings_revision: Some(revision),
             ..Default::default()
         })?;
         assert!(
-            !prepared
+            !draft
                 .changed_resources
                 .contains(&CapabilityId::NativeAgentSuppression)
         );
-        let candidate = broker.build_configuration_candidate(prepared, &[])?;
-        broker.commit_configuration_candidate(candidate)?;
-        let status = broker.snapshot()?.permission_state.subagent_tools;
+        let validated = session_state.validate_settings(draft, &[])?;
+        session_state.commit_settings(validated)?;
+        let status = session_state.snapshot()?.permission_state.subagent_tools;
         assert!(status.running && !status.saved);
         assert!(status.pending_restart.is_some() && status.disabled_reason.is_some());
 
@@ -2250,27 +2184,25 @@ mod owned_tests {
     async fn startup_model_correction_waits_for_an_unrelated_session_edit() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
-        broker.new_session_model_verified = false;
-        broker.session.model = "retired".into();
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
+        session_state.new_session_model_verified = false;
+        session_state.session.model = "retired".into();
         let catalog = ModelCatalogResult {
-            inherited: InheritedModelSettings::of(&broker.session),
+            inherited: InheritedModelSettings::of(&session_state.session),
             models: Some(effort_catalog()),
         };
-        let preparation = broker.prepare_configuration(SettingsFields {
+        let draft = session_state.draft_settings(SettingsFields {
             show_sticky_prompt: Some(false),
             ..Default::default()
         })?;
-        let candidate = broker.build_configuration_candidate(preparation, &[])?;
-        let broker = tokio::sync::Mutex::new(broker);
-        let mut correction = std::pin::pin!(HarnessBroker::apply_startup_catalog(&broker, catalog));
+        let validated = session_state.validate_settings(draft, &[])?;
+        let session_state = tokio::sync::Mutex::new(session_state);
+        let mut correction =
+            std::pin::pin!(SessionState::apply_startup_catalog(&session_state, catalog));
         assert!(futures_util::poll!(correction.as_mut()).is_pending());
-        broker
-            .lock()
-            .await
-            .commit_configuration_candidate(candidate)?;
+        session_state.lock().await.commit_settings(validated)?;
         assert!(correction.await?.is_some());
-        assert_eq!(broker.lock().await.session.model, "mock-model");
+        assert_eq!(session_state.lock().await.session.model, "mock-model");
         Ok(())
     }
 
@@ -2278,8 +2210,8 @@ mod owned_tests {
     async fn configuration_collects_only_for_changed_restart_settings() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let broker = super::super::test::fixture_broker(workspace.path(), data.path());
-        let mut descriptor = broker.provider.descriptor().clone();
+        let session_state = super::super::test::fixture_state(workspace.path(), data.path());
+        let mut descriptor = session_state.provider_runtime.provider.descriptor().clone();
         descriptor.capability.catalog.mcp = true;
         descriptor.capability.catalog.skill = true;
         descriptor.capability.integration.applications = vec![(
@@ -2291,9 +2223,9 @@ mod owned_tests {
         let resources = ResourceSelection::from(&defaults);
         let effect = |fields: &[String]| {
             configuration_effect(
-                &broker.session,
-                &broker.session,
-                resources.changes(&broker.session.provider, &defaults, fields),
+                &session_state.session,
+                &session_state.session,
+                resources.changes(&session_state.session.provider, &defaults, fields),
                 &manifest,
             )
         };
@@ -2336,10 +2268,14 @@ mod owned_tests {
     async fn configuration_identity_receipt_preserves_ordered_history() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
-        let owner = crate::session::provider::ThreadOwner::root(&broker.session.id);
-        let descriptor = forge_test::provider::catalog()
-            .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
+        let owner = crate::session::provider::ThreadOwner::root(&session_state.session.id);
+        let descriptor = forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
             .unwrap();
         let native = crate::session::provider::test_support::EventFixtureProvider::new(
             descriptor,
@@ -2377,56 +2313,58 @@ mod owned_tests {
         });
         let fixture =
             crate::session::provider::test_support::ProviderTestSession::from_native(native)?;
-        broker.set_provider_for_test(fixture.provider_handle());
-        let registry = broker.execution_registry();
+        session_state.set_provider_for_test(fixture.provider_handle());
+        let registry = session_state.execution_registry();
         let engine = registry.owner(owner.clone()).await?;
-        broker
+        session_state
+            .provider_runtime
             .provider
             .thread_open(
-                broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
+                session_state
+                    .provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
             )
             .await?;
         let models = effort_catalog();
-        let preparation = broker.prepare_configuration(
+        let draft = session_state.draft_settings(
             crate::protocol::configuration::ConfigureSession::default()
                 .effort("high")?
                 .into_patch()?
                 .1
                 .fields(),
         )?;
-        let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
-        let result = broker
-            .prepare_candidate_reconcile(&candidate)?
+        let mut validated = session_state.validate_settings(draft, &models)?;
+        let result = session_state
+            .settings_reconcile_job(&validated)?
             .context("effort change has no native reconciliation")?
             .run()
             .await?;
         assert!(
-            broker.session.provider_session_id.is_none(),
+            session_state.session.provider_session_id.is_none(),
             "fixture consumed its inbox before receipt certification"
         );
-        broker.certify_candidate_reconcile(&mut candidate, result)?;
-        broker.commit_configuration_candidate(candidate)?;
+        session_state.record_settings_reconciliation(&mut validated, result)?;
+        session_state.commit_settings(validated)?;
         assert_eq!(
-            broker.session.provider_session_id.as_deref(),
+            session_state.session.provider_session_id.as_deref(),
             Some("configured-history-0")
         );
-        let preparation = broker.prepare_configuration(
+        let draft = session_state.draft_settings(
             crate::protocol::configuration::ConfigureSession::default()
                 .effort("low")?
                 .into_patch()?
                 .1
                 .fields(),
         )?;
-        let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
-        let result = broker
-            .prepare_candidate_reconcile(&candidate)?
+        let mut validated = session_state.validate_settings(draft, &models)?;
+        let result = session_state
+            .settings_reconcile_job(&validated)?
             .context("second effort change has no reconciliation")?
             .run()
             .await?;
-        broker.certify_candidate_reconcile(&mut candidate, result)?;
-        broker.commit_configuration_candidate(candidate)?;
+        session_state.record_settings_reconciliation(&mut validated, result)?;
+        session_state.commit_settings(validated)?;
         assert_eq!(
-            broker.session.provider_session_id.as_deref(),
+            session_state.session.provider_session_id.as_deref(),
             Some("configured-history-1")
         );
         let first_identity: forge_provider_api::ProviderSessionId =
@@ -2434,11 +2372,12 @@ mod owned_tests {
         let second_identity: forge_provider_api::ProviderSessionId =
             "configured-history-1".to_owned().try_into()?;
         let is_identity =
-            |observation: &crate::session::provider::session_execution::QueueItem,
+            |observation: &crate::session::provider::events::QueueItem,
              expected: &forge_provider_api::ProviderSessionId| {
-                if let crate::session::provider::session_execution::QueueItem::Event(
-                    HarnessEvent::Native { event, .. },
-                ) = observation
+                if let crate::session::provider::events::QueueItem::Event(HarnessEvent::Native {
+                    event,
+                    ..
+                }) = observation
                 {
                     matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
                 } else {
@@ -2448,7 +2387,7 @@ mod owned_tests {
         let mut retained = Vec::new();
         async {
             loop {
-                retained.extend(broker.observer.session_events().drain()?);
+                retained.extend(session_state.observer.session_events().drain()?);
                 if [&first_identity, &second_identity]
                     .iter()
                     .all(|expected| retained.iter().any(|event| is_identity(event, expected)))
@@ -2470,27 +2409,27 @@ mod owned_tests {
             .find(|event| is_identity(event, &second_identity))
             .context("current identity frame missing")?
             .clone();
-        broker.observe_session_event(prior_identity)?;
+        session_state.observe_session_event(prior_identity)?;
         assert_eq!(
-            broker.session.provider_session_id.as_deref(),
+            session_state.session.provider_session_id.as_deref(),
             Some("configured-history-1")
         );
         assert_eq!(
-            broker
+            session_state
                 .store
-                .load_session(&broker.session.id)?
+                .load_session(&session_state.session.id)?
                 .unwrap()
                 .provider_session_id
                 .as_deref(),
             Some("configured-history-1")
         );
-        broker.drain_session_events()?;
+        session_state.drain_session_events()?;
         assert_eq!(
-            broker.session.provider_session_id.as_deref(),
+            session_state.session.provider_session_id.as_deref(),
             Some("configured-history-1")
         );
-        broker.observe_session_event(current_identity)?;
-        let (mut exchange, _, _) = broker
+        session_state.observe_session_event(current_identity)?;
+        let (mut exchange, _, _) = session_state
             .test_stage_interaction_for_turn("Preserve configured identity", true, 100)
             .await?;
         for identity in [
@@ -2501,21 +2440,21 @@ mod owned_tests {
             let completion = crate::session::provider::ProviderCompletion {
                 native: forge_provider_api::completion::ProviderCompletion {
                     provider_session_id: identity.map(|id| id.to_owned().try_into().unwrap()),
-                    capability: broker.capability.clone(),
+                    capability: session_state.capability.clone(),
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            broker.stage_host_completion(&mut exchange, completion, PromptMode::Chat)?;
+            session_state.stage_host_completion(&mut exchange, completion, PromptMode::Chat)?;
             assert_eq!(
-                broker.session.provider_session_id.as_deref(),
+                session_state.session.provider_session_id.as_deref(),
                 Some("configured-history-1"),
                 "terminal identity {identity:?} replaced the current configured history"
             );
             assert_eq!(
-                broker
+                session_state
                     .store
-                    .load_session(&broker.session.id)?
+                    .load_session(&session_state.session.id)?
                     .unwrap()
                     .provider_session_id
                     .as_deref(),
@@ -2523,10 +2462,10 @@ mod owned_tests {
             );
         }
         assert_eq!(
-            broker.session.provider_session_id.as_deref(),
+            session_state.session.provider_session_id.as_deref(),
             Some("configured-history-1")
         );
-        assert!(!broker.task_controller.configuration_is_uncertain());
+        assert!(!session_state.task_controller.configuration_is_uncertain());
         registry.collect_cleanup().await?;
         engine.close().await?;
         fixture.provider_handle().shutdown().await?;
@@ -2538,59 +2477,59 @@ mod owned_tests {
     async fn configuration_commit_failure_recovers_after_host_write() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
         let settings = crate::settings::SettingsStore::open(data.path())?;
         let lock = data.path().join("config.toml.lock");
         std::fs::create_dir(&lock)?;
-        let preparation = broker.prepare_configuration(SettingsFields {
+        let draft = session_state.draft_settings(SettingsFields {
             approval_mode: Some(crate::session::ApprovalMode::Allow),
             show_context_growth: Some(true),
             ..Default::default()
         })?;
-        let candidate = broker.build_configuration_candidate(preparation, &[])?;
-        assert!(broker.commit_configuration_candidate(candidate).is_err());
+        let validated = session_state.validate_settings(draft, &[])?;
+        assert!(session_state.commit_settings(validated).is_err());
         assert_eq!(
-            broker
+            session_state
                 .store
-                .load_session(&broker.session.id)?
+                .load_session(&session_state.session.id)?
                 .unwrap()
                 .approval_mode,
             crate::session::ApprovalMode::Allow
         );
         assert!(
-            broker
+            session_state
                 .store
-                .pending_configuration_intent(&broker.session.id)?
+                .pending_configuration_intent(&session_state.session.id)?
                 .is_some()
         );
-        assert!(broker.task_controller.configuration_is_uncertain());
+        assert!(session_state.task_controller.configuration_is_uncertain());
         assert!(
-            broker
+            session_state
                 .store
-                .save_owned_session(&broker.session, &broker.client_id)
+                .save_owned_session(&session_state.session, &session_state.client_id)
                 .is_err()
         );
         std::fs::remove_dir(lock)?;
-        assert!(broker.recover_pending_configuration()?);
+        assert!(session_state.recover_pending_configuration()?);
         let snapshot = settings.get(
-            &broker.session.workspace,
-            &broker.session.id,
-            &broker.session.provider,
+            &session_state.session.workspace,
+            &session_state.session.id,
+            &session_state.session.provider,
         )?;
         assert_eq!(snapshot.desired.show_context_growth, Some(true));
         assert!(
-            broker
+            session_state
                 .store
-                .pending_configuration_intent(&broker.session.id)?
+                .pending_configuration_intent(&session_state.session.id)?
                 .is_none()
         );
-        assert!(!broker.recover_pending_configuration()?);
+        assert!(!session_state.recover_pending_configuration()?);
         assert_eq!(
             settings
                 .get(
-                    &broker.session.workspace,
-                    &broker.session.id,
-                    &broker.session.provider
+                    &session_state.session.workspace,
+                    &session_state.session.id,
+                    &session_state.session.provider
                 )?
                 .revision,
             snapshot.revision

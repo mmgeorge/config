@@ -137,7 +137,7 @@ impl Provider {
             .await?;
         let host = self.session(owner.clone()).await;
         let _resources = self.resource_admission.read().await;
-        let _preparation = host.preparation.lock().await;
+        let _dispatch = host.dispatch_gate.lock().await;
         if host.initialized.get().is_some()
             || host.closing.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -150,16 +150,14 @@ impl Provider {
         target.provider_session_id = None;
         target.harness_session_id = owner.session_id().as_str().to_owned();
         let (opening, resources) = self.prepare_binding_open(&owner, &host, &target).await?;
-        let outcome = super::super::operation::observe_owned(
+        let outcome = super::super::operation::observe(
             &self.operations,
             ProviderOperation::ThreadFork,
             &context,
-            super::super::operation::OperationTarget {
-                scope: forge_provider_api::EventScope::Binding {
-                    thread_id: owner.thread_id(),
-                },
-                binding: None,
+            forge_provider_api::EventScope::Binding {
+                thread_id: owner.thread_id(),
             },
+            None,
             self.binding_collection
                 .fork_source(&source)?
                 .thread_fork_open(
@@ -189,7 +187,10 @@ impl Provider {
             )
             .await?;
         let binding = self.install_session(&owner, &host, opened, Some(resources));
-        let healthy = !binding.retiring.load(std::sync::atomic::Ordering::Acquire);
+        let healthy = !binding
+            .lifetime
+            .retiring
+            .load(std::sync::atomic::Ordering::Acquire);
         host.initialized.set(binding).map_err(|_| {
             failure(
                 ProviderOperation::ThreadFork,

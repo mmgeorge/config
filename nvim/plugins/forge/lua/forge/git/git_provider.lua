@@ -6,7 +6,7 @@
 ---@field debug_request_id integer
 local M = { current = nil, debug_request_id = 0 }
 
-local trace = require("forge.infra.perf_trace")
+local perf = require("forge.infra.perf")
 
 --- Injects a custom or mock Git command execution provider.
 ---@param provider ForgeGitProvider? Mock provider implementation, or nil to use default process runner.
@@ -68,7 +68,7 @@ function M.system_text_async(command, input, cb)
   M.debug_request_id = M.debug_request_id + 1
   local request_id = M.debug_request_id
   local started = vim.uv.hrtime()
-  trace.event("git.command.start", nil, {
+  perf.event("diff", "git.command.start", {
     request_id = request_id,
     command = command,
     input_bytes = input and #input or 0,
@@ -76,7 +76,7 @@ function M.system_text_async(command, input, cb)
 
   ---@param result ForgeGitAsyncResult
   local function finish(result)
-    trace.event("git.command.done", nil, {
+    perf.event("diff", "git.command.done", {
       request_id = request_id,
       command = command,
       code = result.code,

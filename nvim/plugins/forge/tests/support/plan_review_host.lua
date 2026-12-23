@@ -29,7 +29,7 @@ local plan_review_host = {}
 ---@field rename? table the `rename` result of a `rename_entity` action
 ---@field open_path? table<string, string> workspace files by their heading block ID
 ---@field file_path? table<integer, string> Canonical paths by file heading or walkthrough row.
----@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
+---@field use_live_harness? boolean Keep the real Harness synchronization while mocking host requests.
 ---@field freshness? fun(request: ScriptedRequest)
 ---@field workspace_symbol? table the workspace symbol query for a `jump_entity` action
 ---@field review_threads? ForgeReviewThread[]
@@ -38,6 +38,7 @@ local plan_review_host = {}
 
 ---@param options PlanReviewHostOptions
 function plan_review_host.start(options)
+  require("forge.views.harness")
   stub(require("forge.text"), "attach", function() end)
   local session_id = options.session_id or "plan-session"
   local host = { annotation = {}, actions = {}, requests = {}, saves = 0, revision = 0,
@@ -48,9 +49,11 @@ function plan_review_host.start(options)
   local state = require("forge.session").harness
   state.session = { id = session_id, model = "mock-model", effort = "high" }
   state.transcript_win = vim.api.nvim_get_current_win()
-  if not options.use_harness_controller then
-    stub(package.loaded, "forge.views.harness.controller", { refresh_winbar = function() end, render = function() end,
-      synchronize_state = function() end, present_plan_question = function() end, task_transition = function() end })
+  if not options.use_live_harness then
+    stub(require("forge.views.harness.winbar"), "refresh", function() end)
+    stub(require("forge.views.harness.winbar"), "render", function() end)
+    stub(require("forge.views.harness.session_sync"), "synchronize_state", function() end)
+    stub(require("forge.views.harness.session_sync"), "present_plan_question", function() end)
   end
   host.plan = { id = "plan", state = "awaiting_review", model_revision = 1, document_version = 1, review_digest = "digest:1",
     working_path = temp.file("plan.md", options.lines) }

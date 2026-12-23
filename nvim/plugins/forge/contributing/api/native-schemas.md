@@ -789,7 +789,7 @@ pub struct InitializeRequest {
 
 ## TextGenerationConfig
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/generation/config.rs](../../rust/crates/forge-harness/src/generation/config.rs).
+Decoder source: [Text generation configuration](../../rust/crates/forge-harness/src/settings/text_generation.rs).
 
 ```rust
 /// Defines provider settings for one-shot generation without a conversation lease.

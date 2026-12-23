@@ -52,7 +52,7 @@ Complete the automatic-check continuation boundary.
 
 ### Contract
 
-No parameter fields. Reconciles automatically owned check completion with the session's task lifecycle and returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot). It starts no arbitrary caller-supplied command. Check outcomes can reserve additional task work, retain a blocked/paused execution, or retire a completed task. Required gate/configuration, storage, and cleanup failures remain explicit. The response describes settled native check state, not completion of later reserved provider work.
+No parameter fields. Reconciles automatically owned check completion with the session's task lifecycle and returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot). It starts no arbitrary caller-supplied command. Check outcomes can reserve additional task work, retain a blocked/paused execution, or retire a completed task. Required gate/configuration, storage, and cleanup failures remain explicit. The response describes settled native check state, not completion of later reserved provider work.
 
 ## `session.active.check.editing.set`
 
@@ -190,7 +190,7 @@ Request compaction of the selected session context.
 
 ### Contract
 
-No parameter fields. Requires provider-native compaction support and an existing provider conversation. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) after compaction finishes, saved capability/context metadata is updated, and the compaction lifecycle record is finalized. It publishes timeline changes and `context_compacted` on success. Unsupported providers, absent conversation, provider failure, or persistence failure reject the request; failed attempts remain recorded. Compaction is provider work and must acquire execution admission, so it cannot overlap another root turn.
+No parameter fields. Requires provider-native compaction support and an existing provider conversation. Returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) after compaction finishes, saved capability/context metadata is updated, and the compaction lifecycle record is finalized. It publishes timeline changes and `context_compacted` on success. Unsupported providers, absent conversation, provider failure, or persistence failure reject the request; failed attempts remain recorded. Compaction is provider work and must acquire execution admission, so it cannot overlap another root turn.
 
 ## `session.active.configure`
 
@@ -449,7 +449,7 @@ Create a new session from an explicitly selected source session.
 
 ### Contract
 
-Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. With `aside: true`, the child's snapshot includes `session.aside`, its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [BrokerSnapshot](runtime-schemas.md#brokersnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The host durably creates the child with its origin and fork state before the provider-native fork finishes. A `session_created` event identifies the child. Later provider-fork events resolve its readiness gate. Child provider work waits for that gate and can fail independently of the initial response. The child starts with an empty task slot and uses the source provider.
+Accepts optional source `session_id`, `name`, and `aside` in parameters, with required outer source-session context. The source must use the configured backend and support native fork. With `aside: true`, the child's snapshot includes `session.aside`, its primary agent receives the `<aside>` standing section, the session-history tools, and `origin_message`. Returns a child [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) with `fork_performance` containing `total_ms`, phase timings, and `provider_pending`. The host durably creates the child with its origin and fork state before the provider-native fork finishes. A `session_created` event identifies the child. Later provider-fork events resolve its readiness gate. Child provider work waits for that gate and can fail independently of the initial response. The child starts with an empty task slot and uses the source provider.
 
 A tip fork or aside selects the newest completed local turn with a native checkpoint. A running source keeps running. If the provider cannot rewind past a later compaction, the host refuses the fork. Running child agents only block a provider continuation (`session.new` with `fork: true`).
 
@@ -477,7 +477,7 @@ Apply Clear to the session task slot through the retained goal alias.
 
 - **Context:** Explicit existing session.
 - **Input:** operation_id when supplied.
-- **Result and effects:** Returns the completed command receipt. Retires owned questions and records the cleared task outcome. A turn the clear collected leaves its exchange parked, and the command closes that exchange as cancelled before it answers, so the `cleared` row and the settled heading are present in the reply's state; `HarnessBroker::owner_close_orphaned_parked_exchange` runs after the task commit releases its history writer lease, because the close takes leases of its own.
+- **Result and effects.** Returns the completed command receipt. Retires owned questions and records the cleared task outcome. If clearing collected a turn and left its exchange parked, the owner releases the task commit's writer lease and closes the exchange as cancelled before replying. The reply includes the `cleared` row and the settled heading.
 - **Boundary:** Does not declare the objective achieved. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
@@ -569,7 +569,7 @@ Initialize the shared runtime and explicitly create or resume the requested sess
 
 Accepts [InitializeRequest](runtime-schemas.md#initializerequest) with `data_root`, `workspace`, `client_id`, and a provider launch descriptor. Optional fields include a saved session ID, new-session name, configuration and permission paths, background identity, and provider launch map. `model` defaults to `default`, `effort` to `medium`, and `goal_max_turns` to 20. The method uses its parameters to establish ownership and takes no envelope session ID. The additional boolean `services_only` defaults to false.
 
-Normal initialization returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) for the created/resumed session, including its stable ID and runtime epoch. Services-only initialization returns `initialized: true` and optional startup timing without selecting or creating a session. Repeating services initialization requires the same workspace/data root. Normal initialization after services-only initialization keeps the existing registry and every controller in it: selecting a session that registry already owns, explicitly or as the default latest session, adopts its live controller rather than reporting a lease conflict with the host's own lock. Runtime mismatch, provider/configuration failure, and session lease conflicts are explicit. Initialization does not run a user prompt and does not wait for the provider's model list: after the response, the host checks the session's inherited model, thinking, context, and speed against the catalog in the background, publishes `session_configured` when it corrects a value the catalog does not offer, and publishes a `provider_event` error when the saved model is missing from the catalog. A configuration committed before the catalog answers wins over the late correction. Do not use the old host-handshake name for this operation.
+Normal initialization returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) for the created/resumed session, including its stable ID and runtime epoch. Services-only initialization returns `initialized: true` and optional startup timing without selecting or creating a session. Repeating services initialization requires the same workspace/data root. Normal initialization after services-only initialization keeps the existing registry and every controller in it: selecting a session that registry already owns, explicitly or as the default latest session, adopts its live controller rather than reporting a lease conflict with the host's own lock. Runtime mismatch, provider/configuration failure, and session lease conflicts are explicit. Initialization does not run a user prompt and does not wait for the provider's model list: after the response, the host checks the session's inherited model, thinking, context, and speed against the catalog in the background, publishes `session_configured` when it corrects a value the catalog does not offer, and publishes a `provider_event` error when the saved model is missing from the catalog. A configuration committed before the catalog answers wins over the late correction. Do not use the old host-handshake name for this operation.
 
 ## `session.active.input.apply`
 
@@ -763,7 +763,7 @@ ancestral exchanges in order, bounded by the source turn saved at creation
 (or the creation timestamp for older continuations without a saved turn).
 The first prompt to the destination provider carries a one-time handoff.
 
-Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. On success, the host returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) and publishes `session_created` with the new identity. Use the returned `session.id` for subsequent requests. Unknown providers, missing sources, and storage or lease failures fail the request.
+Pass `wait_for_provider: true` to wait for provider readiness and receive an open failure in the request. On success, the host returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) and publishes `session_created` with the new identity. Use the returned `session.id` for subsequent requests. Unknown providers, missing sources, and storage or lease failures fail the request.
 
 ## `session.active.permission.set`
 
@@ -863,7 +863,7 @@ Update the reviewed plan's selected checks.
 
 ### Contract
 
-Requires `plan_id`, current review `digest`, `expected_version`, and `enabled` (check-ID to boolean map). Optional `tests` is an array of [PlanTestSelection](runtime-schemas.md#plantestselection) to remove. Only a plan awaiting review in this session can change. It updates the saved version/digest and clears pending acceptance. The service routes the edit to the task command owner as `TaskCommand::EditPlan`, and `BrokerObserver::prepare_owner_plan_edit` appends it to the plan's `manual_changes`, which the review-delivery record and the retirement at the next model revision read; the broker refuses this method when it is dispatched to it directly. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. Stale digest/version, invalid selections, or persistence/validation failure rejects the edit. It does not run the selected checks.
+Requires `plan_id`, current review `digest`, `expected_version`, and `enabled` (check-ID to boolean map). Optional `tests` is an array of [PlanTestSelection](runtime-schemas.md#plantestselection) to remove. Only a plan awaiting review in this session can change. It updates the saved version/digest and clears pending acceptance. The session command owner appends the edit to the plan's `manual_changes` for review delivery and retirement at the next model revision. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. Stale digest/version, invalid selections, or persistence/validation failure rejects the edit. It does not run the selected checks.
 
 ## `session.plan.declaration.get`
 
@@ -895,7 +895,7 @@ Rename an entity in the reviewed plan model.
 
 ### Contract
 
-Requires `plan_id` and nonempty new `name`. Supply either `symbol` for a declaration identity or `entity_name` for a planned added entity. A symbol rename requires current `expected_version`; optional `digest` validates the reviewed and working content. It updates the saved version/digest and clears pending acceptance. The service routes the edit to the task command owner as `TaskCommand::EditPlan`, and `BrokerObserver::prepare_owner_plan_edit` appends it to the plan's `manual_changes`, which the review-delivery record and the retirement at the next model revision read; the broker refuses this method when it is dispatched to it directly. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. Only a plan awaiting review can change. Missing entity/symbol, stale version/digest, invalid rename, and persistence failure reject the edit. This edits the planned declaration, not workspace source.
+Requires `plan_id` and nonempty new `name`. Supply either `symbol` for a declaration identity or `entity_name` for a planned added entity. A symbol rename requires current `expected_version`; optional `digest` validates the reviewed and working content. It updates the saved version/digest and clears pending acceptance. The session command owner appends the edit to the plan's `manual_changes` for review delivery and retirement at the next model revision. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. Only a plan awaiting review can change. Missing entity/symbol, stale version/digest, invalid rename, and persistence failure reject the edit. This edits the planned declaration, not workspace source.
 
 ## `session.plan.get`
 
@@ -945,7 +945,7 @@ Remove selected tests from the reviewed plan inventory.
 
 ### Contract
 
-Requires `plan_id`, current review `digest`, `expected_version`, and a nonempty `tests` array of [PlanTestSelection](runtime-schemas.md#plantestselection). Each selected test must exist in the captured plan inventory. Removes those tests from a plan awaiting review. It updates version/digest and clears pending acceptance. The service routes the edit to the task command owner as `TaskCommand::EditPlan`, and `BrokerObserver::prepare_owner_plan_edit` appends it to the plan's `manual_changes`, which the review-delivery record and the retirement at the next model revision read; the broker refuses this method when it is dispatched to it directly. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. This changes planned test metadata, not source test files. Wrong owner/state, stale review, unknown tests, or persistence failure is explicit.
+Requires `plan_id`, current review `digest`, `expected_version`, and a nonempty `tests` array of [PlanTestSelection](runtime-schemas.md#plantestselection). Each selected test must exist in the captured plan inventory. Removes those tests from a plan awaiting review. It updates version/digest and clears pending acceptance. The session command owner appends the edit to the plan's `manual_changes` for review delivery and retirement at the next model revision. Returns `{ "plan": ..., "review_reload_required": true }`; when the request carries the open review document, the response carries the refreshed `review` instead of `review_reload_required`, or `review_error` when the edit committed but the review could not refresh. No dedicated session event follows. This changes planned test metadata, not source test files. Wrong owner/state, stale review, unknown tests, or persistence failure is explicit.
 
 ## `session.preview`
 
@@ -999,7 +999,7 @@ Submit a prompt through the retained direct-prompt service.
 
 ### Contract
 
-Requires nonempty `text` and accepts attachment selections in [PromptDraft](runtime-schemas.md#promptdraft). `operation_id` supplies stable identity for command normalization. User task commands such as `/goal` and `/plan` normalize to canonical session actions before provider admission; their response acknowledges the task transition, and the input coordinator delivers its pending entry separately. Ordinary text starts an exchange and returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) when that interaction settles. Paused or not-yet-entered tasks do not turn ordinary chat into task continuation.
+Requires nonempty `text` and accepts attachment selections in [PromptDraft](runtime-schemas.md#promptdraft). `operation_id` supplies stable identity for command normalization. User task commands such as `/goal` and `/plan` normalize to canonical session actions before provider admission; their response acknowledges the task transition, and the input coordinator delivers its pending entry separately. Ordinary text starts an exchange and returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) when that interaction settles. Paused or not-yet-entered tasks do not turn ordinary chat into task continuation.
 
 The native coordinator also accepts `queued: true` for owned queued delivery and internal prompt-admission metadata. UI callers should use [session.active.input.apply](#sessionactiveinputapply) for queued text, preserving message/document identity rather than constructing that internal metadata. Provider events and document updates can precede the terminal response. Attachment, ownership, admission, provider, and finalization errors remain explicit. A response failure is not evidence that no durable input or partial provider output exists.
 
@@ -1219,7 +1219,7 @@ Open an explicitly identified saved session.
 
 ### Contract
 
-Requires an explicit envelope context and the saved target's `session_id` in the parameters. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot) from the existing controller or opens one with the saved provider. A lease conflict returns `session_lease_conflict` with the target in `data.session_id`, the same shape as session-opening initialization. The editor applies the snapshot only while the original destination still belongs to the request.
+Requires an explicit envelope context and the saved target's `session_id` in the parameters. Returns [LiveSessionSnapshot](runtime-schemas.md#livesessionsnapshot) from the existing controller or opens one with the saved provider. A lease conflict returns `session_lease_conflict` with the target in `data.session_id`, the same shape as session-opening initialization. The editor applies the snapshot only while the original destination still belongs to the request.
 
 ## `session.active.state.get`
 
@@ -1235,7 +1235,7 @@ Read the current session snapshot.
 
 ### Contract
 
-No parameter fields. Returns [BrokerSnapshot](runtime-schemas.md#brokersnapshot), including the session, current task/plan, capabilities, approval/question state, runtime epoch, and monotonic snapshot/timeline revisions. The skipped native `exchange` and `timeline` fields are not part of this result. Reads current in-memory admission state without starting a provider turn or taking another session's lease. While a running turn holds the session broker, the session owner answers from committed state and the last published runtime metadata instead of waiting for the turn to finish. No request progress is emitted. Reject snapshots from an older epoch or lower revision before updating the buffer.
+Send an empty parameter object. The returned snapshot includes the session, current task and plan, capabilities, approval and question state, runtime epoch, and monotonic snapshot and timeline revisions. The session owner can answer while a turn runs using committed state and the last published runtime metadata. Compare the reply's epoch and revision against the current view before updating the buffer. [Snapshot schema](runtime-schemas.md#livesessionsnapshot)
 
 ## `session.active.task.get`
 

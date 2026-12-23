@@ -327,16 +327,19 @@ pub fn apply_plan_mutation(document: &mut PlanDocument, mutation: PlanMutation) 
                 semantic_key_field: "name",
                 semantic_key: |entity| entity.name.as_str(),
                 rename_value: |entity, name| entity.name = name,
-                prepare_value: prepare_entity,
             },
         )?;
     }
     if rename.dependencies.is_some() || set.dependencies.is_some() || delete.dependencies.is_some()
     {
+        let mut dependencies = set.dependencies.unwrap_or_default();
+        for dependency in &mut dependencies {
+            dependency.resolved_version = None;
+        }
         apply_resource_patch(
             &mut document.dependencies,
             rename.dependencies.unwrap_or_default(),
-            set.dependencies.unwrap_or_default(),
+            dependencies,
             delete.dependencies.unwrap_or_default(),
             ResourceSchema {
                 resource: "dependency",
@@ -344,7 +347,6 @@ pub fn apply_plan_mutation(document: &mut PlanDocument, mutation: PlanMutation) 
                 semantic_key_field: "name",
                 semantic_key: |dependency| dependency.name.as_str(),
                 rename_value: |dependency, name| dependency.name = name,
-                prepare_value: prepare_dependency,
             },
         )?;
     }
@@ -360,7 +362,6 @@ pub fn apply_plan_mutation(document: &mut PlanDocument, mutation: PlanMutation) 
                 semantic_key_field: "title",
                 semantic_key: |flow| flow.title.as_str(),
                 rename_value: |flow, title| flow.title = title,
-                prepare_value: prepare_flow,
             },
         )?;
     }
@@ -382,7 +383,6 @@ struct ResourceSchema<T> {
     semantic_key_field: &'static str,
     semantic_key: fn(&T) -> &str,
     rename_value: fn(&mut T, String),
-    prepare_value: fn(Option<&T>, &mut T),
 }
 
 fn apply_resource_patch<T>(
@@ -398,7 +398,6 @@ fn apply_resource_patch<T>(
         semantic_key_field,
         semantic_key,
         rename_value,
-        prepare_value,
     } = schema;
     let current_key_set = value_list
         .iter()
@@ -560,17 +559,13 @@ fn apply_resource_patch<T>(
         if delete_key_set.contains(&current_key) {
             continue;
         }
-        if let Some(mut replacement) = set_value_by_key.remove(&current_key) {
-            prepare_value(Some(&existing), &mut replacement);
+        if let Some(replacement) = set_value_by_key.remove(&current_key) {
             output.push(replacement);
         } else {
             output.push(existing);
         }
     }
-    for mut value in insertions {
-        prepare_value(None, &mut value);
-        output.push(value);
-    }
+    output.extend(insertions);
     *value_list = output;
     Ok(())
 }
@@ -635,18 +630,6 @@ fn plan_mutation_error(
     }
     .into()
 }
-
-fn prepare_entity(_existing: Option<&ProgramEntityChange>, _entity: &mut ProgramEntityChange) {}
-
-fn prepare_dependency(
-    existing: Option<&PlanDependencyChange>,
-    dependency: &mut PlanDependencyChange,
-) {
-    dependency.resolved_version = None;
-    let _ = existing;
-}
-
-fn prepare_flow(_existing: Option<&PlanFlow>, _flow: &mut PlanFlow) {}
 
 fn propagate_entity_rename(
     document: &mut PlanDocument,

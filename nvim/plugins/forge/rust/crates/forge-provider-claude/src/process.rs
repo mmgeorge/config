@@ -189,7 +189,10 @@ impl LaunchSpec {
     /// Build the CLI arguments that follow the executable and its fixed launcher arguments.
     pub(crate) fn arguments(&self) -> Vec<String> {
         let delegation = self.resources.native_agents
-            && !matches!(self.start, SessionStart::Ephemeral | SessionStart::AgentCatalog);
+            && !matches!(
+                self.start,
+                SessionStart::Ephemeral | SessionStart::AgentCatalog
+            );
         let disallowed = DISALLOWED_TOOLS
             .iter()
             .copied()
@@ -208,7 +211,9 @@ impl LaunchSpec {
                 "--settings={}",
                 serde_json::to_string(&Settings {
                     auto_memory_enabled: false,
-                    env: delegation.then_some(Foreground { disable_background: "1" }),
+                    env: delegation.then_some(Foreground {
+                        disable_background: "1"
+                    }),
                     permissions: Permissions { ask: ["*"] },
                     resources: &self.resources,
                 })
@@ -382,7 +387,9 @@ impl ClaudeLauncher for ProcessLauncher {
         let child = forge_process::process::spawn_owned(command)
             .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
         let child = process.insert(child);
-        let mut stdout = child.stdout().take()
+        let mut stdout = child
+            .stdout()
+            .take()
             .ok_or_else(|| version_failure(ProviderFailureKind::Runtime))?;
         let finished = async {
             let mut output = Vec::new();
@@ -517,7 +524,7 @@ fn version_failure(kind: ProviderFailureKind) -> ProviderError {
 
 fn launch_failure(kind: ProviderFailureKind) -> ProviderError {
     ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
-        .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged)
+        .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged)
         .into()
 }
 

@@ -12,7 +12,7 @@ use forge_harness::{
     },
 };
 use forge_protocol::RpcRequest;
-use forge_test::{Test, TestState};
+use forge_test::{SessionFixture, TestState};
 use serde::Deserialize;
 
 /// Match inline references to the native attachments and the saved timeline.
@@ -214,7 +214,11 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         session
     };
     std::fs::remove_file(&source)?;
-    let mut test = Test::new().state(root).resume(session).await?;
+    let mut test = SessionFixture::builder()
+        .state(root)
+        .resume(session)
+        .open()
+        .await?;
     let client = &mut test.client;
     let owner = Some(test.session.as_str());
     let queue = client.rpc(owner, GetInput {}).await?;
@@ -236,7 +240,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
 /// A failed entry remains available for explicit retry while a new prompt resumes delivery.
 #[tokio::test]
 async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let session = test.session.as_str();
     let client = &mut test.client;
     client
@@ -285,8 +289,8 @@ fn queued_drafts(snapshot: &InputSnapshot) -> Vec<&InputMessage> {
 }
 
 /// Hold delivery at the mock provider so the queue remains available until owner shutdown.
-async fn held_opening(state: TestState) -> Result<Test> {
-    let mut test = Test::new().state(state).await?;
+async fn held_opening(state: TestState) -> Result<SessionFixture> {
+    let mut test = SessionFixture::builder().state(state).open().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
         .submit(&test.session, "opening", "Hold the opening turn")

@@ -20,7 +20,7 @@ Turn interruption targets one invocation. Session close revokes one binding's ad
 
 The [instance registry](../../rust/crates/forge-provider-api/src/registry.rs) keeps model catalogs in memory under the same launch key, even for dedicated processes. Each adapter chooses the native metadata it needs. Codex retains the model's delegation support and invalidates the catalog on account changes or a lost connection. Copilot shares the SDK model list and invalidates it when the SDK generation fails. Claude and Antigravity can populate the workspace catalog from initialization while keeping conversation selections local. A provider without an account change notification can retain its cached choices until host restart.
 
-The [settings picker](../../lua/forge/views/harness/settings.lua) requests the distinct providers selected for the current scope. The broker retains the workspace discovery adapter for settings and new-session model selection until shutdown. Concurrent consumers await the same discovery. A cold lookup can require a native process, while a warm lookup uses the cached result. A failed lookup releases its place for a later attempt. The picker waits for all replies before building the model rows, including when one provider reports an error.
+The settings picker requests the distinct providers selected for the current scope. Harness retains the workspace discovery adapter for settings and new-session model selection until shutdown. Concurrent consumers await the same discovery. A cold lookup can require a native process, while a warm lookup uses the cached result. A failed lookup releases its place for a later attempt. The picker waits for all replies before building the model rows, including when one provider reports an error. [Settings picker](../../lua/forge/views/harness/settings.lua)
 
 ### Capability reports
 
@@ -43,6 +43,8 @@ Codex speaks to an app-server, Copilot uses SDK sessions, Claude Code streams JS
 ## Sessions
 
 A Forge session can outlive its provider process. The bridge associates the saved native conversation ID with a live binding. Calls and callbacks identify their binding so a delayed event cannot alter a replacement conversation.
+
+Turn startup resolves the owner and thread before dispatch. The dispatch gate serializes admission with a fork that opens that same thread as its destination. Once the turn has a binding and the submission journal records admission, the bridge releases the gate before sending the native request. [Provider bridge](../../rust/crates/forge-harness/src/session/provider/bridge.rs) · [Fork admission](../../rust/crates/forge-harness/src/session/provider/bridge/fork_open.rs)
 
 An interrupted open may already have created a native conversation. The bridge retains the attempt until it can establish the outcome. A confirmed missing conversation is different. For example, if Codex has no saved history for a thread, the adapter starts a fresh thread. Forge still shows the saved transcript, but the model loses the earlier context.
 
@@ -89,7 +91,7 @@ A root interruption can end the parent's response while a [native child](child-a
 
 A cancelled host call can finish before the adapter receives the interrupt. When the executor reports cancellation before it produces a completion batch, Harness sends a failed tool reply. The adapter still collects the native turn. A missing physical edit acknowledgement or an interrupted commit leaves the effect uncertain and blocks successful collection.
 
-The [recovery policy](../../rust/crates/forge-harness/src/session/recovery.rs) decides how much work to stop before the broker closes a provider binding. A confirmed refusal before dispatch or a failed turn with a usable binding and a settlement ticket can leave the conversation open. Harness still records the failed exchange, joins outstanding work and commits any ticket before allowing another prompt. Failed cleanup or a missing required acknowledgement prevents reuse.
+The recovery policy decides how much work to stop before the session owner closes a provider binding. A confirmed refusal before dispatch or a failed turn with a usable binding and a settlement ticket can leave the conversation open. Harness still records the failed exchange, joins outstanding work and commits any ticket before allowing another prompt. Failed cleanup or a missing required acknowledgement prevents reuse. [Recovery policy](../../rust/crates/forge-harness/src/session/recovery.rs)
 
 For a structured quota, context limit, rate limit, authentication or request rejection, Harness can reuse the binding when the settlement ticket carries the matching native terminal failure. The ticket requires covered input, a native conversation checkpoint and successful publication of required execution evidence. A confirmed Codex quota failure can therefore leave the original thread available for the next prompt. The failed prompt remains failed, and replay still requires independent retry authorization and evidence about effects.
 

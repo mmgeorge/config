@@ -4,7 +4,7 @@ use super::command::{CommandFailure, ContextCompactionFailure, ContextCompaction
 use super::failure::OperationFailure;
 use super::transition::{CheckCollectionPolicy, RetainedTransition, TransitionFailure};
 use crate::session::state::publication::SessionUpdate;
-use crate::session::state::{CompactionProvenance, CompactionResult, HarnessBroker};
+use crate::session::state::{CompactionProvenance, CompactionResult, SessionState};
 
 /// Own one manual compaction's preflight, native work, and confirmed terminal history.
 pub(super) struct ContextCompactionRun {
@@ -87,7 +87,7 @@ impl ContextCompactionRun {
     pub(super) fn update(
         &mut self,
         event: CompactionEvent,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         can_commit: bool,
         interrupted: Option<&crate::session::provider::ExchangeId>,
     ) -> Result<CompactionProgress, OperationFailure> {
@@ -113,16 +113,18 @@ impl ContextCompactionRun {
         match event {
             CompactionEvent::Ready => match stage {
                 CompactionStage::Inspect => {
-                    broker.owner_compaction_available().map_err(|failure| {
-                        OperationFailure::Transition(TransitionFailure::Rejected(
-                            CommandFailure::Compaction(failure),
-                        ))
-                    })?;
+                    session_state
+                        .owner_compaction_available()
+                        .map_err(|failure| {
+                            OperationFailure::Transition(TransitionFailure::Rejected(
+                                CommandFailure::Compaction(failure),
+                            ))
+                        })?;
                     self.stage = CompactionStage::AwaitingCollection;
                     Ok(CompactionProgress::Collect(CheckCollectionPolicy::Preserve))
                 }
                 CompactionStage::Prepare => {
-                    let (job, started) = broker
+                    let (job, started) = session_state
                         .prepare_owned_compaction(CompactionProvenance::Manual, interrupted)
                         .map_err(OperationFailure::Domain)?;
                     let id = ContextCompactionId::new(job.id())
@@ -176,16 +178,17 @@ impl ContextCompactionRun {
                     }
                 };
                 let retained = result.clone();
-                let (delivery, error, provenance) = match broker.commit_owned_compaction(*result) {
-                    Ok(committed) => committed,
-                    Err(error) => {
-                        self.stage = CompactionStage::Observed {
-                            id,
-                            result: retained,
-                        };
-                        return Err(OperationFailure::Domain(error));
-                    }
-                };
+                let (delivery, error, provenance) =
+                    match session_state.commit_owned_compaction(*result) {
+                        Ok(committed) => committed,
+                        Err(error) => {
+                            self.stage = CompactionStage::Observed {
+                                id,
+                                result: retained,
+                            };
+                            return Err(OperationFailure::Domain(error));
+                        }
+                    };
                 assert!(matches!(provenance, CompactionProvenance::Manual));
                 self.stage = match error {
                     Some(error) => {

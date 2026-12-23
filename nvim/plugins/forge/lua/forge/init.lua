@@ -162,9 +162,10 @@ highlights.setup()
 --- Initializes plugin configuration, highlights, and performance options.
 ---@param opts? ForgeConfig User configuration overrides merged into defaults.
 function M.setup(opts)
-  require("forge.shared.prompt").setup_controls(function()
-    return require("forge.views.harness.controller").prompt_controls()
-  end)
+  require("forge.views.harness")
+  require("forge.infra.pane_editor").receive_worktree_with(require("forge.views.harness.worktree").receive)
+  require("forge.shared.prompt").setup_controls(require("forge.views.harness.commands").prompt_controls)
+  require("forge.lsp.bridge").install()
   require("forge.lsp.server_status").setup()
   M.config = config.setup(opts)
   perf.configure_from_forge_options(M.config)
@@ -175,9 +176,9 @@ end
 
 -- Public API: the user-facing entry points, a thin facade over the command module.
 M.open = commands.open
-M.open_pr = commands.open_pr
-M.open_pr_number = commands.open_pr_number
-M.open_review = commands.open_review
+M.open_pr = require("forge.views.review.open").open_pr
+M.open_pr_number = require("forge.views.review.open").open_pr_number
+M.open_review = require("forge.views.review.open").open_review
 M.open_branch_diff = commands.open_branch_diff
 M.open_file_revision = commands.open_file_revision
 M.open_harness = function() require("forge.views.harness").open() end

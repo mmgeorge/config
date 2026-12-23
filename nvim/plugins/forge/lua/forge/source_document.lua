@@ -6,19 +6,18 @@ local input = require("forge.input")
 local next_document = 0
 local dispatch_diff
 local dispatch_source
-local runner_for_test
 local cache = {}
 local window_presentation = require("forge.window_presentation")
 
 local function host_current(state)
-  if runner_for_test or not state.host_generation then return true end
+  if not state.host_generation then return true end
   local client = require("forge.client")
   return state.host_generation == client.host_get_generation() and client.host_is_accepting()
 end
 
 local function request(state, params, callback)
   local function receive(result, failure)
-    if result and not failure and not runner_for_test and not state.host_generation then
+    if result and not failure and not state.host_generation then
       state.host_generation = require("forge.client").host_get_generation()
     end
     vim.schedule(function()
@@ -32,15 +31,13 @@ local function request(state, params, callback)
   if not host_current(state) then receive(nil) return end
   local ok, failure = pcall(function()
     if params.operation == "open_diff" then
-      if runner_for_test then runner_for_test(rpc.method_name(rpc.active.document), params, receive)
-      else rpc.active.document(state.session_id, params, receive) end
+      rpc.active.document(state.session_id, params, receive)
       return
     end
     local operation = params.operation == "change" and rpc.repository_walkthrough_document
       or (params.operation == "commit_message" or params.operation == "about_message") and rpc.repository_status_context
       or rpc.repository_source_document
-    if runner_for_test then runner_for_test(rpc.method_name(operation), params, receive)
-    else operation(params, receive) end
+    operation(params, receive)
   end)
   if not ok then receive(nil, tostring(failure)) end
 end
@@ -506,7 +503,5 @@ function M.close(state, on_closed)
   end)
   buffer.close(state.replica)
 end
-
-function M._set_runner_for_test(runner) runner_for_test = runner end
 
 return M

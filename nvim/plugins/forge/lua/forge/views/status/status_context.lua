@@ -403,8 +403,8 @@ function M.attach(options)
     local function open()
       if not current() then return end
       vim.api.nvim_win_call(target_window, function()
-        local commands = require("forge.views.commands")
-        local open = command and command.review and commands.open_review or commands.open_pr
+        local review = require("forge.views.review.open")
+        local open = command and command.review and review.open_review or review.open_pr
         owner.pr_view = open(pr, { cwd = options.workspace, window = target_window, started_at = started })
       end)
     end

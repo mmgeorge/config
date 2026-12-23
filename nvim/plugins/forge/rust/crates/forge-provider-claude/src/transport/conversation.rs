@@ -1467,10 +1467,12 @@ fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize
     let isolated = matches!(start, SessionStart::Ephemeral | SessionStart::AgentCatalog);
     Initialize {
         hooks: (!isolated).then_some(Hooks {
-            pre_tool_use: options.resources.native_agents.then_some([super::wire::control::AgentHook {
-                matcher: "^Agent$",
-                hook_callback_ids: ["forge-agent"],
-            }]),
+            pre_tool_use: options.resources.native_agents.then_some([
+                super::wire::control::AgentHook {
+                    matcher: "^Agent$",
+                    hook_callback_ids: ["forge-agent"],
+                },
+            ]),
             instructions_loaded: [Hook {
                 hook_callback_ids: ["forge-instructions"],
             }],
@@ -1602,7 +1604,7 @@ fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> P
     };
     let cause = ProviderError::from_failure(
         ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
-            .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged),
+            .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged),
         refusal.or(message),
     );
     cause.with_source(error)

@@ -14,8 +14,8 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use crate::{
-    generation::{CancellationToken, TextGenerationConfig},
-    session::provider::TextGeneration,
+    generation::CancellationToken, session::provider::TextGeneration,
+    settings::TextGenerationConfig,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -378,7 +378,12 @@ mod tests {
             syntax.pool(),
             1,
         );
-        let service = HarnessHost::new(forge_test::provider::catalog(), repositories, diff, syntax);
+        let service = HarnessHost::new(
+            forge_provider_fixtures::catalog(),
+            repositories,
+            diff,
+            syntax,
+        );
         for id in 1..=2 {
             let request = GenerationRequest::Generate(GenerationInput {
                 workspace: workspace.to_string_lossy().into_owned(),
@@ -386,7 +391,7 @@ mod tests {
                 ignored_paths: Vec::new(),
                 generation: Some(TextGenerationConfig {
                     provider: crate::session::provider::ProviderLaunch {
-                        kind: forge_test::provider::catalog()
+                        kind: forge_provider_fixtures::catalog()
                             .nonselectable_id()
                             .context("missing mock")?,
                         command: Vec::new(),

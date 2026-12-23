@@ -43,7 +43,7 @@ impl SqliteStore {
         &mut self,
         source: &Exchange,
         edit: &MessageChange,
-        pending: Option<&super::pending_messages::PendingInbox>,
+        pending: &super::pending_messages::PendingInbox,
     ) -> Result<()> {
         let update = &edit.update;
         if update
@@ -69,7 +69,7 @@ impl SqliteStore {
             ensure!(
                 record.request.owner()? == turn.scope.owner()
                     && record
-                        .steering_target()
+                        .current_steering_attempt()
                         .is_none_or(|(scope, _)| scope == &turn.scope),
                 "native input echo belongs to another invocation owner"
             );
@@ -97,7 +97,7 @@ impl SqliteStore {
                 if row.submission_id.is_some() {
                     continue;
                 }
-                if let Some(queued) = pending.and_then(|inbox| inbox.get(id)) {
+                if let Some(queued) = pending.get(id) {
                     let (input, src) = queued.decode()?.into_input_and_source()?;
                     ensure!(
                         matches!(src, super::pending_messages::PendingSource::Steering { exchange_id } if exchange_id == source.id),
@@ -119,12 +119,12 @@ impl SqliteStore {
                             display_at_ms: now_ms,
                         });
                 }
-                if let Some(inbox) = pending {
-                    inbox.remove(id);
-                }
+                pending.remove(id);
             }
             if let Some(input_id) = record.input_message_id.as_deref().filter(|_| {
-                consumed && record.task_receipt.is_none() && record.steering_target().is_some()
+                consumed
+                    && record.task_receipt.is_none()
+                    && record.current_steering_attempt().is_some()
             }) {
                 if let Some(crate::session::NativeInputSourceEdit::MoveConsumed { id, .. }) =
                     &placement.source
@@ -145,9 +145,7 @@ impl SqliteStore {
                             display_at_ms: message.opened_at_ms(),
                         });
                 }
-                if let Some(inbox) = pending {
-                    inbox.remove(input_id);
-                }
+                pending.remove(input_id);
             }
         }
         Ok(())

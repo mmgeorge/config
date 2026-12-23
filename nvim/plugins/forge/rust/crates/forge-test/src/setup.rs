@@ -9,12 +9,7 @@ use forge_harness::error::{Context, Result};
 use forge_harness::history::SqliteStore;
 use forge_harness::protocol::session::NewSessionRequest;
 use forge_harness::session::Exchange;
-use std::{
-    future::{Future, IntoFuture},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct TestState(Arc<tempfile::TempDir>);
@@ -39,8 +34,9 @@ impl TestState {
     }
 }
 
+/// Configure a disposable service workflow before opening it.
 #[derive(Default)]
-pub struct Setup {
+pub struct SessionSetup {
     state: Option<TestState>,
     provider: MockProvider,
     resume: Option<String>,
@@ -48,7 +44,7 @@ pub struct Setup {
     goal_max_turns: Option<u32>,
 }
 
-impl Setup {
+impl SessionSetup {
     pub fn state(mut self, state: TestState) -> Self {
         self.state = Some(state);
         self
@@ -69,38 +65,34 @@ impl Setup {
         self.goal_max_turns = Some(count);
         self
     }
-}
 
-impl IntoFuture for Setup {
-    type Output = Result<Test>;
-    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output>>>;
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move {
-            let state = match self.state {
-                Some(state) => state,
-                None => TestState::new()?,
-            };
-            let (host, checks) = check_service(&self.provider, &state, self.checks)?;
-            let client = Client::new(&host);
-            let mut options = initialize(&state)?;
-            options.session_id = self.resume;
-            if let Some(count) = self.goal_max_turns {
-                options.goal_max_turns = count;
-            }
-            let (session, store) = client.open_with(options).await?;
-            Ok(Test {
-                client,
-                session,
-                store,
-                checks,
-                providers: self.provider,
-                state,
-            })
+    /// Open the configured fixture and connect to its session.
+    pub async fn open(self) -> Result<SessionFixture> {
+        let state = match self.state {
+            Some(state) => state,
+            None => TestState::new()?,
+        };
+        let (host, checks) = check_service(&self.provider, &state, self.checks)?;
+        let client = Client::new(&host);
+        let mut options = initialize(&state)?;
+        options.session_id = self.resume;
+        if let Some(count) = self.goal_max_turns {
+            options.goal_max_turns = count;
+        }
+        let (session, store) = client.open_with(options).await?;
+        Ok(SessionFixture {
+            client,
+            session,
+            store,
+            checks,
+            providers: self.provider,
+            state,
         })
     }
 }
 
-pub struct Test {
+/// Own a service connection, its session and disposable workspace.
+pub struct SessionFixture {
     pub client: Client,
     pub session: String,
     pub store: SqliteStore,
@@ -123,13 +115,10 @@ pub struct QueuedInput {
     revision: u64,
 }
 
-impl Test {
-    #[expect(
-        clippy::new_ret_no_self,
-        reason = "await the configured setup to open the session"
-    )]
-    pub fn new() -> Setup {
-        Setup::default()
+impl SessionFixture {
+    /// Configure an isolated service and session.
+    pub fn builder() -> SessionSetup {
+        SessionSetup::default()
     }
 
     /// Queue a reply or tool sequence for this session's next provider turn.

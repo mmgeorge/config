@@ -182,7 +182,7 @@ impl Drop for Flight {
     }
 }
 
-/// Owns bounded editor requests independently of provider and broker locks.
+/// Owns bounded editor requests independently of provider and session state locks.
 pub(crate) struct LspService {
     sender: Mutex<Option<MessageSender>>,
     pending: Mutex<HashMap<String, Pending>>,

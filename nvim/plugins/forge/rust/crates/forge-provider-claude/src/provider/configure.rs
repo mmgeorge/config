@@ -62,7 +62,7 @@ impl ClaudeProvider {
                         cleanup_binding,
                         ProviderOperation::ThreadConfigure,
                         interruption,
-                        ProviderPhase::Preparation,
+                        ProviderPhase::TransportSetup,
                     )
                 },
             )
@@ -141,7 +141,7 @@ impl ClaudeProvider {
             let error = operation_failure(
                 ProviderOperation::ThreadConfigure,
                 &error,
-                ProviderPhase::Preparation,
+                ProviderPhase::TransportSetup,
                 FailureDisposition::Invalidated,
             );
             session.invalidate(error.clone()).await;
@@ -266,7 +266,7 @@ async fn resolve_effort(
             }
             Some(level.clone())
         }
-ReasoningSelection::Lowest => Some(selected.reasoning.first().cloned().ok_or(
+        ReasoningSelection::Lowest => Some(selected.reasoning.first().cloned().ok_or(
             forge_provider_api::capability::UnsupportedCapability(
                 forge_provider_api::capability::ProviderFeature::EffortSelection,
             ),

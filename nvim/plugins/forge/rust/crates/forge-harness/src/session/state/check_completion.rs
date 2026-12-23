@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl HarnessBroker {
+impl SessionState {
     /// Start explicit checks with their own publication lifetime.
     pub(crate) fn begin_check_completion(
         &mut self,
@@ -12,9 +12,12 @@ impl HarnessBroker {
         AutomaticCheckAction,
     )> {
         self.require_restore_recovered()?;
-        self.with_publication_sink(&sink, |broker| {
-            let result = (CommandReply::snapshot(broker.snapshot()?), Vec::new());
-            broker.begin_automatic_checks(result, PromptMode::Chat, None)
+        self.with_publication_sink(&sink, |session_state| {
+            let result = (
+                CommandReply::snapshot(session_state.snapshot()?),
+                Vec::new(),
+            );
+            session_state.begin_automatic_checks(result, PromptMode::Chat, None)
         })
     }
 
@@ -30,8 +33,8 @@ impl HarnessBroker {
         let input =
             ProviderInput::kind(forge_provider_api::forge::TurnKind::CheckRepair { repair });
         let label = input.text();
-        self.with_publication_sink(&scoped, |broker| {
-            let mut dispatch = broker.begin_foreground_dispatch(
+        self.with_publication_sink(&scoped, |session_state| {
+            let mut dispatch = session_state.begin_foreground_dispatch(
                 Request::new(
                     request_id,
                     "session.active.prompt.submit",
@@ -45,7 +48,7 @@ impl HarnessBroker {
             let mut exchange_admission = ExchangeAdmission::chat(String::new());
             exchange_admission.check_owner = Some(change_owner.clone());
             exchange_admission.automatic_owner = Some(change_owner.clone());
-            admission.staged_interaction = Some(broker.stage_foreground_interaction(
+            admission.staged_interaction = Some(session_state.stage_foreground_interaction(
                 &label,
                 PromptMode::Chat,
                 Some(&exchange_admission),

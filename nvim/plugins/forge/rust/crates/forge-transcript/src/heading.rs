@@ -101,8 +101,8 @@ impl From<forge_exchange::ToolCounter> for ToolTally {
 pub struct HeadingText {
     /// Complete heading including lifecycle and measurements.
     pub text: String,
-    /// Highlight ranges before wrapping.
-    pub spans: Vec<(Range<usize>, &'static str)>,
+    /// Byte ranges, highlight captures, and stacking priorities before wrapping.
+    pub spans: Vec<(Range<usize>, &'static str, u16)>,
 }
 
 impl HeadingText {
@@ -127,7 +127,7 @@ impl HeadingText {
             for (row, text) in block.text.wire_rows().iter().enumerate() {
                 let indent = if row == 0 { 0 } else { continuation_indent };
                 let end = offset + text.len() - indent;
-                for (range, capture) in &self.spans {
+                for (range, capture, priority) in &self.spans {
                     let start = offset.max(range.start);
                     let finish = end.min(range.end);
                     if start < finish {
@@ -143,7 +143,7 @@ impl HeadingText {
                                 },
                             },
                             capture: (*capture).into(),
-                            priority: 110,
+                            priority: *priority,
                         });
                     }
                 }

@@ -139,7 +139,7 @@ pub(crate) struct FinalCheckpointResult {
 /// Distinguish committed workspace evidence from a capture invalidated by newer work.
 pub(crate) enum FinalCheckpointCommit {
     /// The captured checkpoint and complete exchange were committed together.
-    Committed(String),
+    Committed,
     /// Newer host or native state requires a fresh capture.
     Stale,
     /// Workspace capture failed before essential exchange or task state committed.
@@ -163,7 +163,7 @@ impl FinalCheckpointCommit {
     /// Describe lost workspace rollback without replacing the exchange outcome.
     pub(crate) fn unavailable_reason(self) -> Option<String> {
         let reason = match self {
-            Self::Committed(_) => return None,
+            Self::Committed => return None,
             Self::Stale => "closing checkpoint became stale".to_owned(),
             Self::Unavailable(reason) => reason,
         };
@@ -210,17 +210,7 @@ impl CheckpointFields {
     }
 }
 
-impl HarnessBroker {
-    /// Freeze the resident exchange before finalization prepares a workspace capture.
-    pub(crate) fn persist_finalization_entry(
-        &mut self,
-        exchange: &mut Exchange,
-        outcome: crate::session::ExchangeOutcome,
-        now_ms: i64,
-    ) -> Result<()> {
-        exchange.commit_begin_finalization(outcome, now_ms, |_, _| Ok(()))
-    }
-
+impl SessionState {
     /// Capture final-checkpoint authority and inputs after initial checkpoint collection.
     pub(crate) fn prepare_final_checkpoint(
         &mut self,
@@ -421,7 +411,7 @@ impl HarnessBroker {
         let observed_children = self.observed_children.settled_children(&interaction.id)?;
         fields.swap_into(interaction);
         let store = &mut self.store;
-        let committed = interaction.commit_finish(outcome, now, |settled, _| {
+        let committed = interaction.commit_finish(outcome, now, |settled| {
             if task_close {
                 decision = store.exchange_close_commit_with_children(
                     settled,
@@ -464,7 +454,7 @@ impl HarnessBroker {
         if let Some(events) = task_events {
             self.publish_task_close(decision, events)?;
         }
-        Ok(FinalCheckpointCommit::Committed(checkpoint_id))
+        Ok(FinalCheckpointCommit::Committed)
     }
 
     pub(super) fn task_owns_exchange_progress(&self, exchange: &Exchange) -> Result<bool> {
@@ -500,7 +490,7 @@ impl HarnessBroker {
         let exchange_id = exchange.record().id.clone();
         let observed_children = self.observed_children.settled_children(&exchange_id)?;
         let store = &mut self.store;
-        exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
+        exchange.commit_finish(outcome, self.clock.now_ms(), |closed| {
             if task_close {
                 decision = store.exchange_close_commit_with_children(
                     closed,
@@ -601,29 +591,28 @@ impl HarnessBroker {
         {
             transaction.inbox_claim = None;
             if let Some(exchange) = self.stopped_exchange.as_deref_mut() {
-                let mut absorb =
-                    |observation: crate::session::provider::session_execution::QueueItem| {
-                        let crate::session::provider::session_execution::QueueItem::Event(
-                            ref event @ crate::session::provider::HarnessEvent::Native {
-                                event: ref native,
-                                ..
-                            },
-                        ) = observation
-                        else {
-                            return;
-                        };
-                        if let Some(address) = native_turn_address(event)
-                            && address.scope.exchange_id.as_str() == exchange.id
-                            && let forge_provider_api::ProviderEvent::Turn {
-                                event: forge_provider_api::TurnEvent::Completed(completed),
-                                ..
-                            } = native.as_ref()
-                            && let Ok(Some(terminal)) =
-                                exchange.prepare_terminal_turn(&address, completed, now_ms)
-                        {
-                            exchange.apply_terminal_turn(&terminal);
-                        }
+                let mut absorb = |observation: crate::session::provider::events::QueueItem| {
+                    let crate::session::provider::events::QueueItem::Event(
+                        ref event @ crate::session::provider::HarnessEvent::Native {
+                            event: ref native,
+                            ..
+                        },
+                    ) = observation
+                    else {
+                        return;
                     };
+                    if let Some(address) = native_turn_address(event)
+                        && address.scope.exchange_id.as_str() == exchange.id
+                        && let forge_provider_api::ProviderEvent::Turn {
+                            event: forge_provider_api::TurnEvent::Completed(completed),
+                            ..
+                        } = native.as_ref()
+                        && let Ok(Some(terminal)) =
+                            exchange.prepare_terminal_turn(&address, completed, now_ms)
+                    {
+                        exchange.apply_terminal_turn(&terminal);
+                    }
+                };
                 for observation in transaction.pending_session_observations.drain(..) {
                     absorb(observation);
                 }
@@ -649,8 +638,8 @@ impl HarnessBroker {
         };
         let exchange_id = transaction.state.scope.exchange_id.as_str().to_owned();
         let mut boundary = None;
-        let mut inspect = |observation: crate::session::provider::session_execution::QueueItem| {
-            let crate::session::provider::session_execution::QueueItem::Event(
+        let mut inspect = |observation: crate::session::provider::events::QueueItem| {
+            let crate::session::provider::events::QueueItem::Event(
                 ref event @ crate::session::provider::HarnessEvent::Native {
                     event: ref native, ..
                 },

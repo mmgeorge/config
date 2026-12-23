@@ -430,7 +430,7 @@ async fn generate(
     let opened = observe_operation(
         &open_operation,
         &cancellation,
-        api::ProviderPhase::Preparation,
+        api::ProviderPhase::TransportSetup,
         api::FailureDisposition::Uncertain,
         provider.thread_open(
             open_operation.context(),
@@ -1172,8 +1172,8 @@ mod tests {
             let release = Arc::new(tokio::sync::Semaphore::new(0));
             let entered_worker = entered.clone();
             let release_worker = release.clone();
-            let descriptor = forge_test::provider::catalog().descriptor(
-                &forge_test::provider::catalog()
+            let descriptor = forge_provider_fixtures::catalog().descriptor(
+                &forge_provider_fixtures::catalog()
                     .nonselectable_id()
                     .expect("fixture identity"),
             )?;

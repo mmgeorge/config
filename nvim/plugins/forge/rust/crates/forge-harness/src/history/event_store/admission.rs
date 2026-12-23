@@ -36,7 +36,7 @@ impl SqliteStore {
         Ok(scope)
     }
 
-    /// Allocate a native successor without retaining the broker or history writer across dispatch.
+    /// Allocate a native successor without retaining the session state or history writer across dispatch.
     pub(crate) fn admit_provider_successor(
         root: &std::path::Path,
         request: ProviderRequest,

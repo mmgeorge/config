@@ -1,12 +1,10 @@
+use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::source::DocumentPair;
-use forge_diff::{
-    edit::{EditDirection, EditSelection},
-};
 use forge_git::{
     RepositoryPath,
     mutation::{MutationScope, OperationCompletion, OperationId},
-    prepared::PreparedWrites,
     repository::RepositoryState,
+    reservations::WriteReservations,
     store::RepositoryStore,
     test_support::{
         commit_index, git, head_commit, init_repository, set_config, set_identity, stage,
@@ -42,22 +40,35 @@ async fn fixture() -> (
 }
 
 #[tokio::test]
-async fn prepared_writes_are_single_use_and_close_releases_reservations() {
+async fn write_tokens_are_single_use_and_close_releases_reservations() {
     let (directory, store, _, writer) = fixture().await;
-    let first = PreparedWrites::new("first".into());
-    let other = PreparedWrites::new("other".into());
-    let prepare = || GitWriteAction::CreateBranch { name: "topic".into() };
-    let prepared = first.prepare(&writer, directory.path().to_owned(), prepare()).await.unwrap();
-    assert!(other.take(&prepared.intent).is_none());
-    drop(first.take(&prepared.intent).unwrap());
-    assert!(first.take(&prepared.intent).is_none());
+    let first = WriteReservations::new("first".into());
+    let other = WriteReservations::new("other".into());
+    let create_branch = || GitWriteAction::CreateBranch {
+        name: "topic".into(),
+    };
+    let reservation = first
+        .reserve(&writer, directory.path().to_owned(), create_branch())
+        .await
+        .unwrap();
+    assert!(other.take(&reservation.intent).is_none());
+    drop(first.take(&reservation.intent).unwrap());
+    assert!(first.take(&reservation.intent).is_none());
 
-    let pending = first.prepare(&writer, directory.path().to_owned(), prepare()).await.unwrap();
+    let pending = first
+        .reserve(&writer, directory.path().to_owned(), create_branch())
+        .await
+        .unwrap();
     let operation = OperationId::from_value(pending.operation_id).unwrap();
     assert!(store.writes.state(operation).is_some());
     first.close();
     assert!(first.take(&pending.intent).is_none());
-    assert!(first.prepare(&writer, directory.path().to_owned(), prepare()).await.is_err());
+    assert!(
+        first
+            .reserve(&writer, directory.path().to_owned(), create_branch())
+            .await
+            .is_err()
+    );
     assert!(store.writes.state(operation).is_none());
 }
 
@@ -419,21 +430,13 @@ fn scoped_patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -
     let source = |text: &str| {
         SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
     };
-    let analysis = DocumentPair::Both(
-        source(old),
-        source(new),
-    ).exact();
+    let analysis = DocumentPair::Both(source(old), source(new)).exact();
     let payload = (if reverse {
-        DocumentPair::Both(
-            source(replacement),
-            source(new),
-        )
+        DocumentPair::Both(source(replacement), source(new))
     } else {
-        DocumentPair::Both(
-            source(old),
-            source(replacement),
-        )
-    }).exact();
+        DocumentPair::Both(source(old), source(replacement))
+    })
+    .exact();
     let scoped = EditSelection::capture(
         &payload,
         &payload

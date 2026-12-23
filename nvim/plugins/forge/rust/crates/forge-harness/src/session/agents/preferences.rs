@@ -287,10 +287,10 @@ mod tests {
                 value: value.map(Into::into),
             })
         };
-        let mut cedar = forge_test::model("cedar");
+        let mut cedar = forge_provider_fixtures::model("cedar");
         cedar.is_default = true;
         cedar.reasoning = vec!["low".into()];
-        let mut pine = forge_test::model("pine");
+        let mut pine = forge_provider_fixtures::model("pine");
         pine.reasoning = vec!["high".into()];
         let models = [cedar, pine];
         inspect(edit(Field::Effort, Some("high")), &models)?;

@@ -24,9 +24,8 @@ fn detached_exchange_leaves_check_setup_available_without_settlement() -> Result
     crate::history::SqliteStore::write_event_check_setup(&transaction, &exchange)?;
     transaction.commit()?;
     store.lock_session(&exchange.session_id, "replacement")?;
-    let state = store.current_exchange_state(&exchange.session_id)?;
     assert_eq!(
-        state.follow_up_check_setup(),
+        store.follow_up_check_setup(&exchange.session_id)?,
         Some((CheckSetupState::Reviewed, exchange.created_at_ms))
     );
     assert!(

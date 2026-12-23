@@ -2,31 +2,29 @@
 
 use crate::session::input::{
     InputDelivery, InputIntent, InputMessage, InputPurpose, InputPurposeExt, InputSnapshot,
-    SteeringSelection,
 };
 use crate::session::questions::QuestionController;
 
-/// Describe delivery progress without giving readiness observers execution capabilities.
+/// Tell the scheduler which change can unblock its next run.
 #[derive(Clone, Copy)]
-pub(crate) enum InputReadiness {
-    /// The owner claimed and retained a delivery pipeline.
+pub(crate) enum ScheduleResult {
+    /// The session started work and may have more to schedule.
     Started,
     /// An occupied execution-admission permit can wake the scheduler when released.
     /// A free permit alone never proves that a retained native invocation is idle.
-    WaitExecution,
+    WaitForTurn,
+    /// The queue has no eligible task, question, or composer message. Consider deferred checks.
+    QueueEmpty,
     /// Another command, gate, ordering permit, or revision prevents admission.
     Waiting,
 }
 
-/// Distinguish declined readiness from failed durable admission or lost intake observation.
+/// Report why a session could not process its next message.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InputOfferError {
-    /// Failed owner storage certification blocks any further input mutation.
-    #[error("input state cannot be certified after owner storage failure")]
-    StateUnavailable,
-    #[error("exchange owner closed before input readiness intake")]
+pub(crate) enum ScheduleError {
+    #[error("session owner closed before processing the message")]
     OwnerClosed,
-    #[error("input readiness result was not observed")]
+    #[error("message delivery result was not observed")]
     ObservationLost,
     #[error("input admission could not read or commit queue state")]
     Queue(#[source] crate::error::HarnessError),
@@ -34,11 +32,10 @@ pub(crate) enum InputOfferError {
     Authority(#[source] crate::session::input::InputAuthorityError),
 }
 
-impl InputOfferError {
+impl ScheduleError {
     /// Get a bounded readiness failure code without exposing receipt or native protocol data.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::StateUnavailable => "input_state_unavailable",
             Self::OwnerClosed => "input_owner_closed",
             Self::ObservationLost => "input_offer_observation_lost",
             Self::Queue(_) => "input_queue_unavailable",
@@ -56,7 +53,7 @@ pub(crate) enum InputQueuePolicy {
 }
 
 /// Describe the next queued input and the gates that can hold it.
-pub(crate) enum PendingInput {
+pub(crate) enum PendingInput<'a> {
     /// No unfinished queued input remains; task/check completion may be considered separately.
     Empty,
     /// Delivery evidence, reservations, or required questions block this queue.
@@ -64,22 +61,18 @@ pub(crate) enum PendingInput {
     /// Queued drafts must wait for execution to become available.
     WaitExecution,
     /// The observed queued revision is eligible for owner revalidation, not yet claimed.
-    Ready(Box<InputMessage>),
+    Ready(&'a InputMessage),
 }
-/// Hold the session facts that keep a queued message from starting a turn of its own.
-///
-/// The owner applies these gates when it is offered a message, and the status projection applies
-/// them when it predicts that offer, so the two cannot disagree about which message starts.
+/// Use the same conditions to display the next turn and to start it.
 #[derive(Clone, Copy)]
-pub(crate) struct TurnOfferGates {
+pub(crate) struct InputReadiness {
     pub checks_running: bool,
     pub has_approval: bool,
     pub has_elicitation: bool,
 }
 
-impl TurnOfferGates {
-    /// Get whether `message` may start its own turn while these facts hold.
-    pub(crate) fn admit(self, message: &InputMessage) -> bool {
+impl InputReadiness {
+    pub(crate) fn can_start_turn(self, message: &InputMessage) -> bool {
         let held_for_checks = self.checks_running
             && !message.is_direct_prompt()
             && !matches!(
@@ -95,14 +88,14 @@ impl TurnOfferGates {
 pub(crate) fn questions_block_task_work(
     input: &InputSnapshot,
     questions: &QuestionController,
-) -> Result<bool, InputOfferError> {
+) -> Result<bool, ScheduleError> {
     Ok(questions
         .snapshot()
-        .map_err(InputOfferError::Queue)?
+        .map_err(ScheduleError::Queue)?
         .required_pending()
         || questions
             .replies_block_work()
-            .map_err(InputOfferError::Queue)?
+            .map_err(ScheduleError::Queue)?
         || input.messages.iter().any(|message| {
             matches!(
                 message.purpose,
@@ -112,88 +105,72 @@ pub(crate) fn questions_block_task_work(
 }
 
 /// Select one candidate for queue status and owner intake using the same priority rules.
-pub(crate) fn select_pending_input(
-    mut input: InputSnapshot,
+pub(crate) fn select_pending_input<'a>(
+    input: &'a InputSnapshot,
     questions: &QuestionController,
     policy: InputQueuePolicy,
-) -> Result<PendingInput, InputOfferError> {
+) -> Result<PendingInput<'a>, ScheduleError> {
     if matches!(policy, InputQueuePolicy::AllowSteering) {
         return match input.select_steering() {
-            SteeringSelection::Ready(index) => Ok(PendingInput::Ready(Box::new(
-                input.messages.swap_remove(index),
-            ))),
-            SteeringSelection::Empty if input.suspended => Ok(PendingInput::Waiting),
-            SteeringSelection::Empty
-                if input.messages.iter().any(|message| {
-                    !matches!(
-                        message.delivery(),
-                        InputDelivery::Delivering | InputDelivery::Accepted
-                    )
-                }) =>
-            {
-                Ok(PendingInput::WaitExecution)
-            }
-            SteeringSelection::Empty => Ok(PendingInput::Empty),
-        };
-    }
-    let questions_block_work = questions_block_task_work(&input, questions)?;
-    let suspended = input.suspended;
-    let mut pending: Vec<_> = input
-        .messages
-        .into_iter()
-        .filter(|message| {
-            !message.is_stop_return()
-                && !matches!(
+            Some(index) => Ok(PendingInput::Ready(&input.messages[index])),
+            None if input.suspended => Ok(PendingInput::Waiting),
+            None if input.messages.iter().any(|message| {
+                !matches!(
                     message.delivery(),
                     InputDelivery::Delivering | InputDelivery::Accepted
                 )
-        })
-        .collect();
-    if suspended {
-        pending.retain(|message| message.purpose.runs_while_queue_paused());
-        if pending.is_empty() {
-            return Ok(PendingInput::Waiting);
-        }
+            }) =>
+            {
+                Ok(PendingInput::WaitExecution)
+            }
+            None => Ok(PendingInput::Empty),
+        };
     }
-    if pending.is_empty() {
-        return Ok(PendingInput::Empty);
-    }
-
+    let questions_block_work = questions_block_task_work(input, questions)?;
+    let mut pending = input.messages.iter().filter(|message| {
+        !message.is_stop_return()
+            && !matches!(
+                message.delivery(),
+                InputDelivery::Delivering | InputDelivery::Accepted
+            )
+            && (!input.suspended || message.purpose.runs_while_queue_paused())
+    });
     // Open direct input and question work before a task successor. Follow-ups wait for it.
-    let selected = pending
-        .iter()
-        .position(|message| {
-            (message.is_direct_prompt()
-                && message.delivery() == InputDelivery::Queued
-                && message.reservation().is_none())
-                || matches!(
-                    message.purpose,
-                    InputPurpose::Clarification { .. }
-                        | InputPurpose::Question { .. }
-                        | InputPurpose::QuestionContinuation { .. }
-                        | InputPurpose::ExplicitQuestionContinuation { .. }
-                )
-        })
-        .or_else(|| {
-            pending.iter().position(|message| {
-                matches!(
-                    message.purpose,
-                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-                ) && message.delivery() == InputDelivery::Queued
-                    && message.reservation().is_none()
-            })
-        })
-        .or_else(|| {
-            pending
-                .iter()
-                .position(|message| message.purpose.is_composer_input())
-        })
-        .unwrap_or(0);
-    let mut message = pending.remove(selected);
+    let Some(mut message) = pending.clone().min_by_key(|message| {
+        let queued = message.delivery() == InputDelivery::Queued && message.reservation().is_none();
+        if message.is_direct_prompt() && queued
+            || matches!(
+                message.purpose,
+                InputPurpose::Clarification { .. }
+                    | InputPurpose::Question { .. }
+                    | InputPurpose::QuestionContinuation { .. }
+                    | InputPurpose::ExplicitQuestionContinuation { .. }
+            )
+        {
+            0
+        } else if queued
+            && matches!(
+                message.purpose,
+                InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
+            )
+        {
+            1
+        } else if message.purpose.is_composer_input() {
+            2
+        } else {
+            3
+        }
+    }) else {
+        return Ok(if input.suspended {
+            PendingInput::Waiting
+        } else {
+            PendingInput::Empty
+        });
+    };
     if matches!(message.purpose, InputPurpose::QuestionContinuation { .. })
         && questions
             .snapshot()
-            .map_err(InputOfferError::Queue)?
+            .map_err(ScheduleError::Queue)?
             .required_pending()
     {
         return Ok(PendingInput::Waiting);
@@ -206,7 +183,7 @@ pub(crate) fn select_pending_input(
                 | InputPurpose::CheckResult { .. }
         )
     {
-        let Some(position) = pending.iter().position(|message| {
+        let Some(next) = pending.find(|message| {
             !matches!(
                 message.purpose,
                 InputPurpose::TaskEntry { .. }
@@ -216,13 +193,13 @@ pub(crate) fn select_pending_input(
         }) else {
             return Ok(PendingInput::Waiting);
         };
-        message = pending.remove(position);
+        message = next;
     }
 
     if message.delivery() != InputDelivery::Queued || message.reservation().is_some() {
         return Ok(PendingInput::Waiting);
     }
-    Ok(PendingInput::Ready(Box::new(message)))
+    Ok(PendingInput::Ready(message))
 }
 /// Report whether a user turn is about to start with no further user action.
 ///
@@ -233,8 +210,8 @@ pub(crate) fn select_pending_input(
 pub(crate) fn successor_turn_pending(
     input: InputSnapshot,
     questions: &QuestionController,
-    gates: TurnOfferGates,
-) -> Result<bool, InputOfferError> {
+    gates: InputReadiness,
+) -> Result<bool, ScheduleError> {
     let claimed = input.messages.iter().any(|message| {
         matches!(message.purpose, InputPurpose::User)
             && message.delivery() == InputDelivery::Delivering
@@ -244,7 +221,7 @@ pub(crate) fn successor_turn_pending(
         return Ok(true);
     }
     let PendingInput::Ready(selection) = select_pending_input(
-        input,
+        &input,
         questions,
         if gates.checks_running {
             InputQueuePolicy::AllowSteering
@@ -255,14 +232,7 @@ pub(crate) fn successor_turn_pending(
     else {
         return Ok(false);
     };
-    Ok(matches!(selection.purpose, InputPurpose::User) && gates.admit(&selection))
-}
-
-/// Name the automatic task work that follows a settled exchange without user action.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TaskSuccessor {
-    /// A task entry or continuation turn for the provider.
-    Turn,
+    Ok(matches!(selection.purpose, InputPurpose::User) && gates.can_start_turn(selection))
 }
 
 /// Report the task work the owner will start next from committed task authority.
@@ -274,40 +244,32 @@ pub(crate) fn task_successor_pending(
     task: Option<&crate::session::tasks::Task>,
     input: &InputSnapshot,
     questions: &QuestionController,
-    gates: TurnOfferGates,
+    gates: InputReadiness,
     source_complete: impl FnOnce(&crate::session::tasks::TaskTurnId) -> crate::error::Result<bool>,
-) -> Result<Option<TaskSuccessor>, InputOfferError> {
+) -> Result<bool, ScheduleError> {
     use crate::session::tasks::{TaskInputDelivery, TaskNextAction, TaskStatus};
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
-        return Ok(None);
+        return Ok(false);
     };
-    if gates.has_approval || questions_block_task_work(input, questions)? {
-        return Ok(None);
+    if gates.has_approval || questions_block_task_work(input, questions)? || gates.checks_running {
+        return Ok(false);
     }
     if task
         .entry
         .as_ref()
         .is_some_and(|entry| entry.delivery == TaskInputDelivery::Pending)
     {
-        return Ok(
-            (task.next_action() == TaskNextAction::Model && !gates.checks_running)
-                .then_some(TaskSuccessor::Turn),
-        );
+        return Ok(task.next_action() == TaskNextAction::Model);
     }
-    let Some((turn, _)) = task
-        .turn
-        .as_ref()
-        .and_then(|turn| turn.continuation.as_ref().map(|work| (turn, work)))
-        .filter(|(_, work)| work.delivery == TaskInputDelivery::Pending)
-    else {
-        return Ok(None);
+    let Some(turn) = task.turn.as_ref().filter(|turn| {
+        turn.continuation
+            .as_ref()
+            .is_some_and(|work| work.delivery == TaskInputDelivery::Pending)
+    }) else {
+        return Ok(false);
     };
     if task.next_action() != TaskNextAction::Model {
-        return Ok(None);
+        return Ok(false);
     }
-    let successor = TaskSuccessor::Turn;
-    if gates.checks_running || !source_complete(&turn.id).map_err(InputOfferError::Queue)? {
-        return Ok(None);
-    }
-    Ok(Some(successor))
+    source_complete(&turn.id).map_err(ScheduleError::Queue)
 }

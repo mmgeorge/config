@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl HarnessBroker {
+impl SessionState {
     /// Validate a retained goal request before acknowledging its callback.
     pub(super) fn validate_live_goal_request(
         &mut self,

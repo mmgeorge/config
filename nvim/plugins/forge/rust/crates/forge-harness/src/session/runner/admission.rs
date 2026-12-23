@@ -146,7 +146,7 @@ impl Session {
                 .inputs
                 .prompt
                 .as_ref()
-                .is_some_and(InputSend::preparing)
+                .is_some_and(InputSend::needs_session_control)
                 || next == Some(NextCommand::Cancel))
             && next.is_some()
             && turn.is_none_or(|turn| dispatch_allows_command(turn, queue_only));
@@ -177,7 +177,7 @@ impl Session {
         let ready = self.execution_state == ExecutionState::Ready;
         let commands_waiting = self.inbox.commands.next_command().is_some();
 
-        let turn_queued = !state.pending.is_empty();
+        let turn_queued = state.staged_turn.is_some();
         let input_active = self.inputs.prompt.is_some();
         let steering_active = !self.inputs.steering.is_empty();
         let command_closes_tools = command.is_some_and(ActiveCommand::closes_tool_admission);

@@ -54,7 +54,7 @@ impl Recovery {
         }
         // The bridge collects a refused attempt before returning either no-start result.
         match error.outcome() {
-            ProviderError::NotConsumed | ProviderError::PreparationFailed(_) => Self::Keep,
+            ProviderError::InputNotConsumed(_) => Self::Keep,
             _ => Self::ReplaceSession,
         }
     }
@@ -102,7 +102,7 @@ impl Recovery {
         }
     }
 
-    /// Fence work when a driver failure bypassed broker settlement.
+    /// Fence work when a driver failure bypassed session state settlement.
     pub(super) fn unsettled(error: &HarnessError) -> Self {
         match Self::foreground(error) {
             Self::Keep | Self::Interrupt => Self::ReplaceSession,
@@ -164,10 +164,10 @@ impl Recovery {
             };
         }
         match error.outcome() {
-            Error::NotConsumed | Error::Unsupported(_) => Self::Keep,
-            Error::PreparationFailed(cause) => Self::provider(cause),
+            Error::InputNotConsumed(None) | Error::Unsupported(_) => Self::Keep,
+            Error::InputNotConsumed(Some(cause)) => Self::provider(cause),
             Error::Combined { primary, secondary } => Self::collection_failed(primary, secondary),
-            Error::PreparationCleanup { cause, cleanup } => {
+            Error::OperationAndCleanupFailed { cause, cleanup } => {
                 Self::collection_failed(cause, std::slice::from_ref(cleanup.as_ref()))
             }
             Error::Cleanup(report) => report.origin().map_or(Self::ReplaceSession, |origin| {

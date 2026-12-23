@@ -1,7 +1,3 @@
-use super::audit::PlanAudit;
-use super::deviation::{PlanDeviation, PlanDeviationDisposition};
-use super::scheduler::{PlanScheduler, PlanTaskState};
-use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 /// Defines one durable terminal outcome for an accepted plan execution.
@@ -46,73 +42,4 @@ pub struct PlanResolutionRecord {
     pub deviation_ids: Vec<String>,
     pub audit_id: String,
     pub resolved_at_ms: i64,
-}
-
-/// Borrows the task, deviation, and audit evidence used to resolve one plan execution.
-pub struct PlanResolutionEvidence<'a> {
-    pub scheduler: &'a PlanScheduler,
-    pub deviation_list: &'a [PlanDeviation],
-    pub audit: &'a PlanAudit,
-}
-
-/// Build one outcome-specific terminal event after its audit exists.
-pub fn build_plan_resolution(
-    id: String,
-    session_id: String,
-    accepted_revision: u32,
-    kind: PlanResolutionKind,
-    evidence: PlanResolutionEvidence<'_>,
-    resolved_at_ms: i64,
-) -> Result<PlanResolutionRecord> {
-    let PlanResolutionEvidence {
-        scheduler,
-        deviation_list,
-        audit,
-    } = evidence;
-    if kind == PlanResolutionKind::Completed {
-        crate::error::ensure!(
-            scheduler.is_complete(),
-            "completed resolution requires every task"
-        );
-        crate::error::ensure!(
-            !deviation_list
-                .iter()
-                .any(|deviation| deviation.disposition == PlanDeviationDisposition::Pending),
-            "completed resolution cannot contain pending deviations"
-        );
-    }
-    Ok(PlanResolutionRecord {
-        anchor: None,
-        id,
-        session_id,
-        plan_id: scheduler.plan_id.clone(),
-        execution_id: audit.execution_id.clone(),
-        accepted_revision,
-        kind,
-        task_summary: PlanTaskSummary {
-            completed: scheduler
-                .task
-                .iter()
-                .filter(|task| task.state == PlanTaskState::Complete)
-                .count() as u32,
-            blocked: scheduler
-                .task
-                .iter()
-                .filter(|task| task.state == PlanTaskState::Blocked)
-                .count() as u32,
-            total: scheduler.task.len() as u32,
-        },
-        test_summary: PlanTestSummary {
-            passed: audit.passed_tests,
-            failed: audit.failed_tests,
-            skipped: audit.skipped_tests,
-            not_run: audit.unrun_tests,
-        },
-        deviation_ids: deviation_list
-            .iter()
-            .map(|deviation| deviation.id.clone())
-            .collect(),
-        audit_id: audit.id.clone(),
-        resolved_at_ms,
-    })
 }

@@ -6,7 +6,7 @@ use crate::{
     turn::TurnOwner,
 };
 use forge_exchange::{
-    Exchange, ExchangeMetrics, TerminalTurn, ThreadUsageBaseline, UsageBreakdown, UsageMutation,
+    Exchange, ExchangeMetrics, ThreadUsageBaseline, UsageBreakdown, UsageMutation,
 };
 use forge_provider_api::{InvocationScope, ThreadId, TurnAddress, TurnId, TurnUsageReport};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -372,31 +372,6 @@ pub fn commit_child_usage(
     Ok(())
 }
 
-/// Persist a prepared completion and all affected turn totals in the caller's transaction.
-pub fn commit_completion(
-    connection: &Connection,
-    owner: TurnOwner<'_>,
-    terminal: &TerminalTurn,
-) -> Result<()> {
-    let reports = terminal
-        .usage
-        .records()
-        .map(|(slot, _, report)| (slot, report))
-        .collect();
-    let completion = terminal
-        .usage
-        .duration()
-        .map(|(position, duration)| -> Result<_> {
-            Ok((
-                i64::try_from(position)?,
-                duration.map(i64::try_from).transpose()?,
-            ))
-        })
-        .transpose()?;
-    write_prepared_usage(connection, owner, &reports, completion)?;
-    write_breakdowns(connection, owner.exchange_id, terminal.usage.breakdowns())
-}
-
 pub fn commit_report(
     connection: &Connection,
     owner: TurnOwner<'_>,
@@ -423,34 +398,6 @@ pub fn commit_report(
     ensure!(changed == 1, "usage report changed its durable predecessor");
     write_elapsed(connection, owner, elapsed_ms)?;
     write_breakdowns(connection, owner.exchange_id, mutation.breakdowns())
-}
-
-fn write_prepared_usage(
-    connection: &Connection,
-    owner: TurnOwner<'_>,
-    reports: &BTreeMap<usize, &TurnUsageReport>,
-    completion: Option<(i64, Option<i64>)>,
-) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "turn usage requires a transaction"
-    );
-    let exchange_id = row_id(owner.exchange_id)?;
-    if !reports.is_empty() || completion.is_some() {
-        let changed = connection.execute(
-            "UPDATE turn SET
-                 usage_reports_json = json_patch(usage_reports_json, ?3),
-                 usage_completion_position = coalesce(?4, usage_completion_position),
-                 usage_completion_duration_ms = CASE
-                      WHEN ?4 IS NULL THEN usage_completion_duration_ms ELSE ?5 END
-             WHERE id = ?1 AND exchange_id = ?2
-               AND (?4 IS NULL OR usage_completion_position IS NULL OR usage_completion_position = ?4)",
-            params![row_id(owner.turn_id)?, exchange_id, encode_reports(reports)?,
-                completion.map(|(position, _)| position), completion.and_then(|(_, duration)| duration)],
-        )?;
-        ensure!(changed == 1, "turn usage lost its admitted owner");
-    }
-    Ok(())
 }
 
 fn write_elapsed(connection: &Connection, owner: TurnOwner<'_>, elapsed_ms: u64) -> Result<()> {

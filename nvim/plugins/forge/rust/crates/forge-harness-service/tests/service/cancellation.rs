@@ -6,7 +6,7 @@ use serde::Deserialize;
 /// Undo rewinds native history without replaying the retained exchange into the next prompt.
 #[tokio::test]
 async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let kept = test.chat("Keep this exchange").await?;
     let removed = test.chat("Roll back this exchange").await?;
     let client = &mut test.client;
@@ -79,7 +79,7 @@ fn supplied<'de, D: serde::Deserializer<'de>>(
 /// the exchange in the history the next editor opens.
 #[tokio::test]
 async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let session = &test.session;
     let store = &test.store;
@@ -141,9 +141,10 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     let state = test.state.clone();
     let session = session.clone();
     test.shutdown().await?;
-    let mut reopened = forge_test::Test::new()
+    let mut reopened = forge_test::SessionFixture::builder()
         .state(state)
         .resume(session.clone())
+        .open()
         .await?;
     let exchanges = reopened
         .client

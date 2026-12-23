@@ -1,6 +1,5 @@
 local rpc = require("forge.rpc")
 local client = require("forge.client")
-local input_rpc = require("forge.rpc.input")
 local command = require("forge.command")
 
 local M = {}
@@ -56,67 +55,13 @@ local M = {}
 ---@field stream_id string
 ---@field target? "prompt"|"summary" Exchange row for a prompt or live activity. Answers use their stream.
 
----Locate the row in the attached transcript, including answers still streaming.
----@param message ForgeInlineMessageAddress
----@param transcript table
-local function message_row(message, transcript)
-  local exchange = message.exchange_id
-  local sequence = transcript.sequence
-  local function row(id)
-    local node = sequence.node[id]
-    if not node or node.entry.row_count == 0 then return end
-    local _, offset = sequence:position(id)
-    return require("forge.buffer").physical_row(transcript, offset) + 1
-  end
-  if message.target then
-    return row(exchange .. ":" .. message.target) or row(exchange .. ":prompt")
-  end
-  -- Live and saved answers share the provider turn's content block identity.
-  local item, turn = message.stream_id:match("^message:((.+):message:%d+)$")
-  if turn then return row(turn .. ":content:" .. item) end
-end
+local open_discussion
 
----@param message ForgeInlineMessageAddress
----@param source integer
-local function discussion_destination(message, source)
-  local buffer = vim.api.nvim_win_get_buf(source)
-  local function focus(window, transcript)
-    if not vim.api.nvim_win_is_valid(source) or vim.api.nvim_win_get_buf(source) ~= buffer
-      or not window or not vim.api.nvim_win_is_valid(window)
-      or vim.api.nvim_win_get_tabpage(window) ~= vim.api.nvim_get_current_tabpage()
-      or vim.api.nvim_win_get_buf(window) ~= transcript.buffer then return end
-    local jump = require("forge.infra.jump")
-    jump.link(window, jump.push(source))
-    vim.api.nvim_set_current_win(window)
-    local row = message_row(message, transcript)
-    if not row then return end
-    vim.api.nvim_win_set_cursor(window, { row, 0 })
-    vim.cmd("normal! zvzz")
-  end
-  local function live(state)
-    local presentation = state.presentation
-    if not presentation then return end
-    local selected = vim.api.nvim_get_current_win()
-    local function reveal()
-      if state.presentation ~= presentation or vim.api.nvim_get_current_win() ~= selected then return end
-      focus(state.transcript_win, presentation.transcript)
-    end
-    if presentation.timeline_key ~= "main" or state.selected_agent_run_id then
-      require("forge.views.harness.controller").select_agent("main", nil, state)
-      presentation.sync(reveal)
-    elseif presentation.ready then
-      reveal()
-    else
-      presentation.when_rendered(function(rendered)
-        if rendered then vim.schedule(reveal) end
-      end)
-    end
-  end
-  return { open_mode = "tab", on_open = live, on_saved = function(view)
-    focus(assert(view.destination).window, view.transcript)
-  end }
+---Register the editor operation that opens a discussion from a card.
+---@param open fun(message: ForgeInlineMessageAddress, window: integer)
+function M.open_discussions_with(open)
+  open_discussion = open
 end
-
 ---Open the discussion even when the selected message has no visible row.
 ---@param window integer
 ---@return boolean
@@ -125,7 +70,7 @@ function M.jump(window)
   if comments.suggestion_at_cursor(window) then return false end
   local message = comments.message_at_cursor(window)
   if not message then return false end
-  require("forge.views.harness.session_navigation").resume(message.session_id, discussion_destination(message, window))
+  assert(open_discussion)(message, window)
   return true
 end
 
@@ -425,7 +370,7 @@ function M.send(thread, draft, done, selection, provider)
     done(failure, sent, input_id)
   end
   local function submit(params)
-    input_rpc.apply(link.fork_session_id, params,
+    rpc.active.input_apply(link.fork_session_id, params,
       function(result, failure, detail)
         if not result and not failure then failure = "Harness did not acknowledge the discussion input" end
         failure = result and type(result.error) == "string" and result.error or failure
@@ -453,7 +398,7 @@ function M.send(thread, draft, done, selection, provider)
     end
     if provider then link.provider = provider end
     if thread.uncertain then submit(thread.uncertain) return end
-    input_rpc.get(link.fork_session_id,
+    rpc.active.input_get(link.fork_session_id, {},
       function(queue, queue_failure)
         if queue_failure or not queue or type(queue.control_revision) ~= "number" then
           finish(queue_failure or "Harness discussion input state is missing")
@@ -462,7 +407,7 @@ function M.send(thread, draft, done, selection, provider)
         local text = draft.text
         if not thread.opened and source.context then text = text .. "\n\nSource context\n" .. source.context end
         local input_id = thread.opened and command.identity() or link.opening_input_id
-        submit(input_rpc.operation(queue, { kind = "submit", message = {
+        submit(command.input_request(queue, { kind = "submit", message = {
             id = input_id, text = text, attachments = draft.attachments, intent = "auto",
             authored = { text = draft.text, attachments = draft.attachments },
             config = selection,

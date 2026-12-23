@@ -1,8 +1,8 @@
-//! Apply one owned foreground signal under the broker's short state lock.
+//! Apply one owned foreground signal under the session state's short state lock.
 
 use crate::session::state::*;
 
-impl HarnessBroker {
+impl SessionState {
     /// Route one admitted signal to its owner-checked state transition.
     pub(crate) fn step_foreground(
         &mut self,
@@ -306,15 +306,14 @@ impl HarnessBroker {
                         crate::HarnessError::Poisoned("session presentation lock poisoned")
                     })?
                     .revision();
-                let update = SessionUpdate::DocumentChanged {
-                    patch: TimelinePatch {
+                let update = SessionUpdate::DocumentChanged(
+                    crate::session::updates::stream::TimelineChange {
                         session_id: self.session.id.clone(),
                         base_revision: revision,
                         revision,
-                        operation: Vec::new(),
                         status: None,
                     },
-                };
+                );
                 let delivery =
                     self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
                 if delivery.events.is_empty() {
@@ -615,7 +614,7 @@ impl HarnessBroker {
     }
 
     /// Pause the exchange clock while the user owes an answer, and stop native work for a newly
-    /// required question without holding broker state.
+    /// required question without holding session state.
     ///
     /// A question whose answer resumes a waiting tool, or that the turn must stop for, leaves the
     /// model idle until the user answers, so it suspends the clock as an approval does.
@@ -661,7 +660,7 @@ impl HarnessBroker {
         transaction.question_enabled = false;
         transaction.question_stop_pending = true;
         Ok(ForegroundAction::Effect(ForegroundJob::QuestionStop {
-            provider: self.provider.clone(),
+            provider: self.provider_runtime.provider.clone(),
             engine: transaction.engine.clone(),
             scope: transaction
                 .engine
@@ -684,7 +683,7 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
     ) -> Result<ForegroundAction> {
         self.collect_foreground_observations(transaction)?;
-        let mut combined: Option<PendingProviderDelivery> = None;
+        let mut combined: Option<PendingUpdates> = None;
         while let Some(observation) = transaction.pending_session_observations.pop_front() {
             if todos::observe(self, transaction, &observation) {
                 continue;
@@ -722,12 +721,12 @@ impl HarnessBroker {
             } else {
                 let mut events = Vec::new();
                 let applied = match &observation {
-                    crate::session::provider::session_execution::QueueItem::HostFileChange {
+                    crate::session::provider::events::QueueItem::HostFileChange {
                         binding_id,
                         scope,
                         change,
                     } => Some(self.apply_observed_file_change(binding_id, scope, change)?),
-                    crate::session::provider::session_execution::QueueItem::Event(
+                    crate::session::provider::events::QueueItem::Event(
                         crate::session::provider::HarnessEvent::Native {
                             scope,
                             event: native_event,
@@ -745,10 +744,8 @@ impl HarnessBroker {
                         );
                         None
                     }
-                    crate::session::provider::session_execution::QueueItem::Event(_)
-                    | crate::session::provider::session_execution::QueueItem::InputAcceptance {
-                        ..
-                    } => {
+                    crate::session::provider::events::QueueItem::Event(_)
+                    | crate::session::provider::events::QueueItem::InputAcceptance { .. } => {
                         events.extend(self.observe_session_event(observation)?);
                         None
                     }
@@ -808,7 +805,7 @@ impl HarnessBroker {
         {
             match transaction.native.events.try_next() {
                 Ok(Some(event)) => {
-                    crate::session::provider::session_execution::QueueItem::retain_in(
+                    crate::session::provider::events::QueueItem::retain_in(
                         &mut transaction.pending_session_observations,
                         event,
                     );
@@ -832,7 +829,7 @@ impl HarnessBroker {
                         transaction.inbox_claim = None;
                     }
                     for event in events {
-                        crate::session::provider::session_execution::QueueItem::retain_in(
+                        crate::session::provider::events::QueueItem::retain_in(
                             &mut transaction.pending_session_observations,
                             event,
                         );
@@ -894,14 +891,11 @@ impl HarnessBroker {
     }
 }
 
-fn merge_provider_delivery(
-    combined: &mut Option<PendingProviderDelivery>,
-    mut next: PendingProviderDelivery,
-) {
+fn merge_provider_delivery(combined: &mut Option<PendingUpdates>, mut next: PendingUpdates) {
     if next.edits.is_none() && next.updates.is_empty() && next.events.is_empty() {
         return;
     }
-    let target = combined.get_or_insert_with(|| PendingProviderDelivery {
+    let target = combined.get_or_insert_with(|| PendingUpdates {
         edits: None,
         sink: next.sink.clone(),
         updates: Vec::new(),
@@ -920,29 +914,18 @@ fn merge_provider_delivery(
 }
 
 fn push_coalesced_update(updates: &mut Vec<SessionUpdate>, update: SessionUpdate) {
-    let SessionUpdate::DocumentChanged { patch } = update else {
+    let SessionUpdate::DocumentChanged(change) = update else {
         updates.push(update);
         return;
     };
-    if let Some(SessionUpdate::DocumentChanged { patch: prev }) = updates.last_mut()
-        && !patch_is_handoff(prev)
+    if let Some(SessionUpdate::DocumentChanged(previous)) = updates.last_mut()
+        && !previous.is_handoff()
     {
-        prev.revision = prev.revision.max(patch.revision);
-        prev.operation.clear();
-        if patch.status.is_some() {
-            prev.status = patch.status;
+        previous.revision = previous.revision.max(change.revision);
+        if change.status.is_some() {
+            previous.status = change.status;
         }
         return;
     }
-    updates.push(SessionUpdate::DocumentChanged { patch });
-}
-
-fn patch_is_handoff(patch: &TimelinePatch) -> bool {
-    matches!(
-        patch.notification().status(),
-        Some(crate::session::state_machine::SessionPhase::Working {
-            activity: crate::session::state_machine::WorkflowActivity::HandingOff,
-            ..
-        })
-    )
+    updates.push(SessionUpdate::DocumentChanged(change));
 }

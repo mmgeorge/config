@@ -33,13 +33,6 @@ enum Completion {
     },
 }
 
-/// Recognize caller compaction intent without exposing native cleanup or continuation stages.
-pub(super) fn handles(request: &Request) -> bool {
-    request.method == "session.active.compact"
-        || request.method == "session.active.command.apply"
-            && requested_action(request) == Some("compact")
-}
-
 /// Decode only caller intent and idempotency metadata; lifecycle flags are rejected.
 pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     #[derive(serde::Deserialize)]

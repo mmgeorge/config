@@ -83,38 +83,18 @@ pub(crate) fn saved_request(
 #[serde(untagged)]
 pub(crate) enum ObservationReply {
     Saved(Box<saved::SavedReply>),
-    State(Box<BrokerSnapshot>),
+    State(Box<LiveSessionSnapshot>),
     Task(Option<Box<crate::session::tasks::Task>>),
-    Sessions(Vec<crate::history::ListedSession>),
     Renamed(Box<HarnessSession>),
-    Deleted(crate::protocol::session::DeletedSession),
     Preview(crate::protocol::rollback::RestorePreview),
     Recovery(Option<crate::protocol::rollback::RestoreProgress>),
     Recorded(crate::protocol::session::RecordedPrompt),
-    Permission(crate::protocol::settings::PermissionDocument),
 }
 
-pub(crate) struct InputReadiness {
-    pub session: crate::history::admission::AdmissionSession,
-    pub has_elicitation: bool,
-    pub has_approval: bool,
-    pub checks_running: bool,
-    pub native_steer: bool,
-}
-
-impl InputReadiness {
-    /// Get the facts that hold a queued message back from starting a turn of its own.
-    pub(crate) fn turn_offer_gates(&self) -> crate::session::input::TurnOfferGates {
-        crate::session::input::TurnOfferGates {
-            checks_running: self.checks_running,
-            has_approval: self.has_approval,
-            has_elicitation: self.has_elicitation,
-        }
-    }
-}
+use crate::session::input::InputReadiness;
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
-pub(crate) struct BrokerObserver {
+pub(crate) struct SessionObserver {
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     pub(super) presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     pub(crate) input: Arc<crate::session::input::SessionInputQueue>,
@@ -143,7 +123,6 @@ pub(crate) struct BrokerObserver {
     pub(super) reserved_session: RwLock<Option<HarnessSession>>,
     pub(crate) plan_file: Arc<PlanFileStore>,
     pub(super) permission_coordinator: Arc<PermissionCoordinator>,
-    pub(super) permission_store: Arc<RwLock<PermissionStore>>,
     pub(super) check_runner: Arc<crate::session::checks::CheckSupervisor>,
 }
 
@@ -253,7 +232,7 @@ impl ObservationMetadata {
     }
 }
 
-impl BrokerObserver {
+impl SessionObserver {
     pub(super) fn creation_committed(&self) -> Result<()> {
         self.reserved_session
             .write()
@@ -356,12 +335,6 @@ impl BrokerObserver {
     }
     pub(crate) fn input_readiness(&self) -> Result<InputReadiness> {
         let state = self.admission.snapshot()?;
-        let metadata = self
-            .metadata
-            .read()
-            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
-            .clone();
-        let native_steer = metadata.capability.native_steer;
         let mut has_approval = false;
         for approval in self.permission_coordinator.pending_list()? {
             if let Some(id) = approval.exchange_id {
@@ -369,11 +342,9 @@ impl BrokerObserver {
             }
         }
         Ok(InputReadiness {
-            session: state.session.clone(),
             has_elicitation: state.has_elicitation,
             has_approval,
             checks_running: self.check_runner.active()?.is_some(),
-            native_steer,
         })
     }
     /// Keep an idle phase working while the next turn or check run is about to start.
@@ -442,10 +413,9 @@ impl BrokerObserver {
         }
         // Unreadable admission state fails the owner's own offer, which reports it; no turn
         // starts, so the idle phase stands.
-        let Ok(readiness) = self.input_readiness() else {
+        let Ok(gates) = self.input_readiness() else {
             return Ok(status);
         };
-        let gates = readiness.turn_offer_gates();
         let task_successor = crate::session::input::task_successor_pending(
             task,
             &input,
@@ -453,19 +423,12 @@ impl BrokerObserver {
             gates,
             |turn| self.admission.task_source_complete(turn),
         )?;
-        let activity = match task_successor {
-            Some(crate::session::input::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
-            None if crate::session::input::successor_turn_pending(
-                input,
-                &self.questions,
-                gates,
-            )? =>
-            {
-                WorkflowActivity::HandingOff
-            }
-            None => return Ok(status),
-        };
-        Ok(hand_off(activity))
+        if task_successor
+            || crate::session::input::successor_turn_pending(input, &self.questions, gates)?
+        {
+            return Ok(hand_off(WorkflowActivity::HandingOff));
+        }
+        Ok(status)
     }
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
@@ -512,7 +475,7 @@ impl BrokerObserver {
     ) -> Result<HarnessSession> {
         crate::error::ensure!(
             request.session_id == self.session_id,
-            "session rename must target the owning broker"
+            "session rename must target the owning session"
         );
         let session = self.session_metadata.rename(
             request.name.trim(),
@@ -522,24 +485,6 @@ impl BrokerObserver {
         )?;
         self.publish_thread_name(None);
         Ok(session)
-    }
-
-    /// Deletes an inactive session while retaining its ownership lock through cleanup.
-    fn delete_session(
-        &self,
-        request: crate::protocol::session::DeleteSession,
-    ) -> Result<crate::protocol::session::DeletedSession> {
-        let session_id = request.session_id;
-        crate::error::ensure!(
-            session_id != self.session_id,
-            "cannot delete the active session"
-        );
-        let mut store = crate::history::writer::HistoryWriter::lease_for(&self.data_root)?;
-        store.delete_session(&session_id)?;
-        Ok(crate::protocol::session::DeletedSession {
-            deleted: session_id,
-            provider_session_preserved: true,
-        })
     }
 
     /// Reverse the persisted tui-test setting using the session owner's current selection.
@@ -578,16 +523,16 @@ impl BrokerObserver {
     }
 
     /// Reads current durable state together with the last published runtime metadata.
-    pub(crate) fn snapshot(&self) -> Result<BrokerSnapshot> {
+    pub(crate) fn snapshot(&self) -> Result<LiveSessionSnapshot> {
         self.read_snapshot(SnapshotSource::Timeline { retained: &[] })
     }
 
-    /// Read client state while the execution broker may be busy.
-    pub(crate) fn client_snapshot(&self) -> Result<BrokerSnapshot> {
+    /// Read client state while the execution session state may be busy.
+    pub(crate) fn client_snapshot(&self) -> Result<LiveSessionSnapshot> {
         self.read_snapshot(SnapshotSource::ClientState)
     }
 
-    fn read_snapshot(&self, source: SnapshotSource<'_>) -> Result<BrokerSnapshot> {
+    fn read_snapshot(&self, source: SnapshotSource<'_>) -> Result<LiveSessionSnapshot> {
         let store = crate::history::HistoryReader::current(&self.data_root)?;
         self.read_snapshot_from(&store, source)
     }
@@ -596,7 +541,7 @@ impl BrokerObserver {
         &self,
         store: &SqliteStore,
         source: SnapshotSource<'_>,
-    ) -> Result<BrokerSnapshot> {
+    ) -> Result<LiveSessionSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let reserved = self
             .reserved_session
@@ -639,10 +584,10 @@ impl BrokerObserver {
     }
 
     /// Read the complete agent catalog without reconstructing the root session timeline.
-    pub(super) fn agent_snapshot(&self, broker: &HarnessBroker) -> Result<AgentSnapshot> {
+    pub(super) fn agent_snapshot(&self, session_state: &SessionState) -> Result<AgentSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
-        let run = broker.agent_registry.list();
-        let summary = broker.saved_agent_summary.clone();
+        let run = session_state.agent_registry.list();
+        let summary = session_state.saved_agent_summary.clone();
         let mut projection = self
             .opening_projection
             .write()
@@ -655,7 +600,7 @@ impl BrokerObserver {
             projection.agent_summary.clone_from(&summary);
         }
         Ok(AgentSnapshot {
-            observed: broker.observed_children.timelines(),
+            observed: session_state.observed_children.timelines(),
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
             summary,
@@ -663,67 +608,73 @@ impl BrokerObserver {
         })
     }
 
-    pub(super) fn publish(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::Timeline { retained: &[] })
+    pub(super) fn publish(&self, session_state: &SessionState) -> Result<LiveSessionSnapshot> {
+        self.publish_snapshot(session_state, SnapshotSource::Timeline { retained: &[] })
     }
 
-    /// Publish the broker's current metadata and build the client state response.
-    pub(crate) fn publish_client_snapshot(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::ClientState)
+    /// Publish the session state's current metadata and build the client state response.
+    pub(crate) fn publish_client_snapshot(
+        &self,
+        session_state: &SessionState,
+    ) -> Result<LiveSessionSnapshot> {
+        self.publish_snapshot(session_state, SnapshotSource::ClientState)
     }
 
     /// Publish the execution state after a fresh root opening is already in the timeline.
     pub(super) fn publish_opening_state(
         &self,
-        broker: &HarnessBroker,
+        session_state: &SessionState,
         opening: &Exchange,
-    ) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::Opening(opening))
+    ) -> Result<LiveSessionSnapshot> {
+        self.publish_snapshot(session_state, SnapshotSource::Opening(opening))
     }
 
     /// Publish committed session state during a resident execution transition.
-    pub(crate) fn publish_resident(&self, broker: &HarnessBroker) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::Resident)
+    pub(crate) fn publish_resident(
+        &self,
+        session_state: &SessionState,
+    ) -> Result<LiveSessionSnapshot> {
+        self.publish_snapshot(session_state, SnapshotSource::Resident)
     }
 
     /// Refresh the local exchanges already attached to the live timeline.
     pub(super) fn reconcile(
         &self,
-        broker: &HarnessBroker,
+        session_state: &SessionState,
         retained: &[String],
-    ) -> Result<BrokerSnapshot> {
-        self.publish_snapshot(broker, SnapshotSource::OwnedTimeline { retained })
+    ) -> Result<LiveSessionSnapshot> {
+        self.publish_snapshot(session_state, SnapshotSource::OwnedTimeline { retained })
     }
 
     fn publish_snapshot(
         &self,
-        broker: &HarnessBroker,
+        session_state: &SessionState,
         source: SnapshotSource<'_>,
-    ) -> Result<BrokerSnapshot> {
+    ) -> Result<LiveSessionSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let metadata = ObservationMetadata {
             revision,
-            capability: broker.capability.clone(),
-            manifest: broker.latest_manifest.clone(),
-            active_wait: broker.active_wait_projection.clone(),
-            no_checkpoint: !broker.session.git_checkpoints_enabled()
-                || matches!(broker.workspace_kind, WorkspaceKind::Untracked(_)),
-            context_usage: broker.session.context_usage.clone(),
-            compaction_started_at_ms: broker.standalone_compaction_start(),
+            capability: session_state.capability.clone(),
+            manifest: session_state.latest_manifest.clone(),
+            active_wait: session_state.active_wait_projection.clone(),
+            no_checkpoint: !session_state.session.git_checkpoints_enabled()
+                || matches!(session_state.workspace_kind, WorkspaceKind::Untracked(_)),
+            context_usage: session_state.session.context_usage.clone(),
+            compaction_started_at_ms: session_state.standalone_compaction_start(),
         };
         let session = if matches!(
             source,
             SnapshotSource::Opening(_) | SnapshotSource::Resident
         ) {
-            broker.resident_session_view()?
+            session_state.resident_session_view()?
         } else {
-            broker.session_view()?
+            session_state.session_view()?
         };
-        let agents = broker.agent_registry.list();
-        let summary =
-            (broker.session.id == self.session_id).then(|| broker.saved_agent_summary.clone());
+        let agents = session_state.agent_registry.list();
+        let summary = (session_state.session.id == self.session_id)
+            .then(|| session_state.saved_agent_summary.clone());
         let mut result = self.build(
-            &broker.store,
+            &session_state.store,
             &session,
             &metadata,
             agents,
@@ -731,14 +682,14 @@ impl BrokerObserver {
             revision,
             source,
         )?;
-        if broker.session.id == self.session_id {
+        if session_state.session.id == self.session_id {
             // Opening and resident snapshots omit transcript bodies but must
             // preserve the same navigable destinations as an agent update.
             if result.agent.observed.is_empty() {
                 result
                     .agent
                     .observed
-                    .extend(broker.observed_children.timelines());
+                    .extend(session_state.observed_children.timelines());
             }
             let mut published = self
                 .metadata
@@ -763,7 +714,7 @@ impl BrokerObserver {
         resident_agent_summary: Option<std::collections::HashMap<String, AgentSummary>>,
         revision: u64,
         source: SnapshotSource<'_>,
-    ) -> Result<BrokerSnapshot> {
+    ) -> Result<LiveSessionSnapshot> {
         let (opening, retained, include_timeline, owned_timeline) = match source {
             SnapshotSource::Timeline { retained } => (None, retained, true, false),
             SnapshotSource::OwnedTimeline { retained } => (None, retained, true, true),
@@ -848,7 +799,7 @@ impl BrokerObserver {
                         // Child publication can run between Stop acknowledgement and the closing checkpoint.
                         let exchange = match acknowledged_stop(id)? {
                             Some(exchange) => Some(exchange),
-                            None => store.load_event_exchange_with_message_nodes(id)?,
+                            None => store.load_exchange(id)?,
                         };
                         interaction.extend(exchange);
                     }
@@ -859,9 +810,7 @@ impl BrokerObserver {
                 {
                     let exchange = match acknowledged_stop(&id)? {
                         Some(exchange) => Some(exchange),
-                        None if include_timeline => {
-                            store.load_event_exchange_with_message_nodes(&id)?
-                        }
+                        None if include_timeline => store.load_exchange(&id)?,
                         None => store.load_exchange_metadata(&id)?,
                     };
                     if let Some(exchange) = exchange {
@@ -1209,7 +1158,7 @@ impl BrokerObserver {
             self.subagent_tools.load(Ordering::Relaxed),
             self.lsp.enabled(&source_session.id),
         );
-        Ok(BrokerSnapshot {
+        Ok(LiveSessionSnapshot {
             activity: self
                 .activity
                 .read()
@@ -1356,19 +1305,9 @@ impl BrokerObserver {
                 })?;
                 ObservationReply::Task(task.map(Box::new))
             }
-            RuntimeMethod::SessionList => ObservationReply::Sessions(
-                self.list_session(
-                    request
-                        .decode_params::<Option<crate::protocol::session::ListSessions>>()?
-                        .unwrap_or_default(),
-                )?,
-            ),
             RuntimeMethod::SessionRename => {
                 ObservationReply::Renamed(Box::new(self.rename_session(request.decode_params()?)?))
             }
-            RuntimeMethod::SessionDelete => ObservationReply::Deleted(
-                self.delete_session(request.decode_params().context("session_id is required")?)?,
-            ),
             RuntimeMethod::SessionExchangeRollbackPreview => {
                 let store = crate::history::HistoryReader::current(&self.data_root)?;
                 #[derive(Deserialize)]
@@ -1419,38 +1358,9 @@ impl BrokerObserver {
             RuntimeMethod::SessionPromptHistoryRecord => {
                 ObservationReply::Recorded(self.record_prompt_history(request.decode_params()?)?)
             }
-            RuntimeMethod::PermissionsDocumentOpen => {
-                ObservationReply::Permission(self.open_permission_document()?)
-            }
-            RuntimeMethod::PermissionsDocumentSave => {
-                #[derive(Deserialize)]
-                struct PermissionSource {
-                    source: String,
-                }
-                let PermissionSource { source } = request.decode_params()?;
-                ObservationReply::Permission(self.save_permission_document(&source)?)
-            }
             _ => return Ok(None),
         };
         Ok(Some(result))
-    }
-
-    fn list_session(
-        &self,
-        params: crate::protocol::session::ListSessions,
-    ) -> Result<Vec<crate::history::ListedSession>> {
-        let store = crate::history::HistoryReader::current(&self.data_root)?;
-        let session = store
-            .load_session(&self.session_id)?
-            .context("observed session is missing")?;
-
-        store.list_user_session(
-            params.scope,
-            params
-                .workspace
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new(&session.workspace)),
-        )
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.
@@ -1461,29 +1371,6 @@ impl BrokerObserver {
         let mut store = crate::history::writer::HistoryWriter::lease_for(&self.data_root)?;
         store.record_prompt_history(&self.session_id, self.input.workspace(), &draft)?;
         Ok(crate::protocol::session::RecordedPrompt { recorded: true })
-    }
-
-    fn open_permission_document(&self) -> Result<crate::protocol::settings::PermissionDocument> {
-        let (path, source) = self
-            .permission_store
-            .read()
-            .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
-            .open();
-        Ok(crate::protocol::settings::PermissionDocument {
-            path: path.into(),
-            source,
-        })
-    }
-
-    fn save_permission_document(
-        &self,
-        source: &str,
-    ) -> Result<crate::protocol::settings::PermissionDocument> {
-        self.permission_store
-            .write()
-            .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
-            .save(source)?;
-        self.open_permission_document()
     }
 
     pub(crate) fn capture_plan_review(

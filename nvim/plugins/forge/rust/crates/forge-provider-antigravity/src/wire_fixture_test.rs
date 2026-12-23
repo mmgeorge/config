@@ -36,10 +36,7 @@ impl AcpHandler for IgnoreCallbacks {
     async fn notification(&self, _: &str, _: &Value) -> Result<(), super::AcpConnectionError> {
         Ok(())
     }
-    async fn request(
-        &self,
-        _: ClientRequest,
-    ) -> Result<ClientReply, super::AcpConnectionError> {
+    async fn request(&self, _: ClientRequest) -> Result<ClientReply, super::AcpConnectionError> {
         Err(super::AcpConnectionError::Configuration(
             "fixture did not expect a callback",
         ))
@@ -318,7 +315,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     tokio::pin!(late);
     assert!(matches!(
         futures_util::poll!(&mut late),
-        std::task::Poll::Ready(Err(ProviderError::NotConsumed))
+        std::task::Poll::Ready(Err(ProviderError::InputNotConsumed(None)))
     ));
     cancellation.notify(&fixture.connection, "fixture").unwrap();
     let second_end = second.await.unwrap();
@@ -385,7 +382,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
             .unwrap_err();
         match kind {
             AcpSubmission::Prompt => assert!(error.is_clean_cancellation()),
-            AcpSubmission::Steer => assert!(matches!(error, ProviderError::NotConsumed)),
+            AcpSubmission::Steer => assert!(matches!(error, ProviderError::InputNotConsumed(None))),
         }
         let state = receipt.state.lock().unwrap();
         assert!(state.rejected && !state.accepted && !state.failed);
@@ -447,7 +444,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
             None,
         )
         .await;
-    assert!(matches!(late, Err(ProviderError::NotConsumed)));
+    assert!(matches!(late, Err(ProviderError::InputNotConsumed(None))));
 
     let (original, steer) = tokio::join!(original, steer);
     assert_eq!(
@@ -515,16 +512,12 @@ impl AcpHandler for PendingPermissionCallbacks {
                 let _drop_notice = CallbackDropNotice(&self.withdrawn_dropped);
                 self.withdrawn_started.notify_one();
                 self.withdrawn_release.notified().await;
-                crate::tools::permission::permission_reply(Some(
-                    "withdrawn-choice",
-                ))
+                crate::tools::permission::permission_reply(Some("withdrawn-choice"))
             }
             "unrelated" => {
                 self.unrelated_started.notify_one();
                 self.unrelated_release.notified().await;
-                crate::tools::permission::permission_reply(Some(
-                    "fixture-choice",
-                ))
+                crate::tools::permission::permission_reply(Some("fixture-choice"))
             }
             _ => panic!("unexpected permission callback"),
         };

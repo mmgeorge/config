@@ -1,4 +1,4 @@
-//! Capture admission checkpoints outside broker ownership and commit under task authority.
+//! Capture admission checkpoints outside session state ownership and commit under task authority.
 
 use crate::session::state::*;
 
@@ -42,7 +42,7 @@ enum WorkspaceOwner {
 }
 
 impl AdmissionWorkspaceJob {
-    /// Collect the owned capture before returning its identity and outcome to the broker.
+    /// Collect the owned capture before returning its identity and outcome to the session state.
     pub(crate) async fn run(self) -> AdmissionWorkspaceResult {
         let Self {
             session_id,
@@ -77,7 +77,7 @@ impl AdmissionWorkspaceJob {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Prepare the next required workspace barrier before provider submission.
     pub(crate) fn prepare_foreground_workspace(
         &mut self,

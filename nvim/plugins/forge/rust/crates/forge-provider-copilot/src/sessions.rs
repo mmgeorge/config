@@ -5,8 +5,7 @@ use super::session::SessionOptions;
 use super::terminal::CopilotTerminalMonitor;
 use super::turn::CopilotTurnEvent;
 use crate::failure::{Context, Result};
-use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
-use forge_provider_api::permissions::ProviderPermissions;
+use forge_provider_api::control::ControlToolDefinition;
 use forge_provider_api::session::{McpLaunch, ResourceLease};
 use forge_provider_api::terminal::TerminalInventory;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
@@ -134,13 +133,11 @@ impl CopilotSessions {
         }
     }
 
-    /// Reuse or replace a native binding under one session's preparation lock.
+    /// Reuse or replace a native binding under the session slot's lock.
     pub async fn acquire<F, Fut, V>(
         &self,
         client: impl Future<Output = Result<(CopilotClient, Option<String>)>> + Send,
         selection: SessionSelection,
-        permissions: Arc<dyn ProviderPermissions>,
-        tools: Arc<dyn ProviderTools>,
         prepare: F,
         validate: V,
     ) -> Result<Arc<CopilotSession>>
@@ -165,16 +162,15 @@ impl CopilotSessions {
             .get(&selection.execution_owner)
             .cloned();
         if let Some(previous) = prior {
-            previous
-                .disconnect()
-                .await
-                .map_err(|cleanup| ProviderError::PreparationCleanup {
+            previous.disconnect().await.map_err(|cleanup| {
+                ProviderError::OperationAndCleanupFailed {
                     cause: Box::new(super::error::native_failure(
                         forge_provider_api::ProviderOperation::ThreadOpen,
                         forge_provider_api::ProviderFailureKind::Runtime,
                     )),
                     cleanup: Box::new(cleanup),
-                })?;
+                }
+            })?;
             self.provisional
                 .lock()
                 .map_err(|_| {
@@ -253,9 +249,7 @@ impl CopilotSessions {
         let native_operation = super::operation::current();
         let task = tokio::spawn(super::operation::scope(native_operation, async move {
             let _lease = worker_lease;
-            let session = Arc::new(
-                super::session::open(&client, options, permissions, tools, &correlation_id).await?,
-            );
+            let session = Arc::new(super::session::open(&client, options, &correlation_id).await?);
             provisional
                 .lock()
                 .map_err(|_| {
@@ -311,7 +305,7 @@ impl CopilotSessions {
                     )
                 });
                 if let Err(cleanup) = session.disconnect().await {
-                    return Err(ProviderError::PreparationCleanup {
+                    return Err(ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(cause),
                         cleanup: Box::new(cleanup),
                     }
@@ -836,7 +830,7 @@ impl CopilotSessions {
         let result = match super::operation::wait(task).await {
             Ok(result) => result,
             Err(_) => {
-                return Err(ProviderError::PreparationCleanup {
+                return Err(ProviderError::OperationAndCleanupFailed {
                     cause: Box::new(super::error::native_failure(
                         forge_provider_api::ProviderOperation::ThreadOpen,
                         forge_provider_api::ProviderFailureKind::Runtime,
@@ -856,7 +850,7 @@ impl CopilotSessions {
         match result {
             Ok(Ok(session)) => Ok(Some(session)),
             Ok(Err(error)) => {
-                if matches!(&error, ProviderError::PreparationCleanup { .. }) {
+                if matches!(&error, ProviderError::OperationAndCleanupFailed { .. }) {
                     self.failed_startups
                         .lock()
                         .map_err(|_| {
@@ -907,7 +901,7 @@ impl CopilotSessions {
             })?
             .get(key)
         {
-            return Err(ProviderError::PreparationCleanup {
+            return Err(ProviderError::OperationAndCleanupFailed {
                 cause: Box::new(error.as_ref().clone()),
                 cleanup: Box::new(super::error::native_failure(
                     forge_provider_api::ProviderOperation::TurnInterrupt,
@@ -942,11 +936,7 @@ impl CopilotSessions {
     }
 
     /// Join old observers and retire its native router while retaining every unfinished handle.
-    async fn disconnect(
-        &self,
-        key: &ThreadId,
-        active: &mut Option<SessionBinding>,
-    ) -> Result<()> {
+    async fn disconnect(&self, key: &ThreadId, active: &mut Option<SessionBinding>) -> Result<()> {
         let Some(binding) = active.as_mut() else {
             return Ok(());
         };

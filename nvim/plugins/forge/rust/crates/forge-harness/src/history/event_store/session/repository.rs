@@ -1,18 +1,21 @@
 use crate::error::{Context, Result, ensure};
 use crate::history::event_store::session::SessionProjection as _;
-use forge_history::session::metadata;
+use forge_history::fork;
+use forge_history::session::{metadata, row::SessionConfiguration};
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
 
 use crate::{
-    history::{ListedSession, SqliteStore, configuration::ConfigurationIntent, preferences},
+    history::{
+        ForkRecord, ListedSession, SqliteStore, configuration::ConfigurationIntent, preferences,
+    },
     protocol::session::SessionScope,
     session::rollback::ForkCheckpoints,
     session::tasks::Task,
     session::{ForkCreation, HarnessPreference, HarnessSession},
 };
 
-use super::super::{configuration, continuation, fork, fork_lineage, session};
+use super::super::{configuration, continuation, fork_lineage, session};
 use super::{SessionParent, SessionRow, SessionSettings, observation, record};
 
 type OpenSession = (
@@ -229,7 +232,7 @@ impl SqliteStore {
             );
         }
         exchanges.extend(
-            self.list_exchange_metadata(id)?
+            self.list_exchange(id)?
                 .into_iter()
                 .filter(|exchange| exchange.disposition() == HistoryDisposition::Current),
         );
@@ -720,14 +723,14 @@ impl SqliteStore {
     }
 
     /// Read the source and pin its checkpoint while the child is still provisional.
-    pub(crate) fn prepare_session_fork(
+    pub(crate) fn select_session_fork(
         &self,
         source_id: &str,
         child: &HarnessSession,
         creation: &ForkCreation,
         selected: Option<fork::Boundary<'_>>,
         resident: Option<&forge_history::fork::ResidentCheckpoint>,
-    ) -> Result<fork::PreparedSessionFork> {
+    ) -> Result<ForkRecord> {
         self.read_snapshot(|| {
             select_fork(
                 &self.connection,
@@ -743,14 +746,14 @@ impl SqliteStore {
     /// Publish the completed child and any discussion reservation in one transaction.
     pub(crate) fn commit_session_fork(
         &mut self,
-        prepared: fork::PreparedSessionFork,
+        fork: ForkRecord,
         creation: ForkCreation,
         native_id: Option<&str>,
     ) -> Result<String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = fork::commit(&transaction, prepared.0, native_id)?;
+        let row = fork::commit(&transaction, fork, native_id)?;
         reserve_fork_discussion(&transaction, &row.id, creation)?;
         transaction.commit()?;
         Ok(row.id)
@@ -759,15 +762,17 @@ impl SqliteStore {
     /// Commit a reserved interactive fork under its existing owner lease.
     pub(crate) fn commit_owned_fork(
         &mut self,
-        mut prepared: fork::PreparedSessionFork,
+        mut fork: ForkRecord,
         creation: ForkCreation,
         session: &HarnessSession,
         client_id: &str,
     ) -> Result<()> {
         let owner = self.session_owner(&session.id, client_id)?.clone();
-        prepared.apply(session);
+        let mut settings = SessionSettings::from(session);
+        settings.inherit(fork.child.settings.overrides());
+        fork.child.settings = settings;
         let id =
-            self.commit_session_fork(prepared, creation, session.provider_session_id.as_deref())?;
+            self.commit_session_fork(fork, creation, session.provider_session_id.as_deref())?;
         ensure!(
             id == session.id,
             "committed fork belongs to another session"
@@ -812,7 +817,7 @@ impl SqliteStore {
                 "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
             );
         }
-        let prepared = select_fork(
+        let fork = select_fork(
             &transaction,
             source_id,
             child,
@@ -820,7 +825,7 @@ impl SqliteStore {
             None,
             None,
         )?;
-        fork::commit(&transaction, prepared.0, None)?;
+        fork::commit(&transaction, fork, None)?;
         transaction.commit()?;
         drop(detached_source_lease);
         Ok(())
@@ -834,7 +839,7 @@ fn select_fork(
     creation: &ForkCreation,
     selected: Option<fork::Boundary<'_>>,
     resident: Option<&forge_history::fork::ResidentCheckpoint>,
-) -> Result<fork::PreparedSessionFork> {
+) -> Result<ForkRecord> {
     let default_boundary = match creation {
         ForkCreation::Continuation => fork::Boundary::Continuation,
         ForkCreation::InlineDiscussion {
@@ -871,8 +876,14 @@ fn select_fork(
             SessionParent::InlineDiscussion(Some(source_id.to_owned()))
         }
     };
-    let prepared = fork::prepare(connection, source_id, child, boundary)?;
-    Ok(fork::PreparedSessionFork::new(prepared))
+    let mut fork = fork::select_fork(connection, source_id, child, boundary)?;
+    let overrides = fork
+        .child
+        .settings
+        .overrides()
+        .map(|layer| crate::settings::SessionOverrides::read(layer).for_fork());
+    fork.child.settings.inherit(overrides);
+    Ok(fork)
 }
 
 fn reserve_fork_discussion(

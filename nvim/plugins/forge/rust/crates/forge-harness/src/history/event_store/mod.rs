@@ -14,28 +14,21 @@ pub(super) mod configuration;
 use forge_history::context_growth;
 /// Read a continued chat's source lineage into a `<handoff>` and decide whether it is still owed.
 mod continuation;
-mod execution;
-#[cfg(test)]
-pub(super) use execution::commit_message;
-#[cfg(test)]
-pub(super) use execution::{
-    commit_native_start, commit_resident_retained_terminal, commit_terminal,
-};
 mod exchange;
 mod exchange_summary;
+mod execution;
 pub(super) use exchange::host_effect::record as record_host_file_change;
 pub(super) use exchange::report::record as record_implementation_report;
-mod fork;
 use forge_history::fork_lineage;
 use forge_history::message;
-pub(crate) use fork::PreparedSessionFork;
 pub(crate) mod pending_messages;
 mod plan;
 mod projection;
 pub use projection::IndexedPlanPatch;
 pub(crate) use projection::display::fork_notice;
 pub(crate) use projection::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
+    DisplayView, DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, HistorySource,
+    render_resident_compaction,
 };
 pub use projection::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod prompt;
@@ -48,10 +41,8 @@ pub(crate) use settlement::{DeferredSteerRow, SettledObservedChild, SettlementPa
 #[cfg(test)]
 pub(super) mod state_code;
 mod steering;
-pub(crate) use steering::prepare_pending_steering;
+pub(in crate::history) use steering::prepare_pending_steering;
 pub(super) use steering::retain_accepted as retain_accepted_steering;
-#[cfg(test)]
-pub(super) use steering::{confirm_resumed_steering_at_start, retain_pending_steering};
 pub(super) mod tool;
 use forge_history::admitted_input;
 pub use tool::changes::IndexedFileChanges;

@@ -2,7 +2,7 @@
 nextest-version = { required = "0.9.98" }
 experimental = ["setup-scripts"]
 
-# Give each run its own temporary-directory root and build the seeded Git template that broker
+# Give each run its own temporary-directory root and build the seeded Git template that session
 # fixtures copy; see `fixture_root.nu`.
 [scripts.setup.fixture-root]
 command = "nu .config/fixture_root.nu"
@@ -39,12 +39,12 @@ threads-required = "num-test-threads"
 # Recovery captures multiple worktree checkpoints per case and replays them on disk.
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(=forge-harness-service) & binary(=service) & test(/^workflows::recovery::/)'
+filter = 'package(=forge-test) & binary(=service) & test(/^workflows::recovery::/)'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = '(package(=forge-harness-service) & binary(=service)) | (package(=forge-harness) & test(/^session::provider::bridge::tests::/))'
+filter = '(package(=forge-test) & binary(=service)) | (package(=forge-harness) & test(/^session::provider::bridge::tests::/))'
 test-group = 'session-storage'
 
 # Every package's tests create temporary directories, so every test gets the per-run root.
@@ -94,24 +94,24 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 filter = "package(=forge-checkpoint) & (test(/^capture::test::/) | binary(=checkpoint))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
-# Broker suite: these tests drive turns, child agents, plans and checks through the real broker
+# These tests drive turns, child agents, plans and checks through the session runtime
 # and the mock provider. Tests on a Git workspace also pay a real checkpoint capture before and
 # after every turn, which is how they verify rollback, resume and automatic checks. Each test
 # runs several such turns.
 [[profile.default.overrides]]
-filter = "package(forge-harness) & test(/^(broker|session::state)::/)"
+filter = "package(forge-harness) & test(/^(session_opening|session::state)::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # The service workflows and owner tests start the session runtime with its registry, SQLite
 # stores and mock provider. They guard ownership invariants that
 # lose work or leak a provider when broken: cancellation and configuration changes collect the
 # work they replace, closing one session preserves its siblings, observation never blocks the
-# foreground broker, and tasks start exactly once. Service tests take a median 0.65 s at eight
+# foreground session, and tasks start exactly once. Service tests take a median 0.65 s at eight
 # threads, and the multi-request ones take up to two seconds.
 [[profile.default.overrides]]
 filter = """
     (package(=forge-harness) & test(/^harness::sessions::/)) | \
-    (package(=forge-harness-service) & binary(=service) & (\
+    (package(=forge-test) & binary(=service) & (\
         test(=checks::check_deletion_preserves_other_definitions_and_rejects_stale_requests) | \
         test(=composer::composer_recall_seeks_one_draft_across_sessions) | \
         test(=lifecycle::initialization_reports_incomplete_current_schema) | \
@@ -130,5 +130,5 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Two real plan revisions share a file store. Only this workflow checks that refreshing
 # changed baselines preserves edits without restoring deleted proposals on resubmission.
 [[profile.default.overrides]]
-filter = "package(=forge-harness-service) & test(=workflows::planning::resubmission_refreshes_changed_sources_without_reviving_deleted_proposals)"
+filter = "package(=forge-test) & test(=workflows::planning::resubmission_refreshes_changed_sources_without_reviving_deleted_proposals)"
 slow-timeout = { period = "5s", terminate-after = 1 }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::ProviderRequest;
-use super::contract::{SubmissionInvocation, SubmittedInput};
+use super::contract::{SubmissionScope, SubmittedInput};
 use crate::error::{Context, Result, ensure};
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
 use serde::Serialize;
@@ -60,22 +60,17 @@ pub(crate) enum SubmissionRetirement {
     Accepted,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 /// Live request and handoff evidence for one input identity.
 pub struct SubmissionRecord {
     /// Identity for the current native send attempt.
     pub(crate) attempt_id: DeliveryAttemptId,
     /// Preserve history ownership across native retries.
-    #[serde(skip)]
     retention: InputRetention,
-    #[serde(default)]
     pub input_message_id: Option<String>,
     /// Exact task observation authority captured before this input can dispatch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_receipt: Option<crate::session::tasks::TaskReceiptPermit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    steering: Option<SteeringReceiptTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steering: Option<SteeringTarget>,
     retirement: Option<RetirementIntent>,
     /// Host-generated UUID, also used for native input correlation.
     pub id: String,
@@ -110,20 +105,20 @@ impl SubmissionRecord {
     }
 
     /// Get the exchange invocation that received this delivery attempt.
-    pub(crate) fn steering_target(
+    pub(crate) fn current_steering_attempt(
         &self,
     ) -> Option<(
         &forge_provider_api::InvocationScope,
-        super::session_execution::AcceptedInputDelivery,
+        forge_exchange::input::InputRoute,
     )> {
         self.steering
             .as_ref()
             .filter(|target| target.attempt == self.attempt_id)
-            .map(|target| (&target.scope, target.delivery))
+            .map(|target| (&target.scope, target.route))
     }
 
     /// Get whether the receipt originated in the steering lane before its current attempt.
-    pub(crate) fn has_steering_target(&self) -> bool {
+    pub(crate) fn has_steering_history(&self) -> bool {
         self.steering.is_some()
     }
 
@@ -148,8 +143,7 @@ impl SubmissionRecord {
 }
 
 /// Record why the live input owner retired an attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetirementIntent {
     ReturnToQueue,
     ReturnAfterStop,
@@ -158,11 +152,11 @@ enum RetirementIntent {
 }
 
 /// Bind steering evidence to the invocation and attempt whose transcript can record it.
-#[derive(Clone, Debug, Serialize)]
-struct SteeringReceiptTarget {
+#[derive(Clone, Debug)]
+struct SteeringTarget {
     attempt: DeliveryAttemptId,
     scope: forge_provider_api::InvocationScope,
-    delivery: super::session_execution::AcceptedInputDelivery,
+    route: forge_exchange::input::InputRoute,
 }
 
 /// Specify how the native attempt relates to the admitted input.
@@ -246,7 +240,7 @@ impl SubmissionStore {
             input_presented: tokio::sync::watch::channel(false).0,
             steering_queued: tokio::sync::watch::channel(false).0,
             dispatch_observer: Mutex::new(None),
-            dispatch: Mutex::new(None),
+            dispatch_workers: Mutex::new(DispatchWorkers::default()),
         });
         live.retain(|_, entry| entry.strong_count() > 0);
         live.insert(id.to_owned(), Arc::downgrade(&submission));
@@ -322,7 +316,7 @@ impl SubmissionStore {
             steering: None,
             retirement: None,
             id: uuid::Uuid::new_v4().to_string(),
-            request: request.invocation_snapshot(),
+            request: request.submitted_input(),
             delivery: SendAttemptState::Prepared,
             error: None,
         };
@@ -398,7 +392,7 @@ impl SubmissionStore {
             input_presented: tokio::sync::watch::channel(false).0,
             steering_queued: tokio::sync::watch::channel(false).0,
             dispatch_observer: Mutex::new(None),
-            dispatch: Mutex::new(None),
+            dispatch_workers: Mutex::new(DispatchWorkers::default()),
         });
         let mut live = self.live.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("submission registry lock poisoned")
@@ -439,7 +433,7 @@ impl SubmissionStore {
             .map(|attempt| attempt.record.as_ref())
             .find(|record| {
                 record.input_message_id.as_deref() == Some(input_message_id)
-                    && record.request.settings.harness_session_id == session_id
+                    && record.request.scope.harness_session_id == session_id
             })
             .cloned())
     }
@@ -455,7 +449,7 @@ impl SubmissionStore {
             .latest_input_record(session_id, id)?
             .is_none_or(|record| match record.delivery {
                 SendAttemptState::Prepared => true,
-                SendAttemptState::Cancelled => match record.steering_target() {
+                SendAttemptState::Cancelled => match record.current_steering_attempt() {
                     Some((scope, _)) => Some(scope) != active,
                     None => record.returns_to_queue(),
                 },
@@ -557,7 +551,7 @@ pub struct Submission {
     input_presented: tokio::sync::watch::Sender<bool>,
     steering_queued: tokio::sync::watch::Sender<bool>,
     dispatch_observer: Mutex<Option<forge_provider_api::submission::DispatchObserver>>,
-    dispatch: Mutex<Option<SubmissionDispatch>>,
+    dispatch_workers: Mutex<DispatchWorkers>,
 }
 
 /// Bind native receipt callbacks to the immutable attempt captured before dispatch.
@@ -566,12 +560,10 @@ struct AttemptReceipt {
     attempt_id: DeliveryAttemptId,
 }
 
-/// Distinguish the worker retaining input from its independently owned native prompt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SubmissionDispatch {
-    Prompt,
-    Steering,
-    SteeringPrompt,
+#[derive(Debug, Default)]
+struct DispatchWorkers {
+    prompt: bool,
+    steering: bool,
 }
 
 /// Identify the lifetime released by one dispatch guard.
@@ -581,36 +573,23 @@ enum DispatchOperation {
     Steering,
 }
 
-/// Retain a live dispatch without changing its durable delivery evidence.
-pub(crate) struct SubmissionFlight {
+/// Own the worker's dispatch slot until the operation completes or is cancelled.
+pub(crate) struct DispatchGuard {
     submission: Arc<Submission>,
     operation: DispatchOperation,
 }
 
-impl Drop for SubmissionFlight {
+impl Drop for DispatchGuard {
     fn drop(&mut self) {
-        let mut dispatch = self
+        let mut workers = self
             .submission
-            .dispatch
+            .dispatch_workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *dispatch = match (*dispatch, self.operation) {
-            (Some(SubmissionDispatch::SteeringPrompt), DispatchOperation::Prompt) => {
-                Some(SubmissionDispatch::Steering)
-            }
-            (Some(SubmissionDispatch::SteeringPrompt), DispatchOperation::Steering) => {
-                Some(SubmissionDispatch::Prompt)
-            }
-            (Some(SubmissionDispatch::Prompt), DispatchOperation::Prompt)
-            | (Some(SubmissionDispatch::Steering), DispatchOperation::Steering) => None,
-            (None, DispatchOperation::Prompt | DispatchOperation::Steering) => None,
-            (Some(SubmissionDispatch::Prompt), DispatchOperation::Steering) => {
-                Some(SubmissionDispatch::Prompt)
-            }
-            (Some(SubmissionDispatch::Steering), DispatchOperation::Prompt) => {
-                Some(SubmissionDispatch::Steering)
-            }
-        };
+        match self.operation {
+            DispatchOperation::Prompt => workers.prompt = false,
+            DispatchOperation::Steering => workers.steering = false,
+        }
     }
 }
 
@@ -647,47 +626,38 @@ impl Submission {
         })
     }
 
-    /// Commit final invocation preferences while delivery is still provably prepared.
-    /// Preserve the original input used for journal identity and never retain live capabilities.
-    pub(crate) fn seal_request(
-        &self,
-        invocation: SubmissionInvocation,
-    ) -> std::result::Result<(), super::ProviderError> {
-        self.update(move |record| {
-            ensure!(
-                invocation.matches_request(&record.request)?,
+    /// Check that this invocation owns the input and can send it.
+    pub(super) fn validate_dispatch(&self, scope: &SubmissionScope) -> Result<()> {
+        let record = self
+            .record
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("submission state lock poisoned"))?;
+        ensure!(
+            scope.matches(&record.request.scope)?,
+            super::ProviderError::from(forge_provider_api::ProviderFailure::new(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderFailureKind::Protocol,
+            ))
+        );
+        let error = match &record.delivery {
+            SendAttemptState::Prepared => return Ok(()),
+            SendAttemptState::Sending { .. } => super::ProviderError::MutationUnconfirmed,
+            SendAttemptState::Accepted { .. } => {
                 super::ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Protocol,
+                    forge_provider_api::ProviderFailureKind::Rejected,
                 ))
-            );
-            match &record.delivery {
-                SendAttemptState::Prepared => {}
-                SendAttemptState::Sending { .. } => {
-                    return Err(super::ProviderError::MutationUnconfirmed.into());
-                }
-                SendAttemptState::Accepted { .. } => {
-                    return Err(super::ProviderError::from(
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Rejected,
-                        ),
-                    )
-                    .into());
-                }
-                SendAttemptState::Cancelled | SendAttemptState::Discarded => {
-                    return Err(super::ProviderError::Cancelled.into());
-                }
             }
-            record.request.settings = invocation;
-            Ok(())
-        })
-        .map_err(journal_failure)
+            SendAttemptState::Cancelled | SendAttemptState::Discarded => {
+                super::ProviderError::Cancelled
+            }
+        };
+        Err(error.into())
     }
 
     /// Install a scoped handoff observer without changing durable delivery evidence.
     /// Restoring accepted input never manufactures a live dispatch confirmation.
-    pub(crate) fn prepare_dispatch(
+    pub(super) fn track_dispatch(
         &self,
         tracker: &forge_provider_api::submission::DispatchTracker,
         binding: forge_provider_api::BindingId,
@@ -716,46 +686,36 @@ impl Submission {
     }
 
     /// Own this live steering attempt without authorizing replay of uncertain input.
-    pub(crate) fn begin_steering(self: &Arc<Self>) -> Result<SubmissionFlight> {
-        let flight = self.begin_dispatch(DispatchOperation::Steering)?;
+    pub(crate) fn begin_steering(self: &Arc<Self>) -> Result<DispatchGuard> {
+        let guard = self.begin_dispatch(DispatchOperation::Steering)?;
         self.steering_queued.send_replace(false);
-        Ok(flight)
+        Ok(guard)
     }
 
     /// Retain a pending prompt response as live work without inventing acceptance.
-    pub(crate) fn begin_prompt(self: &Arc<Self>) -> Result<SubmissionFlight> {
+    pub(crate) fn begin_prompt(self: &Arc<Self>) -> Result<DispatchGuard> {
         self.begin_dispatch(DispatchOperation::Prompt)
     }
 
     /// Admit one operation under the journal's write gate before its first native write.
-    fn begin_dispatch(self: &Arc<Self>, operation: DispatchOperation) -> Result<SubmissionFlight> {
+    fn begin_dispatch(self: &Arc<Self>, operation: DispatchOperation) -> Result<DispatchGuard> {
         let _attempt_list = self.store.attempt_list.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
         })?;
         self.record()?.delivery.require_prepared()?;
-        let mut dispatch = self.dispatch.lock().map_err(|_| {
+        let mut workers = self.dispatch_workers.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("submission dispatch lock poisoned")
         })?;
-        *dispatch = Some(match (*dispatch, operation) {
-            (None, DispatchOperation::Prompt) => SubmissionDispatch::Prompt,
-            (None, DispatchOperation::Steering) => SubmissionDispatch::Steering,
-            (Some(SubmissionDispatch::Steering), DispatchOperation::Prompt) => {
-                SubmissionDispatch::SteeringPrompt
+        // A refused steer can start a prompt before its steering worker exits.
+        ensure!(!workers.prompt, "input already has a dispatch worker");
+        match operation {
+            DispatchOperation::Prompt => workers.prompt = true,
+            DispatchOperation::Steering => {
+                ensure!(!workers.steering, "input already has a dispatch worker");
+                workers.steering = true;
             }
-            (
-                Some(SubmissionDispatch::Prompt | SubmissionDispatch::SteeringPrompt),
-                DispatchOperation::Prompt,
-            )
-            | (
-                Some(
-                    SubmissionDispatch::Prompt
-                    | SubmissionDispatch::Steering
-                    | SubmissionDispatch::SteeringPrompt,
-                ),
-                DispatchOperation::Steering,
-            ) => crate::error::bail!("input already has a dispatch worker"),
-        });
-        Ok(SubmissionFlight {
+        }
+        Ok(DispatchGuard {
             submission: self.clone(),
             operation,
         })
@@ -808,14 +768,6 @@ impl Submission {
             .clone())
     }
 
-    /// Apply an attempt observation before the worker proceeds past handoff.
-    pub(crate) async fn persist(
-        self: &Arc<Self>,
-        operation: impl FnOnce(&Self) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        operation(self)
-    }
-
     /// Commit recovery authority before the adapter can record acceptance.
     pub(crate) fn bind_steering_scope(
         &self,
@@ -829,25 +781,24 @@ impl Submission {
                 "steering receipt attempt changed"
             );
             ensure!(
-                record.steering_target().is_none_or(|(previous, delivery)| {
-                    previous == &scope
-                        && matches!(
-                            delivery,
-                            super::session_execution::AcceptedInputDelivery::Steering
-                        )
-                }),
+                record
+                    .current_steering_attempt()
+                    .is_none_or(|(previous, delivery)| {
+                        previous == &scope
+                            && matches!(delivery, forge_exchange::input::InputRoute::Steering)
+                    }),
                 "steering receipt invocation changed"
             );
-            record.steering = Some(SteeringReceiptTarget {
+            record.steering = Some(SteeringTarget {
                 attempt,
                 scope,
-                delivery: super::session_execution::AcceptedInputDelivery::Steering,
+                route: forge_exchange::input::InputRoute::Steering,
             });
             Ok(())
         })
     }
 
-    /// Bind a deferred input to the successor that sends it. The broker can defer input
+    /// Bind a deferred input to the successor that sends it. The session state can defer input
     /// before its first native steering attempt, in which case it has no previous target.
     pub(crate) fn bind_steering_fallback(
         &self,
@@ -867,10 +818,10 @@ impl Submission {
                     "steering fallback belongs to another exchange"
                 );
             }
-            record.steering = Some(SteeringReceiptTarget {
+            record.steering = Some(SteeringTarget {
                 attempt,
                 scope,
-                delivery: super::session_execution::AcceptedInputDelivery::TurnPrompt,
+                route: forge_exchange::input::InputRoute::Turn,
             });
             Ok(())
         })
@@ -947,23 +898,6 @@ impl Submission {
             self.notify_accepted();
         }
         Ok(())
-    }
-
-    /// Records a proven pre-admission rejection. Transport errors must never call this method.
-    pub fn rejected(&self, error: String) -> Result<()> {
-        self.update(|record| {
-            ensure!(
-                matches!(
-                    record.delivery,
-                    SendAttemptState::Prepared | SendAttemptState::Sending { .. }
-                ),
-                "accepted or cancelled submission cannot be rejected"
-            );
-            record.delivery = SendAttemptState::Prepared;
-            record.attempt_id = DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())?;
-            record.error = Some(error);
-            Ok(())
-        })
     }
 
     /// Keep the original attempt failure when settlement reports a secondary error.
@@ -1107,57 +1041,6 @@ impl Submission {
     }
 }
 
-#[cfg(test)]
-#[async_trait::async_trait]
-impl forge_provider_api::submission::InputReceipt for Submission {
-    fn id(&self) -> &SubmissionId {
-        &self.receipt_id
-    }
-
-    /// Get the journaled attempt which must match the immutable dispatch request.
-    fn attempt_id(&self) -> Result<DeliveryAttemptId, forge_provider_api::ProviderError> {
-        self.record()
-            .map(|record| record.attempt_id)
-            .map_err(journal_failure)
-    }
-
-    async fn record_sending(
-        self: Arc<Self>,
-        target: Option<RecoveryToken>,
-    ) -> Result<(), forge_provider_api::ProviderError> {
-        self.persist(move |submission| submission.sending(target))
-            .await
-            .map_err(journal_failure)
-    }
-
-    async fn record_accepted(
-        self: Arc<Self>,
-        receipt: Option<RecoveryToken>,
-    ) -> Result<(), forge_provider_api::ProviderError> {
-        self.persist(move |submission| submission.accepted(receipt))
-            .await
-            .map_err(uncertain_journal_failure)
-    }
-
-    async fn record_rejected(
-        self: Arc<Self>,
-        reason: forge_provider_api::ProviderError,
-    ) -> Result<(), forge_provider_api::ProviderError> {
-        self.persist(move |submission| submission.rejected(reason.to_string()))
-            .await
-            .map_err(journal_failure)
-    }
-
-    async fn record_failure(
-        self: Arc<Self>,
-        reason: forge_provider_api::ProviderError,
-    ) -> Result<(), forge_provider_api::ProviderError> {
-        self.persist(move |submission| submission.failed(reason.to_string()))
-            .await
-            .map_err(uncertain_journal_failure)
-    }
-}
-
 #[async_trait::async_trait]
 impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
     /// Get the stable logical input independently of this attempt's delivery identity.
@@ -1175,23 +1058,19 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
         self: Arc<Self>,
         token: Option<RecoveryToken>,
     ) -> Result<(), super::ProviderError> {
-        let attempt_id = self.attempt_id.clone();
         self.submission
-            .persist(move |submission| {
-                submission.update(|record| {
-                    ensure!(
-                        record.attempt_id == attempt_id,
-                        super::ProviderError::from(forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::WrongInvocation,
-                        ))
-                    );
-                    record.delivery.require_prepared()?;
-                    record.delivery = SendAttemptState::Sending { target: token };
-                    Ok(())
-                })
+            .update(|record| {
+                ensure!(
+                    record.attempt_id == self.attempt_id,
+                    super::ProviderError::from(forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::WrongInvocation,
+                    ))
+                );
+                record.delivery.require_prepared()?;
+                record.delivery = SendAttemptState::Sending { target: token };
+                Ok(())
             })
-            .await
             .map_err(journal_failure)
     }
 
@@ -1200,10 +1079,8 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
         self: Arc<Self>,
         receipt: Option<RecoveryToken>,
     ) -> Result<(), super::ProviderError> {
-        let attempt_id = self.attempt_id.clone();
         self.submission
-            .persist(move |submission| submission.commit_acceptance(receipt, Some(&attempt_id)))
-            .await
+            .commit_acceptance(receipt, Some(&self.attempt_id))
             .map_err(uncertain_journal_failure)
     }
 
@@ -1212,25 +1089,21 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
         self: Arc<Self>,
         reason: super::ProviderError,
     ) -> Result<(), super::ProviderError> {
-        let attempt_id = self.attempt_id.clone();
         self.submission
-            .persist(move |submission| {
-                submission.update(|record| {
-                    ensure!(
-                        record.attempt_id == attempt_id
-                            && matches!(
-                                record.delivery,
-                                SendAttemptState::Prepared | SendAttemptState::Sending { .. }
-                            ),
-                        "receipt no longer owns rejectable input"
-                    );
-                    record.delivery = SendAttemptState::Prepared;
-                    record.attempt_id = DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())?;
-                    record.error = Some(reason.to_string());
-                    Ok(())
-                })
+            .update(|record| {
+                ensure!(
+                    record.attempt_id == self.attempt_id
+                        && matches!(
+                            record.delivery,
+                            SendAttemptState::Prepared | SendAttemptState::Sending { .. }
+                        ),
+                    "receipt no longer owns rejectable input"
+                );
+                record.delivery = SendAttemptState::Prepared;
+                record.attempt_id = DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())?;
+                record.error = Some(reason.to_string());
+                Ok(())
             })
-            .await
             .map_err(journal_failure)
     }
 
@@ -1239,22 +1112,18 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
         self: Arc<Self>,
         reason: super::ProviderError,
     ) -> Result<(), super::ProviderError> {
-        let attempt_id = self.attempt_id.clone();
         self.submission
-            .persist(move |submission| {
-                submission.update(|record| {
-                    ensure!(
-                        record.attempt_id == attempt_id,
-                        super::ProviderError::from(forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::WrongInvocation,
-                        ))
-                    );
-                    record.error = Some(reason.to_string());
-                    Ok(())
-                })
+            .update(|record| {
+                ensure!(
+                    record.attempt_id == self.attempt_id,
+                    super::ProviderError::from(forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::WrongInvocation,
+                    ))
+                );
+                record.error = Some(reason.to_string());
+                Ok(())
             })
-            .await
             .map_err(uncertain_journal_failure)
     }
 }

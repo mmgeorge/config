@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Represents the broker intent for one admitted prompt.
+/// Represents the session state intent for one admitted prompt.
 ///
 /// The mode selects Harness instructions, tool authority, and workflow transitions. Providers
 /// never see it; [`PromptMode::execution`] projects the one posture a native runtime can apply.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::input::ScheduleResult;
 use tokio::task::JoinSet;
 
 use crate::session::input::{InputDelivery, InputRoute, InputUpdate};
@@ -231,9 +232,9 @@ impl SessionControl {
                 let inbox = controller.observer.session_events();
                 let progress = controller.admit_input(&sink, &mut jobs).await;
                 let wait_execution = match progress {
-                    Ok(InputProgress::Started) => continue,
-                    Ok(InputProgress::WaitExecution) => true,
-                    Ok(InputProgress::Waiting) => false,
+                    Ok(ScheduleResult::Started) => continue,
+                    Ok(ScheduleResult::WaitForTurn) => true,
+                    Ok(ScheduleResult::Waiting | ScheduleResult::QueueEmpty) => false,
                     // Shutdown can close the exchange owner between the stopping check
                     // above and this admission attempt. No input remains deliverable once
                     // shutdown began, so that failure ends the loop without an error.
@@ -248,7 +249,7 @@ impl SessionControl {
                     // Queue wakeups can observe it repeatedly while recovery runs.
                     Err(error) if inbox.is_terminal_failure(&error) => false,
                     Err(error) => {
-                        let reason = crate::history::error_message(&error);
+                        let reason = error.display_message();
                         let _ = sink
                             .send_event(
                                 ProviderNotice::error(
@@ -296,86 +297,36 @@ impl SessionControl {
         self: &Arc<Self>,
         sink: &MessageSender,
         jobs: &mut JoinSet<()>,
-    ) -> Result<InputProgress> {
+    ) -> Result<ScheduleResult> {
         if self.input.is_provisional() {
-            return Ok(InputProgress::Waiting);
+            return Ok(ScheduleResult::Waiting);
         }
         if !self.observer.pending.is_empty() {
             // Supply the current transport to the owner of already committed input.
-            self.executor.input_ready(sink.clone()).await?;
+            self.executor.schedule_next_message(sink.clone()).await?;
         }
-        if matches!(
-            self.recover_recorded_plan_acceptance(sink).await?,
-            AutomaticAcceptanceRecovery::Applied
-        ) {
-            return Ok(InputProgress::Started);
+        if self.resume_approved_plan(sink).await? {
+            return Ok(ScheduleResult::Started);
         }
-        let Ok(control) = self.control.clone().try_acquire_owned() else {
-            return Ok(InputProgress::Waiting);
-        };
-        let snapshot = self.observer.input_readiness()?;
-        let engine = self
-            .broker
-            .lock()
-            .await
-            .execution_registry()
-            .existing_owner(&crate::session::provider::ThreadOwner::root(
-                &snapshot.session.id,
-            ))?;
-        let native_active = engine
-            .map(|engine| engine.active_invocation_scope())
-            .transpose()?
-            .flatten()
-            .is_some();
-        let steering_available = self.execution.available_permits() == 0
-            && (self.parent_input.is_active() || snapshot.native_steer && native_active);
-        let policy = if steering_available || snapshot.checks_running {
-            crate::session::input::InputQueuePolicy::AllowSteering
-        } else {
-            crate::session::input::InputQueuePolicy::Ordered
-        };
-        if matches!(
-            crate::session::input::select_pending_input(
-                self.input.snapshot()?,
-                &self.questions,
-                policy,
-            )?,
-            crate::session::input::PendingInput::Empty
-        ) {
-            drop(control);
-            if matches!(
-                self.executor.input_ready(sink.clone()).await?,
-                crate::session::input::InputReadiness::Started
-            ) {
-                return Ok(InputProgress::Started);
-            }
-            return self.complete_input_checks(sink, jobs).await;
+        match self.executor.schedule_next_message(sink.clone()).await? {
+            ScheduleResult::QueueEmpty => self.complete_input_checks(sink, jobs).await,
+            readiness => Ok(readiness),
         }
-        drop(control);
-        let readiness = self.executor.input_ready(sink.clone()).await?;
-        Ok(match readiness {
-            crate::session::input::InputReadiness::Started => InputProgress::Started,
-            crate::session::input::InputReadiness::WaitExecution => InputProgress::WaitExecution,
-            crate::session::input::InputReadiness::Waiting => InputProgress::Waiting,
-        })
     }
 
     /// Resume a reviewer's recorded decision. New automatic approvals are applied at exchange close.
-    async fn recover_recorded_plan_acceptance(
-        &self,
-        sink: &MessageSender,
-    ) -> Result<AutomaticAcceptanceRecovery> {
+    async fn resume_approved_plan(&self, sink: &MessageSender) -> Result<bool> {
         if self.questions_block_work()? {
-            return Ok(AutomaticAcceptanceRecovery::Unchanged);
+            return Ok(false);
         }
         let Some(task) = self.task_controller.current()? else {
-            return Ok(AutomaticAcceptanceRecovery::Unchanged);
+            return Ok(false);
         };
         if !matches!(
             task.status(),
             crate::session::tasks::TaskStatus::Running | crate::session::tasks::TaskStatus::Waiting
         ) {
-            return Ok(AutomaticAcceptanceRecovery::Unchanged);
+            return Ok(false);
         }
         let snapshot = self.input.snapshot()?;
         // Recover complete submissions without replaying provider work.
@@ -398,7 +349,7 @@ impl SessionControl {
                     &current,
                 )
             else {
-                return Ok(AutomaticAcceptanceRecovery::Unchanged);
+                return Ok(false);
             };
             // The command journal answers a repeated operation identity with its recorded
             // reply and changes nothing, so resubmitting a journaled acceptance cannot make
@@ -416,12 +367,12 @@ impl SessionControl {
                     self.report_stopped_plan_acceptance(&command.operation_id, sink)
                         .await;
                 }
-                return Ok(AutomaticAcceptanceRecovery::Unchanged);
+                return Ok(false);
             }
             super::task_state::apply_command(self, &command, None, sink).await?;
-            return Ok(AutomaticAcceptanceRecovery::Applied);
+            return Ok(true);
         }
-        Ok(AutomaticAcceptanceRecovery::Unchanged)
+        Ok(false)
     }
 
     /// Tell the editor, once per operation, that an eligible automatic acceptance was not
@@ -447,14 +398,14 @@ impl SessionControl {
         self: &Arc<Self>,
         sink: &MessageSender,
         jobs: &mut JoinSet<()>,
-    ) -> Result<InputProgress> {
+    ) -> Result<ScheduleResult> {
         // The retained request owns queue completion until its reply is observed.
         // Input notifications must not enqueue the same obligation repeatedly.
         if !jobs.is_empty()
             || !self.observer.completion_queue.deferred()?
             || self.checks.active()?.is_some()
         {
-            return Ok(InputProgress::Waiting);
+            return Ok(ScheduleResult::Waiting);
         }
         let sender = self.observer.check_owner_sender()?;
         let controller = self.clone();
@@ -482,17 +433,6 @@ impl SessionControl {
             }
             controller.input.changed.notify_one();
         });
-        Ok(InputProgress::Started)
+        Ok(ScheduleResult::Started)
     }
-}
-
-enum AutomaticAcceptanceRecovery {
-    Applied,
-    Unchanged,
-}
-
-enum InputProgress {
-    Started,
-    WaitExecution,
-    Waiting,
 }

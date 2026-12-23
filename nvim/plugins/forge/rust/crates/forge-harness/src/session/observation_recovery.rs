@@ -8,7 +8,7 @@ use crate::session::provider::{
     Provider, ProviderError, ThreadOwner,
     session_execution::{EventQueue, RegistryError, ThreadRegistry},
 };
-use crate::session::state::HarnessBroker;
+use crate::session::state::SessionState;
 use std::sync::Arc;
 use tokio::{
     sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, oneshot},
@@ -160,7 +160,7 @@ impl Restart {
     pub(super) fn advance(
         &mut self,
         quiescent: bool,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         services: &ExecutionServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
         if self.blocked {
@@ -184,12 +184,12 @@ impl Restart {
                 return Ok(true);
             }
             if services.tasks.configuration_is_uncertain() {
-                broker
+                session_state
                     .recover_pending_configuration()
                     .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
             }
-            let provider = broker.provider_handle();
-            let registry = broker.execution_registry();
+            let provider = session_state.provider_handle();
+            let registry = session_state.execution_registry();
             let inbox = target.clone();
             let owner = ThreadOwner::root(services.observer.session_id());
             let control = services.control.clone();
@@ -236,7 +236,7 @@ impl Restart {
                 .map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?
             {
                 // Only the owner consumes the last old-generation observations.
-                let events = broker.drain_session_events();
+                let events = session_state.drain_session_events();
                 match events {
                     Ok(events) => {
                         for event in events {
@@ -392,7 +392,7 @@ impl Restart {
     pub(super) fn apply(
         &mut self,
         event: RecoveryEvent,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         services: &ExecutionServices,
     ) -> Result<bool, ProviderLifecycleFailure> {
         if matches!(event, RecoveryEvent::Deadline) {
@@ -448,7 +448,7 @@ impl Restart {
             RecoveryEvent::Collected(lease) => self.stage = Stage::Draining(lease?),
             RecoveryEvent::Replaced(replacement) => {
                 let Replacement { lease, inbox } = replacement?;
-                if !Arc::ptr_eq(&lease.provider, &broker.provider_handle())
+                if !Arc::ptr_eq(&lease.provider, &session_state.provider_handle())
                     || !Arc::ptr_eq(&lease.inbox, &services.observer.session_events())
                 {
                     return Err(ProviderLifecycleFailure::GenerationChanged);
@@ -457,20 +457,22 @@ impl Restart {
                     .tasks
                     .reset_configuration_generation()
                     .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
-                broker
+                session_state
                     .clear_effective_capabilities()
                     .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
                 let inbox = if lease.provider.session_lost() {
-                    let inbox = broker.replace_invalidated_instance().map_err(|error| {
-                        ProviderLifecycleFailure::SessionUnavailable(error.to_string())
-                    })?;
-                    services.provider.replace(broker.provider_handle());
+                    let inbox = session_state
+                        .replace_invalidated_instance()
+                        .map_err(|error| {
+                            ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                        })?;
+                    services.provider.replace(session_state.provider_handle());
                     inbox
                 } else {
                     inbox
                 };
                 services.observer.replace_session_events(inbox);
-                let provider = broker.provider_handle();
+                let provider = session_state.provider_handle();
                 // Publish the new inbox under retirement; release guards before initialization observes it.
                 drop(lease.configuration);
                 drop(lease.retirement);
@@ -480,7 +482,7 @@ impl Restart {
                 ));
             }
             RecoveryEvent::Initialized(initialized) => {
-                initialized?.commit(broker)?;
+                initialized?.commit(session_state)?;
                 return Ok(true);
             }
         }

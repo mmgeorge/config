@@ -181,7 +181,7 @@ async fn submit(
         "submitted plan id does not match the active plan"
     );
     // Harness owns the submitted version: the submission names the version this turn
-    // validated, and the broker's compare-and-swap rejects a document that changed after it.
+    // validated, and the session state's compare-and-swap rejects a document that changed after it.
     if let Some(design) = &document.design {
         let workspace = runtime
             .context

@@ -68,8 +68,6 @@ pub enum TestControlCommand {
     Release { id: TestHoldId },
     /// Cancel an armed or arrived response hold.
     Cancel { id: TestHoldId },
-    /// Cancel every hold the selected owner armed, as closing that owner's session does.
-    CancelOwner,
     /// Queue one provider-neutral normalized prompt sequence for the next owner prompt.
     Script { script: TestPromptScript },
     /// Reject workspace model discovery so models are listed only from an open binding, as
@@ -261,7 +259,6 @@ pub enum TestControlResult {
     Pending { response: PendingTestResponse },
     Released { id: TestHoldId },
     Cancelled { id: TestHoldId },
-    OwnerCancelled,
     Scripted,
     Configured,
     History { checkpoints: Vec<String> },
@@ -278,17 +275,6 @@ pub trait ProviderTestControl: Send + Sync {
         thread_id: &ThreadId,
         command: TestControlCommand,
     ) -> Result<TestControlResult, ProviderError>;
-
-    /// Hold this normalized prompt when a matching barrier is armed.
-    async fn arrive(
-        &self,
-        thread_id: &ThreadId,
-        mode: ExecutionMode,
-        prompt: String,
-    ) -> Result<(), ProviderError>;
-
-    /// Consume the next script queued for this owner, if any.
-    fn take_script(&self, thread_id: &ThreadId) -> Option<TestPromptScript>;
 
     /// Cancel barriers for one owner, or all owners during provider shutdown.
     fn cancel_thread(&self, thread_id: Option<&ThreadId>);

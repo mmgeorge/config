@@ -179,11 +179,11 @@ fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
             .into();
     let cancelled_before_dispatch =
-        || ProviderError::PreparationFailed(Box::new(ProviderError::Cancelled));
+        || ProviderError::InputNotConsumed(Some(Box::new(ProviderError::Cancelled)));
     let collected = [
         ProviderError::Cancelled,
         cancelled_before_dispatch(),
-        ProviderError::PreparationCleanup {
+        ProviderError::OperationAndCleanupFailed {
             cause: Box::new(ProviderError::Cancelled),
             cleanup: Box::new(journal_refusal.clone()),
         },
@@ -197,16 +197,16 @@ fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
     assert!(interrupt_outcome(Ok(())).is_ok());
 
     let uncollected = [
-        ProviderError::PreparationCleanup {
+        ProviderError::OperationAndCleanupFailed {
             cause: Box::new(ProviderError::Cancelled),
             cleanup: Box::new(invalidation.clone()),
         },
-        ProviderError::PreparationFailed(Box::new(journal_refusal.clone())),
-        ProviderError::PreparationCleanup {
+        ProviderError::InputNotConsumed(Some(Box::new(journal_refusal.clone()))),
+        ProviderError::OperationAndCleanupFailed {
             cause: Box::new(journal_refusal),
             cleanup: Box::new(ProviderError::Cancelled),
         },
-        ProviderError::NotConsumed,
+        ProviderError::InputNotConsumed(None),
         invalidation,
     ];
     for settlement in uncollected {

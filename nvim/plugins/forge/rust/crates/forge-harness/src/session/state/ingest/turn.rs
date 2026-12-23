@@ -10,23 +10,17 @@ pub(super) fn apply(
     let store = context.store;
     let pending = context.pending_message_ids;
     match event {
-        TurnEvent::Started(start) => target.apply_start(
-            address,
-            start,
-            context.access_label,
-            |record, edit| match context.start {
-                TurnStartInputs::Root {
-                    submission,
-                    pending: inbox,
-                } => store.stage_root_native_turn_start(
+        TurnEvent::Started(start) => {
+            target.apply_start(address, start, context.access_label, |record, edit| {
+                store.stage_root_native_turn_start(
                     record,
                     edit,
                     pending,
-                    submission,
-                    Some(inbox),
-                ),
-            },
-        ),
+                    context.submission,
+                    Some(context.pending),
+                )
+            })
+        }
         TurnEvent::Error { .. } | TurnEvent::ModelResolved(_) => {
             target.apply_metadata(address, event, now, |_, _| Ok(()))
         }
@@ -52,29 +46,14 @@ pub(super) fn apply(
                     );
                     return Ok(None);
                 }
-                let result = terminal.turn.completed.result();
-                let inbox = context.writer.pending(&exchange.session_id);
-                let prepared_steering = if matches!(
-                    result.outcome(),
-                    forge_exchange::turn::TurnOutcome::Completed { .. }
-                ) {
-                    crate::history::prepare_pending_steering(
+                store
+                    .stage_terminal_turn_in_memory(
                         exchange,
-                        &address.scope,
-                        inbox.as_deref(),
+                        terminal,
                         pending,
-                        result.completed_at_ms(),
-                    )?
-                } else {
-                    Vec::new()
-                };
-                store.stage_terminal_turn_in_memory(
-                    exchange,
-                    terminal,
-                    pending,
-                    inbox.as_deref(),
-                )?;
-                Ok(Some(prepared_steering))
+                        Some(context.pending),
+                    )
+                    .map(Some)
             },
         ),
         TurnEvent::TodosChanged | TurnEvent::Status(_) => Ok(ExchangeChange::Unchanged),

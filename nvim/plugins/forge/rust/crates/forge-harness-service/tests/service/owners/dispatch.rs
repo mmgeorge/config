@@ -10,7 +10,7 @@ use forge_provider_api::{
     turn::{RetryDecision, TurnOutcome},
 };
 use forge_test::{
-    Test,
+    SessionFixture,
     provider::{call_tool, step},
 };
 use std::sync::{
@@ -35,10 +35,10 @@ enum TurnFailure {
 }
 
 impl Dispatch {
-    pub(super) async fn start(mut self) -> Result<(Test, Self)> {
+    pub(super) async fn start(mut self) -> Result<(SessionFixture, Self)> {
         let providers = crate::MockProvider::default();
         providers.session(self.native.clone());
-        let mut test = Test::new().provider(providers).await?;
+        let mut test = SessionFixture::builder().provider(providers).open().await?;
         test.submit("First prompt").await?;
         self.held.recv().await.context("no held send")?;
         Ok((test, self))
@@ -306,10 +306,10 @@ async fn assert_binding_opens_after_failure(failure: TurnFailure, expected: usiz
     let opens = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::new(AtomicUsize::new(0));
     let native = failing_provider(failure, opens.clone(), attempts.clone());
-    crate::with_models(native.clone())?;
+    crate::with_models(native.clone());
     let providers = crate::MockProvider::default();
     providers.session(native);
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
 
     assert_eq!(
         test.chat("Catalog the field notes").await?.state(),
@@ -394,12 +394,16 @@ fn failing_provider(
 
 #[tokio::test]
 async fn reopening_ignores_an_abandoned_pending_receipt() -> Result<()> {
-    let original = Test::new().await?;
+    let original = SessionFixture::builder().open().await?;
     let session = original.session.clone();
     let state = original.state.clone();
     original.shutdown().await?;
     forge_test::storage::seed_malformed_pending_receipt(&state.path().join("data"), &session)?;
-    let mut replacement = Test::new().state(state).resume(session).await?;
+    let mut replacement = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     assert_eq!(
         replacement.chat("Start a new exchange").await?.state(),
         forge_harness::session::ExchangeState::Complete
@@ -477,7 +481,10 @@ async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()
         }
     });
     providers.session(dispatch.native);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     let client = &mut test.client;
     client.submit(session, "first", "First prompt").await?;
@@ -496,14 +503,17 @@ async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()
     test.shutdown().await
 }
 
-async fn failing_owner() -> Result<(Test, forge_test::provider::FailedRestart)> {
+async fn failing_owner() -> Result<(SessionFixture, forge_test::provider::FailedRestart)> {
     let providers = crate::MockProvider::default();
     let failure = forge_test::provider::failed_restart();
     providers.session(failure.provider.clone());
-    Ok((Test::new().provider(providers).await?, failure))
+    Ok((
+        SessionFixture::builder().provider(providers).open().await?,
+        failure,
+    ))
 }
 
-async fn resume_epoch(test: &mut Test) -> Result<String> {
+async fn resume_epoch(test: &mut SessionFixture) -> Result<String> {
     let request = forge_harness::protocol::session::ResumeSession {
         session_id: test.session.clone(),
     };

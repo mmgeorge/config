@@ -484,10 +484,12 @@ pub enum RollbackFailure {
     #[error("rollback authority could not be read or encoded")]
     AuthorityUnavailable,
     #[error("rollback preparation failed")]
-    PreparationFailed,
+    #[serde(rename = "PreparationFailed")]
+    PreviewUnavailable,
     /// Preserve the phase and diagnostic of a failed preparation step.
     #[error("rollback preparation failed while {operation}: {cause}")]
-    PreparationStepFailed { operation: String, cause: String },
+    #[serde(rename = "PreparationStepFailed")]
+    PreviewStepFailed { operation: String, cause: String },
     /// File rollback needs a completed workspace boundary for each affected exchange.
     #[error("exchange {exchange_id} has no closing workspace checkpoint")]
     MissingClosingCheckpoint { exchange_id: String },
@@ -524,7 +526,7 @@ impl RollbackFailure {
             Self::StaleAuthority => "rollback_stale_authority",
             Self::JournalMissing => "restore_journal_missing",
             Self::AuthorityUnavailable => "rollback_authority_unavailable",
-            Self::PreparationFailed | Self::PreparationStepFailed { .. } => {
+            Self::PreviewUnavailable | Self::PreviewStepFailed { .. } => {
                 "rollback_preparation_failed"
             }
             Self::MissingClosingCheckpoint { .. } => "rollback_missing_closing_checkpoint",

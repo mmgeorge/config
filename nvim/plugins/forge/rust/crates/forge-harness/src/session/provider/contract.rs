@@ -44,6 +44,16 @@ pub struct ProviderRequest {
 }
 
 impl ProviderRequest {
+    /// Get the normalized model selection admitted for this input.
+    pub(super) fn model_selection(&self) -> forge_provider_api::ModelSelection {
+        model_selection(
+            &self.model,
+            &self.effort,
+            self.context_window.as_deref(),
+            self.service_tier,
+        )
+    }
+
     /// Get the authoring scope that extends the root implementer's workspace access.
     pub(crate) fn amendment(&self) -> Option<&crate::session::planning::PlanAuthoringScope> {
         self.control_context
@@ -60,12 +70,11 @@ impl ProviderRequest {
         access
     }
 
-    /// Retain the original request without keeping dispatch, receipt, or tool capabilities.
-    pub(crate) fn invocation_snapshot(&self) -> SubmittedInput {
+    /// Retain the original text and address for this send.
+    pub(super) fn submitted_input(&self) -> SubmittedInput {
         SubmittedInput {
-            settings: self.submission_invocation(),
+            scope: self.submission_scope(),
             input: self.input.clone(),
-            pending_inputs: self.pending_inputs.clone(),
         }
     }
 
@@ -78,41 +87,45 @@ impl ProviderRequest {
         ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)
     }
 
-    /// Capture the ownership and preferences that can be sealed into a prepared receipt.
-    pub(crate) fn submission_invocation(&self) -> SubmissionInvocation {
-        SubmissionInvocation {
+    /// Get the session, owner and workspace that may send this input.
+    pub(super) fn submission_scope(&self) -> SubmissionScope {
+        SubmissionScope {
             execution_owner: self.execution_owner.clone(),
             harness_session_id: self.harness_session_id.clone(),
             workspace: self.workspace.clone(),
-            mode: self.mode,
-            model: self.model.clone(),
-            effort: self.effort.clone(),
-            context_window: self.context_window.clone(),
-            service_tier: self.service_tier,
-            access: self.access.clone(),
-            approval_mode: self.approval_mode,
-            provider_session_id: self.provider_session_id.clone(),
         }
     }
 }
 
-/// Retain the original input and prepared settings for one send attempt.
-#[derive(Clone, Debug, Serialize)]
+/// Normalize model choices at the provider boundary.
+pub(super) fn model_selection(
+    model: &str,
+    effort: &str,
+    context_window: Option<&str>,
+    service_tier: forge_provider_api::ServiceTier,
+) -> forge_provider_api::ModelSelection {
+    forge_provider_api::ModelSelection {
+        model: (model != "default").then(|| model.to_owned()),
+        reasoning: if effort == "default" {
+            forge_provider_api::ReasoningSelection::Default
+        } else {
+            forge_provider_api::ReasoningSelection::Level(effort.to_owned())
+        },
+        context_window: context_window.map(str::to_owned),
+        service_tier,
+    }
+}
+
+/// Original input and owner of one send attempt.
+#[derive(Clone, Debug)]
 pub struct SubmittedInput {
-    #[serde(flatten)]
-    pub(crate) settings: SubmissionInvocation,
+    pub(crate) scope: SubmissionScope,
     pub input: ProviderInput,
-    /// Earlier admitted inputs owed by this invocation.
-    #[serde(skip)]
-    pub pending_inputs: Arc<[ProviderInput]>,
 }
 
 impl SubmittedInput {
     pub(crate) fn owner(&self) -> Result<ThreadOwner, ThreadOwnerError> {
-        ThreadOwner::resolve(
-            &self.settings.execution_owner,
-            &self.settings.harness_session_id,
-        )
+        self.scope.owner()
     }
 
     pub(crate) fn runtime_key(&self) -> Result<String, ThreadOwnerError> {
@@ -120,33 +133,24 @@ impl SubmittedInput {
     }
 }
 
-/// Capture invocation settings independently of live delivery capabilities.
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct SubmissionInvocation {
-    #[serde(skip_serializing_if = "Option::is_none")]
+/// Session, owner and workspace of a submitted input.
+#[derive(Clone, Debug)]
+pub(crate) struct SubmissionScope {
     execution_owner: Option<ThreadOwner>,
     pub(crate) harness_session_id: String,
     workspace: String,
-    mode: PromptMode,
-    model: String,
-    effort: String,
-    context_window: Option<String>,
-    service_tier: ServiceTier,
-    access: crate::session::AccessPolicy,
-    approval_mode: ApprovalMode,
-    provider_session_id: Option<forge_provider_api::ProviderSessionId>,
 }
 
-impl SubmissionInvocation {
-    /// Verify that the sealed settings address the original receipt's owner and workspace.
-    pub(crate) fn matches_request(
-        &self,
-        request: &SubmittedInput,
-    ) -> Result<bool, ThreadOwnerError> {
-        Ok(request.owner()?
-            == ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)?
-            && self.harness_session_id == request.settings.harness_session_id
-            && self.workspace == request.settings.workspace)
+impl SubmissionScope {
+    /// Check whether both scopes address the same session, runtime owner and workspace.
+    pub(super) fn matches(&self, other: &Self) -> Result<bool, ThreadOwnerError> {
+        Ok(other.owner()? == self.owner()?
+            && self.harness_session_id == other.harness_session_id
+            && self.workspace == other.workspace)
+    }
+
+    fn owner(&self) -> Result<ThreadOwner, ThreadOwnerError> {
+        ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)
     }
 }
 
@@ -267,7 +271,7 @@ pub struct PlanSubmitRequest {
     /// Identify host-captured planning inputs, never a caller-selected filesystem location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authoring_snapshot: Option<String>,
-    /// Carry unused processing time from tool validation to broker preparation.
+    /// Carry unused processing time from tool validation to session state preparation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resolution_remaining: Option<std::time::Duration>,
 }

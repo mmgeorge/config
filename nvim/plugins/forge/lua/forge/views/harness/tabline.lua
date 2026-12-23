@@ -77,10 +77,18 @@ local function session_label(name)
   return short_label("ai:", name)
 end
 
+local function saved_in_tab(tab)
+  local view = session.saved_harness_by_tab[tab]
+  local destination = view and view.destination
+  if not view or view.closed or view.retired or not destination then return end
+  if vim.api.nvim_win_is_valid(destination.window) and vim.api.nvim_win_get_tabpage(destination.window) == tab
+    and vim.api.nvim_win_get_buf(destination.window) == destination.buffer then return view end
+end
+
 ---@param tab integer
 ---@return string
 local function label_for(tab)
-  local saved = require("forge.views.harness.saved_transcript").in_tab(tab)
+  local saved = saved_in_tab(tab)
   if saved then return session_label(saved.session.name) end
   local state = displayed_state(tab)
   if state then return session_label(not state.initial_snapshot_pending and state.session and state.session.name or nil) end
@@ -134,7 +142,7 @@ end
 local function synchronize(closing_tab)
   local displayed = false
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-    if tab ~= closing_tab and (displayed_state(tab) or require("forge.views.harness.saved_transcript").in_tab(tab)
+    if tab ~= closing_tab and (displayed_state(tab) or saved_in_tab(tab)
       or displays_github(tab)) then
       displayed = true
       break

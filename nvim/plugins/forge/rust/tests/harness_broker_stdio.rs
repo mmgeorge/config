@@ -229,7 +229,7 @@ fn verify_background_failure_logs(
             workspace: workspace.path().to_str().unwrap().into(),
             comparison: Comparison::Head,
             ignored_paths: Vec::new(),
-            generation: Some(forge_harness::generation::TextGenerationConfig {
+            generation: Some(forge_harness::settings::TextGenerationConfig {
                 provider: ProviderLaunch {
                     kind: ProviderId::new(provider_name).unwrap(),
                     command: vec![missing_program.to_str().unwrap().into()],

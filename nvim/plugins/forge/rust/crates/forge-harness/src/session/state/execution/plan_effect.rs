@@ -11,7 +11,7 @@ pub(crate) enum PlanMutation {
     Design(crate::session::planning::DesignPatchRequest),
 }
 
-/// Own a plan mutation and its receipt while the broker is available to other requests.
+/// Own a plan mutation and its receipt while the session state is available to other requests.
 pub(crate) struct PlanMutationJob {
     pub(crate) store: Arc<crate::session::planning::PlanFileStore>,
     pub(crate) session_id: String,
@@ -36,7 +36,7 @@ pub(crate) enum PlanMutationResult {
     },
 }
 
-/// Validate and render a submitted plan without retaining broker or task authority locks.
+/// Validate and render a submitted plan without retaining session state or task authority locks.
 pub(crate) struct PlanSubmissionJob {
     pub(crate) store: Arc<crate::session::planning::PlanFileStore>,
     pub(crate) session_id: String,
@@ -82,7 +82,7 @@ pub(crate) struct PlanSubmissionWrite {
     guard: HostEffectGuard,
 }
 
-/// Normalize a plan question and reserve its identity without retaining broker state.
+/// Normalize a plan question and reserve its identity without retaining session state.
 pub(crate) struct PlanQuestionJob {
     pub(crate) store: Arc<crate::session::planning::PlanFileStore>,
     pub(crate) session_id: String,
@@ -373,24 +373,27 @@ impl PlanMutationQueue {
     }
 
     /// Prepare one job at a time so its receipt order matches the host mutation order.
-    pub(crate) fn next_job(&mut self, broker: &HarnessBroker) -> Result<Option<PlanMutationJob>> {
+    pub(crate) fn next_job(
+        &mut self,
+        session_state: &SessionState,
+    ) -> Result<Option<PlanMutationJob>> {
         crate::error::ensure!(!self.in_flight, "plan mutation is already in flight");
         self.permit
-            .validate(broker.task_controller.current()?.as_ref())?;
+            .validate(session_state.task_controller.current()?.as_ref())?;
         let Some((id, mutation)) = self.pending.pop_front() else {
             return Ok(None);
         };
         let job = PlanMutationJob {
-            store: broker.plan_file.clone(),
-            session_id: broker.session.id.clone(),
-            workspace: PathBuf::from(&broker.session.workspace),
+            store: session_state.plan_file.clone(),
+            session_id: session_state.session.id.clone(),
+            workspace: PathBuf::from(&session_state.session.workspace),
             plan: self.plan.clone(),
             mutation,
             id,
             cell: self.cell.clone(),
-            task_controller: broker.task_controller.clone(),
+            task_controller: session_state.task_controller.clone(),
             permit: self.permit.clone(),
-            now_ms: broker.clock.now_ms(),
+            now_ms: session_state.clock.now_ms(),
         };
         self.in_flight = true;
         Ok(Some(job))
@@ -399,18 +402,18 @@ impl PlanMutationQueue {
     /// Persist one mutation and refresh only the authority advanced by that same commit.
     pub(crate) fn complete(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         result: Result<PlanMutationResult>,
     ) -> Result<()> {
         crate::error::ensure!(self.in_flight, "plan mutation has no active job");
         self.in_flight = false;
-        broker.commit_plan_mutation(
+        session_state.commit_plan_mutation(
             &mut self.plan,
             &self.permit,
             self.entry_id.as_ref(),
             result?,
         )?;
-        let current = broker
+        let current = session_state
             .task_controller
             .current()?
             .context("planning task disappeared")?;
@@ -513,7 +516,7 @@ impl PlanMutationJob {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Commit a plan question only while its task and canonical document remain current.
     pub(crate) fn commit_plan_question(
         &mut self,

@@ -18,7 +18,7 @@ fn resource_selection_rejects_same_scope_duplicates() -> Result<()> {
         .skill_document("first", "---\nname: inspect\n---\nFirst.")
         .skill_document("second", "---\nname: inspect\n---\nSecond.")
         .build()?;
-    let catalog = forge_test::provider::catalog();
+    let catalog = forge_provider_fixtures::catalog();
     let descriptor = catalog.descriptor(&catalog.select("codex")?)?;
     let error = harness
         .session(&descriptor)
@@ -39,7 +39,7 @@ fn resource_selection_applies_disabled_bundles_before_expansion() -> Result<()> 
             "---\nname: internal\nuser-invocable: false\n---\nPrivate.",
         )
         .build()?;
-    let catalog = forge_test::provider::catalog();
+    let catalog = forge_provider_fixtures::catalog();
     for provider in ["codex", "claude", "copilot", "antigravity"] {
         let descriptor = catalog.descriptor(&catalog.select(provider)?)?;
         let session = harness.session(&descriptor)?;
@@ -64,7 +64,7 @@ fn resource_selection_applies_disabled_bundles_before_expansion() -> Result<()> 
 
 #[test]
 fn skill_grants_require_literal_contained_reads_or_script_launches() -> Result<()> {
-    let provider = forge_test::descriptor();
+    let provider = forge_provider_fixtures::descriptor();
     let build = || {
         Harness::in_memory()
             .skill("review", "Review source.")

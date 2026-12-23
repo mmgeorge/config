@@ -1,5 +1,5 @@
 //! Order successful workspace mutations across a root invocation and its children.
-use super::{Exchange, HarnessBroker, SessionPresentation, TimelinePatch};
+use super::{Exchange, SessionPresentation, SessionState, TimelinePatch};
 use crate::error::Result;
 use forge_exchange::{
     HostFileChange,
@@ -142,7 +142,7 @@ impl EditCapture {
     }
 }
 
-/// Deliver the newest result after its tool patch, outside broker ownership.
+/// Deliver the newest result after its tool patch, outside session state ownership.
 pub(super) struct EditPublication {
     pub(super) session_id: String,
     root: String,
@@ -166,7 +166,7 @@ impl EditPublication {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     fn owns_report(&self, exchange_id: &str) -> bool {
         self.reported_edits
             .as_ref()

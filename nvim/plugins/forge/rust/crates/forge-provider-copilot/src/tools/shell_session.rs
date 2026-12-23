@@ -6,13 +6,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::tools::shell_tools::Arguments;
+use copilot_sdk::{CreateSessionOptions, SessionId};
 use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
 use forge_provider_api::{
     ProviderError, ProviderEventSink, ProviderFailureKind, ProviderOperation, ThreadId,
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
-use copilot_sdk::{CreateSessionOptions, SessionId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
@@ -38,7 +38,7 @@ struct Startup {
 }
 
 #[derive(Clone)]
-struct Preparation {
+struct ShellConnection {
     client: CopilotClient,
     workspace: PathBuf,
 }
@@ -82,10 +82,9 @@ enum LaunchDisposition {
     Uncertain,
 }
 
-
 struct State {
     admission: Admission,
-    preparation: Option<Preparation>,
+    connection: Option<ShellConnection>,
     startup: Option<Startup>,
     calls: Vec<RetainedCall>,
     helper_id: Option<SessionId>,
@@ -296,7 +295,7 @@ impl ShellSession {
         Self {
             state: Mutex::new(State {
                 admission: Admission::Open,
-                preparation: None,
+                connection: None,
                 startup: None,
                 calls: Vec::new(),
                 helper_id: None,
@@ -341,7 +340,7 @@ impl ShellSession {
                 ProviderFailureKind::ResourceConflict,
             ));
         }
-        state.preparation = Some(Preparation { client, workspace });
+        state.connection = Some(ShellConnection { client, workspace });
         Ok(())
     }
 
@@ -934,7 +933,7 @@ impl ShellSession {
             if let Some(startup) = &state.startup {
                 startup.clone()
             } else {
-                let preparation = state.preparation.clone().ok_or_else(|| {
+                let connection = state.connection.clone().ok_or_else(|| {
                     failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::Initialization,
@@ -947,11 +946,11 @@ impl ShellSession {
                     .helper_id
                     .clone()
                     .expect("prepared shell owns its deterministic private history identity");
-                let client = preparation.client.clone();
-                let workspace = preparation.workspace.clone();
+                let client = connection.client.clone();
+                let workspace = connection.workspace.clone();
                 let native_id = id.clone();
                 let task = tokio::spawn(async move {
-                    open(preparation, native_id, owner, callbacks, cancellation).await
+                    open(connection, native_id, owner, callbacks, cancellation).await
                 });
                 let result = async move {
                     task.await.map_err(|_| {
@@ -1113,7 +1112,7 @@ impl ShellSession {
 
 /// Allocate private history and acquire its permanent queue pause before exposing execution.
 async fn open(
-    preparation: Preparation,
+    connection: ShellConnection,
     id: SessionId,
     owner: Weak<ShellSession>,
     callbacks: Weak<dyn NativeCallbackRouter>,
@@ -1128,12 +1127,10 @@ async fn open(
     let callbacks: Arc<dyn NativeCallbackRouter> = Arc::new(HelperCallbacks { target: callbacks });
     // Main-history exclusivity is established before a tool can reach this lazy allocation.
     // A fresh runtime may collect only this deterministic, adapter-owned stale helper history.
-    if let Err(error) = preparation.client.inner.delete_session(&id).await
+    if let Err(error) = connection.client.inner.delete_session(&id).await
         && !matches!(
             error.kind(),
-            copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(
-                _
-            ))
+            copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(_))
         )
     {
         return Err(crate::error::sdk_failure(
@@ -1143,12 +1140,12 @@ async fn open(
         ));
     }
     let mut config = CreateSessionOptions::default();
-    let inherited_mcp = preparation
+    let inherited_mcp = connection
         .client
-        .discover_mcp(&preparation.workspace.to_string_lossy())
+        .discover_mcp(&connection.workspace.to_string_lossy())
         .await?;
     config.session_id = Some(id.clone());
-    config.working_directory = Some(preparation.workspace.clone());
+    config.working_directory = Some(connection.workspace.clone());
     let family = if cfg!(windows) {
         [
             "powershell",
@@ -1185,7 +1182,7 @@ async fn open(
     ));
     config.hooks.handlers = Some(crate::tools::permissions::checkpoint_hooks(callbacks));
     let session = Arc::new(
-        preparation
+        connection
             .client
             .inner
             .create_session(config)
@@ -1219,7 +1216,7 @@ async fn open(
     let (activity, _) = watch::channel(0);
     let shell = Arc::new(PausedShell {
         session,
-        client: preparation.client,
+        client: connection.client,
         reader: Mutex::new(None),
         shutdown,
         inventory,
@@ -1227,7 +1224,7 @@ async fn open(
         admitted,
         cleanup: Mutex::new(CleanupProgress::default()),
         refreshing: Mutex::new(()),
-        workspace: preparation.workspace,
+        workspace: connection.workspace,
     });
     let weak_shell = Arc::downgrade(&shell);
     let reader = tokio::spawn(async move {
@@ -1240,7 +1237,9 @@ async fn open(
                 if !shell.client.generation.disconnected()
                     && let Some(owner) = owner.upgrade()
                 {
-                    owner.publisher.fail(forge_provider_api::ExecutionFault::EventStreamClosed);
+                    owner
+                        .publisher
+                        .fail(forge_provider_api::ExecutionFault::EventStreamClosed);
                 }
                 break;
             };
@@ -1254,7 +1253,9 @@ async fn open(
             );
             if event.event_type == "assistant.turn_start" {
                 if let Some(owner) = owner.upgrade() {
-                    owner.publisher.fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
+                    owner
+                        .publisher
+                        .fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
                 }
                 break;
             }
@@ -1264,7 +1265,9 @@ async fn open(
                 };
                 if owner.refresh(&shell).await.is_err() {
                     if !shell.client.generation.disconnected() {
-                        owner.publisher.fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
+                        owner
+                            .publisher
+                            .fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
                     }
                     break;
                 }
@@ -1335,11 +1338,13 @@ async fn command_processes(
 ) -> Vec<forge_process::process_tree::ProcessIdentity> {
     let progress = crate::transport::request::typed(
         "session.tasks.getProgress",
-        shell.session.rpc().tasks().get_progress(
-            copilot_sdk::rpc::TasksGetProgressRequest {
+        shell
+            .session
+            .rpc()
+            .tasks()
+            .get_progress(copilot_sdk::rpc::TasksGetProgressRequest {
                 id: native_id.to_owned(),
-            },
-        ),
+            }),
     )
     .await;
     let Some(wrapper) = progress

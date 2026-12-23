@@ -153,7 +153,7 @@ impl StopForeground {
     pub(crate) fn admits(
         &self,
         active: Option<uuid::Uuid>,
-        observer: &crate::session::state::BrokerObserver,
+        observer: &crate::session::state::SessionObserver,
         checks: &crate::session::checks::CheckSupervisor,
     ) -> bool {
         match self {

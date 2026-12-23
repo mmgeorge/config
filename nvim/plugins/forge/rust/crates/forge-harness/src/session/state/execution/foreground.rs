@@ -120,7 +120,7 @@ impl TurnTransaction {
         }
     }
 
-    /// Capture the publication owner for one short broker state step.
+    /// Capture the publication owner for one short session state step.
     pub(crate) fn publication_sink(&self) -> Result<publication::SessionUpdateSink> {
         match self {
             Self::Admitting(admission)
@@ -313,66 +313,16 @@ impl TurnTransaction {
         admission.set_attachments(attachments)
     }
 
-    /// Poll the owned phase without retaining the broker lock.
+    /// Poll the owned phase without retaining the session state lock.
     pub(crate) async fn next(&mut self) -> Result<ForegroundSignal> {
         match self {
             Self::Admitting(admission) => admission.next().await,
             Self::Running { transaction, .. } => transaction.next().await,
             Self::Finalizing { transaction, .. } => {
-                if transaction
-                    .finalization
-                    .as_ref()
-                    .is_some_and(|finalization| finalization.goal_waiting_questions)
-                {
-                    transaction.question_enabled = true;
+                if let Some(signal) = transaction.finalization_signal()? {
+                    return Ok(signal);
                 }
-                if !transaction.failure_cleanup_active
-                    && !transaction.observation_publication_in_flight
-                    && !transaction.pending_session_observations.is_empty()
-                {
-                    Ok(ForegroundSignal::SessionObservationsReady)
-                } else if !transaction.failure_cleanup_active
-                    && !transaction.observation_publication_in_flight
-                    && transaction.pending_session_observations.is_empty()
-                    && transaction.finalization.as_ref().is_some_and(|finalization| {
-                        finalization.phase() == execution::settlement::FinalizationPhase::WaitingBackgroundTerminal
-                    })
-                    && !transaction.session_events.has_pending()?
-                    && transaction.finalization.as_mut().is_some_and(|finalization| {
-                        finalization.take_background_close(transaction.state.interaction.record())
-                    })
-                {
-                    Ok(ForegroundSignal::PublicationDrained)
-                } else if !transaction.failure_cleanup_active
-                    && !transaction.observation_publication_in_flight
-                    && transaction.pending_session_observations.is_empty()
-                    && transaction
-                        .finalization
-                        .as_mut()
-                        .is_some_and(|finalization| finalization.take_effect_request())
-                {
-                    Ok(ForegroundSignal::FinalizeEffectsRequested)
-                } else if !transaction.failure_cleanup_active
-                    && !transaction.observation_publication_in_flight
-                    && transaction.pending_session_observations.is_empty()
-                    && transaction
-                        .finalization
-                        .as_mut()
-                        .is_some_and(|finalization| finalization.take_check_request())
-                {
-                    Ok(ForegroundSignal::FinalizeChecksRequested)
-                } else if !transaction.failure_cleanup_active
-                    && !transaction.observation_publication_in_flight
-                    && transaction.pending_session_observations.is_empty()
-                    && transaction
-                        .finalization
-                        .as_mut()
-                        .is_some_and(|finalization| finalization.take_check_continuation_request())
-                {
-                    Ok(ForegroundSignal::FinalizeCheckContinuationRequested)
-                } else {
-                    transaction.next().await
-                }
+                transaction.next().await
             }
             Self::Done(_) => crate::error::bail!("settled foreground dispatch cannot be polled"),
             Self::Transitioning => {
@@ -390,7 +340,7 @@ pub(crate) struct OwnedForegroundTransaction {
     pub(in crate::session::state) runtime: Option<ExchangeRuntime>,
 }
 
-/// Own all resources polled during one foreground request outside the broker lock.
+/// Own all resources polled during one foreground request outside the session state lock.
 pub(crate) struct ForegroundTransaction {
     /// Keep the live todo read and its rows with this foreground alone.
     pub(in crate::session::state) todos: Option<todos::TodoRefresh>,
@@ -449,6 +399,41 @@ pub(crate) struct ForegroundTransaction {
 }
 
 impl ForegroundTransaction {
+    fn finalization_signal(&mut self) -> Result<Option<ForegroundSignal>> {
+        let finalization = self.finalization.as_mut();
+        if finalization
+            .as_ref()
+            .is_some_and(|phase| phase.goal_waiting_questions)
+        {
+            self.question_enabled = true;
+        }
+        if self.failure_cleanup_active || self.observation_publication_in_flight {
+            return Ok(None);
+        }
+        if !self.pending_session_observations.is_empty() {
+            return Ok(Some(ForegroundSignal::SessionObservationsReady));
+        }
+        let Some(finalization) = finalization else {
+            return Ok(None);
+        };
+        use execution::settlement::FinalizationPhase;
+        if finalization.phase() == FinalizationPhase::WaitingBackgroundTerminal
+            && !self.session_events.has_pending()?
+            && finalization.take_background_close(self.state.interaction.record())
+        {
+            return Ok(Some(ForegroundSignal::PublicationDrained));
+        }
+        if finalization.take_effect_request() {
+            return Ok(Some(ForegroundSignal::FinalizeEffectsRequested));
+        }
+        if finalization.take_check_request() {
+            return Ok(Some(ForegroundSignal::FinalizeChecksRequested));
+        }
+        if finalization.take_check_continuation_request() {
+            return Ok(Some(ForegroundSignal::FinalizeCheckContinuationRequested));
+        }
+        Ok(None)
+    }
     /// Resolve callback waiters before collecting their native invocation, retaining durable effects.
     pub(crate) fn fail_live_host_observer(&mut self) {
         if let Some(live) = self.live_host.as_mut() {
@@ -481,13 +466,13 @@ impl ForegroundTransaction {
         self.native_open && self.pending_native_ready.is_none()
     }
 
-    /// Close native polling when the broker consumes a result that collection may have queued first.
+    /// Close native polling when the session state consumes a result that collection may have queued first.
     pub(crate) fn acknowledge_native_result(&mut self) {
         self.native.acknowledge_result();
         self.native_open = self.native.has_dispatched_task();
     }
 
-    /// Wait for one source without retaining the broker or presentation lock.
+    /// Wait for one source without retaining the session state or presentation lock.
     pub(crate) async fn next(&mut self) -> Result<ForegroundSignal> {
         loop {
             if self.failure_cleanup_active {
@@ -594,7 +579,7 @@ impl ForegroundTransaction {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Extract only a fully settled foreground response.
     pub(crate) fn finish_foreground(
         &mut self,
@@ -607,7 +592,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture publications for one serialized state step and restore the previous owner.
     pub(crate) fn with_publication_sink<T>(
         &mut self,
@@ -621,13 +606,5 @@ impl HarnessBroker {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
-    }
-}
-
-impl HarnessBroker {
-    /// Reset request-local state before admission work begins.
-    pub(crate) fn begin_foreground_request(&mut self) {
-        self.timeline_reconciled_after_dispatch = false;
-        self.active_operation_id = None;
     }
 }

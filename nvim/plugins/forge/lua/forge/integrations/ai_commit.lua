@@ -57,7 +57,7 @@ local function native_request(cwd, ref, ignored, callback, is_current, on_model)
   local function resolved(snapshot, failure)
     if cancelled or M._states ~= lifetime or (is_current and not is_current()) then return end
     if not snapshot then callback(nil, failure) return end
-    local client = require("forge.client")
+    local generation = require("forge.integrations.generation")
     local selection, choice = require("forge.integrations.commit_settings").selection(snapshot)
     local function publish_model(label)
       local speed = choice.service_tier
@@ -69,7 +69,7 @@ local function native_request(cwd, ref, ignored, callback, is_current, on_model)
       ignored_paths = ignored or {} }
     if M._provider and M._provider.request_async then cancel_request = M._provider.request_async(params, receive)
     else
-      cancel_request = client.generation_request(params, receive, publish_model, selection)
+      cancel_request = generation.request(params, receive, publish_model, selection)
     end
   end
   require("forge.integrations.commit_settings").request(nil, nil, function(...)

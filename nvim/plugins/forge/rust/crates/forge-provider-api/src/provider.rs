@@ -260,9 +260,9 @@ pub trait Provider: Send + Sync + 'static {
     /// confirm transport handoff independently from acceptance, which may arrive only at turn end.
     /// Persist required receipts before acknowledging acceptance. Success proves delivery, not
     /// execution completion. Never steer, queue behind active work, or cancel another invocation.
-    /// Admission/Preparation with Unchanged disposition is positive non-consumption evidence.
+    /// Admission/TransportSetup with Unchanged disposition is positive non-consumption evidence.
     /// After possible dispatch, preserve uncertainty unless native rejection proves non-consumption;
-    /// represent that proven rejection as PreparationFailed with its original typed cause.
+    /// represent that proven rejection as InputNotConsumed with its original typed cause.
     async fn turn_start(
         &self,
         context: OperationContext,
@@ -276,7 +276,7 @@ pub trait Provider: Send + Sync + 'static {
     /// distinct errors. A late request never becomes a new prompt or targets a successor. Unsupported
     /// steering rejects before sending or changing provider history.
     /// A completed target rejected before delivery is not uncertain delivery. Preserve its
-    /// Admission/Unchanged cause, or use PreparationFailed for a positively rejected native send;
+    /// Admission/Unchanged cause, or use InputNotConsumed for a positively rejected native send;
     /// malformed acknowledgement after dispatch remains Observation/Uncertain.
     async fn turn_steer(
         &self,

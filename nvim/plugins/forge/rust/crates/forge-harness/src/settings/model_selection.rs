@@ -42,7 +42,7 @@ enum TierSelection {
 impl ValidatedModelSelection {
     /// Validate an explicit Background request without changing saved conversation state.
     pub(crate) fn background(
-        config: &crate::generation::TextGenerationConfig,
+        config: &crate::settings::TextGenerationConfig,
         capability: &ProviderCapability,
         catalog: &[ProviderModel],
     ) -> Result<Self, ModelSelectionError> {

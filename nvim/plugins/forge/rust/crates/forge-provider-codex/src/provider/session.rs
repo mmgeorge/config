@@ -12,7 +12,7 @@ use crate::transport::requests;
 use crate::transport::rpc::{NativeRpc, RpcHandle};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
-use forge_provider_api::session::{BindingId, PromptRequest, SessionBinding};
+use forge_provider_api::session::{BindingId, SessionBinding};
 use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
@@ -125,7 +125,6 @@ pub(super) struct ActiveExecution {
     pub(super) native_turn_id: String,
     pub(super) turn_updates: watch::Sender<Option<String>>,
     pub(super) submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
-    pub(super) request: Arc<PromptRequest>,
     pub(super) cancel: mpsc::UnboundedSender<()>,
     pub(super) task: Option<Arc<forge_provider_runtime::turn_runner::RetainedTurn>>,
     pub(super) cleanup_errors: Arc<Mutex<Vec<ProviderError>>>,

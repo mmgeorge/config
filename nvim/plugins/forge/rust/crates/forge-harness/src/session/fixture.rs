@@ -1,9 +1,7 @@
 use crate::error::{Result, bail};
 use forge_provider_api::{ProviderEvent, TurnAddress, TurnEvent};
 
-use super::{
-    Exchange, ExchangeChange, MessageUpdate, NativeTurnStart, ToolEdit, ToolLifecycleUpdate,
-};
+use super::{Exchange, ExchangeChange, NativeTurnStart, ToolEdit, ToolLifecycleUpdate};
 use crate::session::provider::EventScope;
 
 /// Capture the exact native admission for fixtures that exercise its writer separately.
@@ -34,14 +32,6 @@ pub(crate) fn start(
             Ok::<_, crate::HarnessError>((true, false))
         })?;
     Ok(admitted)
-}
-
-/// Extract a message edit for an addressed writer fixture.
-pub(crate) fn message(change: ExchangeChange) -> Option<MessageUpdate> {
-    let ExchangeChange::Message(message) = change else {
-        return None;
-    };
-    Some(message.update)
 }
 
 /// Extract a lifecycle transition for an addressed writer fixture.

@@ -19,7 +19,6 @@ local control_keys = require("forge.shared.keymaps").controls
 
 local M = {}
 
-local session = require("forge.session")
 local git_write = require("forge.git.write")
 local perf = require("forge.infra.perf")
 
@@ -290,8 +289,6 @@ function M._finish(code)
 
   local output = (st.console and vim.api.nvim_buf_is_valid(st.console))
       and vim.api.nvim_buf_get_lines(st.console, 0, -1, false) or {}
-
-  session.suspend_preview = false
   winbar(st.win, st.prev_winbar or "")
 
   if code == 0 or st.aborted then
@@ -399,8 +396,6 @@ function M.commit(opts)
           amend = opts.amend == true,
         }
         M._admission_pending = false
-
-        session.suspend_preview = true
         vim.api.nvim_win_set_buf(win, console)
         vim.wo[win].number = false
         vim.wo[win].relativenumber = false

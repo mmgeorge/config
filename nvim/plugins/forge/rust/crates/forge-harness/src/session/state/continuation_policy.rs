@@ -2,10 +2,10 @@
 
 use crate::error::Result;
 
-use super::HarnessBroker;
+use super::SessionState;
 use crate::session::Exchange;
 
-impl HarnessBroker {
+impl SessionState {
     /// Keep the exchange open until its background work and owed results settle.
     pub(crate) fn exchange_has_outstanding_deliverables(&self, exchange_id: &str) -> Result<bool> {
         outstanding_deliverables(&self.check_runner, &self.pending, exchange_id)

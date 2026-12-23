@@ -15,29 +15,17 @@ use crate::Result;
 
 use crate::{owner::HistoryOwner, writer::HistoryWriter};
 
-/// Lend standing read-only handles for one state root.
-pub struct HistoryReader<Owner: HistoryOwner> {
-    writer: Option<HistoryWriter<Owner>>,
+/// A read-only handle that returns to its root's pool when dropped.
+pub struct PooledStore<Owner: HistoryOwner> {
+    store: Option<Owner::Store>,
+    pool: Option<Arc<Mutex<Vec<Owner::Store>>>>,
 }
 
-impl<Owner: HistoryOwner> HistoryReader<Owner> {
-    /// Get the reader for a root. A root whose writer has not started has no pool, and each
-    /// read then opens its own handle.
-    pub fn for_root(root: &Path) -> Self {
-        Self {
-            writer: HistoryWriter::started(root),
-        }
-    }
-
-    /// Borrow a read-only handle to committed history.
-    pub fn current(root: &Path) -> Result<PooledStore<Owner>> {
-        let reader = Self::for_root(root);
-        reader.checkout(root)
-    }
-
-    fn checkout(&self, root: &Path) -> Result<PooledStore<Owner>> {
-        let Some(writer) = &self.writer else {
-            return Ok(PooledStore {
+impl<Owner: HistoryOwner> PooledStore<Owner> {
+    /// Borrow a read-only handle to committed history, opening it independently when the writer is absent.
+    pub fn current(root: &Path) -> Result<Self> {
+        let Some(writer) = HistoryWriter::<Owner>::started(root) else {
+            return Ok(Self {
                 store: Some(Owner::read_only(root)?),
                 pool: None,
             });
@@ -51,17 +39,11 @@ impl<Owner: HistoryOwner> HistoryReader<Owner> {
             Some(store) => store,
             None => Owner::read_only(root)?,
         };
-        Ok(PooledStore {
+        Ok(Self {
             store: Some(store),
             pool: Some(pool),
         })
     }
-}
-
-/// A read-only handle that returns to its root's pool when dropped.
-pub struct PooledStore<Owner: HistoryOwner> {
-    store: Option<Owner::Store>,
-    pool: Option<Arc<Mutex<Vec<Owner::Store>>>>,
 }
 
 impl<Owner: HistoryOwner> std::ops::Deref for PooledStore<Owner> {
@@ -92,7 +74,7 @@ impl<Owner: HistoryOwner> Drop for PooledStore<Owner> {
 mod tests {
     use super::*;
     use crate::tests::{FixtureOwner, seed_session};
-    type HistoryReader = super::HistoryReader<FixtureOwner>;
+    type HistoryReader = PooledStore<FixtureOwner>;
     type HistoryWriter = crate::writer::HistoryWriter<FixtureOwner>;
 
     /// A pooled handle is reused, sees committed writes, and closes with the writer.
@@ -108,7 +90,7 @@ mod tests {
             )
         };
         drop(store);
-        assert!(HistoryReader::for_root(root.path()).writer.is_none());
+        assert!(HistoryReader::current(root.path())?.pool.is_none());
 
         let writer = HistoryWriter::for_root(root.path())?;
         let original: String =
@@ -134,7 +116,7 @@ mod tests {
         );
 
         drop(writer);
-        assert!(HistoryReader::for_root(root.path()).writer.is_none());
+        assert!(HistoryReader::current(root.path())?.pool.is_none());
         Ok(())
     }
 }

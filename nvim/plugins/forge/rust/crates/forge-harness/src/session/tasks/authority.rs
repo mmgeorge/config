@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use super::{SessionTaskController, TaskId, TaskPermit};
 
-/// Share only owner-confirmed revision advancement within one immutable invocation.
+/// Share the current task permit and terminal seal across one invocation's callbacks.
 #[derive(Debug)]
 pub(crate) struct TaskAuthorityProgress {
     current: std::sync::Mutex<TaskPermit>,
-    admission: Arc<std::sync::Mutex<MutationAdmission>>,
+    admission: std::sync::Mutex<MutationAdmission>,
 }
 
 /// Keep terminal sealing separate from task revocation and provider collection.
@@ -22,7 +22,7 @@ impl TaskAuthorityProgress {
     pub(crate) fn new(permit: TaskPermit) -> Self {
         Self {
             current: std::sync::Mutex::new(permit),
-            admission: Arc::default(),
+            admission: std::sync::Mutex::default(),
         }
     }
     pub(crate) fn permit(&self) -> Result<TaskPermit> {
@@ -46,15 +46,14 @@ pub(crate) struct TaskAuthority {
     controller: Arc<SessionTaskController>,
     permit: Option<TaskPermit>,
     progress: Option<Arc<TaskAuthorityProgress>>,
-    admission: Option<Arc<std::sync::Mutex<MutationAdmission>>>,
     generation: Option<u64>,
 }
 
 impl TaskAuthority {
     /// Admit new work only while this invocation has no terminal request.
     pub(crate) fn admit_mutation(&self) -> Result<()> {
-        if let Some(admission) = &self.admission {
-            let state = admission.lock().map_err(|_| {
+        if let Some(progress) = &self.progress {
+            let state = progress.admission.lock().map_err(|_| {
                 crate::error::HarnessError::Poisoned("mutation admission lock poisoned")
             })?;
             ensure!(
@@ -67,12 +66,13 @@ impl TaskAuthority {
 
     /// Record terminal intent and close mutation admission under one serialized boundary.
     pub(crate) fn seal_mutations<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.with_task_gate(|| {
-            let admission = self
-                .admission
+        // Take the task gate before the seal so revocation cannot race with recording intent.
+        self.commit(|| {
+            let progress = self
+                .progress
                 .as_ref()
                 .context("invocation mutation admission is missing")?;
-            let mut state = admission.lock().map_err(|_| {
+            let mut state = progress.admission.lock().map_err(|_| {
                 crate::error::HarnessError::Poisoned("mutation admission lock poisoned")
             })?;
             ensure!(
@@ -102,12 +102,10 @@ impl TaskAuthority {
         progress: Option<Arc<TaskAuthorityProgress>>,
         generation: Option<u64>,
     ) -> Self {
-        let admission = progress.as_ref().map(|progress| progress.admission.clone());
         Self {
             controller,
             permit,
             progress,
-            admission,
             generation,
         }
     }
@@ -154,33 +152,16 @@ impl TaskAuthority {
 
     /// Fence task and taskless scopes without imposing an entry-acknowledgment policy.
     pub(crate) fn validate_scope(&self) -> Result<()> {
-        self.with_task_gate(|| Ok(()))
-    }
-
-    /// Run a short synchronous section while the admitting task generation and permit remain current.
-    fn with_task_gate<T>(&self, section: impl FnOnce() -> Result<T>) -> Result<T> {
-        let controller = &self.controller;
-        let generation = self
-            .generation
-            .context("task callback generation was not captured")?;
-        let permit = self
-            .progress
-            .as_ref()
-            .map(|progress| progress.permit())
-            .transpose()?
-            .or_else(|| self.permit.clone());
-        controller.with_callback_authority(generation, permit.as_ref(), section)
-    }
-
-    /// Fence a new permission request by its task alone.
-    ///
-    /// The approval coordinator evaluates the request against the rules current when it arrives.
-    pub(crate) fn validate_task_for_new_request(&self) -> Result<()> {
-        self.with_task_gate(|| Ok(()))
+        self.commit(|| Ok(()))
     }
 
     /// Validate under the shared task gate and perform only a short synchronous commit.
     pub(crate) fn commit<T>(&self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.with_task_gate(commit)
+        let generation = self
+            .generation
+            .context("task callback generation was not captured")?;
+        let permit = self.current_permit()?;
+        self.controller
+            .with_callback_authority(generation, permit.as_ref(), commit)
     }
 }

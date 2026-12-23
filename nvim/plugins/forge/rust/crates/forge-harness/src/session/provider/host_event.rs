@@ -37,12 +37,12 @@ pub enum HostEvent {
     ///
     /// Adapters report these manifests in operation results rather than as native stream
     /// events, so the bridge republishes each accepted result in binding order for the
-    /// broker's monotonic capability adoption. The binding identity lets the broker refuse a
-    /// queued manifest from a generation that retired before the broker observed it.
+    /// session_state's monotonic capability adoption. The binding identity lets the session state refuse a
+    /// queued manifest from a generation that retired before the session state observed it.
     ///
     /// `history` carries the native history identity that a binding open reported in its
     /// result. Adapters do not restate that identity as `Thread.IdentityResolved`, so this
-    /// publication is the only ordered point at which the broker can retain it. Configuration
+    /// publication is the only ordered point at which the session state can retain it. Configuration
     /// results leave it empty because a replacement history arrives as `IdentityResolved`.
     CapabilitiesNegotiated {
         binding_id: forge_provider_api::BindingId,

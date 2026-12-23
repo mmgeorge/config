@@ -7,7 +7,7 @@ use forge_provider_api::forge::{
 
 /// Workflow material for an active task, delivered as the `<task>` section.
 ///
-/// The broker resolves it from durable task state when it builds a request, because the prompt
+/// The session state resolves it from durable task state when it builds a request, because the prompt
 /// builder cannot read the plan or goal stores itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TaskInstructions {
@@ -71,7 +71,7 @@ impl ProviderRequest {
                 .and_then(|context| context.aside.as_ref())
                 .map(|scope| scope.section()),
             task: Some(self.task()),
-            // The broker resolves the handoff into the control context only while the continued
+            // The session state resolves the handoff into the control context only while the continued
             // chat still owes it.
             handoff: self
                 .control_context
@@ -85,7 +85,7 @@ impl ProviderRequest {
     /// A paused task is named as paused in every mode, so a message sent while it is paused
     /// never reads as a session without a task. Otherwise the turn's interaction mode selects
     /// the task: planning and plan discussion use the editable planning directory and contract,
-    /// Execute and Goal turns use the instructions the broker resolved, and every other turn has
+    /// Execute and Goal turns use the instructions the session state resolved, and every other turn has
     /// no task.
     fn task(&self) -> StandingTask<'_> {
         let context = self.control_context.as_ref();

@@ -141,3 +141,29 @@ fn acceptance_retires_only_the_addressed_live_message() -> Result<()> {
     assert_eq!(child.snapshot()[0].id, "z-first");
     Ok(())
 }
+
+#[test]
+fn only_the_attached_owner_consumes_its_confirmed_tool_inputs() -> Result<()> {
+    let owners = PendingInboxes::default();
+    let pending = || {
+        PendingMessage::prepare(
+            "reply".into(),
+            "session".into(),
+            &forge_exchange::input::ProviderInput::from_user_text("Continue"),
+        )
+    };
+    let previous = owners.attach("session", Default::default());
+    previous.publish(pending()?);
+    previous.hold_for_tool_confirmation("turn", "tool", vec!["reply".into()]);
+    let active = owners.attach("session", Default::default());
+    active.publish(pending()?);
+    active.hold_for_tool_confirmation("turn", "tool", vec!["reply".into()]);
+
+    previous.confirm_tool("turn", "tool");
+    assert!(active.awaits_tool_confirmation("reply"));
+    assert!(active.contains("reply"));
+    active.confirm_tool("turn", "tool");
+    assert!(!active.awaits_tool_confirmation("reply"));
+    assert!(!active.contains("reply"));
+    Ok(())
+}

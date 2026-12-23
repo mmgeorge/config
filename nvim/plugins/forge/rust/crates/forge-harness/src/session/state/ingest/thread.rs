@@ -1,20 +1,21 @@
 use crate::error::Result;
 use crate::session::RunningTurn;
 use crate::session::provider::{EventScope, NativeBindingStatus, ScopeOwner};
-use crate::session::state::{HarnessBroker, OwnedForegroundTransaction, SessionUpdate};
+use crate::session::state::{OwnedForegroundTransaction, SessionState, SessionUpdate};
 use forge_exchange::metrics::context::{ContextChange, ContextObservation};
 use forge_provider_api::{BindingId, ThreadId};
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
 pub(in crate::session::state) fn apply_context_report(
-    broker: &mut HarnessBroker,
+    session_state: &mut SessionState,
     binding: &BindingId,
     scope: &EventScope,
     foreground: Option<&mut OwnedForegroundTransaction>,
     thread: &ThreadId,
     report: &forge_provider_api::context::ContextUsage,
 ) -> Result<(Option<SessionUpdate>, Option<ContextChange>)> {
-    if broker
+    if session_state
+        .provider_runtime
         .provider
         .binding_source_status(binding, &scope.owner(), Some(thread))?
         == NativeBindingStatus::RetiredKnown
@@ -22,7 +23,7 @@ pub(in crate::session::state) fn apply_context_report(
         return Ok((None, None));
     }
     let usage = crate::session::ContextUsage::from_report(report);
-    broker.record_context_usage(usage.clone())?;
+    session_state.record_context_usage(usage.clone())?;
     let Some(usage) = usage else {
         return Ok((None, None));
     };
@@ -38,7 +39,7 @@ pub(in crate::session::state) fn apply_context_report(
         .and_then(|active| active.interaction.running_turn(&active.scope, thread))
         .and_then(|turn| {
             turn.observe_context(
-                &mut broker.context_growth,
+                &mut session_state.context_growth,
                 ContextObservation::Measured(usage.used),
             )
         });

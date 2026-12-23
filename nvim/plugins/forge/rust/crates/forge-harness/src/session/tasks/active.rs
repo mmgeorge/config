@@ -249,10 +249,7 @@ impl TryFrom<TaskSnapshot> for Task {
             .and_then(|turn| turn.continuation.as_ref())
         {
             crate::error::ensure!(
-                input
-                    .work
-                    .instruction()
-                    .is_none_or(|instruction| !instruction.label().trim().is_empty()),
+                !input.work.instruction().label().trim().is_empty(),
                 "provider continuation instruction is required"
             );
         }
@@ -324,11 +321,10 @@ pub enum TaskWork {
 }
 
 impl TaskWork {
-    /// Get the typed provider input only when this operation admits a provider turn.
-    pub fn instruction(&self) -> Option<&forge_provider_api::forge::TurnInput> {
-        match self {
-            Self::Provider { instruction } => Some(instruction),
-        }
+    /// Get the typed input for the continuation turn.
+    pub fn instruction(&self) -> &forge_provider_api::forge::TurnInput {
+        let Self::Provider { instruction } = self;
+        instruction
     }
 }
 

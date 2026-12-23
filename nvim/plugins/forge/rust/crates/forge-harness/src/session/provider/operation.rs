@@ -7,55 +7,28 @@ use std::future::Future;
 use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
 use std::sync::Arc;
 
-/// Preserve the original host scope and native generation of one operation request.
-pub(super) struct OperationTarget {
-    pub(super) scope: forge_provider_api::EventScope,
-    pub(super) binding: Option<forge_provider_api::BindingId>,
-}
-
-/// Register an operation and await its native result.
-pub(crate) async fn observe<T>(
-    core: &Arc<OperationRegistry>,
-    operation: ProviderOperation,
-    context: &OperationContext,
-    target: forge_provider_api::EventScope,
-    binding: Option<forge_provider_api::BindingId>,
-    work: impl Future<Output = Result<T, ProviderError>>,
-) -> Result<T, ProviderError> {
-    observe_owned(
-        core,
-        operation,
-        context,
-        OperationTarget {
-            scope: target,
-            binding,
-        },
-        work,
-    )
-    .await
-}
-
 /// Register an operation before awaiting its native result.
 #[tracing::instrument(
     level = "trace",
     skip_all,
     fields(
         operation_id = context.id().as_str(),
-        session_id = target.scope.owner().session_id().as_str(),
-        binding_id = target.binding.as_ref().map(|binding| binding.as_str()),
-        thread_id = target.scope.thread_id().as_str(),
-        turn_id = target.scope.invocation().map(|scope| scope.turn_id.as_str()),
-        exchange_id = target.scope.invocation().map(|scope| scope.exchange_id.as_str()),
+        session_id = scope.owner().session_id().as_str(),
+        binding_id = binding.as_ref().map(|binding| binding.as_str()),
+        thread_id = scope.thread_id().as_str(),
+        turn_id = scope.invocation().map(|scope| scope.turn_id.as_str()),
+        exchange_id = scope.invocation().map(|scope| scope.exchange_id.as_str()),
     )
 )]
-pub(super) async fn observe_owned<T>(
+pub(crate) async fn observe<T>(
     core: &Arc<OperationRegistry>,
     operation: ProviderOperation,
     context: &OperationContext,
-    target: OperationTarget,
+    scope: forge_provider_api::EventScope,
+    binding: Option<forge_provider_api::BindingId>,
     work: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    core.register(context.id().clone(), target.scope, target.binding)?;
+    core.register(context.id().clone(), scope, binding)?;
     trace(operation, work).await
 }
 

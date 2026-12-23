@@ -201,7 +201,7 @@ pub(crate) fn after_input_dispatch(
             && matches!(
                 failure.phase(),
                 forge_provider_api::ProviderPhase::Admission
-                    | forge_provider_api::ProviderPhase::Preparation
+                    | forge_provider_api::ProviderPhase::TransportSetup
             ) =>
         {
             ProviderError::Failure {
@@ -264,15 +264,14 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
         ProviderError::Failure { failure, .. } => failure.kind(),
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
-        | ProviderError::PreparationFailed(_)
-        | ProviderError::PreparationCleanup { .. }
+        | ProviderError::InputNotConsumed(_)
+        | ProviderError::OperationAndCleanupFailed { .. }
         | ProviderError::Contract(_)
         | ProviderError::Cleanup(_)
         | ProviderError::Unsupported(_)
         | ProviderError::Execution(_)
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
-        | ProviderError::NotConsumed
         | ProviderError::MutationUnconfirmed
         | ProviderError::Cancelled
         | ProviderError::Interrupted
@@ -311,9 +310,11 @@ mod tests {
             );
             let retained = after_input_dispatch(cause, ProviderOperation::TurnSteer);
             assert_eq!(retained.message(), expected);
-            assert!(std::error::Error::source(&retained).is_some_and(|source| {
-                source.downcast_ref::<copilot_sdk::Error>().is_some()
-            }));
+            assert!(
+                std::error::Error::source(&retained).is_some_and(|source| {
+                    source.downcast_ref::<copilot_sdk::Error>().is_some()
+                })
+            );
             let facts = retained.primary_failure().unwrap();
             assert_eq!(facts.operation(), ProviderOperation::TurnSteer);
             assert_eq!(

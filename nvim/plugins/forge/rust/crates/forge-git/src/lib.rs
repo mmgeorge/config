@@ -9,13 +9,13 @@ pub mod mutation;
 pub mod read_pool;
 pub mod reader;
 pub mod repository;
+pub mod reservations;
 pub mod revision;
 pub mod snapshot;
 pub mod stash;
 pub mod store;
 /// Linked checkouts beside a shared bare Git store.
 pub mod worktree;
-pub mod prepared;
 pub mod writer;
 
 pub use identity::{

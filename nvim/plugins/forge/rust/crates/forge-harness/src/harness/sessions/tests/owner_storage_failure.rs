@@ -1,5 +1,5 @@
 use super::super::native_permission;
-use super::super::{HarnessBroker, SessionControl, prompt};
+use super::super::{SessionControl, SessionState, prompt};
 use super::bootstrap::initialize;
 use crate::error::{Context, Result};
 use crate::history::writer::{HistoryWriter, WriteScope};
@@ -20,8 +20,12 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let collected = Arc::new(AtomicBool::new(false));
-    let descriptor = forge_test::provider::catalog()
-        .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
         .unwrap();
     let native = crate::session::provider::test_support::EventFixtureProvider::new(descriptor, {
         let invoked = invoked.clone();
@@ -75,16 +79,18 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         selected_context_window: None,
         description: None,
     }]);
-    let mut broker =
-        HarnessBroker::initialize(forge_test::provider::catalog(), initialize(&root, "mock"))?;
-    broker.set_provider_for_test(
+    let mut session_state = SessionState::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
+    session_state.set_provider_for_test(
         crate::session::provider::test_support::host_fixture_provider(
-            &broker.data_root,
-            broker.permission_coordinator(),
+            &session_state.data_root,
+            session_state.permission_coordinator(),
             native,
         ),
     );
-    let controller = SessionControl::start(broker)?;
+    let controller = SessionControl::start(session_state)?;
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;

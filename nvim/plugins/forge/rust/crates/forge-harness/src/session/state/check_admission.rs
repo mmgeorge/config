@@ -1,4 +1,4 @@
-//! Capture and revalidate automatic check work independently of the broker lock.
+//! Capture and revalidate automatic check work independently of the session state lock.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -8,7 +8,7 @@ use crate::error::{Context, Result, ensure};
 use super::CommandReply;
 use super::{AutomaticCheckStatus, CheckSettlement};
 use super::{
-    Exchange, ExchangeState, HarnessBroker, SessionEvent, TurnCancellationSignal, TurnCancelled,
+    Exchange, ExchangeState, SessionEvent, SessionState, TurnCancellationSignal, TurnCancelled,
     publication::SessionUpdateSink,
 };
 use crate::session::checks::{
@@ -16,7 +16,7 @@ use crate::session::checks::{
 };
 use crate::session::provider::InvocationScope;
 
-/// Own the inputs needed to refresh check discovery without borrowing broker state.
+/// Own the inputs needed to refresh check discovery without borrowing session state.
 pub(crate) struct AutomaticCheckRefresh {
     supervisor: Arc<CheckSupervisor>,
     owner: crate::session::updates::TimelineOwner,
@@ -63,7 +63,7 @@ pub(crate) struct AutomaticCheckTransaction {
     result: (CommandReply, Vec<SessionEvent>),
 }
 
-/// Route an automatic check phase without retaining a broker borrow.
+/// Route an automatic check phase without retaining a session state borrow.
 pub(crate) enum AutomaticCheckAction {
     Finish((CommandReply, Vec<SessionEvent>)),
     /// Drain reopened execution evidence and refresh host prerequisites before recapturing.
@@ -81,7 +81,7 @@ pub(crate) enum AutomaticCheckAction {
     },
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Distinguish workspaces without checks from a broken configured check set.
     pub(super) fn automatic_check_configuration_available(&self) -> Result<bool> {
         if crate::session::checks::ConfigSnapshot::load(std::path::Path::new(
@@ -573,7 +573,7 @@ impl AutomaticCheckRefresh {
         self.sink = Some(sink);
     }
 
-    /// Wait for an existing run or refresh discovery without holding the broker.
+    /// Wait for an existing run or refresh discovery without holding the session state.
     pub(crate) async fn run(self) -> Result<AutomaticCheckRefreshResult> {
         if self.cancelled.requested.load(Ordering::Acquire) {
             return Err(TurnCancelled.into());
@@ -614,7 +614,7 @@ impl AutomaticCheckRun {
         }
     }
 
-    /// Execute admitted checks independently of broker ownership.
+    /// Execute admitted checks independently of session state ownership.
     pub(crate) async fn run(self) -> Result<AutomaticCheckResult> {
         let run = self
             .capture
@@ -638,12 +638,8 @@ mod tests {
     use super::*;
 
     /// Prepare a completed exchange whose checks can be observed with SQL reads denied.
-    fn completed_exchange() -> Result<(
-        tempfile::TempDir,
-        tempfile::TempDir,
-        HarnessBroker,
-        Exchange,
-    )> {
+    fn completed_exchange() -> Result<(tempfile::TempDir, tempfile::TempDir, SessionState, Exchange)>
+    {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         use forge_checks::explicit::{Command, Definition, Mapping, Mappings, SelectorType};
@@ -672,25 +668,28 @@ mod tests {
         })
         .map_err(std::io::Error::other)?;
         std::fs::write(workspace.path().join(".forge/checks.toml"), source)?;
-        let mut broker = HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let mut session_state = SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             crate::session::state::test::initialize_request(
                 workspace.path(),
                 data.path(),
                 "disabled-checks",
             ),
         )?;
-        let mut exchange =
-            super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
+        let mut exchange = super::super::test::completed_interaction(
+            "read-only",
+            &session_state.session.id,
+            Vec::new(),
+        );
         {
             exchange.phase = crate::session::ExchangePhase::Running;
-            broker
+            session_state
                 .store
                 .save_allocated_exchange_opening(&mut exchange, None, None)?;
             let baseline = crate::session::checkpoints::CheckpointRecord {
                 id: "format-verification-baseline".into(),
-                session_id: broker.session.id.clone(),
-                workspace: broker.session.workspace.clone(),
+                session_id: session_state.session.id.clone(),
+                workspace: session_state.session.workspace.clone(),
                 head: "UNBORN".into(),
                 tree: None,
                 retained: None,
@@ -700,16 +699,16 @@ mod tests {
                 excluded: Default::default(),
                 created_at_ms: 1,
             };
-            exchange.checkpoint_before = Some(broker.store.save_initial_checkpoint(
+            exchange.checkpoint_before = Some(session_state.store.save_initial_checkpoint(
                 &baseline,
                 &exchange,
                 &exchange.id,
             )?);
             exchange.check_owner = Some(exchange.id.clone());
             exchange.finish(crate::session::ExchangeOutcome::Complete, 2)?;
-            broker.store.save_event_exchange_close(&exchange)?;
+            session_state.store.save_event_exchange_close(&exchange)?;
         }
-        Ok((workspace, data, broker, exchange))
+        Ok((workspace, data, session_state, exchange))
     }
 
     /// Match foreground check observations to the resident exchange and its check owner.
@@ -717,16 +716,16 @@ mod tests {
     fn foreground_checks_use_resident_state_with_history_reads_denied() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        let (_workspace, _data, mut broker, mut exchange) = completed_exchange()?;
+        let (_workspace, _data, mut session_state, mut exchange) = completed_exchange()?;
         exchange.phase =
             crate::session::ExchangePhase::Finalizing(crate::session::ExchangeOutcome::Complete);
-        let writer = broker.history_writer.clone();
+        let writer = session_state.history_writer.clone();
         let deny_reads = |request: AuthContext<'_>| match request.action {
             AuthAction::Select => Authorization::Deny,
             _ => Authorization::Allow,
         };
         {
-            let source = crate::session::state::test::owner_fixture_connection(&broker);
+            let source = crate::session::state::test::owner_fixture_connection(&session_state);
             source.flush_prepared_statement_cache();
             source.authorizer(Some(deny_reads))?;
             let connection = writer.connection()?;
@@ -734,33 +733,35 @@ mod tests {
             connection.authorizer(Some(deny_reads))?;
         }
         let verified = (|| -> Result<()> {
-            let (transaction, action) = broker.begin_foreground_automatic_checks(
+            let (transaction, action) = session_state.begin_foreground_automatic_checks(
                 (CommandReply::Empty, Vec::new()),
                 crate::session::provider::PromptMode::Chat,
                 &exchange,
             )?;
             assert!(transaction.is_none());
             assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-            let capture = broker.capture_automatic_check(&exchange)?;
+            let capture = session_state.capture_automatic_check(&exchange)?;
             assert!(matches!(
-                broker
-                    .admit_automatic_check(&exchange, broker.capture_automatic_check(&exchange)?)?,
+                session_state.admit_automatic_check(
+                    &exchange,
+                    session_state.capture_automatic_check(&exchange)?
+                )?,
                 AutomaticCheckAdmission::Empty,
             ));
-            let mut run = broker
+            let mut run = session_state
                 .check_runner
                 .prepare_request(
                     capture.owner.clone(),
                     RunRequest::default(),
                     None,
-                    broker.session.shell,
+                    session_state.session.shell,
                     "Fixture check completion".into(),
                 )?
                 .into_record();
             run.state = CheckState::Passed;
             run.completed_at_ms = Some(run.started_at_ms.saturating_add(1));
             assert!(
-                broker
+                session_state
                     .commit_automatic_check(
                         &exchange,
                         AutomaticCheckResult {
@@ -771,16 +772,16 @@ mod tests {
                     .is_some()
             );
 
-            let capture = broker.capture_automatic_check(&exchange)?;
+            let capture = session_state.capture_automatic_check(&exchange)?;
             exchange.check_owner = Some("different-check-owner".into());
             assert!(
-                broker
+                session_state
                     .commit_automatic_check(&exchange, AutomaticCheckResult { capture, run },)?
                     .is_none()
             );
             Ok(())
         })();
-        crate::session::state::test::owner_fixture_connection(&broker)
+        crate::session::state::test::owner_fixture_connection(&session_state)
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         writer
             .connection()?

@@ -2,7 +2,7 @@
 
 use super::{command::ContextCompactionFailure, transition::TransitionFailure};
 
-/// Preserve typed collection/dispatch uncertainty separately from a legacy broker commit cause.
+/// Preserve typed collection/dispatch uncertainty separately from a legacy session state commit cause.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OperationFailure {
     /// The live send lost its observation or admission authority.

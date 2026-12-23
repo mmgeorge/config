@@ -1,7 +1,6 @@
 local M = {}
 local sequence = 0
 local writer = tostring(vim.fn.getpid()) .. ":" .. tostring(vim.uv.hrtime())
-local contract = require("forge.event_contract")
 
 ---Create one immutable caller identity for response correlation and safe recovery.
 ---@return string
@@ -10,19 +9,35 @@ function M.identity()
   return ("command:%s:%s:%s"):format(vim.fn.getpid(), vim.uv.hrtime(), sequence)
 end
 
+---@class ForgeInputOperation
+---@field id string Operation identity reused after an uncertain outcome.
+---@field control_revision integer
+---@field after_control? string
+---@field action {kind:string, message?:table}
+---@field target? table
+
+---Capture the action and control fence once so a retry can reuse both identities.
+---@param queue {control_revision:integer, pause_operation_id?:string}
+---@param action {kind:string, message?:table}
+---@param target? table
+---@param id? string
+---@return ForgeInputOperation
+function M.input_request(queue, action, target, id)
+  return {
+    id = id or M.identity(), control_revision = queue.control_revision,
+    after_control = queue.pause_operation_id, action = vim.deepcopy(action),
+    target = target and vim.deepcopy(target),
+  }
+end
+
 ---Await one command result; recover lost responses from completion events without polling.
+---@param client table
 ---@param transport function
 ---@param session_id? string
 ---@param method string
 ---@param params? table
 ---@param callback function
----@param owned_command? boolean
-function M.dispatch(transport, session_id, method, params, callback, owned_command)
-  if not owned_command and contract.method_policy(method).recovery ~= "session_command" then
-    transport(session_id, method, params, callback)
-    return
-  end
-  local client = require("forge.client")
+function M.dispatch(client, transport, session_id, method, params, callback)
   local state = require("forge.session").harness_by_id[session_id]
   local generation = client.host_get_generation()
   local request = vim.deepcopy(params or {})

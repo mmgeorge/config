@@ -5,19 +5,14 @@ local wait_until = dofile("nvim/plugins/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
 local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
--- Record host requests other than the description renderer's styling, which these cases leave unanswered.
-local function record_requests()
-  return dofile("nvim/plugins/forge/tests/support/mock_client.lua").record({
-    unrecorded = { ["markdown.source_style"] = true },
-  })
-end
-
 T["issue_document"] = function()
-  record_requests()
+  local host = mock_client.new()
+  host:defer("markdown.source_style")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   stub(require("github.issue_index"), "after_save", function() end)
   local adapter = require("github.issue_document")
@@ -32,35 +27,35 @@ T["issue_document"] = function()
       editable_region = { { id = "body", revision = accepted, sequence = 100,
         range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #value } } } } }
   end
-  adapter._set_runner_for_test(function(method, params, callback)
-    eq(method, "github.issue.document")
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
     if params.operation == "open" then
       captured = vim.deepcopy(params)
       local result = { snapshot = { document = params.document, revision = revision,
         block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
         fields = { { region = "body", revision = revision, sequence = 100 } } }
-      if params.number == 8 then opening = function() callback(result) end else callback(result) end
+      if params.number == 8 then opening = function() request:reply(result) end else request:reply(result) end
     elseif params.operation == "edit" then error("typing must not send an edit request")
     elseif params.operation == "act" then
       browse_input = params.input
       local effect = vim.deepcopy(params.input)
       effect.id, effect.kind, effect.url = "issue-browse-test", "browser", "https://enterprise.example/owner/other/issues/7"
-      callback(effect)
+      request:reply(effect)
     elseif params.operation == "save" then
       saves = saves + 1
-      pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
+      pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, request = request }
     elseif params.operation == "snapshot" then
-      callback({ snapshot = { document = params.document, revision = revision,
+      request:reply({ snapshot = { document = params.document, revision = revision,
         block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
         fields = { { region = "body", revision = revision, sequence = 100 } } })
     elseif params.operation == "resolve" then
       resolves[#resolves + 1] = vim.deepcopy(params)
-      callback({ fields = {}, recovery = { capture = { operation_id = params.operation_id },
+      request:reply({ fields = {}, recovery = { capture = { operation_id = params.operation_id },
         state = { phase = "user_closed_unknown" } }, fresh_required = true })
-    elseif params.operation == "refresh" then callback({ fields = {}, fresh_required = false })
-    elseif params.operation == "view" then views[#views + 1] = vim.deepcopy(params) callback(vim.NIL)
-    elseif params.operation == "close_view" then callback(vim.NIL)
-    elseif params.operation == "close" then closed[#closed + 1] = params.document callback({ collected = true })
+    elseif params.operation == "refresh" then request:reply({ fields = {}, fresh_required = false })
+    elseif params.operation == "view" then views[#views + 1] = vim.deepcopy(params) request:reply(vim.NIL)
+    elseif params.operation == "close_view" then request:reply(vim.NIL)
+    elseif params.operation == "close" then closed[#closed + 1] = params.document request:reply({ collected = true })
     else error("unexpected operation " .. params.operation) end
   end)
   local options = { repository = { hostname = "enterprise.example", owner = "owner", name = "other" },
@@ -131,7 +126,7 @@ T["issue_document"] = function()
     local selected = assert(pending[index])
     local edit = assert(selected.capture[1])
     text, revision = edit.text, revision + 1
-    selected.callback({ fields = { { region = "body", revision = revision, sequence = edit.sequence } } })
+    selected.request:reply({ fields = { { region = "body", revision = revision, sequence = edit.sequence } } })
   end
   vim.cmd("normal! gg0c$captured")
   assert(buffer.line(state.replica.buffer, 1) == "captured",
@@ -181,11 +176,11 @@ T["issue_document"] = function()
   assert(closed[3] == stale.document and not stale.replica)
   assert(#errors == 2 and errors[1]:find("closed without confirmation", 1, true)
     and errors[2]:find("fresh remote observation", 1, true), table.concat(errors, "\n"))
-  adapter._set_runner_for_test(nil)
 end
 
 T["issue_rebind"] = function()
-  record_requests()
+  local host = mock_client.new()
+  host:defer("markdown.source_style")
   local adapter = require("github.issue_document")
   local editable = require("forge.editable")
   local pending, closed, saves, resolves, views, errors = {}, {}, 0, {}, {}, {}
@@ -198,35 +193,35 @@ T["issue_rebind"] = function()
       editable_region = { { id = "body", revision = accepted, sequence = 100,
         range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #value } } } } }
   end
-  adapter._set_runner_for_test(function(method, params, callback)
-    eq(method, "github.issue.document")
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
     if params.operation == "open" then
       captured = vim.deepcopy(params)
       local result = { snapshot = { document = params.document, revision = revision,
         block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
         fields = { { region = "body", revision = revision, sequence = 100 } } }
-      if params.number == 8 then opening = function() callback(result) end else callback(result) end
+      if params.number == 8 then opening = function() request:reply(result) end else request:reply(result) end
     elseif params.operation == "edit" then error("typing must not send an edit request")
     elseif params.operation == "act" then
       browse_input = params.input
       local effect = vim.deepcopy(params.input)
       effect.id, effect.kind, effect.url = "issue-browse-test", "browser", "https://enterprise.example/owner/other/issues/7"
-      callback(effect)
+      request:reply(effect)
     elseif params.operation == "save" then
       saves = saves + 1
-      pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
+      pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, request = request }
     elseif params.operation == "snapshot" then
-      callback({ snapshot = { document = params.document, revision = revision,
+      request:reply({ snapshot = { document = params.document, revision = revision,
         block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
         fields = { { region = "body", revision = revision, sequence = 100 } } })
     elseif params.operation == "resolve" then
       resolves[#resolves + 1] = vim.deepcopy(params)
-      callback({ fields = {}, recovery = { capture = { operation_id = params.operation_id },
+      request:reply({ fields = {}, recovery = { capture = { operation_id = params.operation_id },
         state = { phase = "user_closed_unknown" } }, fresh_required = true })
-    elseif params.operation == "refresh" then callback({ fields = {}, fresh_required = false })
-    elseif params.operation == "view" then views[#views + 1] = vim.deepcopy(params) callback(vim.NIL)
-    elseif params.operation == "close_view" then callback(vim.NIL)
-    elseif params.operation == "close" then closed[#closed + 1] = params.document callback({ collected = true })
+    elseif params.operation == "refresh" then request:reply({ fields = {}, fresh_required = false })
+    elseif params.operation == "view" then views[#views + 1] = vim.deepcopy(params) request:reply(vim.NIL)
+    elseif params.operation == "close_view" then request:reply(vim.NIL)
+    elseif params.operation == "close" then closed[#closed + 1] = params.document request:reply({ collected = true })
     else error("unexpected operation " .. params.operation) end
   end)
   local options = { repository = { hostname = "enterprise.example", owner = "owner", name = "other" },
@@ -239,10 +234,6 @@ T["issue_rebind"] = function()
   options.repository.name = "changed"
   wait_until(function() return state.shown end, "native issue was not shown")
 
-  local client = require("forge.client")
-  local original_generation = client.host_get_generation
-  local generation = original_generation()
-  client.host_get_generation = function() return generation end
   vim.bo[state.replica.buffer].modifiable = true
   vim.api.nvim_buf_set_text(state.replica.buffer, 0, 0, 0, 7, { "retained draft" })
   adapter.save(state)
@@ -250,26 +241,26 @@ T["issue_rebind"] = function()
   vim.api.nvim_buf_set_text(state.replica.buffer, 0, 0, 0, 14, { "newer retained draft" })
   adapter.save(state)
   local accepted = state.replica.editable.region.body.revision
-  generation = generation + 1
-  pending[1].callback({ fields = {}, outcome = "confirmed" })
+  host.generation = host.generation + 1
+  pending[1].request:reply({ fields = {}, outcome = "confirmed" })
   wait_until(function() return not state.saving end, "retained issue save did not settle after the host changed")
   assert(state.replica.editable.region.body.revision == accepted)
   eq(editable.capture_draft(state.replica.editable)[1].text, "newer retained draft")
   eq(buffer.line(state.replica.buffer, 1), "newer retained draft")
   assert(errors[#errors]:find("host changed", 1, true))
-  client.host_get_generation = original_generation
 
   state.fields = { { region = "body", baseline = "initial", revision = 0 } }
   local original_document, original_buffer = state.document, state.replica.buffer
   local original_origin = state.origin
-  adapter._set_runner_for_test(function(_, params, callback)
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
     if params.operation == "open" then
       opening = function()
-        callback({ snapshot = { document = params.document, revision = 0, block = {
+        request:reply({ snapshot = { document = params.document, revision = 0, block = {
           { id = "body", text = { "initial" }, metadata = metadata("initial", 0) },
         } }, fields = { { region = "body", baseline = "initial", revision = 0 } } })
       end
-    elseif params.operation == "view" then callback(vim.NIL)
+    elseif params.operation == "view" then request:reply(vim.NIL)
     else error("rebind sent unexpected operation " .. params.operation) end
   end)
   local recovered
@@ -289,14 +280,15 @@ T["issue_rebind"] = function()
 
   local retained_text = buffer.lines(original_buffer)
   local retained_document = state.document
-  adapter._set_runner_for_test(function(_, params, callback)
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
     if params.operation == "close" then
       closed[#closed + 1] = params.document
-      callback({ collected = true })
+      request:reply({ collected = true })
       return
     end
     eq(params.operation, "open")
-    callback({ snapshot = { document = params.document, revision = 0, block = {
+    request:reply({ snapshot = { document = params.document, revision = 0, block = {
       { id = "body", text = { "remote changed" }, metadata = metadata("remote changed", 0) },
     } }, fields = { { region = "body", baseline = "remote changed", revision = 0 } } })
   end)
@@ -311,14 +303,15 @@ T["issue_rebind"] = function()
   state.save_pending = { { document = state.document, region = "missing", base = 0, sequence = 200, text = "queued" } }
   state.fields[#state.fields + 1] = { region = "missing", baseline = "queued baseline", revision = 0 }
   local before_close_count = #closed
-  adapter._set_runner_for_test(function(_, params, callback)
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
     if params.operation == "close" then
       closed[#closed + 1] = params.document
-      callback({ collected = true })
+      request:reply({ collected = true })
       return
     end
     eq(params.operation, "open")
-    callback({ snapshot = { document = params.document, revision = 0, block = {
+    request:reply({ snapshot = { document = params.document, revision = 0, block = {
       { id = "body", text = { "initial" }, metadata = metadata("initial", 0) },
     } }, fields = { { region = "body", baseline = "initial", revision = 0 } } })
   end)
@@ -335,6 +328,7 @@ end
 --- reveal, opens its window with `conceallevel=2` and an empty `concealcursor`,
 --- and releases the attachment on rebind and close.
 T["issue_description_renders_markdown_with_cursor_reveal"] = function()
+  local host = mock_client.new()
   vim.o.columns = 120
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local markdown = require("forge.description_markdown")
@@ -356,12 +350,12 @@ T["issue_description_renders_markdown_with_cursor_reveal"] = function()
       } } },
     } }, fields = { { region = "body", baseline = source, revision = 0 } } }
   end
-  adapter._set_runner_for_test(function(_, params, reply)
-    if params.operation == "open" then reply(snapshot(params.document))
-    elseif params.operation == "close" then reply({ collected = true })
-    else reply(vim.NIL) end
+  host:handle("github.issue.document", function(request)
+    local params = request.spec.params
+    if params.operation == "open" then request:reply(snapshot(params.document))
+    elseif params.operation == "close" then request:reply({ collected = true })
+    else request:reply(vim.NIL) end
   end)
-  MiniTest.finally(function() adapter._set_runner_for_test(nil) end)
   local state = adapter.open({ repository = { hostname = "github.com", owner = "a", name = "b" },
     number = 7, on_error = error })
   wait_until(function() return state.shown end, "the issue did not open")

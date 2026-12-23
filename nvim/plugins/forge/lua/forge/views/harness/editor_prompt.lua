@@ -139,10 +139,10 @@ function M.prefill()
     end
     local fence = selection_fence(buffer, state_workspace(state), lines, first_line)
     if fence then
-      require("forge.views.harness.composer_draft").append_block(composer, window, fence)
+      require("forge.views.harness.composer").append_block(composer, window, fence)
       return
     end
-    require("forge.views.harness.composer_draft").append_quote(composer, window, lines, source)
+    require("forge.views.harness.composer").append_quote(composer, window, lines, source)
   end)
 end
 
@@ -158,9 +158,9 @@ local function submit(session_id, prompt)
     notifications.warn("Open the destination Harness session before sending another prompt.", prompt.title)
     prompt.completed(false)
   else
-    prompt_submission.start(state, { text = prompt.draft.text, attachments = prompt.draft.attachments,
-      placement = prompt.draft.placement, restore = prompt.restore },
-      function(_, send_failure) prompt.completed(not send_failure) end)
+    prompt_submission.submit(state, prompt.draft, function(send_failure)
+      prompt.completed(not send_failure)
+    end, prompt.restore)
   end
 end
 
@@ -196,19 +196,19 @@ local function open_session(prompt)
     end
     local state = require("forge.views.harness.session_navigation").retain(result)
     -- An explicit activation during startup takes precedence over the implicit selection.
-    if not session.active_session_id() then require("forge.views.harness.controller").activate_for_editor(state) end
+    if not session.active_session_id() then require("forge.views.harness.winbar").activate_for_editor(state) end
     local function send_all()
       for _, pending in ipairs(prompts) do submit(result.session.id, pending) end
     end
     local remaining = { service_tier = selected.service_tier, context_window = selected.context_window }
     if next(remaining) == nil then send_all() return end
-    local controller = require("forge.views.harness.controller")
+    local settings = require("forge.views.harness.model_settings")
     local function configure(ready)
       if not ready then
         for _, pending in ipairs(prompts) do pending.completed(false) end
         return
       end
-      controller.configure(remaining, function(applied)
+      settings.configure(remaining, function(applied)
         if applied then send_all()
         else for _, pending in ipairs(prompts) do pending.completed(false) end end
       end, state)

@@ -6,8 +6,6 @@ use crate::{
     session::{Exchange, ExchangeState, HistoryDisposition},
 };
 pub(super) use compaction::Scope;
-#[cfg(test)]
-pub(super) use compaction::settle_running;
 use forge_history::compaction::{self, DisplayFacts};
 use forge_provider_api::{Compaction, TurnAddress};
 
@@ -35,7 +33,7 @@ impl SqliteStore {
         .map_err(crate::HarnessError::from)
     }
 
-    /// Commit progress from the broker's exact resident owned compaction.
+    /// Commit progress from the session state's exact resident owned compaction.
     pub(crate) fn update_resident_compaction(
         &mut self,
         session_id: &str,

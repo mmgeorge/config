@@ -20,8 +20,8 @@ use crate::session::state::ForegroundResult;
 
 /// Own every task, queue, and retained resource the driver loop keeps between update steps.
 pub(super) struct RunnerState {
-    /// Admitted foreground turns waiting for the active turn to finish.
-    pub(super) pending: VecDeque<QueuedTurn>,
+    /// The admitted turn holding the session's execution permit until it can start.
+    pub(super) staged_turn: Option<QueuedTurn>,
     /// The turn that currently owns provider execution.
     pub(super) foreground: Option<ActiveTurn>,
     /// The single caller command the driver is executing.
@@ -144,6 +144,21 @@ impl RunnerState {
         reject_waiters
     }
 
+    /// Apply collection decisions before polling the foreground for native events.
+    pub(super) fn collect_signals(&mut self) {
+        let Some(runtime) = self.foreground.as_mut() else {
+            return;
+        };
+        if let Some(command) = self.command.as_mut() {
+            super::collection_signals_move(Some(&mut *runtime), || {
+                command.take_collection_signal()
+            });
+        }
+        if let Some(shutdown) = self.shutdown.as_mut() {
+            super::collection_signals_move(Some(runtime), || shutdown.take_collection_signal());
+        }
+    }
+
     /// Keep queued source work behind verification through discovery, execution and publication.
     pub(super) fn checks_pending(&self) -> bool {
         self.automatic_checks.is_some() || !self.pending_automatic_checks.is_empty()
@@ -157,7 +172,7 @@ impl RunnerState {
     ) -> Self {
         let (tool_check_sink, tool_check_updates) = crate::session::state::publication::channel();
         Self {
-            pending: VecDeque::new(),
+            staged_turn: None,
             foreground: None,
             command: None,
             command_messages: None,
@@ -191,8 +206,9 @@ impl RunnerState {
 
 /// Hold the session-lifetime handles every driver step and wake handler reads.
 pub(super) struct RunnerContext {
-    /// The session broker that owns domain state.
-    pub(super) broker: std::sync::Arc<tokio::sync::Mutex<crate::session::state::HarnessBroker>>,
+    /// The session session state that owns domain state.
+    pub(super) session_state:
+        std::sync::Arc<tokio::sync::Mutex<crate::session::state::SessionState>>,
     /// The session this driver owns.
     pub(super) session_id: String,
     /// The shared services the driver coordinates.

@@ -15,7 +15,6 @@ use serde_json::Value;
 
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-use crate::generation::TextGenerationConfig;
 #[cfg(test)]
 use crate::history::SqliteStore;
 use crate::protocol::{RuntimeMethod, validate_root_control};
@@ -26,7 +25,8 @@ use crate::session::receipts::{
     CommandAdmission, CommandIdentity, ExecutionPermit, RequestReceipts,
 };
 use crate::session::runner::Session;
-use crate::session::state::{BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation};
+use crate::session::state::{InitializeRequest, SessionRuntime, SessionState, TurnCancellation};
+use crate::settings::TextGenerationConfig;
 
 /// Keep omitted keys distinct from explicitly supplied nulls in RPC parameters.
 fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -62,21 +62,8 @@ impl OperationIdentity {
     }
 }
 
-#[derive(Deserialize)]
-struct RequestedAction<'a> {
-    action: &'a str,
-}
-
 fn requested_action(request: &Request) -> Option<&str> {
-    request
-        .decode_params::<RequestedAction>()
-        .ok()
-        .map(|request| request.action)
-}
-
-/// Supply the owner's default only when the caller omitted its identity.
-pub fn identify_operation(request: &mut Request, id: &str) -> Result<()> {
-    Ok(request.supply_operation_id(id)?)
+    request.params.get("action").and_then(Value::as_str)
 }
 
 /// Bound the controller's own workers while stopping a failed owner.
@@ -138,7 +125,7 @@ struct StartupPhases {
 struct StartupTiming {
     phases: StartupPhases,
     #[serde(skip_serializing_if = "Option::is_none")]
-    broker: Option<Option<crate::session::state::BrokerStartupTiming>>,
+    broker: Option<Option<crate::session::state::SessionStartupTiming>>,
 }
 
 #[derive(serde::Serialize)]
@@ -186,7 +173,9 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
         data_root: root.join("data").display().to_string(),
         client_id: client_id.to_owned(),
         provider: crate::session::provider::ProviderLaunch {
-            kind: forge_test::provider::catalog().nonselectable_id().unwrap(),
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
             command: Vec::new(),
         },
         provider_launch_by_provider: Default::default(),
@@ -231,21 +220,15 @@ mod reconnect;
 mod rollback;
 mod saved_transcript;
 pub use saved_transcript::SessionHistory;
+mod host_requests;
 mod review_thread;
 #[cfg(test)]
 mod session_observation_test;
 mod settings_defaults;
-mod shared;
 mod stop_session;
 mod task_state;
 mod usage_breakdown;
 pub use usage_breakdown::{Report as UsageReport, Row as UsageRow};
-
-#[derive(Clone, Copy)]
-enum CheckOperation {
-    List,
-    Status,
-}
 
 /// Open a session or initialize only the workspace-wide services.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,24 +241,7 @@ pub enum InitializationMode {
     Interactive,
 }
 
-impl CheckOperation {
-    fn from_method(method: RuntimeMethod) -> Option<Self> {
-        Some(match method {
-            RuntimeMethod::SessionCheckList => Self::List,
-            RuntimeMethod::SessionCheckStatus => Self::Status,
-            _ => return None,
-        })
-    }
-}
-
-/// Carry the validated question payload until the session owner accepts it.
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-pub struct SessionQuestion(QuestionPayload);
-
-/// An existing local owner selected during request admission.
-pub struct SessionHandle(Arc<SessionControl>);
-
+/// Normalize question aliases before binding a receipt to its request.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum QuestionPayload {
@@ -283,88 +249,40 @@ enum QuestionPayload {
     Batch(crate::session::questions::QuestionBatch),
 }
 
-/// Retain admission through publication of a committed rollback command.
-#[must_use = "publish the command response before releasing admission"]
-pub struct PendingCommandReply<'runtime> {
-    _activity: RwLockReadGuard<'runtime, ()>,
-    request_id: u64,
-    reply: CommandReply,
-}
+fn normalize_request(
+    method: &mut RuntimeMethod,
+    request: &mut Request,
+) -> Result<Option<QuestionPayload>> {
+    use crate::protocol::question::Answer;
+    use forge_protocol::RpcRequest;
 
-/// Committed facts available for constructing a host response.
-#[derive(serde::Serialize)]
-pub struct CommandCompletion {
-    #[serde(flatten)]
-    body: rollback::OwnerReply,
-    command_result: crate::session::command::CommandResult,
-}
-
-impl CommandCompletion {
-    /// Return the durable command identity, independent of the request ID.
-    pub fn id(&self) -> &str {
-        self.command_result.id.as_str()
+    if *method == RuntimeMethod::SessionQuestionAnswerBatch {
+        let batch = QuestionPayload::Batch(request.take_params()?);
+        *method = RuntimeMethod::SessionQuestionAnswer;
+        *request = Request::new(request.id, Answer::METHOD, &batch)?;
+        return Ok(Some(batch));
     }
-}
-
-enum CommandReply {
-    Completed(Box<CommandCompletion>),
-    Rejected { code: &'static str, message: String },
-}
-
-impl PendingCommandReply<'_> {
-    /// Publish an owner result on the control lane before allowing shutdown to proceed.
-    pub async fn publish<Reply: serde::Serialize>(
-        self,
-        sink: &MessageSender,
-        project: impl FnOnce(CommandCompletion) -> Reply,
-    ) -> Result<()> {
-        let response = match self.reply {
-            CommandReply::Completed(result) => {
-                Response::success(self.request_id, project(*result))?
-            }
-            CommandReply::Rejected { code, message } => {
-                Response::failure(self.request_id, code, message)
-            }
-        };
-        sink.send_control_response(response).await?;
-        Ok(())
-    }
-}
-
-#[derive(Default, Deserialize)]
-struct QuestionFields {
-    #[serde(default, deserialize_with = "supplied")]
-    batch: Option<serde::de::IgnoredAny>,
-    #[serde(default, deserialize_with = "supplied")]
-    command: Option<serde::de::IgnoredAny>,
-    #[serde(default, deserialize_with = "supplied")]
-    target: Option<serde::de::IgnoredAny>,
-}
-
-impl SessionQuestion {
-    /// Validate the complete batch and reframe it for the single owner operation.
-    pub fn prepare_batch(request: &mut Request) -> Result<Self> {
-        use forge_protocol::RpcRequest;
-        let batch = Self(QuestionPayload::Batch(request.take_params()?));
-        *request = Request::new(
-            request.id,
-            crate::protocol::question::Answer::METHOD,
-            &batch,
-        )?;
-        Ok(batch)
-    }
-
-    /// Leave plan answers unchanged so retries retain the exact receipt representation.
-    pub fn prepare_command(request: &mut Request) -> Result<Option<Self>> {
-        use crate::protocol::question::Answer;
-        use forge_protocol::RpcRequest;
-        if request.params.get("command").is_none() {
-            return Ok(None);
-        }
+    if matches!(
+        *method,
+        RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
+    ) && request.params.get("command").is_some()
+    {
         let answer = request.decode_params::<Answer>()?;
+        *method = RuntimeMethod::SessionQuestionAnswer;
         request.method = Answer::METHOD.into();
-        Ok(Some(Self(QuestionPayload::Command(answer.command))))
+        return Ok(Some(QuestionPayload::Command(answer.command)));
     }
+    if request.params.get("operation_id").is_none()
+        && let Some(id) = request
+            .params
+            .get("_command")
+            .and_then(|command| command.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        request.supply_operation_id(&id)?;
+    }
+    Ok(None)
 }
 
 /// Route work to independent sessions and manage shared host resources.
@@ -395,6 +313,7 @@ impl HarnessHost {
         selection: Option<crate::protocol::settings::SetProvider>,
     ) -> Result<Option<String>> {
         if let Some(selected) = selection {
+            self.ensure_open()?;
             let provider = selected.provider.as_str();
             self.providers.select(provider)?;
             forge_history::history_file::History::update(root, |history| {
@@ -405,7 +324,7 @@ impl HarnessHost {
         Ok(forge_history::history_file::History::load(root)?.provider)
     }
 
-    /// Snapshot live plan caches without opening sessions or acquiring broker locks.
+    /// Snapshot live plan caches without opening sessions or acquiring session state locks.
     pub async fn plan_cache_counts(&self) -> PlanCacheCounts {
         let mut counts = PlanCacheCounts::default();
         let registry = self.registry.lock().await.clone();
@@ -633,115 +552,89 @@ impl HarnessHost {
         Ok(())
     }
 
-    /// Select the live controller required by the request method.
-    pub async fn prepare_owner(
-        &self,
-        session_id: Option<&str>,
-        request: &Request,
-    ) -> Result<Option<SessionHandle>> {
-        use forge_protocol::method_policy::Ownership;
-
-        let _activity = self.admit().await?;
-        let policy = forge_protocol::contract::method_policy(&request.method)
-            .context("unknown Forge method")?;
-        if policy.ownership != Ownership::Required || request.method == "session.active.stop" {
-            return Ok(None);
-        }
-        let session_id = session_id.context("an explicit session_id is required")?;
-        let controller = self.registry().await?.owner(session_id).await?;
-        Ok(Some(SessionHandle(controller)))
+    /// Reject new service operations after shutdown starts.
+    pub fn ensure_open(&self) -> Result<()> {
+        ensure!(
+            self.accepting.load(Ordering::Acquire),
+            "Harness service is closed"
+        );
+        Ok(())
     }
 
-    /// Execute a normalized operation with the owner selected before admission.
+    /// Hold admission until the operation has sent its response.
     pub async fn dispatch(
         &self,
         session_id: Option<String>,
-        method: RuntimeMethod,
+        mut method: RuntimeMethod,
         mut request: Request,
         sink: &MessageSender,
-        owner: Option<SessionHandle>,
-        question: Option<SessionQuestion>,
-    ) -> Result<Option<PendingCommandReply<'_>>> {
-        if let Some(SessionHandle(controller)) = &owner {
+    ) -> Result<()> {
+        use forge_protocol::method_policy::Ownership;
+        let question = normalize_request(&mut method, &mut request)?;
+        let (_activity, registry) = self.admit_initialized(sink).await?;
+        let policy = forge_protocol::contract::method_policy(&request.method)
+            .context("unknown Forge method")?;
+        if policy.ownership != Ownership::Required || method == RuntimeMethod::SessionStop {
             ensure!(
-                !controller.input_stopping.load(Ordering::Acquire),
-                SessionOwnerUnavailable::Closing
+                request.take_command::<CommandIdentity>()?.is_none(),
+                "command requires a local owner"
             );
+            return Box::pin(host_requests::dispatch(
+                self, registry, session_id, request, sink, method,
+            ))
+            .await;
         }
+        let session_id = session_id.context("an explicit session_id is required")?;
+        let controller = registry.owner(&session_id).await?;
+        ensure!(
+            !controller.input_stopping.load(Ordering::Acquire),
+            SessionOwnerUnavailable::Closing
+        );
         if method == RuntimeMethod::SessionCommandStatusGet {
-            let SessionHandle(controller) =
-                owner.context("command status requires a local owner")?;
-            command::respond_status(&controller, &request, sink).await?;
-            return Ok(None);
+            return command::respond_status(&controller, &request, sink).await;
         }
         let identity = request.take_command::<CommandIdentity>()?;
-        let command_route = command::classify(method, &request)?;
-        let Some(identity) = identity else {
-            return Box::pin(self.dispatch_request(
-                session_id,
-                request,
-                method,
-                sink,
-                owner,
-                command_route,
-                question,
-            ))
-            .await;
-        };
-        let owner_id = session_id
-            .as_deref()
-            .context("an explicit session_id is required")?;
-        let controller = Arc::clone(&owner.as_ref().context("command requires a local owner")?.0);
-        if let Some(epoch) = &identity.runtime_epoch {
-            ensure!(
-                epoch == controller.observer.runtime_epoch(),
-                "command belongs to a previous host lifetime"
-            );
-        }
-        if !matches!(command_route, command::CommandRoute::Other) {
-            identify_operation(&mut request, &identity.id)?;
-            return Box::pin(self.dispatch_request(
-                session_id,
-                request,
-                method,
-                sink,
-                owner,
-                command_route,
-                question,
-            ))
-            .await;
-        }
-        let lease = match controller.receipts.admit(&identity, &request)? {
-            CommandAdmission::Recorded(response) => {
-                sink.send_response(response).await?;
-                return Ok(None);
+        let route = command::classify(method, &request)?;
+        if let Some(identity) = &identity {
+            if let Some(epoch) = &identity.runtime_epoch {
+                ensure!(
+                    epoch == controller.observer.runtime_epoch(),
+                    "command belongs to a previous host lifetime"
+                );
             }
-            CommandAdmission::Pending => {
-                sink.send_response(Response::failure(
-                    request.id,
-                    "outcome_unknown",
-                    "The original command is still being reconciled",
-                ))
-                .await?;
-                return Ok(None);
+            if route.is_some() {
+                request.supply_operation_id(&identity.id)?;
             }
-            CommandAdmission::Execute(lease) => lease,
-        };
-        let receipts = controller.receipts.clone();
-        let command_id = identity.id.clone();
-        let publications = controller.publications.clone();
-        let publication_session = owner_id.to_owned();
-        let attempt = lease.attempt;
+        }
         let request_id = request.id;
-        let recorded = sink.observe_responses(move |response| {
-            if response.id == request_id {
-                receipts
-                    .complete(&command_id, attempt, response)
-                    .map_err(std::io::Error::other)?;
-                publications
-                    .publish(
+        let mut receipt = None;
+        let recorded;
+        let sink = if let Some(identity) = identity.filter(|_| route.is_none()) {
+            let lease = match controller.receipts.admit(&identity, &request)? {
+                CommandAdmission::Recorded(response) => {
+                    sink.send_response(response).await?;
+                    return Ok(());
+                }
+                CommandAdmission::Pending => {
+                    sink.send_response(Response::failure(
+                        request.id,
+                        "outcome_unknown",
+                        "The original command is still being reconciled",
+                    ))
+                    .await?;
+                    return Ok(());
+                }
+                CommandAdmission::Execute(lease) => lease,
+            };
+            let attempt = lease.attempt;
+            let command_id = identity.id;
+            let complete = {
+                let owner = controller.clone();
+                move |response: &Response| -> Result<()> {
+                    owner.receipts.complete(&command_id, attempt, response)?;
+                    owner.publications.publish(
                         SessionEvent::new(
-                            publication_session.clone(),
+                            owner.observer.session_id().into(),
                             forge_protocol::contract::SessionEventName::CommandCompleted,
                             CommandCompletionNotice {
                                 id: &command_id,
@@ -749,22 +642,26 @@ impl HarnessHost {
                             },
                         )?,
                         None,
-                    )
-                    .map_err(std::io::Error::other)?;
-            }
-            Ok(())
-        });
-        let result = Box::pin(self.dispatch_request(
-            session_id,
-            request,
-            method,
-            &recorded,
-            owner,
-            command_route,
-            question,
-        ))
+                    )?;
+                    Ok(())
+                }
+            };
+            receipt = Some((lease, complete.clone()));
+            recorded = sink.observe_responses(move |response| {
+                if response.id == request_id {
+                    complete(response).map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            });
+            &recorded
+        } else {
+            sink
+        };
+        let result = Box::pin(
+            self.handle_session(registry, controller, method, request, route, question, sink),
+        )
         .await;
-        if let Err(error) = &result {
+        if let (Some((_lease, complete)), Err(error)) = (receipt, &result) {
             let code = if matches!(
                 error.kind(),
                 crate::error::HarnessError::RequestNotAdmitted(_)
@@ -773,24 +670,12 @@ impl HarnessHost {
             } else {
                 "outcome_unknown"
             };
-            controller.receipts.complete(
-                &identity.id,
-                attempt,
-                &Response::failure(request_id, code, crate::history::error_message(error)),
-            )?;
-            controller.publications.publish(
-                SessionEvent::new(
-                    controller.observer.session_id().into(),
-                    forge_protocol::contract::SessionEventName::CommandCompleted,
-                    CommandCompletionNotice {
-                        id: &identity.id,
-                        revision: 0,
-                    },
-                )?,
-                None,
-            )?;
+            complete(&Response::failure(
+                request_id,
+                code,
+                error.display_message(),
+            ))?;
         }
-        drop(lease);
         result
     }
 
@@ -802,67 +687,6 @@ impl HarnessHost {
         let registry = self.registry().await?;
         registry.runtime.lsp.attach(sink.clone());
         Ok((activity, registry))
-    }
-
-    async fn dispatch_request(
-        &self,
-        session_id: Option<String>,
-        mut request: Request,
-        method: RuntimeMethod,
-        sink: &MessageSender,
-        owner: Option<SessionHandle>,
-        command_route: command::CommandRoute,
-        question: Option<SessionQuestion>,
-    ) -> Result<Option<PendingCommandReply<'_>>> {
-        let (_activity, registry) = self.admit_initialized(sink).await?;
-        if shared::handles(method) {
-            shared::dispatch(self, registry, session_id, request, sink, method).await?;
-            return Ok(None);
-        }
-        let session_id = session_id.context("an explicit session_id is required")?;
-        // Normalization rewrites `session.active.plan.accept` into the `execute` owner command,
-        // so acceptance from PlanReview is recognized by its review document. Without
-        // this capture the command carries no reviewed digest and would accept
-        // whichever revision is latest instead of the one the user reviewed.
-        let reviewed_execute = method == RuntimeMethod::SessionCommandApply
-            && requested_action(&request) == Some("execute")
-            && request.params.get("review").is_some();
-        if reviewed_execute
-            || matches!(
-                method,
-                RuntimeMethod::SessionPlanAccept
-                    | RuntimeMethod::SessionPlanChangesRequest
-                    | RuntimeMethod::SessionPlanCancel
-                    | RuntimeMethod::SessionPlanEntityRename
-                    | RuntimeMethod::SessionPlanTestDelete
-                    | RuntimeMethod::SessionPlanCheckUpdate
-            )
-        {
-            let controller = &owner
-                .as_ref()
-                .context("plan review requires a local owner")?
-                .0;
-            task_state::normalize_review(controller, &mut request, method, reviewed_execute)
-                .await?;
-        }
-        let request_id = request.id;
-        let result = Box::pin(dispatch_session(
-            registry,
-            session_id,
-            request,
-            method,
-            sink,
-            &self.syntax,
-            owner,
-            command_route,
-            question,
-        ))
-        .await;
-        Ok(result?.map(|reply| PendingCommandReply {
-            _activity,
-            request_id,
-            reply,
-        }))
     }
 
     /// Close each session owner and retain all effect handles until collection and dispatch finish.
@@ -941,9 +765,7 @@ impl HarnessHost {
                     // collected its shutdown stop. Cancelling them first fabricates a native
                     // interruption before that stop has an owning invocation.
                     if let Some(control) = controller.provider_handle().mock_response_control() {
-                        control
-                            .cancel_session(controller.observer.session_id())
-                            .await?;
+                        control.cancel_session(controller.observer.session_id());
                     }
                     controller.finish_prompt_workers().await?;
                     let mut startup = controller.provider_startup.lock().await;
@@ -1006,7 +828,7 @@ impl HarnessHost {
                             )
                         })?
                         .close_all()?;
-                    controller.broker.lock().await.release_lease()?;
+                    controller.session_state.lock().await.release_lease()?;
                 }
                 let trace = registry.runtime.trace();
                 tokio::task::spawn_blocking(move || trace.close())
@@ -1021,15 +843,9 @@ impl HarnessHost {
     }
 
     async fn admit(&self) -> Result<RwLockReadGuard<'_, ()>> {
-        ensure!(
-            self.accepting.load(Ordering::Acquire),
-            "Harness service is closed"
-        );
+        self.ensure_open()?;
         let activity = self.activity.read().await;
-        ensure!(
-            self.accepting.load(Ordering::Acquire),
-            "Harness service is closed"
-        );
+        self.ensure_open()?;
         Ok(activity)
     }
 
@@ -1100,7 +916,7 @@ impl HarnessHost {
             let syntax = Arc::clone(&self.syntax);
             let check_commands = self.check_commands.clone();
             tokio::task::spawn_blocking(move || {
-                BrokerRuntime::initialize(
+                SessionRuntime::initialize(
                     providers,
                     &request,
                     workspace_kind,
@@ -1147,7 +963,7 @@ impl HarnessHost {
         }
         // Services-only initialization may already have resolved sessions in this registry, each
         // holding its session lock. Selecting one of them adopts its live controller, because a
-        // second broker would collide with this process's own lock.
+        // second session state would collide with this process's own lock.
         let existing = harness.clone();
         let force_new_session = initialize.new_session_name.is_some();
         let mut adopted = match (&existing, &initialize.session_id) {
@@ -1159,23 +975,23 @@ impl HarnessHost {
                 .cloned(),
             _ => None,
         };
-        let mut broker_timing = None;
+        let mut state_timing = None;
         if adopted.is_none() {
             let startup_request = initialize.clone();
             let startup_runtime = runtime.clone();
-            let broker = tokio::task::spawn_blocking(move || {
+            let session_state = tokio::task::spawn_blocking(move || {
                 if mode == InitializationMode::Interactive {
-                    HarnessBroker::initialize_interactive(startup_request, startup_runtime)
+                    SessionState::initialize_interactive(startup_request, startup_runtime)
                 } else {
-                    HarnessBroker::initialize_with_runtime(startup_request, startup_runtime)
+                    SessionState::initialize_with_runtime(startup_request, startup_runtime)
                 }
             })
             .await
             .context("Harness session startup worker failed")?;
-            match broker {
-                Ok(mut broker) => {
-                    broker_timing = Some(std::mem::take(&mut broker.startup_timing));
-                    adopted = Some(SessionControl::start(broker)?);
+            match session_state {
+                Ok(mut session_state) => {
+                    state_timing = Some(std::mem::take(&mut session_state.startup_timing));
+                    adopted = Some(SessionControl::start(session_state)?);
                 }
                 Err(error) => {
                     // The default selection can pick a session this registry already owns.
@@ -1242,7 +1058,7 @@ impl HarnessHost {
             opening_publication,
             startup_timing: StartupTiming {
                 phases: startup_timing,
-                broker: Some(broker_timing),
+                broker: Some(state_timing),
             },
             storage_notice,
         }))
@@ -1277,14 +1093,14 @@ struct SessionControl {
     /// reports a journaled acceptance it will not resubmit once rather than on every pass.
     stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
     data_root: PathBuf,
-    observer: Arc<crate::session::state::BrokerObserver>,
+    observer: Arc<crate::session::state::SessionObserver>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     checks: Arc<crate::session::checks::CheckSupervisor>,
     parent_input: crate::session::provider::SteeringLane,
     session_event_task: Mutex<Option<provider_lifecycle::SessionObservationTask>>,
     plan_review: Arc<crate::session::planning::review_document::PlanReviewStore>,
     /// Serialize lookup, fork creation, and answer turns within each saved annotation chain.
-    broker: Arc<Mutex<HarnessBroker>>,
+    session_state: Arc<Mutex<SessionState>>,
     executor: crate::session::SessionSender,
     exchange_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     presentation: Arc<std::sync::Mutex<crate::session::presentation::session::SessionPresentation>>,
@@ -1295,7 +1111,7 @@ struct SessionControl {
 
 impl SessionControl {
     async fn drain_provider(&self) -> Result<()> {
-        let release = self.broker.lock().await.drain_provider();
+        let release = self.session_state.lock().await.drain_provider();
         release.await
     }
 
@@ -1376,20 +1192,20 @@ impl SessionControl {
     }
 
     /// Reuse the state prepared by the live owner without waiting behind an active turn.
-    fn attachment_snapshot(&self) -> Result<crate::session::state::BrokerSnapshot> {
-        match self.broker.try_lock() {
-            Ok(broker) => self.observer.publish_resident(&broker),
+    fn attachment_snapshot(&self) -> Result<crate::session::state::LiveSessionSnapshot> {
+        match self.session_state.try_lock() {
+            Ok(session_state) => self.observer.publish_resident(&session_state),
             Err(_) => self.observer.client_snapshot(),
         }
     }
 
     /// Start the sole session receiver and retain its join handle.
-    fn start(mut broker: HarnessBroker) -> Result<Arc<Self>> {
-        let check_runs = crate::session::checks::owner::CheckOwnerRuns::new(broker.checks());
-        let observer = broker.observer();
+    fn start(mut session_state: SessionState) -> Result<Arc<Self>> {
+        let check_runs = crate::session::checks::owner::CheckOwnerRuns::new(session_state.checks());
+        let observer = session_state.observer();
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        let catalog_request = broker.provider_session_settings()?;
+        let catalog_request = session_state.provider_session_settings()?;
         if let Some(plan) = observer.admission.runtime()?.active_plan.as_deref() {
             observer.plan_file.reconcile_plan_artifacts(plan)?;
             if matches!(
@@ -1406,19 +1222,22 @@ impl SessionControl {
         }
 
         let input = observer.input.clone();
-        if broker.is_provisional() {
+        if session_state.is_provisional() {
             input.begin_provisional();
         }
-        broker.input_wakeup = Some(input.changed.clone());
-        let history = broker.history_writer.clone();
-        let pending = broker.pending.clone();
-        let (executor, runner) =
-            Session::open(&broker.data_root, &catalog_request.harness_session_id)?;
-        broker.question_events = Some(executor.question_events());
+        session_state.input_wakeup = Some(input.changed.clone());
+        let history = session_state.history_writer.clone();
+        let pending = session_state.pending.clone();
         let publications = Arc::new(crate::session::SessionPublications::new(
             &catalog_request.harness_session_id,
         )?);
-        broker
+        let (executor, runner) = Session::open(
+            &session_state.data_root,
+            &catalog_request.harness_session_id,
+            publications.clone(),
+        )?;
+        session_state.question_events = Some(executor.question_events());
+        session_state
             .presentation()
             .lock()
             .map_err(|_| {
@@ -1428,45 +1247,45 @@ impl SessionControl {
         let controller = Arc::new(Self {
             publications,
             prompt_workers: Mutex::new(prompt::PromptWorkers::default()),
-            questions: broker.questions.clone(),
+            questions: session_state.questions.clone(),
             provider_startup: Mutex::new(None),
             provider_startup_error: std::sync::Mutex::new(None),
             fork_timing: std::sync::Mutex::new(None),
             inherited_model_resolution: std::sync::Mutex::new(None),
             stopped_plan_acceptance: std::sync::Mutex::new(None),
-            task_controller: broker.task_controller.clone(),
-            goal_max_turns: broker.goal_max_turns,
+            task_controller: session_state.task_controller.clone(),
+            goal_max_turns: session_state.goal_max_turns,
             input,
             execution: Arc::new(crate::session::receipts::ExecutionAdmission::new()),
             control: Arc::new(tokio::sync::Semaphore::new(1)),
             receipts: RequestReceipts::new(),
-            submission_store: broker.submission_store.clone(),
+            submission_store: session_state.submission_store.clone(),
             input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
             stop_request: Mutex::new(()),
             shutdown_failure: tokio::sync::watch::Sender::new(None),
-            data_root: broker.data_root.clone(),
+            data_root: session_state.data_root.clone(),
             observer,
             timeout_task: Mutex::new(None),
-            checks: broker.checks(),
-            parent_input: broker.parent_input.clone(),
+            checks: session_state.checks(),
+            parent_input: session_state.parent_input.clone(),
             session_event_task: Mutex::new(None),
-            plan_review: Arc::clone(&broker.plan_review),
-            presentation: broker.presentation(),
-            cancellation: broker.turn_cancellation(),
+            plan_review: Arc::clone(&session_state.plan_review),
+            presentation: session_state.presentation(),
+            cancellation: session_state.turn_cancellation(),
             provider: Arc::new(SessionProvider {
-                current: std::sync::RwLock::new(broker.provider_handle()),
+                current: std::sync::RwLock::new(session_state.provider_handle()),
                 lane: Arc::new(tokio::sync::RwLock::new(())),
                 catalog: RwLock::new(catalog_request),
                 revision: AtomicU64::new(0),
             }),
-            permission: broker.permission_coordinator(),
-            broker: Arc::new(Mutex::new(broker)),
+            permission: session_state.permission_coordinator(),
+            session_state: Arc::new(Mutex::new(session_state)),
             executor,
             exchange_task: Mutex::new(None),
         });
         let task = tokio::spawn(runner.run(
-            controller.broker.clone(),
+            controller.session_state.clone(),
             controller.observer.session_id().to_owned(),
             crate::session::ExecutionServices {
                 shutdown_failure: controller.shutdown_failure.clone(),
@@ -1511,13 +1330,13 @@ impl SessionControl {
     /// Stop a failed owner and release its session, so a fresh controller can resume it.
     ///
     /// A failed owner never executes again, so its shutdown commits nothing: the exchange task is
-    /// aborted rather than closed, which drops the broker lock and every resource it retained, and
+    /// aborted rather than closed, which drops the session state lock and every resource it retained, and
     /// storage keeps the transcript and input queue as last committed. If session closure fails,
     /// the provider instance must be collected before the replacement can acquire that conversation.
     ///
     /// Only a binding that could not be collected fails retirement. A lease that
     /// cannot be released is reported and left to the replacement, which takes over a lease this
-    /// client holds once the old broker drops its runtime lock.
+    /// client holds once the old session state drops its runtime lock.
     async fn stop_failed_owner(&self, reported_startup_failure: bool) -> Result<()> {
         let session_id = self.observer.session_id().to_owned();
         let mut failure = None;
@@ -1590,7 +1409,7 @@ impl SessionControl {
             ),
         }
         let owner = crate::session::provider::ThreadOwner::root(&session_id);
-        let registry = self.broker.lock().await.execution_registry();
+        let registry = self.session_state.lock().await.execution_registry();
         if let Err(primary) = registry.forget(&owner).await {
             match registry.recover_failed_retirement(&owner, &primary).await {
                 Ok(diagnostic) => {
@@ -1615,7 +1434,7 @@ impl SessionControl {
             ),
         }
         self.drain_provider().await?;
-        if let Err(error) = self.broker.lock().await.release_lease() {
+        if let Err(error) = self.session_state.lock().await.release_lease() {
             retain_shutdown_failure(&mut failure, error);
         }
         self.execution.close();
@@ -1845,7 +1664,7 @@ impl Drop for SessionControl {
     }
 }
 
-/// Stores live session controllers for one persistent broker process.
+/// Stores live session controllers for one persistent session state process.
 struct SessionRegistry {
     controller_by_id: RwLock<HashMap<String, Arc<SessionControl>>>,
     /// Epochs fenced by an explicit stop. Access under the controller map lock.
@@ -1859,7 +1678,7 @@ struct SessionRegistry {
     /// The editor connection, retained from requests so work no request started, such as a
     /// message one session sends another, can publish the events it causes.
     client_sink: std::sync::Mutex<Option<MessageSender>>,
-    runtime: Arc<BrokerRuntime>,
+    runtime: Arc<SessionRuntime>,
     initialize: InitializeRequest,
     /// Set once by the first full initialization, which may follow services-only initialization.
     initial_session_id: std::sync::OnceLock<String>,
@@ -1886,10 +1705,10 @@ impl crate::session::state::session_message::SessionMessageRoute for RegistryMes
 }
 
 impl SessionRegistry {
-    /// Build the registry with the session selected by broker initialization.
+    /// Build the registry with the session selected by session state initialization.
     fn new(
         initial: Option<(String, Arc<SessionControl>)>,
-        runtime: Arc<BrokerRuntime>,
+        runtime: Arc<SessionRuntime>,
         initialize: InitializeRequest,
     ) -> Arc<Self> {
         let initial_session_id = std::sync::OnceLock::new();
@@ -2034,7 +1853,7 @@ impl SessionRegistry {
     }
 
     async fn resolve(&self, session_id: &str) -> Result<Arc<SessionControl>> {
-        self.resolve_with(session_id, HarnessBroker::initialize_local)
+        self.resolve_with(session_id, SessionState::initialize_local)
             .await
     }
 
@@ -2042,7 +1861,7 @@ impl SessionRegistry {
     async fn resolve_with(
         &self,
         session_id: &str,
-        open: fn(InitializeRequest, Arc<BrokerRuntime>) -> Result<HarnessBroker>,
+        open: fn(InitializeRequest, Arc<SessionRuntime>) -> Result<SessionState>,
     ) -> Result<Arc<SessionControl>> {
         {
             let lock_started = Instant::now();
@@ -2102,20 +1921,20 @@ impl SessionRegistry {
     async fn load_controller(
         &self,
         session_id: &str,
-        open: fn(InitializeRequest, Arc<BrokerRuntime>) -> Result<HarnessBroker>,
+        open: fn(InitializeRequest, Arc<SessionRuntime>) -> Result<SessionState>,
     ) -> Result<Arc<SessionControl>> {
         let mut initialize = self.initialize.clone();
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
         let runtime = self.runtime.clone();
-        let broker = tokio::task::spawn_blocking(move || open(initialize, runtime))
+        let session_state = tokio::task::spawn_blocking(move || open(initialize, runtime))
             .await
             .context("Harness session resume worker failed")??;
         crate::error::ensure!(
-            broker.observer().session_id() == session_id,
+            session_state.observer().session_id() == session_id,
             "resolved Harness controller does not own requested session {session_id}"
         );
-        SessionControl::start(broker)
+        SessionControl::start(session_state)
     }
 
     /// Read a source session without waiting on its execution owner.
@@ -2153,9 +1972,9 @@ impl SessionRegistry {
         attached: bool,
     ) -> Result<Arc<SessionControl>> {
         let open = if attached {
-            HarnessBroker::initialize_interactive
+            SessionState::initialize_interactive
         } else {
-            HarnessBroker::initialize_with_runtime
+            SessionState::initialize_with_runtime
         };
         let _reopen = self.reopen.lock().await;
         let stopped = {
@@ -2291,349 +2110,388 @@ async fn analyze_plan_source(
     Ok(())
 }
 
-async fn dispatch_session(
-    registry: Arc<SessionRegistry>,
-    session_id: String,
-    request: Request,
-    method: RuntimeMethod,
-    message_sink: &MessageSender,
-    syntax: &Arc<SourceAnalysis>,
-    owner: Option<SessionHandle>,
-    command_route: command::CommandRoute,
-    question: Option<SessionQuestion>,
-) -> Result<Option<CommandReply>> {
-    registry.retain_client_sink(message_sink);
-    if matches!(
-        method,
-        RuntimeMethod::SessionLspAuthorize
-            | RuntimeMethod::SessionLspRespond
-            | RuntimeMethod::SessionLspAnalyze
-    ) {
-        use crate::protocol::lsp::{Accepted, Analyze, Authorize};
-        let lsp = &registry.runtime.lsp;
-        let response = if method == RuntimeMethod::SessionLspAuthorize {
-            let params: Authorize = request.decode_params()?;
-            let result = lsp.authorize(&session_id, &params.id, params.paths).await?;
-            Response::success(request.id, result)?
-        } else if method == RuntimeMethod::SessionLspAnalyze {
-            let params: Analyze = request.decode_params()?;
-            let position = match (params.source_offset, params.source_total) {
-                (None, None) => None,
-                (Some(offset), Some(total)) => Some((offset, total)),
-                _ => crate::error::bail!("source transfer requires offset and total"),
-            };
-            let result = lsp
-                .analyze_part(
-                    &session_id,
-                    &params.id,
-                    &params.path,
-                    params.source,
-                    position,
-                    syntax,
-                )
+impl HarnessHost {
+    async fn handle_session(
+        &self,
+        registry: Arc<SessionRegistry>,
+        controller: Arc<SessionControl>,
+        method: RuntimeMethod,
+        mut request: Request,
+        route: Option<command::CommandRoute>,
+        question: Option<QuestionPayload>,
+        message_sink: &MessageSender,
+    ) -> Result<()> {
+        use command::CommandRoute::*;
+        let session_id = controller.observer.session_id().to_owned();
+        let syntax = &self.syntax;
+        // Normalization rewrites `session.active.plan.accept` into the `execute` owner command,
+        // so acceptance from PlanReview is recognized by its review document. Without
+        // this capture the command carries no reviewed digest and would accept
+        // whichever revision is latest instead of the one the user reviewed.
+        let reviewed_execute = method == RuntimeMethod::SessionCommandApply
+            && matches!(
+                route,
+                Some(Task(crate::session::tasks::command::TaskRoute::Execute))
+            )
+            && request.params.get("review").is_some();
+        if reviewed_execute
+            || matches!(
+                method,
+                RuntimeMethod::SessionPlanAccept
+                    | RuntimeMethod::SessionPlanChangesRequest
+                    | RuntimeMethod::SessionPlanCancel
+                    | RuntimeMethod::SessionPlanEntityRename
+                    | RuntimeMethod::SessionPlanTestDelete
+                    | RuntimeMethod::SessionPlanCheckUpdate
+            )
+        {
+            task_state::normalize_review(&controller, &mut request, method, reviewed_execute)
                 .await?;
-            Response::success(request.id, result)?
-        } else {
-            lsp.respond(&session_id, &request)?;
-            Response::success(request.id, Accepted { accepted: true })?
-        };
-        message_sink.send_response(response).await?;
-        return Ok(None);
-    }
-    if method == RuntimeMethod::SessionResume {
-        return Box::pin(resume_session(registry, request, message_sink))
-            .await
-            .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionStop {
-        return Box::pin(stop_session::respond(
-            &registry,
-            &session_id,
-            request.id,
-            message_sink,
-        ))
-        .await
-        .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionDelete {
-        return delete_session(registry, &session_id, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionFork {
-        start_session_fork(
-            registry,
-            session_id,
-            request
-                .decode_params::<Option<crate::protocol::session::ForkSession>>()?
-                .unwrap_or_default(),
-            Some(request.id),
-            request.params.get("attachment"),
-            crate::session::state::ForkTarget::Conversation,
-            message_sink,
-        )
-        .await?;
-        return Ok(None);
-    }
-    let SessionHandle(controller) = owner.context("request requires a local owner")?;
-    if method == RuntimeMethod::SessionCommandApply {
+        }
+        registry.retain_client_sink(message_sink);
+        if matches!(
+            method,
+            RuntimeMethod::SessionLspAuthorize
+                | RuntimeMethod::SessionLspRespond
+                | RuntimeMethod::SessionLspAnalyze
+        ) {
+            use crate::protocol::lsp::{Accepted, Analyze, Authorize};
+            let lsp = &registry.runtime.lsp;
+            let response = if method == RuntimeMethod::SessionLspAuthorize {
+                let params: Authorize = request.decode_params()?;
+                let result = lsp.authorize(&session_id, &params.id, params.paths).await?;
+                Response::success(request.id, result)?
+            } else if method == RuntimeMethod::SessionLspAnalyze {
+                let params: Analyze = request.decode_params()?;
+                let position = match (params.source_offset, params.source_total) {
+                    (None, None) => None,
+                    (Some(offset), Some(total)) => Some((offset, total)),
+                    _ => crate::error::bail!("source transfer requires offset and total"),
+                };
+                let result = lsp
+                    .analyze_part(
+                        &session_id,
+                        &params.id,
+                        &params.path,
+                        params.source,
+                        position,
+                        syntax,
+                    )
+                    .await?;
+                Response::success(request.id, result)?
+            } else {
+                lsp.respond(&session_id, &request)?;
+                Response::success(request.id, Accepted { accepted: true })?
+            };
+            message_sink.send_response(response).await?;
+            return Ok(());
+        }
+        if method == RuntimeMethod::SessionCommandApply {
+            ensure!(route.is_some(), "unsupported owner task action");
+        }
+        if route.is_none()
+            && !matches!(
+                method,
+                RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
+            )
+        {
+            crate::session::ordering::complete();
+        }
         ensure!(
-            !matches!(command_route, command::CommandRoute::Other),
-            "unsupported owner task action"
+            !controller.input_stopping.load(Ordering::Acquire),
+            SessionOwnerUnavailable::Closing
         );
-    }
-    if matches!(command_route, command::CommandRoute::Other)
-        && !matches!(
+        if method == RuntimeMethod::SessionStateGet {
+            return reconnect::respond(&controller, request, message_sink).await;
+        }
+        if method == RuntimeMethod::SessionProviderUsageGet {
+            let provider = controller.provider_handle();
+            let catalog = controller.provider.catalog.read().await.clone();
+            let result = provider.usage_read(&catalog).await;
+            ensure!(
+                Arc::ptr_eq(&provider, &controller.provider_handle()),
+                "Provider changed while reading usage"
+            );
+            message_sink
+                .send_response(Response::success(request.id, result?)?)
+                .await?;
+            return Ok(());
+        }
+        if method == RuntimeMethod::SessionUsageBillingGet {
+            return usage_breakdown::respond_billing(
+                &controller,
+                session_id,
+                request,
+                message_sink,
+            )
+            .await;
+        }
+        if method == RuntimeMethod::SessionProviderContextGet {
+            return context::respond(&controller, request, message_sink).await;
+        }
+        if method == RuntimeMethod::SessionPlanFreshness {
+            return task_state::respond_plan_freshness(&controller, request, message_sink).await;
+        }
+        if controller.input.is_provisional() && matches!(route, Some(Cancel)) {
+            cancellation::apply(&controller, &request, message_sink).await?;
+            return Ok(());
+        }
+        if controller.input.is_provisional()
+            && matches!(
+                method,
+                RuntimeMethod::SessionInputApply
+                    | RuntimeMethod::SessionInputGet
+                    | RuntimeMethod::SessionInputOperationGet
+            )
+        {
+            controller.attach_input(message_sink).await?;
+            return controller
+                .input_request(request, method, message_sink)
+                .await;
+        }
+        // A submission, retry, or queue resume can start delivery, so it recovers a closed or
+        // uncertain provider generation first, as a prompt does. A resumed queue in a session
+        // loaded with an uncertain configuration otherwise waits for a later submission.
+        let starts_delivery = if method == RuntimeMethod::SessionInputApply
+            && (controller.observer.session_events().is_closed()
+                || controller.task_controller.configuration_is_uncertain())
+        {
+            let operation: crate::session::input::InputOperation = request.decode_params()?;
+            matches!(
+                &operation.action,
+                crate::session::input::InputAction::Submit { .. }
+                    | crate::session::input::InputAction::Compact { .. }
+                    | crate::session::input::InputAction::Retry { .. }
+                    | crate::session::input::InputAction::Resume
+            ) && controller.input.operation(&operation.id)?.is_none()
+        } else {
+            false
+        };
+        if starts_delivery {
+            controller
+                .recover_session_events_for_queued_input(message_sink)
+                .await?;
+        } else if method == RuntimeMethod::SessionPromptSubmit
+            || (method == RuntimeMethod::SessionConfigure
+                && controller.task_controller.configuration_is_uncertain())
+        {
+            controller.recover_session_events().await?;
+        }
+        controller.attach_session_events(message_sink).await?;
+        controller.attach_input(message_sink).await?;
+        if let Some(route) = route {
+            return match route {
+                Prompt => prompt::apply(&controller, request, message_sink).await,
+                Rollback => rollback::apply(&controller, &request, method, message_sink).await,
+                Input => {
+                    controller
+                        .input_request(request, method, message_sink)
+                        .await
+                }
+                Permission => native_permission::apply(&controller, &request, message_sink).await,
+                Local(policy) => {
+                    local_configuration::apply(&controller, &request, policy, message_sink).await
+                }
+                Configure => native_settings::apply(&controller, &request, message_sink).await,
+                Compact => compaction::apply(&controller, &request, message_sink).await,
+                Continue => {
+                    task_state::apply_continuation(&controller, &request, message_sink).await
+                }
+                Cancel => cancellation::apply(&controller, &request, message_sink).await,
+                EditPlan => {
+                    task_state::apply_plan_edit(&controller, &request, message_sink, syntax).await
+                }
+                Task(action) => {
+                    let command = crate::session::tasks::command::SessionCommand::parse_request(
+                        &request, action,
+                    )?;
+                    task_state::apply_command(&controller, &command, Some(request.id), message_sink)
+                        .await
+                }
+            };
+        }
+        if matches!(
+            method,
+            RuntimeMethod::SessionInputGet | RuntimeMethod::SessionInputOperationGet
+        ) {
+            return controller
+                .input_request(request, method, message_sink)
+                .await;
+        }
+        if method == RuntimeMethod::SessionProviderMockResponse {
+            let mock_provider = controller.provider_handle();
+            let control = mock_provider
+                .mock_response_control()
+                .context("provider.mock_response requires the mock provider")?;
+            let command = request.decode_params()?;
+            let response = match command {
+                crate::session::provider::mock_response::MockResponseCommand::ExpireApproval => {
+                    let owner = crate::session::provider::ThreadOwner::root(&session_id);
+                    let expired_count = controller.permission.expire_pending_for_owner(&owner)?;
+                    crate::error::ensure!(
+                        expired_count > 0,
+                        "no timed approval is pending for {session_id}"
+                    );
+                    #[derive(serde::Serialize)]
+                    struct ExpiredApprovals {
+                        expired: usize,
+                    }
+                    Response::success(
+                        request.id,
+                        ExpiredApprovals {
+                            expired: expired_count,
+                        },
+                    )?
+                }
+                command => {
+                    Response::success(request.id, control.dispatch(&session_id, command).await?)?
+                }
+            };
+            message_sink.send_response(response).await?;
+            return Ok(());
+        }
+        if let Some(value) = controller.observer.query(method, &request)? {
+            message_sink
+                .send_response(Response::success(request.id, value)?)
+                .await?;
+            return Ok(());
+        }
+        if method == RuntimeMethod::SessionHealthGet {
+            #[derive(serde::Serialize)]
+            struct Health<'a> {
+                session_id: &'a str,
+                responsive: bool,
+            }
+            message_sink
+                .send_control_response(Response::success(
+                    request.id,
+                    Health {
+                        session_id: &session_id,
+                        responsive: true,
+                    },
+                )?)
+                .await?;
+            return Ok(());
+        }
+        if method == RuntimeMethod::SessionCommandOperationGet {
+            return command::respond_operation(&controller, request, message_sink).await;
+        }
+        if let Some(question) = question {
+            let events = controller.executor.question_events();
+            let response = match question {
+                QuestionPayload::Batch(batch) => {
+                    let result = events
+                        .change(crate::session::QuestionChange::batch(batch))
+                        .await;
+                    match result {
+                        Ok(snapshot) => Response::success(request.id, &snapshot)?,
+                        Err(error) => Response::failure(
+                            request.id,
+                            error.code(),
+                            format!("{:#}", crate::error::HarnessError::from(error)),
+                        ),
+                    }
+                }
+                QuestionPayload::Command(command) => {
+                    let result = match crate::session::QuestionChange::user(command) {
+                        Ok(change) => events.change(change).await,
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(snapshot) => Response::success(request.id, &snapshot)?,
+                        Err(error) => {
+                            Response::failure(request.id, error.code(), error.to_string())
+                        }
+                    }
+                }
+            };
+            message_sink.send_control_response(response).await?;
+            return Ok(());
+        }
+        if matches!(
             method,
             RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-        )
-    {
-        crate::session::ordering::complete();
-    }
-    ensure!(
-        !controller.input_stopping.load(Ordering::Acquire),
-        SessionOwnerUnavailable::Closing
-    );
-    if method == RuntimeMethod::SessionStateGet {
-        return reconnect::respond(&controller, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionProviderUsageGet {
-        let provider = controller.provider_handle();
-        let catalog = controller.provider.catalog.read().await.clone();
-        let result = provider.usage_read(&catalog).await;
-        ensure!(
-            Arc::ptr_eq(&provider, &controller.provider_handle()),
-            "Provider changed while reading usage"
-        );
-        message_sink
-            .send_response(Response::success(request.id, result?)?)
-            .await?;
-        return Ok(None);
-    }
-    if method == RuntimeMethod::SessionUsageBillingGet {
-        return usage_breakdown::respond_billing(&controller, session_id, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionProviderContextGet {
-        return context::respond(&controller, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if method == RuntimeMethod::SessionPlanFreshness {
-        return task_state::respond_plan_freshness(&controller, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if controller.input.is_provisional() && cancellation::handles(&request) {
-        cancellation::apply(&controller, &request, message_sink).await?;
-        return Ok(None);
-    }
-    if controller.input.is_provisional()
-        && matches!(
-            method,
-            RuntimeMethod::SessionInputApply
-                | RuntimeMethod::SessionInputGet
-                | RuntimeMethod::SessionInputOperationGet
-        )
-    {
-        controller.attach_input(message_sink).await?;
-        return controller
-            .input_request(request, method, message_sink)
-            .await
-            .map(|_| None);
-    }
-    // A submission, retry, or queue resume can start delivery, so it recovers a closed or
-    // uncertain provider generation first, as a prompt does. A resumed queue in a session
-    // loaded with an uncertain configuration otherwise waits for a later submission.
-    let starts_delivery = if method == RuntimeMethod::SessionInputApply
-        && (controller.observer.session_events().is_closed()
-            || controller.task_controller.configuration_is_uncertain())
-    {
-        let operation: crate::session::input::InputOperation = request.decode_params()?;
-        matches!(
-            &operation.action,
-            crate::session::input::InputAction::Submit { .. }
-                | crate::session::input::InputAction::Compact { .. }
-                | crate::session::input::InputAction::Retry { .. }
-                | crate::session::input::InputAction::Resume
-        ) && controller.input.operation(&operation.id)?.is_none()
-    } else {
-        false
-    };
-    if starts_delivery {
-        controller
-            .recover_session_events_for_queued_input(message_sink)
-            .await?;
-    } else if method == RuntimeMethod::SessionPromptSubmit
-        || (method == RuntimeMethod::SessionConfigure
-            && controller.task_controller.configuration_is_uncertain())
-    {
-        controller.recover_session_events().await?;
-    }
-    controller.attach_session_events(message_sink).await?;
-    controller.attach_input(message_sink).await?;
-    if method == RuntimeMethod::SessionPromptSubmit {
-        return prompt::apply(&controller, request, message_sink)
-            .await
-            .map(|_| None);
-    }
-    if rollback::handles(method, &request) {
-        return rollback::apply(&controller, &request, method, message_sink)
-            .await
-            .map(Some);
-    }
-
-    dispatch_attached(
-        registry,
-        session_id,
-        request,
-        method,
-        message_sink,
-        syntax,
-        controller,
-        command_route,
-        question,
-    )
-    .await?;
-    Ok(None)
-}
-
-/// Dispatch work after restoring the binding's event and input workers.
-async fn dispatch_attached(
-    registry: Arc<SessionRegistry>,
-    session_id: String,
-    mut request: Request,
-    method: RuntimeMethod,
-    message_sink: &MessageSender,
-    syntax: &Arc<SourceAnalysis>,
-    controller: Arc<SessionControl>,
-    command_route: command::CommandRoute,
-    question: Option<SessionQuestion>,
-) -> Result<()> {
-    if matches!(
-        method,
-        RuntimeMethod::SessionInputApply
-            | RuntimeMethod::SessionInputGet
-            | RuntimeMethod::SessionInputOperationGet
-            | RuntimeMethod::SessionTurnSteer
-    ) {
-        return controller
-            .input_request(request, method, message_sink)
-            .await;
-    }
-    if method == RuntimeMethod::SessionProviderMockResponse {
-        let mock_provider = controller.provider_handle();
-        let control = mock_provider
-            .mock_response_control()
-            .context("provider.mock_response requires the mock provider")?;
-        let command = request.decode_params()?;
-        let response = match command {
-            crate::session::provider::mock_response::MockResponseCommand::ExpireApproval => {
-                let owner = crate::session::provider::ThreadOwner::root(&session_id);
-                let expired_count = controller.permission.expire_pending_for_owner(&owner)?;
-                crate::error::ensure!(
-                    expired_count > 0,
-                    "no timed approval is pending for {session_id}"
-                );
-                #[derive(serde::Serialize)]
-                struct ExpiredApprovals {
-                    expired: usize,
+        ) && request.params.get("target").is_some()
+        {
+            let answer = if method == RuntimeMethod::SessionQuestionSkip {
+                crate::session::planning::PlanQuestionAnswerRequest::skip(&request)
+            } else {
+                crate::session::planning::PlanQuestionAnswerRequest::parse(&request)
+            };
+            let result = match answer {
+                Ok(answer) => {
+                    controller
+                        .executor
+                        .question_events()
+                        .answer_plan(answer)
+                        .await
                 }
-                Response::success(
-                    request.id,
-                    ExpiredApprovals {
-                        expired: expired_count,
-                    },
+                Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
+            };
+            let response = match result {
+                Ok(result) => Response::success(request.id, &result)?,
+                Err(error) => Response::failure(request.id, error.code(), error.to_string()),
+            };
+            message_sink.send_control_response(response).await?;
+            return Ok(());
+        }
+        let response = match method {
+            RuntimeMethod::SessionProviderModelList => {
+                let catalog = controller.provider.catalog.read().await.clone();
+                let selected = crate::history::writer::HistoryWriter::lease_for(
+                    PathBuf::from(&registry.initialize.data_root).as_path(),
                 )?
+                .load_session(&session_id)?
+                .context("model catalog session is missing")?;
+                let mut model_list = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    controller
+                        .provider_handle()
+                        .model_list(controller.provider_handle().query_context(&catalog).await?),
+                )
+                .await
+                .context("model catalog exceeded 30 seconds")??;
+                let preference = crate::history::writer::HistoryWriter::lease_for(
+                    PathBuf::from(&registry.initialize.data_root).as_path(),
+                )?
+                .load_preference(&selected.workspace, &selected.provider)?;
+                crate::session::provider::select_model_settings(
+                    &mut model_list,
+                    preference.as_ref(),
+                );
+                Response::success(request.id, model_list)?
             }
-            command => {
-                Response::success(request.id, control.dispatch(&session_id, command).await?)?
-            }
-        };
-        message_sink.send_response(response).await?;
-        return Ok(());
-    }
-    if native_permission::handles(&request) {
-        return native_permission::apply(&controller, &request, message_sink).await;
-    }
-    if local_configuration::handles(&request) {
-        return local_configuration::apply(&controller, &request, message_sink).await;
-    }
-    if native_settings::handles(&request) {
-        native_settings::apply(&controller, &request, message_sink).await?;
-        return Ok(());
-    }
-    if compaction::handles(&request) {
-        return compaction::apply(&controller, &request, message_sink).await;
-    }
-    if let Some(value) = controller.observer.query(method, &request)? {
-        message_sink
-            .send_response(Response::success(request.id, value)?)
-            .await?;
-        return Ok(());
-    }
-    if method == RuntimeMethod::SessionProviderModelList {
-        let catalog = controller.provider.catalog.read().await.clone();
-        let selected = crate::history::writer::HistoryWriter::lease_for(
-            PathBuf::from(&registry.initialize.data_root).as_path(),
-        )?
-        .load_session(&session_id)?
-        .context("model catalog session is missing")?;
-        let mut model_list = tokio::time::timeout(
-            Duration::from_secs(30),
-            controller
-                .provider_handle()
-                .model_list(controller.provider_handle().query_context(&catalog).await?),
-        )
-        .await
-        .context("model catalog exceeded 30 seconds")??;
-        let preference = crate::history::writer::HistoryWriter::lease_for(
-            PathBuf::from(&registry.initialize.data_root).as_path(),
-        )?
-        .load_preference(&selected.workspace, &selected.provider)?;
-        crate::session::provider::select_model_settings(&mut model_list, preference.as_ref());
-        message_sink
-            .send_response(Response::success(request.id, model_list)?)
-            .await?;
-        return Ok(());
-    }
-    if method == RuntimeMethod::SessionProviderCapabilitiesGet {
-        let provider = controller.provider_handle();
-        let owner = controller
-            .provider
-            .catalog
-            .read()
-            .await
-            .inspection_owner()?;
-        let manifest =
-            tokio::time::timeout(Duration::from_secs(30), provider.capability_report(&owner))
+            RuntimeMethod::SessionProviderCapabilitiesGet => {
+                let provider = controller.provider_handle();
+                let owner = controller
+                    .provider
+                    .catalog
+                    .read()
+                    .await
+                    .inspection_owner()?;
+                let manifest = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    provider.capability_report(&owner),
+                )
                 .await
                 .context("capability discovery exceeded 30 seconds")??;
-        ensure!(
-            Arc::ptr_eq(&provider, &controller.provider_handle()),
-            "Provider changed while reading capabilities"
-        );
-        let menu = crate::session::capabilities::CapabilityMenu::compose(
-            provider.descriptor().label.clone(),
-            manifest,
-            &controller.observer.client_snapshot()?.permission_state,
-        );
-        message_sink
-            .send_response(Response::success(request.id, menu)?)
-            .await?;
-        return Ok(());
-    }
-    if let Some(operation) = CheckOperation::from_method(method) {
-        let task = controller.task_controller.current()?;
-        let task_id = task.as_ref().map(|task| task.id.as_str());
-        let response = match operation {
-            CheckOperation::List => {
+                ensure!(
+                    Arc::ptr_eq(&provider, &controller.provider_handle()),
+                    "Provider changed while reading capabilities"
+                );
+                let menu = crate::session::capabilities::CapabilityMenu::compose(
+                    provider.descriptor().label.clone(),
+                    manifest,
+                    &controller.observer.client_snapshot()?.permission_state,
+                );
+                Response::success(request.id, menu)?
+            }
+            RuntimeMethod::SessionCheckList => {
+                let task = controller.task_controller.current()?;
+                let task_id = task.as_ref().map(|task| task.id.as_str());
                 Response::success(request.id, controller.checks.catalog(task_id)?)?
             }
-            CheckOperation::Status => {
+            RuntimeMethod::SessionCheckStatus => {
                 #[derive(Deserialize)]
                 struct CheckStatus<'a> {
                     run_id: &'a str,
@@ -2658,202 +2516,185 @@ async fn dispatch_attached(
                         .await?,
                 )?
             }
+            RuntimeMethod::SessionAgentModelList => {
+                #[derive(serde::Serialize)]
+                struct BackgroundCatalog {
+                    models: Vec<crate::session::provider::ProviderModel>,
+                    capability: forge_provider_api::ProviderCapability,
+                }
+
+                let ProviderSelection { provider } =
+                    request
+                        .decode_params::<ProviderSelection>()
+                        .context("background model catalog requires provider")?;
+                let workspace = controller.provider.catalog.read().await.workspace.clone();
+                // The background provider can differ from the active conversation.
+                let models = host_requests::query_catalog(
+                    &registry,
+                    None,
+                    provider,
+                    &workspace,
+                    |adapter, query| async move {
+                        Ok(BackgroundCatalog {
+                            capability: adapter.descriptor().capability.clone(),
+                            models: adapter.model_list(query).await?,
+                        })
+                    },
+                )
+                .await?;
+                Response::success(request.id, models)?
+            }
+            RuntimeMethod::SessionApprovalResolve => {
+                use crate::protocol::approval::{Resolution, Resolve};
+                let params: Resolve = request.take_params()?;
+                let approval = controller
+                    .permission
+                    .resolve_for_session(
+                        controller.observer.session_id(),
+                        &params.approval_id,
+                        &params.answer_list,
+                    )
+                    .await?;
+                Response::success(
+                    request.id,
+                    Resolution {
+                        resolved: true,
+                        approval,
+                    },
+                )?
+            }
+            RuntimeMethod::SessionProviderSkillList => {
+                let provider = controller.provider_handle();
+                let catalog_request = controller.provider.catalog.read().await.clone();
+                let context = provider.query_context(&catalog_request).await?;
+                let skills = provider.reported_skills(context).await?;
+                Response::success(request.id, skills)?
+            }
+            RuntimeMethod::SessionProviderInstructionsList
+            | RuntimeMethod::SessionProviderInstructionsSet => {
+                let selection = if method == RuntimeMethod::SessionProviderInstructionsSet {
+                    Some(request.take_params()?)
+                } else {
+                    None
+                };
+                let catalog_request = controller.provider.catalog.read().await.clone();
+                let instructions = controller
+                    .provider_handle()
+                    .instruction_catalog(&catalog_request, selection)
+                    .await?;
+                Response::success(request.id, instructions)?
+            }
+            RuntimeMethod::SessionProviderMcpList => {
+                if let Some(error) = controller
+                    .provider_startup_error
+                    .lock()
+                    .expect("provider startup state poisoned")
+                    .clone()
+                {
+                    crate::error::bail!(error);
+                }
+                let params: crate::protocol::settings::ListMcp = request.take_params()?;
+                let provider = controller.provider_handle();
+                let catalog_request = controller.provider.catalog.read().await.clone();
+                let context = provider.query_context(&catalog_request).await?;
+                let server_list = crate::session::provider::mcp::snapshot(
+                    &provider,
+                    context,
+                    None,
+                    params.details,
+                )
+                .await?;
+                Response::success(request.id, server_list)?
+            }
+            _ => return handle_state_request(&controller, method, request, message_sink).await,
         };
         message_sink.send_response(response).await?;
-        return Ok(());
+        Ok(())
     }
-    if method == RuntimeMethod::SessionAgentModelList {
-        #[derive(serde::Serialize)]
-        struct BackgroundCatalog {
-            models: Vec<crate::session::provider::ProviderModel>,
-            capability: forge_provider_api::ProviderCapability,
-        }
+}
 
-        let ProviderSelection { provider } = request
-            .decode_params::<ProviderSelection>()
-            .context("background model catalog requires provider")?;
-        let workspace = controller.provider.catalog.read().await.workspace.clone();
-        // The background provider can differ from the active conversation.
-        let models = shared::query_catalog(
-            &registry,
-            None,
-            provider,
-            &workspace,
-            |adapter, query| async move {
-                Ok(BackgroundCatalog {
-                    capability: adapter.descriptor().capability.clone(),
-                    models: adapter.model_list(query).await?,
-                })
-            },
-        )
-        .await?;
-        message_sink
-            .send_response(Response::success(request.id, models)?)
-            .await?;
-        return Ok(());
-    }
-    if method == RuntimeMethod::SessionHealthGet {
-        #[derive(serde::Serialize)]
-        struct Health<'a> {
-            session_id: &'a str,
-            responsive: bool,
-        }
-        message_sink
-            .send_control_response(Response::success(
-                request.id,
-                Health {
-                    session_id: &session_id,
-                    responsive: true,
-                },
-            )?)
-            .await?;
-        return Ok(());
-    }
-    if method == RuntimeMethod::SessionCommandOperationGet {
-        #[derive(Deserialize)]
-        struct OperationQuery<'a> {
-            operation_id: &'a str,
-        }
-        let OperationQuery { operation_id: id } = request
-            .decode_params::<OperationQuery>()
-            .context("operation_id is required")?;
-        let command_id = crate::session::command::CommandId::new(id)?;
-        #[derive(serde::Serialize)]
-        struct Operation<'a> {
-            id: &'a str,
-            state: &'static str,
-            sequence: u64,
-            revision: u64,
-            outcome: Option<&'a crate::session::command::CommandOutcome>,
-            error: Option<String>,
-            error_code: Option<&'static str>,
-            progress: &'a crate::session::journal::CommandState,
-        }
-        if let Some(record) = controller.executor.command_status(command_id).await? {
-            let (state, outcome, error, error_code) = match &record.state {
-                crate::session::journal::CommandState::Queued { .. } => {
-                    ("queued", None, None, None)
-                }
-                crate::session::journal::CommandState::Active { .. } => {
-                    ("active", None, None, None)
-                }
-                crate::session::journal::CommandState::Finished {
-                    outcome: Ok(outcome),
-                    ..
-                } => ("completed", Some(outcome), None, None),
-                crate::session::journal::CommandState::Finished {
-                    outcome: Err(error),
-                    ..
-                } => ("failed", None, Some(error.to_string()), Some(error.code())),
-            };
-            message_sink
-                .send_control_response(Response::success(
-                    request.id,
-                    Operation {
-                        id: record.request.id.as_str(),
-                        state,
-                        sequence: record.sequence,
-                        revision: record.state.revision(),
-                        outcome,
-                        error,
-                        error_code,
-                        progress: &record.state,
-                    },
-                )?)
-                .await?;
-            return Ok(());
-        }
-        message_sink
-            .send_control_response(Response::success(request.id, Option::<Operation>::None)?)
-            .await?;
-        return Ok(());
-    }
-    if !matches!(command_route, command::CommandRoute::Other) {
-        if task_state::apply_continuation(&controller, &request, message_sink).await? {
-            return Ok(());
-        }
-        if cancellation::handles(&request) {
-            return cancellation::apply(&controller, &request, message_sink).await;
-        }
-        if task_state::apply_plan_edit_review(&controller, &request, message_sink, syntax).await? {
-            return Ok(());
-        }
-        if let command::CommandRoute::Task(action) = command_route {
-            return task_state::apply_task(&controller, method, &request, action, message_sink)
-                .await;
-        }
-        if task_state::is_plan_edit_method(&request.method) {
-            return task_state::apply_plan_edit(&controller, &request, message_sink).await;
-        }
-    }
-    if method == RuntimeMethod::SessionCommandApply {
-        message_sink
-            .send_response(Response::failure(
-                request.id,
-                "unsupported_session_command",
-                "The requested session command is not supported",
-            ))
-            .await?;
-        return Ok(());
-    }
-    if route_control_request(&controller, &mut request, method, message_sink, question).await? {
-        return Ok(());
-    }
-
+async fn handle_state_request(
+    controller: &Arc<SessionControl>,
+    method: RuntimeMethod,
+    request: Request,
+    message_sink: &MessageSender,
+) -> Result<()> {
+    use crate::session::state::DispatchResult;
     controller
         .executor
         .attach_publications(message_sink.clone())
         .await?;
-    let (event_sink, mut event_stream) = crate::session::state::publication::channel();
-    let broker = if method == RuntimeMethod::SessionCheckIgnoreSet {
-        None
-    } else {
-        Some(acquire_request_broker(&controller, method).await?)
-    };
-    let message_sink_for_event = message_sink.clone();
-    let routed_session_id = session_id.clone();
-    let event_controller = Arc::clone(&controller);
-    let event_forwarder = tokio::spawn(async move {
-        while let Some(event) = event_stream.recv().await? {
-            let event = crate::session::state::publication::encode_session_event(
-                &routed_session_id,
-                &event,
-            )?;
-            event_controller
-                .publish_request_event(event, &message_sink_for_event)
-                .await?;
-        }
-        Ok::<(), crate::error::HarnessError>(())
-    });
-    let shutdown = method == RuntimeMethod::HostShutdown;
-    let Some((mut broker, _admission)) = broker else {
+    if method == RuntimeMethod::SessionCheckIgnoreSet {
         let result = request
             .decode_params()
             .map_err(crate::error::HarnessError::from)
             .and_then(|params| controller.checks.set_definition_ignore(params));
-        drop(event_sink);
-        event_forwarder.await??;
         let response = match result {
             Ok(catalog) => Response::success(request.id, catalog)?,
             Err(error) => Response::failure(request.id, "harness_error", error.to_string()),
         };
         message_sink.send_response(response).await?;
         return Ok(());
-    };
+    }
+    let (mut session_state, _admission) = lock_session_state(controller, method).await?;
+    let id = request.id;
     let mut result = if method == RuntimeMethod::SessionCheckComplete {
-        check_completion::drive(&controller, broker, request, event_sink).await
+        drop(session_state);
+        check_completion::drive(controller, id).await
     } else {
-        let result = Box::pin(broker.dispatch_stream(request, event_sink)).await;
-        drop(broker);
+        let outcome = async {
+            let mut event = Vec::new();
+            let response = match method {
+                RuntimeMethod::SessionCheckDelete => {
+                    let params: crate::protocol::settings::DeleteCheck = request.decode_params()?;
+                    let catalog = delete_check(controller, params, message_sink).await?;
+                    Response::success(id, catalog)?
+                }
+                RuntimeMethod::SessionAgentHistoryList => {
+                    Response::success(id, session_state.agent_history()?)?
+                }
+                RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip => {
+                    #[derive(Deserialize)]
+                    struct Answer {
+                        question_id: String,
+                        response: forge_plan::PlanQuestionResponse,
+                    }
+                    let answer = if method == RuntimeMethod::SessionQuestionSkip {
+                        #[derive(Deserialize)]
+                        struct Skip {
+                            question_id: String,
+                        }
+                        Answer {
+                            question_id: request.decode_params::<Skip>()?.question_id,
+                            response: forge_plan::PlanQuestionResponse::Skipped,
+                        }
+                    } else {
+                        request.decode_params::<Answer>()?
+                    };
+                    let (snapshot, events) =
+                        session_state.answer_question(answer.question_id, answer.response)?;
+                    event = events;
+                    Response::success(id, snapshot)?
+                }
+                _ => crate::error::bail!("unsupported session operation {}", request.method),
+            };
+            Ok(DispatchResult { response, event })
+        }
+        .await;
+        let result = session_state.finish_request(id, outcome);
+        drop(session_state);
         result
     };
-    event_forwarder.await??;
     for event in result.event.drain(..) {
         controller
             .publish_request_event(event, message_sink)
             .await?;
     }
-    let catalog_request = controller.broker.lock().await.provider_session_settings()?;
+    let catalog_request = controller
+        .session_state
+        .lock()
+        .await
+        .provider_session_settings()?;
     if catalog_request.provider_session_id.is_some() {
         *controller
             .provider_startup_error
@@ -2861,42 +2702,41 @@ async fn dispatch_attached(
             .expect("provider startup state poisoned") = None;
     }
     controller.provider.publish(catalog_request).await;
-
-    #[derive(Deserialize)]
-    struct SessionResult<'a> {
-        #[serde(borrow)]
-        session: ChildSession<'a>,
-    }
-    #[derive(Deserialize)]
-    struct ChildSession<'a> {
-        id: &'a str,
-    }
-    if let Some(child_session_id) = result
-        .response
-        .decode_result::<SessionResult>()
-        .ok()
-        .flatten()
-        .map(|result| result.session.id)
-        .filter(|child_session_id| *child_session_id != session_id)
-    {
-        registry.resolve(child_session_id).await?;
-    }
     controller.input.changed.notify_one();
-    publish_execution_completion(message_sink, result.response, shutdown).await
+    message_sink.send_response(result.response).await?;
+    Ok(())
 }
 
-/// Publish the final response using reserved capacity during shutdown.
-async fn publish_execution_completion(
+async fn delete_check(
+    controller: &SessionControl,
+    params: crate::protocol::settings::DeleteCheck,
     sink: &MessageSender,
-    response: Response,
-    terminal: bool,
-) -> Result<()> {
-    if terminal {
-        sink.send_terminal_response(response)?;
-    } else {
-        sink.send_response(response).await?;
-    }
-    Ok(())
+) -> Result<crate::session::checks::tools::Catalog> {
+    let (updates, mut events) = crate::session::state::publication::channel();
+    let edit = async move {
+        controller
+            .checks
+            .edit_definition(
+                params.check_id,
+                params.expected_revision,
+                crate::session::checks::UserDefinitionChange::Delete,
+                Some(&updates),
+            )
+            .await
+    };
+    let forward = async {
+        while let Some(event) = events.recv().await? {
+            let event = crate::session::state::publication::encode_session_event(
+                controller.observer.session_id(),
+                &event,
+            )?;
+            controller.publish_request_event(event, sink).await?;
+        }
+        Ok::<(), crate::error::HarnessError>(())
+    };
+    let (result, published) = tokio::join!(edit, forward);
+    published?;
+    result
 }
 
 /// Reserve the selected fork, letting attached callers see its pinned history during the copy.
@@ -2943,10 +2783,10 @@ async fn start_session_fork(
     let data_root = Path::new(&registry.initialize.data_root);
     let resident_source = source
         .as_ref()
-        .and_then(|source| source.broker.try_lock().ok()?.resident_fork_source());
-    let preparation = {
+        .and_then(|source| source.session_state.try_lock().ok()?.resident_fork_source());
+    let pending = {
         let lease_started = Instant::now();
-        let mut store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
+        let store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
         record_fork_timing(
             &mut timing,
             source_session_id,
@@ -2954,8 +2794,8 @@ async fn start_session_fork(
             lease_started,
         );
         let select_started = Instant::now();
-        let prepared = HarnessBroker::prepare_event_fork(
-            &mut store,
+        let pending = SessionState::select_fork(
+            &store,
             &registry.runtime.settings_cache,
             &descriptor,
             &session_id,
@@ -2969,12 +2809,12 @@ async fn start_session_fork(
             "storage.select_fork_boundary",
             select_started,
         );
-        prepared
+        pending
     };
     // Capture the immutable rendering before native work. A cache miss leaves the normal read path.
     let fork_prefix = source
         .as_ref()
-        .zip(preparation.storage.rendered_boundary())
+        .zip(pending.record.rendered_boundary())
         .and_then(|(source, (exchange_id, keep_inherited_prefix))| {
             let lock_started = Instant::now();
             let presentation = source.presentation.lock().ok()?;
@@ -2997,30 +2837,27 @@ async fn start_session_fork(
             prefix
         });
 
-    let fork_notice = fork_prefix
-        .as_ref()
-        .and(preparation.notice.as_ref())
-        .cloned();
+    let fork_notice = fork_prefix.as_ref().and(pending.notice.as_ref()).cloned();
     if provider.is_none()
-        && let Some(request) = &preparation.provider_request
+        && let Some(request) = &pending.provider_request
     {
         ensure!(
             request.checkpoint_id.is_some(),
             "a saved conversation needs a native checkpoint to fork"
         );
     }
-    let native_fork = preparation.provider_request.is_some();
+    let native_fork = pending.provider_request.is_some();
     let controller = if native_fork {
         // Both attached editors and callers collecting the completed copy use the same owner.
         let child_started = Instant::now();
         let initialize = registry.initialize.clone();
         let runtime = registry.runtime.clone();
-        let broker = tokio::task::spawn_blocking(move || {
-            HarnessBroker::initialize_native_fork(initialize, runtime, preparation, provider)
+        let session_state = tokio::task::spawn_blocking(move || {
+            SessionState::initialize_native_fork(initialize, runtime, pending, provider)
         })
         .await
         .context("fork reservation worker failed")??;
-        let controller = SessionControl::start(broker)?;
+        let controller = SessionControl::start(session_state)?;
         let child_id = controller.observer.session_id().to_owned();
         registry
             .controller_by_id
@@ -3046,8 +2883,7 @@ async fn start_session_fork(
                 lease_started,
             );
             let commit_started = Instant::now();
-            let child_id =
-                store.commit_session_fork(preparation.storage, preparation.creation, None)?;
+            let child_id = store.commit_session_fork(pending.record, pending.creation, None)?;
             record_fork_timing(
                 &mut timing,
                 source_session_id,
@@ -3256,7 +3092,7 @@ async fn delete_stopping_session(
         controller.finish_prompt_workers().await?;
         require_idle_deletion(controller)?;
         controller.stop_session_tasks("before deletion").await?;
-        let execution = controller.broker.lock().await.execution_registry();
+        let execution = controller.session_state.lock().await.execution_registry();
         execution
             .forget(&crate::session::provider::ThreadOwner::root(target))
             .await?;
@@ -3273,7 +3109,7 @@ async fn delete_stopping_session(
     );
     if let Some(controller) = selected {
         require_idle_deletion(controller)?;
-        controller.broker.lock().await.release_lease()?;
+        controller.session_state.lock().await.release_lease()?;
     }
     crate::history::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
         .delete_session(target)?;
@@ -3350,10 +3186,10 @@ async fn resume_session(
     Ok(())
 }
 
-async fn acquire_request_broker(
+async fn lock_session_state(
     controller: &SessionControl,
     method: RuntimeMethod,
-) -> Result<(MutexGuard<'_, HarnessBroker>, Option<ExecutionPermit>)> {
+) -> Result<(MutexGuard<'_, SessionState>, Option<ExecutionPermit>)> {
     let admission = if method.requires_provider_fork() {
         None
     } else {
@@ -3361,173 +3197,11 @@ async fn acquire_request_broker(
             .map_err(|_| crate::session::state::RequestNotAdmitted(
                 "This operation requires a settled session. Use a session command while execution is active"))?)
     };
-    let broker = tokio::time::timeout(Duration::from_secs(10), controller.broker.lock())
-        .await
-        .context("Session maintenance did not release the broker within 10 seconds")?;
-    Ok((broker, admission))
-}
-
-async fn route_control_request(
-    controller: &SessionControl,
-    request: &mut Request,
-    method: RuntimeMethod,
-    message_sink: &MessageSender,
-    question: Option<SessionQuestion>,
-) -> Result<bool> {
-    if cancellation::handles(request) {
-        cancellation::apply(controller, request, message_sink).await?;
-        return Ok(true);
-    }
-    let question_fields = if matches!(
-        method,
-        RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-    ) {
-        request
-            .decode_params::<QuestionFields>()
-            .unwrap_or_default()
-    } else {
-        QuestionFields::default()
-    };
-    if method == RuntimeMethod::SessionQuestionAnswer && question_fields.batch.is_some() {
-        #[derive(Deserialize)]
-        struct BatchRequest {
-            batch: crate::session::questions::QuestionBatch,
-        }
-        let batch = match question {
-            Some(SessionQuestion(QuestionPayload::Batch(batch))) => batch,
-            _ => request.decode_params::<BatchRequest>()?.batch,
-        };
-        let result = controller
-            .executor
-            .question_events()
-            .change(crate::session::QuestionChange::batch(batch))
-            .await;
-        let response = match result {
-            Ok(snapshot) => Response::success(request.id, &snapshot)?,
-            Err(error) => Response::failure(
-                request.id,
-                error.code(),
-                format!("{:#}", crate::error::HarnessError::from(error)),
-            ),
-        };
-        message_sink.send_control_response(response).await?;
-        return Ok(true);
-    }
-    if matches!(
-        method,
-        RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-    ) && question_fields.command.is_some()
-    {
-        let command = match question {
-            Some(SessionQuestion(QuestionPayload::Command(command))) => command,
-            _ => {
-                request
-                    .decode_params::<crate::protocol::question::Answer>()?
-                    .command
-            }
-        };
-        let result = match crate::session::QuestionChange::user(command) {
-            Ok(change) => controller.executor.question_events().change(change).await,
-            Err(error) => Err(error),
-        };
-        let response = match result {
-            Ok(snapshot) => Response::success(request.id, &snapshot)?,
-            Err(error) => Response::failure(request.id, error.code(), error.to_string()),
-        };
-        message_sink.send_control_response(response).await?;
-        return Ok(true);
-    }
-    if matches!(
-        method,
-        RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-    ) && question_fields.target.is_some()
-    {
-        let answer = if method == RuntimeMethod::SessionQuestionSkip {
-            crate::session::planning::PlanQuestionAnswerRequest::skip(request)
-        } else {
-            crate::session::planning::PlanQuestionAnswerRequest::parse(request)
-        };
-        let result = match answer {
-            Ok(answer) => {
-                controller
-                    .executor
-                    .question_events()
-                    .answer_plan(answer)
-                    .await
-            }
-            Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
-        };
-        let response = match result {
-            Ok(result) => Response::success(request.id, &result)?,
-            Err(error) => Response::failure(request.id, error.code(), error.to_string()),
-        };
-        message_sink.send_control_response(response).await?;
-        return Ok(true);
-    }
-    let catalog_request = controller.provider.catalog.read().await.clone();
-    let response = match method {
-        RuntimeMethod::SessionApprovalResolve => {
-            use crate::protocol::approval::{Resolution, Resolve};
-            let params: Resolve = request.take_params()?;
-            let approval = controller
-                .permission
-                .resolve_for_session(
-                    controller.observer.session_id(),
-                    &params.approval_id,
-                    &params.answer_list,
-                )
-                .await?;
-            Some(Response::success(
-                request.id,
-                Resolution {
-                    resolved: true,
-                    approval,
-                },
-            )?)
-        }
-        RuntimeMethod::SessionProviderSkillList => {
-            let provider = controller.provider_handle();
-            let context = provider.query_context(&catalog_request).await?;
-            let skills = provider.reported_skills(context).await?;
-            Some(Response::success(request.id, skills)?)
-        }
-        RuntimeMethod::SessionProviderInstructionsList
-        | RuntimeMethod::SessionProviderInstructionsSet => {
-            let selection = if method == RuntimeMethod::SessionProviderInstructionsSet {
-                Some(request.take_params()?)
-            } else {
-                None
-            };
-            let instructions = controller
-                .provider_handle()
-                .instruction_catalog(&catalog_request, selection)
-                .await?;
-            Some(Response::success(request.id, instructions)?)
-        }
-        RuntimeMethod::SessionProviderMcpList => {
-            if let Some(error) = controller
-                .provider_startup_error
-                .lock()
-                .expect("provider startup state poisoned")
-                .clone()
-            {
-                crate::error::bail!(error);
-            }
-            let params: crate::protocol::settings::ListMcp = request.take_params()?;
-            let provider = controller.provider_handle();
-            let context = provider.query_context(&catalog_request).await?;
-            let server_list =
-                crate::session::provider::mcp::snapshot(&provider, context, None, params.details)
-                    .await?;
-            Some(Response::success(request.id, server_list)?)
-        }
-        _ => None,
-    };
-    if let Some(response) = response {
-        message_sink.send_response(response).await?;
-        return Ok(true);
-    }
-    Ok(false)
+    let session_state =
+        tokio::time::timeout(Duration::from_secs(10), controller.session_state.lock())
+            .await
+            .context("Session maintenance did not release the session lock within 10 seconds")?;
+    Ok((session_state, admission))
 }
 
 #[cfg(test)]

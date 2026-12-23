@@ -1,5 +1,4 @@
 use forge_harness::HarnessError;
-use forge_harness::history::error_message;
 use forge_provider_api::error::{ProviderError, ProviderFailureKind, ProviderOperation};
 
 #[test]
@@ -33,5 +32,5 @@ fn harness_diagnostics_render_combined_provider_failures_once() {
     let error = HarnessError::from(cause).context("collect provider");
 
     assert_eq!(format!("{error:#}"), expected);
-    assert_eq!(error_message(&error), expected);
+    assert_eq!(error.display_message(), expected);
 }

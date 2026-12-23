@@ -167,7 +167,7 @@ pub fn timeline_lineage(
 
 /// The immediate parent and durable pin selected for an uncommitted native fork.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedLineage {
+pub struct ForkLineage {
     pub parent_id: String,
     pub source_turn_id: Option<i64>,
     pub created_at_ms: i64,
@@ -175,7 +175,7 @@ pub struct PreparedLineage {
     pub notice: Option<ForkNotice>,
 }
 
-impl PreparedLineage {
+impl ForkLineage {
     /// Read the same bounded projection the child will inherit after its row commits.
     pub fn exchange_window(
         &self,

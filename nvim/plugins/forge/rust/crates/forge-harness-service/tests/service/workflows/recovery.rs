@@ -282,7 +282,7 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
 
 #[tokio::test]
 async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Keep this exchange").await?;
     test.client.hold_turn(&test.session).await?;
     while !matches!(
@@ -328,7 +328,7 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
 
 #[tokio::test]
 async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Before the goal").await?;
     for (index, command) in [
         SessionCommand::goal("goal", "Finish the edits"),
@@ -449,7 +449,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
 
 #[tokio::test]
 async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember the word harbor").await?;
     let (sink, receiver) = forge_protocol::outbound::channel();
     drop(receiver);
@@ -483,7 +483,7 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
 
 #[tokio::test]
 async fn rejected_forks_leave_the_working_source_as_the_only_session() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     for (provider, reason) in [
         ("claude", "while the chat is working"),
@@ -501,7 +501,7 @@ async fn rejected_forks_leave_the_working_source_as_the_only_session() -> Result
 async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     let providers = crate::MockProvider::default();
     providers.record_turns("claude", "alternate-model")?;
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let request = NewSessionRequest {
         source_session_id: Some(test.session.clone()),
@@ -530,7 +530,7 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
 async fn an_idle_source_can_fork_with_an_abandoned_check_row() -> Result<()> {
     let providers = crate::MockProvider::default();
     providers.record_turns("claude", "alternate-model")?;
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let exchange = test.chat("Review the change").await?;
     test.wait_idle().await?;
     test.seed_running_check(&exchange, "review")?;
@@ -542,7 +542,7 @@ async fn an_idle_source_can_fork_with_an_abandoned_check_row() -> Result<()> {
 async fn provider_fork_sends_the_source_history_only_on_the_first_turn() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut turns = providers.record_turns("claude", "alternate-model")?;
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.chat("Remember the word harbor").await?;
     test.wait_idle().await?;
     let child = test.fork_to("claude").await?;

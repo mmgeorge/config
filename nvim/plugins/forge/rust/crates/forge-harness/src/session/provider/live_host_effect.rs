@@ -30,7 +30,7 @@ pub(crate) enum LiveHostCommit {
     Committed,
     /// A validated plan revision was submitted and approved by the current task policy.
     PlanApproved(u32),
-    /// The broker rejected the submission before publishing a revision.
+    /// The session state rejected the submission before publishing a revision.
     PlanRejected(String),
 }
 

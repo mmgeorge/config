@@ -174,7 +174,7 @@ local function resume_session(workspace, entry, open_mode, close)
   end
   if not already_open and entry.provider ~= current_session.provider then
     -- Keep the picker open until the destination session has loaded.
-    local started = require("forge.views.harness").switch_provider(entry.provider, {
+    local started = require("forge.views.harness.open_view").switch_provider(entry.provider, {
       kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
       on_settled = open_mode == "current" and close or nil,
     })
@@ -237,7 +237,7 @@ local function watch_activity(instance, running)
   end
 end
 
----The controller publishes phase changes. Between them only the running clocks advance.
+---Refresh active status rows and start or stop their clock as needed.
 function SessionPicker.refresh_activity()
   local instance = active
   if not instance or not picker.is_open("sessions") then return end
@@ -325,7 +325,7 @@ local function fork_session(instance, entry, selection)
   local source_id = source.session and source.session.id
   local source_epoch = source.runtime_epoch
   selection.close()
-  require("forge.views.harness.session_fork").open(entry.id, {
+  session_navigation.fork(entry.id, {
     workspace = entry.workspace, source_state = source, source_window = source.transcript_win,
     current = function() return source.session ~= nil and source.session.id == source_id and source.runtime_epoch == source_epoch end,
     refused = function() instance.fork_pending = false end,
@@ -511,6 +511,8 @@ build_spec = function(instance)
     end,
     on_dispose = function()
       watch_activity(instance, false)
+      if instance.unsubscribe then instance.unsubscribe() end
+      instance.unsubscribe = nil
       if instance.deferred_list_update then
         vim.api.nvim_del_autocmd(instance.deferred_list_update)
         instance.deferred_list_update = nil
@@ -616,10 +618,20 @@ function SessionPicker.open(host, options)
     else resume_session(instance.workspace, entry, selection.open_mode, selection.close) end
   end
   active = instance
+  instance.unsubscribe = client.session_events_subscribe(function()
+    if active ~= instance or instance.refresh_pending then return end
+    instance.refresh_pending = true
+    vim.schedule(function()
+      instance.refresh_pending = nil
+      if active == instance then SessionPicker.refresh_activity() end
+    end)
+  end)
   load_session_list(instance)
 end
 
 function SessionPicker.close()
+  if active and active.unsubscribe then active.unsubscribe() end
+  if active then active.unsubscribe = nil end
   picker.close(true)
   session_preview.close()
   active = nil

@@ -57,7 +57,7 @@ pub(crate) struct GoalControl {
     pub refusal: Option<String>,
 }
 
-/// Represents the broker action selected after a goal turn ends.
+/// Represents the session state action selected after a goal turn ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum ContinuationDecision {
     Continue,

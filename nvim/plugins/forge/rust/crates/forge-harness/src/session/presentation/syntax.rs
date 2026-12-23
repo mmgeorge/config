@@ -18,7 +18,7 @@ pub(crate) use forge_timeline::source_excerpt::MarkdownSyntax;
 /// Captures one saved diff independently of the mutable presentation and its lock.
 pub(crate) struct SavedDiffSyntax {
     pub target: TargetId,
-    pub text: String,
+    pub text: Arc<String>,
 }
 
 /// Captured syntax work shares one asynchronous service admission path.

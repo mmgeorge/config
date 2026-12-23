@@ -188,7 +188,8 @@ pub enum ProviderPhase {
     /// Validate identity and authority before native mutation.
     Admission,
     /// Prepare or replace private transport resources.
-    Preparation,
+    #[serde(rename = "preparation")]
+    TransportSetup,
     /// Hand work to the native transport.
     Dispatch,
     /// Observe native acknowledgement and lifecycle evidence.
@@ -528,17 +529,15 @@ pub enum ProviderError {
         /// Normalized operating-system launch failure.
         failure: RuntimeLaunchFailure,
     },
-    /// Native preparation failed before its requested execution could be admitted.
-    PreparationFailed(Box<ProviderError>),
-    /// Preparation failed and required preparation cleanup failed independently.
-    PreparationCleanup {
-        /// Preparation cause attributed to the requested operation.
+    /// The operation and its cleanup failed independently.
+    OperationAndCleanupFailed {
+        /// Primary cause attributed to the requested operation.
         cause: Box<ProviderError>,
         /// Independent cleanup cause whose own operation, phase, and disposition remain intact.
         cleanup: Box<ProviderError>,
     },
-    /// Positive final evidence proves this attempt was not consumed; only the host may retry.
-    NotConsumed,
+    /// The provider did not consume this input. Keep the cause when known. Only the host may retry.
+    InputNotConsumed(Option<Box<ProviderError>>),
     /// Dispatch may have occurred, but acceptance was not established.
     MutationUnconfirmed,
     /// Host cancellation was observed; independent cleanup failure must remain separate.
@@ -637,7 +636,7 @@ impl ProviderError {
     pub fn primary_cause(&self) -> &Self {
         match self {
             Self::Combined { primary, .. } => primary.primary_cause(),
-            Self::PreparationFailed(cause) | Self::PreparationCleanup { cause, .. } => {
+            Self::InputNotConsumed(Some(cause)) | Self::OperationAndCleanupFailed { cause, .. } => {
                 cause.primary_cause()
             }
             Self::WithSource { error, .. } => error.primary_cause(),
@@ -648,7 +647,7 @@ impl ProviderError {
             | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
-            | Self::NotConsumed
+            | Self::InputNotConsumed(None)
             | Self::MutationUnconfirmed
             | Self::Cancelled
             | Self::Interrupted
@@ -681,9 +680,8 @@ impl ProviderError {
             | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
-            | Self::PreparationFailed(_)
-            | Self::PreparationCleanup { .. }
-            | Self::NotConsumed
+            | Self::InputNotConsumed(_)
+            | Self::OperationAndCleanupFailed { .. }
             | Self::MutationUnconfirmed
             | Self::Cancelled
             | Self::Interrupted
@@ -709,10 +707,10 @@ impl ProviderError {
                 primary: Box::new(primary.for_operation(operation)),
                 secondary,
             },
-            Self::PreparationFailed(cause) => {
-                Self::PreparationFailed(Box::new(cause.for_operation(operation)))
+            Self::InputNotConsumed(Some(cause)) => {
+                Self::InputNotConsumed(Some(Box::new(cause.for_operation(operation))))
             }
-            Self::PreparationCleanup { cause, cleanup } => Self::PreparationCleanup {
+            Self::OperationAndCleanupFailed { cause, cleanup } => Self::OperationAndCleanupFailed {
                 cause: Box::new(cause.for_operation(operation)),
                 cleanup,
             },
@@ -726,7 +724,7 @@ impl ProviderError {
             | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
-            | Self::NotConsumed
+            | Self::InputNotConsumed(None)
             | Self::MutationUnconfirmed
             | Self::Cancelled
             | Self::Interrupted
@@ -739,7 +737,7 @@ impl ProviderError {
     pub fn is_clean_cancellation(&self) -> bool {
         match self {
             Self::Cancelled => true,
-            Self::PreparationFailed(cause) => cause.is_clean_cancellation(),
+            Self::InputNotConsumed(Some(cause)) => cause.is_clean_cancellation(),
             Self::Combined { primary, secondary } => {
                 primary.is_clean_cancellation() && secondary.iter().all(Self::is_clean_cancellation)
             }
@@ -750,8 +748,8 @@ impl ProviderError {
             | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
-            | Self::PreparationCleanup { .. }
-            | Self::NotConsumed
+            | Self::OperationAndCleanupFailed { .. }
+            | Self::InputNotConsumed(None)
             | Self::MutationUnconfirmed
             | Self::Interrupted
             | Self::Retryable(_)
@@ -813,14 +811,16 @@ impl std::fmt::Display for ProviderError {
                 "cannot launch provider {provider} (`{}`): {failure}. Check its installation or provider settings",
                 runtime.display()
             ),
-            Self::PreparationFailed(error) => {
-                write!(formatter, "provider preparation failed: {error}")
+            Self::InputNotConsumed(Some(error)) => {
+                write!(formatter, "provider did not consume input: {error}")
             }
-            Self::PreparationCleanup { cause, cleanup } => write!(
+            Self::OperationAndCleanupFailed { cause, cleanup } => write!(
                 formatter,
-                "provider preparation failed: {cause}; cleanup failed: {cleanup}"
+                "provider operation failed: {cause}; cleanup failed: {cleanup}"
             ),
-            Self::NotConsumed => formatter.write_str("provider proved input was not consumed"),
+            Self::InputNotConsumed(None) => {
+                formatter.write_str("provider proved input was not consumed")
+            }
             Self::MutationUnconfirmed => {
                 formatter.write_str("provider mutation could not be confirmed")
             }
@@ -849,14 +849,15 @@ impl std::error::Error for ProviderError {
             Self::Execution(error) => Some(error),
             Self::RuntimeVersion(error) => Some(error),
             Self::RuntimeLaunch { failure, .. } => Some(failure),
-            Self::PreparationFailed(error) => Some(error.as_ref()),
-            Self::PreparationCleanup { cause, .. } => Some(cause.as_ref()),
+            Self::InputNotConsumed(Some(error)) => Some(error.as_ref()),
+            Self::OperationAndCleanupFailed { cause, .. } => Some(cause.as_ref()),
             Self::Retryable(error) => Some(error.as_ref()),
             Self::Delivery(error) => Some(error),
             Self::WithSource { source, .. } => source.error_source(),
-            Self::NotConsumed | Self::MutationUnconfirmed | Self::Cancelled | Self::Interrupted => {
-                None
-            }
+            Self::InputNotConsumed(None)
+            | Self::MutationUnconfirmed
+            | Self::Cancelled
+            | Self::Interrupted => None,
         }
     }
 }

@@ -18,7 +18,7 @@ pub struct Services {
     pub(crate) markdown_math: Arc<MarkdownMath>,
     pub(crate) previews: forge_diff_view::view::suggestion::SuggestionStore,
     pub(crate) writer: Arc<forge_git::writer::GitWriteService>,
-    pub(crate) prepared: forge_git::prepared::PreparedWrites,
+    pub(crate) reservations: forge_git::reservations::WriteReservations,
     pub(crate) text: forge_spelling::TextCorrectionService,
     pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     pub(crate) status: forge_status::StatusService,
@@ -61,8 +61,10 @@ impl Services {
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let prepared =
-            forge_git::prepared::PreparedWrites::new(format!("{}:{epoch}", std::process::id()));
+        let reservations = forge_git::reservations::WriteReservations::new(format!(
+            "{}:{epoch}",
+            std::process::id()
+        ));
         let pool = Arc::new(
             forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
                 workers: std::thread::available_parallelism()
@@ -116,7 +118,7 @@ impl Services {
             markdown_math,
             previews: Default::default(),
             writer,
-            prepared,
+            reservations,
             text: forge_spelling::TextCorrectionService::new(),
             syntax,
             status,
@@ -142,7 +144,7 @@ impl Services {
         &self,
         exit_log: Option<&std::path::Path>,
     ) -> Result<()> {
-        self.prepared.close();
+        self.reservations.close();
         self.harness.sessions.close_generation();
         self.text.close();
         let tickets = if exit_log.is_some() {

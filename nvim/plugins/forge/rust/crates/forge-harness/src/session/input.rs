@@ -18,7 +18,7 @@ mod readiness;
 pub(crate) use queue::has_admitted_input;
 pub(crate) use queue::{SessionInputQueue, SteeringTransfer};
 pub(crate) use readiness::{
-    InputOfferError, InputQueuePolicy, InputReadiness, PendingInput, TaskSuccessor, TurnOfferGates,
+    InputQueuePolicy, InputReadiness, PendingInput, ScheduleError, ScheduleResult,
     questions_block_task_work, select_pending_input, successor_turn_pending,
     task_successor_pending,
 };
@@ -85,12 +85,6 @@ impl InputDeliveryPolicy for InputMessage {
         };
         self.recoverable_copy(id, reason)
     }
-}
-
-/// Result of selecting from the inputs addressed to an active invocation.
-pub(crate) enum SteeringSelection {
-    Ready(usize),
-    Empty,
 }
 
 /// Require the claimed revision or its bound receipt before updating delivery.
@@ -384,9 +378,8 @@ impl InputSnapshot {
     }
 
     /// Pick the first eligible input in each class and preserve unresolved send evidence.
-    pub(crate) fn select_steering(&self) -> SteeringSelection {
-        let candidate = self
-            .messages
+    pub(crate) fn select_steering(&self) -> Option<usize> {
+        self.messages
             .iter()
             .enumerate()
             .filter_map(|(index, message)| {
@@ -399,11 +392,8 @@ impl InputSnapshot {
                     _ => None,
                 }
             })
-            .min();
-        match candidate {
-            Some((_, index)) => SteeringSelection::Ready(index),
-            None => SteeringSelection::Empty,
-        }
+            .min()
+            .map(|(_, index)| index)
     }
 }
 

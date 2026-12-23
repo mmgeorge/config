@@ -71,7 +71,7 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
 
 #[tokio::test]
 async fn provider_preferences_survive_a_settings_update_and_retry() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let before = test.client.rpc(None, mock_defaults()).await?.settings()?;
     let preference = ProviderDefaults {
         features: Some([("async_compaction".into(), true)].into()),
@@ -250,7 +250,7 @@ async fn routing_only_catalog_reports_no_concrete_model() -> Result<()> {
 
 #[tokio::test]
 async fn main_model_is_remembered_by_the_session_command() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let revision = test
         .client
         .rpc(None, mock_defaults())
@@ -347,7 +347,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
 
 #[tokio::test]
 async fn file_settings_reject_session_permission_elevation() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     let edit = PortableSettings {
         access: Some(AccessPolicy {
@@ -378,7 +378,7 @@ async fn file_settings_reject_session_permission_elevation() -> Result<()> {
 
 #[tokio::test]
 async fn session_edits_cannot_pin_file_settings() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = Some(test.session.as_str());
     let before = test
         .client
@@ -427,7 +427,7 @@ async fn session_edits_cannot_pin_file_settings() -> Result<()> {
 
 #[tokio::test]
 async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let mut revision = test
         .client
         .rpc(None, mock_defaults())
@@ -521,7 +521,7 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
 
 #[tokio::test]
 async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = Some(test.session.as_str());
     let resume = ResumeSession {
         session_id: test.session.as_str().into(),
@@ -555,7 +555,10 @@ async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Res
 async fn changing_providers_inherits_persistent_tool_settings() -> Result<()> {
     let providers = forge_test::provider::MockProvider::default();
     providers.record_turns("claude", "alternate-model")?;
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     test.chat("Sort the fruit labels").await?;
     test.wait_idle().await?;
     let settings = test.client.rpc(None, mock_defaults()).await?.settings()?;
@@ -591,7 +594,7 @@ async fn changing_providers_inherits_persistent_tool_settings() -> Result<()> {
 /// Mix configuration and permission edits while preserving their respective scopes.
 #[tokio::test]
 async fn session_overrides_survive_permission_changes_without_changing_defaults() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let id = test.session.as_str();
     let session = Some(id);

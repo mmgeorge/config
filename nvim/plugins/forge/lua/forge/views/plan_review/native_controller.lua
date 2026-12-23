@@ -291,13 +291,13 @@ end
 local function submit(review, method, params, settle)
   if review.plan.historical_revision or review.plan.state == "execution_report" then return end
   local submitted_state = session.harness
-  local controller = require("forge.views.harness.controller")
-  controller.refresh_winbar()
+  local winbar = require("forge.views.harness.winbar")
+  winbar.refresh()
   review.owner.submit(method, params, function(result, failure, detail)
     local handled = settle and settle(detail, failure)
     if session.harness ~= submitted_state or not submitted_state.session
       or submitted_state.session.id ~= review.session_id then return end
-    controller.refresh_winbar()
+    winbar.refresh()
     -- The review stays open until the host answers, so a refusal leaves the reviewer where they
     -- were, with the reason.
     if failure then
@@ -319,10 +319,10 @@ local function submit(review, method, params, settle)
     -- answered first, and the answer that completes them reports the same.
     local outcome = type(result) == "table" and type(result.outcome) == "table" and result.outcome.result
     local recorded = method == rpc.active.plan_accept and type(outcome) == "table" and outcome.disposition == "awaiting_input"
-    controller.synchronize_state(recorded and function(_, sync_failure)
+    require("forge.views.harness.session_sync").synchronize_state(recorded and function(_, sync_failure)
       if not sync_failure then require("forge.views.harness.task").report_recorded_acceptance(harness, harness.active_elicitation) end
     end or nil)
-    controller.render()
+    winbar.render()
   end)
 end
 
@@ -483,7 +483,7 @@ local function commands(review)
     local harness = review.harness
     if harness.plan_review ~= review or not review.owner.attached()
       or not harness.session or harness.session.id ~= review.session_id then return end
-    require("forge.views.harness.controller").change_effort(direction, harness)
+    require("forge.views.harness.model_settings").change_effort(direction, harness)
   end
   command_set.register(set, "effort_down", function() change_effort(-1) end)
   command_set.register(set, "effort_up", function() change_effort(1) end)
@@ -698,5 +698,7 @@ function M.open_artifact(state, artifact, revision, target)
     M.open(plan, target and { target = target } or nil)
   end)
 end
+
+require("forge.views.harness.snapshot").observe_plan_with(M.observe)
 
 return M

@@ -40,8 +40,11 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let finished = release.clone();
     let coverage = Arc::new(std::sync::Mutex::new(Vec::new()));
     let delivered = coverage.clone();
-    let mut descriptor = forge_test::provider::catalog()
-        .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())?;
+    let mut descriptor = forge_provider_fixtures::catalog().descriptor(
+        &forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .unwrap(),
+    )?;
     descriptor.capability.native_conversation_rewind = false;
     let provider =
         EventFixtureProvider::new(descriptor, move |request, _, start, mut cancelled| {
@@ -94,7 +97,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     );
     controller.provider.replace(provider.clone());
     controller
-        .broker
+        .session_state
         .lock()
         .await
         .set_provider_for_test(provider);
@@ -271,7 +274,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
         .await?;
     let revision = opened.into_open()?.transcript.revision;
     let (sink, mut frames) = forge_protocol::outbound::channel();
-    let owner_busy = fixture.controller.broker.lock().await;
+    let owner_busy = fixture.controller.session_state.lock().await;
     let submit = |id, prompt: &'static str, intent| {
         fixture.controller.input_request(
             forge_protocol::RpcRequest::into_request(
@@ -450,8 +453,11 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     let interrupt_received = Arc::new(tokio::sync::Notify::new());
     let interrupted = interrupt_received.clone();
     let native = EventFixtureProvider::new(
-        forge_test::provider::catalog()
-            .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())?,
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )?,
         move |request, sink, start, mut cancelled| {
             let started = started.clone();
             let covered = covered.clone();
@@ -535,7 +541,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
     controller.provider.replace(provider.clone());
     controller
-        .broker
+        .session_state
         .lock()
         .await
         .set_provider_for_test(provider);

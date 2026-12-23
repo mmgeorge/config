@@ -25,7 +25,7 @@ pub(crate) struct ReconnectConfirmation {
 #[derive(serde::Serialize)]
 pub(crate) struct ReconnectResponse {
     #[serde(flatten)]
-    pub(crate) snapshot: crate::session::state::BrokerSnapshot,
+    pub(crate) snapshot: crate::session::state::LiveSessionSnapshot,
     pub(crate) input: crate::session::input::InputSnapshot,
     pub(crate) live_publication: super::publication::LivePublication,
 }
@@ -78,7 +78,7 @@ impl ReconnectError {
 
 /// Capture state at a coherent boundary in the live publication queue.
 pub(super) fn capture(
-    snapshot: impl FnOnce() -> crate::error::Result<crate::session::state::BrokerSnapshot>,
+    snapshot: impl FnOnce() -> crate::error::Result<crate::session::state::LiveSessionSnapshot>,
     services: &ExecutionServices,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
     let lease = services.publications.begin_reconciliation()?;

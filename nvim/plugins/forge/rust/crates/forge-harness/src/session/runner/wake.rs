@@ -17,7 +17,6 @@ impl Session {
         env: &RunnerContext,
         state: &mut RunnerState,
         step: u64,
-        foreground_status: &TurnStatus,
         closed: &mut bool,
         wake: Wake,
     ) -> WakeEnd {
@@ -37,14 +36,12 @@ impl Session {
         }
         match wake {
             Wake::Command(wake) => {
-                let turn_status;
                 let status = if matches!(&wake, CommandEvent::NativeCommand(_)) {
-                    turn_status = self.turn_status(state);
-                    &turn_status
+                    self.turn_status(state)
                 } else {
-                    foreground_status
+                    self.collection_status(state)
                 };
-                self.command_wake(env, state, step, status, closed, wake)
+                self.command_wake(env, state, step, &status, closed, wake)
                     .await
             }
             Wake::Dispatched(wake) => self.dispatched_wake(env, state, step, wake).await,
@@ -65,8 +62,11 @@ impl Session {
                 WakeEnd::Finished
             }
             Wake::Event(wake) => {
-                let wake = *wake;
-                self.event_wake(env, state, step, closed, wake).await
+                match *wake {
+                    Some(event) => self.handle_event(event, env, state, step).await,
+                    None => *closed = true,
+                }
+                WakeEnd::Finished
             }
             Wake::StopFinished(wake) => self.stop_finished_wake(env, state, step, wake).await,
             Wake::RollbackCollected(wake) => {
@@ -89,8 +89,8 @@ impl Session {
             Wake::CheckCollected(wake) => self.check_collected_wake(env, state, step, wake).await,
             Wake::Restart(wake) => self.observation_recovery_wake(env, state, step, wake).await,
             Wake::Shutdown(wake) => {
-                self.shutdown_wake(env, state, step, foreground_status, wake)
-                    .await
+                let status = self.collection_status(state);
+                self.shutdown_wake(env, state, step, &status, wake).await
             }
             Wake::ShutdownRetry => self.shutdown_retry_wake(env, state).await,
             Wake::Recheck => WakeEnd::Finished,
@@ -104,10 +104,10 @@ impl Session {
         state: &mut RunnerState,
         step: u64,
         closed: bool,
-        broker_deferred: bool,
+        waiting_for_state: bool,
     ) {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -116,7 +116,6 @@ impl Session {
         let foreground_status = self.collection_status(state);
         let input_status = self.turn_status(state);
         let RunnerState {
-            pending,
             foreground,
             command,
             publication_delivery,
@@ -188,7 +187,7 @@ impl Session {
                         None => std::future::pending().await,
                     }
                 } => Wake::Recheck,
-                _ = async { drop(broker.lock().await); }, if broker_deferred => Wake::Recheck,
+                _ = async { drop(session_state.lock().await); }, if waiting_for_state => Wake::Recheck,
                 _ = self.question_inputs.next(question_changes), if !closed && !self.inbox.commands.storage_unavailable() => Wake::Recheck,
                 _ = async {
                     tokio::select! {
@@ -235,7 +234,7 @@ impl Session {
                         None => std::future::pending().await,
                     }
                 } => Wake::AutomaticRepair(repaired),
-                event = self.inbox.receiver.recv(), if !closed && pending.len() < OWNER_QUEUE_CAPACITY => Wake::Event(Box::new(event)),
+                event = self.inbox.receiver.recv(), if !closed => Wake::Event(Box::new(event)),
                 signal = async {
                     match foreground.as_mut() {
                         Some(runtime) => runtime.next().await,
@@ -283,11 +282,12 @@ impl Session {
         state: &mut RunnerState,
         closed: bool,
         event_budget: usize,
-    ) -> (Option<Wake>, TurnStatus) {
+    ) -> Option<Wake> {
         let task_delivery = self.admission(&env.services, state, closed).task_delivery;
         let steering_active = !self.inputs.steering.is_empty();
         let event_status = self.collection_status(state);
         let input_status = self.turn_status(state);
+        state.collect_signals();
         let RunnerState {
             foreground,
             command,
@@ -309,15 +309,6 @@ impl Session {
                 },
             ..
         } = state;
-        // Apply a bounded ready-event prefix before admitting this update's command effects.
-        if let Some(runtime) = foreground.as_mut() {
-            if let Some(command) = command.as_mut() {
-                collection_signals_move(Some(&mut *runtime), || command.take_collection_signal());
-            }
-            if let Some(shutdown) = shutdown.as_mut() {
-                collection_signals_move(Some(&mut *runtime), || shutdown.take_collection_signal());
-            }
-        }
         // Apply the owner's collection barrier before a previously buffered job result.
         // Native cleanup can already have cancelled that job after the command committed.
         let steering_collection_ready = matches!(
@@ -447,6 +438,6 @@ impl Session {
                     .map(|event| Wake::CheckEvent(Some(event)));
             }
         }
-        (ready_wake, event_status)
+        ready_wake
     }
 }

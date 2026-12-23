@@ -56,7 +56,7 @@ fn later_consumption_skips_rejected_and_unrelated_identity_changes() -> Result<(
 fn input_rejection_preserves_the_cause_and_requires_matching_delivery_proof() {
     use FailureDisposition::{Closed, Invalidated, Uncertain, Unchanged};
     use ProviderOperation::{TurnStart, TurnSteer};
-    use ProviderPhase::{Admission, Collection, Observation, Preparation};
+    use ProviderPhase::{Admission, Collection, Observation, TransportSetup};
     use forge_provider_api::{
         FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase,
     };
@@ -64,7 +64,7 @@ fn input_rejection_preserves_the_cause_and_requires_matching_delivery_proof() {
 
     for (operation, phase, disposition, unconsumed) in [
         (TurnStart, Admission, Unchanged, true),
-        (TurnStart, Preparation, Unchanged, true),
+        (TurnStart, TransportSetup, Unchanged, true),
         (TurnStart, Observation, Uncertain, false),
         (TurnStart, Collection, Invalidated, false),
         (TurnStart, Admission, Closed, false),
@@ -77,7 +77,7 @@ fn input_rejection_preserves_the_cause_and_requires_matching_delivery_proof() {
             let error = ProviderError::from_failure(failure, message.map(str::to_owned));
             let result = input_rejection(TurnStart, error);
             assert_eq!(
-                matches!(result, ProviderError::PreparationFailed(_)),
+                matches!(result, ProviderError::InputNotConsumed(Some(_))),
                 unconsumed,
                 "{failure:?}"
             );

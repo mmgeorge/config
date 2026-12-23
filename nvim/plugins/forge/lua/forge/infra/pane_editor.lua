@@ -1,5 +1,8 @@
 local M = {}
 
+---@type fun(receipt: string)?
+local receive_worktree
+
 local function address(pane)
   return vim.fs.joinpath(vim.fn.stdpath("state"), "forge", "panes", tostring(pane))
 end
@@ -33,6 +36,18 @@ function M.lookup(pane)
   if pid and pid > 0 and lines[2] and vim.uv.kill(pid, 0) == 0 then return pid, lines[2] end
 end
 
+--- Register the editor action that accepts a delivered worktree prompt.
+---@param receive fun(receipt: string)
+function M.receive_worktree_with(receive)
+  receive_worktree = receive
+end
+
+--- Forward a worktree receipt to the configured editor action.
+---@param receipt string
+function M.receive_worktree_prompt(receipt)
+  assert(receive_worktree, "Forge worktree prompt handling is unavailable")(receipt)
+end
+
 ---@param pane integer
 ---@param receipt string
 ---@return integer? channel
@@ -40,7 +55,7 @@ function M.deliver(pane, receipt)
   local pid, socket = M.lookup(pane)
   assert(pid and socket, "No registered Neovim for this pane. Restart the destination editor to enable issue actions.")
   if pid == vim.fn.getpid() then
-    require("forge.views.harness.worktree").receive(receipt)
+    M.receive_worktree_prompt(receipt)
     return
   end
   local channel = vim.fn.sockconnect("pipe", socket, { rpc = true })
@@ -49,7 +64,7 @@ function M.deliver(pane, receipt)
     local pane, pid, receipt = ...
     if tonumber(vim.env.WEZTERM_PANE) ~= pane or vim.fn.getpid() ~= pid then return end
     require("lazy").load({plugins={"forge-local"}})
-    require("forge.views.harness.worktree").receive(receipt)
+    require("forge.infra.pane_editor").receive_worktree_prompt(receipt)
   ]], { pane, pid, receipt })
   if sent == 0 then
     vim.fn.chanclose(channel)

@@ -8,8 +8,8 @@ use crate::session::ExchangeResumePredecessor;
 use super::TimelineEntry;
 
 /// Represents one atomic change to a session's projected timeline.
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug)]
+
 pub enum TimelineOperation {
     Insert {
         index: usize,
@@ -65,7 +65,7 @@ pub enum TimelineOperation {
         entry_id: String,
         exchange_id: String,
         call: forge_exchange::turn::ToolAddress,
-        #[serde(skip)]
+
         output: forge_exchange::turn::ToolOutputText,
     },
     Message {
@@ -77,7 +77,7 @@ pub enum TimelineOperation {
         block_id: String,
         message_kind: forge_exchange::turn::MessageKind,
         layout_changed: bool,
-        #[serde(skip)]
+
         append: Option<MessageAppendProjection>,
     },
 }
@@ -87,21 +87,17 @@ pub enum TimelineOperation {
 pub struct MessageAppendProjection(pub(crate) std::sync::Arc<crate::session::MessageAppend>);
 
 /// Identifies a changed entry and retains the facts consumed outside the presentation owner.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct EntryPublication {
     pub id: String,
     pub(crate) detail: EntryDetail,
     /// Reproject a single exchange without refreshing unrelated input or agent ownership.
-    #[serde(skip)]
     pub(crate) changed_exchange: Option<String>,
     /// The input appended by this replacement, used by the host's staging view.
-    #[serde(skip)]
     pub(crate) accepted_input: Option<AcceptedInputPublication>,
     /// Input rows appended together while a parked exchange adopts queued steering.
-    #[serde(skip)]
     pub(crate) adopted_inputs: Vec<String>,
     /// The steering rows whose native receipt changed staging or transcript visibility.
-    #[serde(skip)]
     pub(crate) consumed_inputs: Option<ConsumedInputPublication>,
 }
 
@@ -117,14 +113,10 @@ pub(crate) struct ConsumedInputPublication {
     pub(crate) transcript_changed: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug)]
+
 pub(crate) enum EntryDetail {
-    Exchange {
-        state: crate::session::ExchangeState,
-        finished: bool,
-        activity: forge_exchange::discussion::CommentAnswerActivity,
-    },
+    Exchange { finished: bool },
     Content,
 }
 
@@ -132,11 +124,7 @@ impl From<&TimelineEntry> for EntryPublication {
     fn from(entry: &TimelineEntry) -> Self {
         let detail = match entry {
             TimelineEntry::Exchange { exchange, .. } => EntryDetail::Exchange {
-                state: exchange.state(),
                 finished: exchange.is_finished(),
-                activity: forge_exchange::discussion::CommentAnswerActivity::from_exchange(
-                    exchange,
-                ),
             },
             _ => EntryDetail::Content,
         };
@@ -152,10 +140,9 @@ impl From<&TimelineEntry> for EntryPublication {
 }
 
 /// Carries status changes separately from ordered transcript entry operations.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct StatusNotification {
     pub status: Box<crate::session::state_machine::SessionPhase>,
-    pub status_thoughts: bool,
     pub active_check_run: Option<String>,
 }
 
@@ -163,7 +150,6 @@ impl From<&super::StatusState> for StatusNotification {
     fn from(state: &super::StatusState) -> Self {
         Self {
             status: Box::new(state.status.clone()),
-            status_thoughts: state.status_thoughts,
             active_check_run: state
                 .checks
                 .as_ref()
@@ -173,16 +159,52 @@ impl From<&super::StatusState> for StatusNotification {
     }
 }
 
-/// Owns a causally ordered session revision and its operations until publication.
-#[derive(Debug, Serialize)]
+/// Operations for applying one causally ordered revision to the transcript.
+#[derive(Debug)]
 pub struct TimelinePatch {
     pub session_id: String,
     pub base_revision: u64,
     pub revision: u64,
     pub operation: Vec<TimelineOperation>,
-    /// Populated whenever live session status changed in this revision.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Live status update, when changed in this revision.
     pub(crate) status: Option<StatusNotification>,
+}
+
+/// Applied presentation change retained by publication.
+#[derive(Debug)]
+pub struct TimelineChange {
+    pub(crate) session_id: String,
+    pub(crate) base_revision: u64,
+    pub(crate) revision: u64,
+    pub(crate) status: Option<StatusNotification>,
+}
+
+impl TimelineChange {
+    /// Borrow the data sent with a document change.
+    pub(crate) fn notification(&self) -> Notification<'_> {
+        Notification::new(&self.session_id, self.revision, self.status.as_ref())
+    }
+
+    /// Check whether the revision advanced.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.revision == self.base_revision
+    }
+
+    /// Read the new session phase, if it changed.
+    pub(crate) fn status(&self) -> Option<&crate::session::state_machine::SessionPhase> {
+        self.status.as_ref().map(|change| change.status.as_ref())
+    }
+
+    /// Identify handoff boundaries that must reach the editor in order.
+    pub(crate) fn is_handoff(&self) -> bool {
+        matches!(
+            self.status(),
+            Some(crate::session::state_machine::SessionPhase::Working {
+                activity: crate::session::state_machine::WorkflowActivity::HandingOff,
+                ..
+            })
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -201,23 +223,33 @@ struct Activity<'a> {
 }
 
 impl<'a> Notification<'a> {
-    pub(crate) fn status(&self) -> Option<&'a crate::session::state_machine::SessionPhase> {
-        self.activity.as_ref().map(|activity| activity.status)
+    fn new(session_id: &'a str, revision: u64, status: Option<&'a StatusNotification>) -> Self {
+        let activity = status.map(|update| Activity {
+            status: &update.status,
+            checks_running: update.active_check_run.is_some(),
+            active_check_run: update.active_check_run.as_deref(),
+        });
+        Self {
+            session_id,
+            revision,
+            activity,
+        }
     }
 }
 
 impl TimelinePatch {
     /// Describe changed presentation state without copying exchange contents.
     pub fn notification(&self) -> Notification<'_> {
-        let activity = self.status.as_ref().map(|update| Activity {
-            status: &update.status,
-            checks_running: update.active_check_run.is_some(),
-            active_check_run: update.active_check_run.as_deref(),
-        });
-        Notification {
-            session_id: &self.session_id,
+        Notification::new(&self.session_id, self.revision, self.status.as_ref())
+    }
+
+    /// Drop the render operations after applying the patch.
+    pub(crate) fn into_change(self) -> TimelineChange {
+        TimelineChange {
+            session_id: self.session_id,
+            base_revision: self.base_revision,
             revision: self.revision,
-            activity,
+            status: self.status,
         }
     }
 
@@ -1286,7 +1318,7 @@ impl TimelineStream {
         }))
     }
 
-    /// Update a retained root after the broker commits its nonstructural resume.
+    /// Update a retained root after the session state commits its nonstructural resume.
     pub(crate) fn resume_root_exchange(
         &mut self,
         source: &crate::session::Exchange,
@@ -3247,7 +3279,8 @@ fn ticking(entry: &TimelineEntry) -> bool {
     match entry {
         TimelineEntry::Exchange { exchange, .. } => {
             !exchange.is_finished()
-                && (crate::session::presentation::projection::heading_clock_runs(exchange)
+                && (exchange.execution_started_at_ms().is_some()
+                    || exchange.compaction_started_at_ms().is_some()
                     || exchange.tool_counter.running != 0)
         }
         TimelineEntry::Checks { .. } => false,

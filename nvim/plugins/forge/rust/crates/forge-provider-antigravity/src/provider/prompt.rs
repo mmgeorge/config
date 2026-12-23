@@ -322,7 +322,7 @@ async fn dispatch_prompt(
         Ok(_) => {}
         Err(error)
             if error.is_clean_cancellation()
-                || matches!(&error, ProviderError::PreparationCleanup { cause, .. }
+                || matches!(&error, ProviderError::OperationAndCleanupFailed { cause, .. }
                     if cause.is_clean_cancellation()) =>
         {
             // The submission already settled the receipt; keep the input for the stop to return.
@@ -335,7 +335,7 @@ async fn dispatch_prompt(
             let _steering = session.steering.write().await;
             let started = session.state.execution_started().await;
             let proven_unconsumed = match &error {
-                ProviderError::NotConsumed => true,
+                ProviderError::InputNotConsumed(None) => true,
                 ProviderError::Failure {
                     failure: native, ..
                 } => {

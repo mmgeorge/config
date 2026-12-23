@@ -1,4 +1,4 @@
-//! Capture execution progress without borrowing the broker and commit only current evidence.
+//! Capture execution progress without borrowing the session state and commit only current evidence.
 
 use super::*;
 
@@ -23,7 +23,7 @@ pub(crate) struct PlanProgressResult {
 }
 
 impl PlanProgressJob {
-    /// Scan the accepted design and command evidence independently of broker ownership.
+    /// Scan the accepted design and command evidence independently of session state ownership.
     pub(crate) async fn run(self) -> Result<PlanProgressResult> {
         let Self {
             files,
@@ -78,7 +78,7 @@ impl PlanProgressJob {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture the exact execution observation before scanning a completed turn.
     pub(crate) fn prepare_plan_progress(
         &self,

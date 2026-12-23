@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::error::Result;
 
-use super::HarnessBroker;
+use super::SessionState;
 use crate::session::provider::{InvocationScope, TurnId};
 
 /// Serialize host checkpoint/finalization work under its exact original invocation.
@@ -14,7 +14,7 @@ pub(super) struct HostSettlementFence {
     settled: std::sync::Arc<tokio::sync::Notify>,
 }
 impl HostSettlementFence {
-    /// Mark an independently owned host prerequisite before releasing the broker lock.
+    /// Mark an independently owned host prerequisite before releasing the session state lock.
     pub(super) fn begin_settlement(&mut self, scope: &InvocationScope) {
         self.settling.insert(scope.turn_id.clone());
     }
@@ -33,7 +33,7 @@ impl HostSettlementFence {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Copy the addressed exchange from the owner projection after processing observations.
     pub(super) fn retained_settlement_exchange(
         &self,
@@ -45,35 +45,6 @@ impl HarnessBroker {
             .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .resident_exchange(exchange_id)
             .cloned())
-    }
-
-    /// Apply accepted observations before revalidating an original host checkpoint.
-    pub(super) async fn refresh_settlement(
-        &mut self,
-        interaction: &mut crate::session::Exchange,
-        scope: &InvocationScope,
-    ) -> Result<bool> {
-        let outcome = interaction.finalization_outcome();
-        let host_change_count = interaction.host_file_changes.len();
-        for observation in self.observer.session_events().drain()? {
-            let events = self.observe_session_event(observation)?;
-            self.settlement_events.extend(events);
-        }
-        let Some(mut current) = self.retained_settlement_exchange(&interaction.id)? else {
-            return Ok(false);
-        };
-        crate::error::ensure!(
-            current
-                .turn
-                .last()
-                .is_none_or(|turn| &turn.provider().scope == scope),
-            "host settlement cannot collect a successor invocation"
-        );
-        preserve_local_settlement(interaction, &mut current);
-        let changed = outcome != current.finalization_outcome()
-            || host_change_count != current.host_file_changes.len();
-        *interaction = current;
-        Ok(changed)
     }
 }
 

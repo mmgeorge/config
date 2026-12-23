@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::provider::PermissionApprovalEvent;
 use crate::session::provider::{HarnessEvent, ProviderEvent};
 
-impl super::HarnessBroker {
+impl super::SessionState {
     /// Consume the prompt token once and retain its ordered admission publication.
     pub(crate) fn prepare_prompt_admission(
         &mut self,
@@ -98,7 +98,7 @@ pub enum SessionUpdate {
         inventory: forge_provider_api::terminal::TerminalInventory,
     },
     ExecutionState {
-        snapshot: Box<super::BrokerSnapshot>,
+        snapshot: Box<super::LiveSessionSnapshot>,
     },
     Submission {
         transition: SubmissionUpdate,
@@ -120,7 +120,7 @@ pub enum SessionUpdate {
     },
     /// Publish the committed snapshot after confirmed model-context replacement.
     ContextCompacted {
-        snapshot: Box<super::BrokerSnapshot>,
+        snapshot: Box<super::LiveSessionSnapshot>,
     },
     TurnStarted {
         address: crate::session::provider::TurnAddress,
@@ -134,11 +134,9 @@ pub enum SessionUpdate {
     PlanProgress {
         progress: PlanProgressUpdate,
     },
-    DocumentChanged {
-        patch: crate::session::updates::stream::TimelinePatch,
-    },
+    DocumentChanged(crate::session::updates::stream::TimelineChange),
     Configuration {
-        snapshot: Box<super::BrokerSnapshot>,
+        snapshot: Box<super::LiveSessionSnapshot>,
         operation_id: Option<String>,
         catalog: Box<crate::session::provider::ProviderSessionSettings>,
     },
@@ -188,13 +186,7 @@ impl SessionUpdate {
             | Self::Timeline { .. }
             | Self::CleanupProgress { .. }
             | Self::Diagnostic { .. } => true,
-            Self::DocumentChanged { patch } => !matches!(
-                patch.notification().status(),
-                Some(crate::session::state_machine::SessionPhase::Working {
-                    activity: crate::session::state_machine::WorkflowActivity::HandingOff,
-                    ..
-                })
-            ),
+            Self::DocumentChanged(change) => !change.is_handoff(),
             Self::ChecksChanged
             | Self::ExecutionState { .. }
             | Self::Submission { .. }
@@ -360,7 +352,7 @@ struct Approval<'a, Request> {
 
 #[derive(Serialize)]
 struct ConfigurationApplied<'a> {
-    snapshot: &'a super::BrokerSnapshot,
+    snapshot: &'a super::LiveSessionSnapshot,
     operation_id: &'a Option<String>,
 }
 
@@ -530,7 +522,7 @@ impl Serialize for SessionUpdate {
             SessionUpdate::PlanProgress { progress } => {
                 notify(serializer, "plan_execution_progress", None, progress)
             }
-            SessionUpdate::DocumentChanged { patch } => patch.notification().serialize(serializer),
+            SessionUpdate::DocumentChanged(change) => change.notification().serialize(serializer),
             SessionUpdate::Configuration {
                 snapshot,
                 operation_id,
@@ -618,10 +610,10 @@ pub(crate) fn encode_session_event(
                 operation_id,
             },
         ),
-        SessionUpdate::DocumentChanged { patch } => SessionEvent::new(
+        SessionUpdate::DocumentChanged(change) => SessionEvent::new(
             session.to_owned(),
             SessionEventName::DocumentChanged,
-            patch.notification(),
+            change.notification(),
         ),
         SessionUpdate::ChecksChanged => SessionEvent::new(
             session.to_owned(),
@@ -752,22 +744,22 @@ pub async fn failed(sink: Option<&SessionUpdateSink>) -> std::io::Error {
 
 /// Apply one accepted record edit. A missing predecessor requests the owner's full projection.
 pub(super) fn project_change(
-    broker: &super::HarnessBroker,
+    session_state: &super::SessionState,
     source: &crate::session::Exchange,
     change: crate::session::ExchangeChange,
 ) -> crate::error::Result<Option<crate::session::updates::stream::TimelinePatch>> {
     use crate::session::ExchangeChange;
     let status = || -> crate::error::Result<_> {
         Ok((
-            broker.live_interaction_status(Some(source))?,
-            broker
+            session_state.live_interaction_status(Some(source))?,
+            session_state
                 .observer
                 .status_thoughts
                 .load(std::sync::atomic::Ordering::Relaxed),
         ))
     };
     let presentation = || {
-        broker
+        session_state
             .presentation
             .lock()
             .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))
@@ -832,7 +824,7 @@ pub(super) fn project_change(
 
 /// Publish session effects before content and the first consumption after it.
 pub(super) fn publish_change(
-    broker: &super::HarnessBroker,
+    session_state: &super::SessionState,
     source: &crate::session::Exchange,
     mut change: crate::session::ExchangeChange,
     notification: Option<SessionUpdate>,
@@ -850,15 +842,15 @@ pub(super) fn publish_change(
     } else {
         None
     };
-    let patch = match project_change(broker, source, change)? {
+    let patch = match project_change(session_state, source, change)? {
         Some(patch) => patch,
-        None => broker.reconcile_committed_live_interaction(source)?,
+        None => session_state.reconcile_committed_live_interaction(source)?,
     };
     let mut effects = Vec::new();
     if let Some(update) = notification {
         effects.push(AppliedProviderEvent::Update(update));
     }
-    effects.push(AppliedProviderEvent::Timeline(patch));
+    effects.push(AppliedProviderEvent::Timeline(patch.into_change()));
     if let Some(prompt) = consumed {
         effects.push(AppliedProviderEvent::Update(SessionUpdate::Timeline {
             update: TimelineUpdate::Node {

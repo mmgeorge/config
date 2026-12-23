@@ -12,7 +12,7 @@ Expanding a section, loading another page and changing diff controls advance the
 
 Each `TimelineEntry::Exchange` stores compact child headers in `agent_summaries: Vec<ChildSummary>`. The parent uses those headers for the `Agents` fold and spawn activity. Child transcripts load in their own views.
 
-`SessionPublications` buffers pending document wakes as a typed `DocumentChange` struct rather than pre-encoded JSON. Inside the 64 ms coalescing window, `DocumentChange::overlay` merges newer revisions and retains the newest status-bearing revision in memory, encoding `document_changed` to JSON once on flush.
+The presentation applies render operations before passing document identity, revisions and status to session publication. Within a 64 ms window, publication combines document wakes and retains the newest status-bearing revision. It encodes the combined `document_changed` event when it flushes the window. [Timeline updates](../../rust/crates/forge-harness/src/session/updates/stream.rs) · [Session publication](../../rust/crates/forge-harness/src/session/publication.rs)
 
 ### Loading a saved timeline
 
@@ -34,7 +34,7 @@ The session relationship supplies the source ID and the fork's creation time. Wh
 
 An exchange groups an opening request, steering messages, reasoning, tools, child summaries and the final response. Each event retains its owner even when a later exchange has started. Child timelines stay out of the parent `Thought` fold and render on demand when the reader opens a `SelectAgent` view, preserving the parent session.
 
-[Native child observations](child-agents.md#execution-and-observation) use a binding-scoped identity. The broker filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave partial detail. Neither condition implies success.
+Native child observations use a binding-scoped identity. The session filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave the detail and outcome incomplete. [Child observation](child-agents.md#execution-and-observation)
 
 At exchange settlement, the [settlement writer](../../rust/crates/forge-harness/src/history/event_store/settlement.rs) commits native children under the delegating exchange and their observed turns and items under each child's ID in one transaction. Expanding a saved `Agents` or `Thought` fold reads the stored child summaries through [history_observed.rs](../../rust/crates/forge-harness/src/history/history_observed.rs). Thought uses the summaries' start times to place spawn rows alongside other activity. Previously active children appear incomplete if the provider stopped reporting before a result.
 

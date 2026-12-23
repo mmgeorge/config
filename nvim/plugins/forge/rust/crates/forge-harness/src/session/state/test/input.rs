@@ -1,5 +1,5 @@
 use super::super::{ExchangeAdmission, PromptMode, ProviderEvent, ProviderInput};
-use super::test_support::{completed_message, fixture_broker, repository};
+use super::test_support::{completed_message, fixture_state, repository};
 use crate::error::{Context, Result, ensure};
 use crate::session::input::{
     InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue,
@@ -204,7 +204,9 @@ impl BoundarySteeringProvider {
             let deferred = deferred.clone();
             async move {
                 deferred.add_permits(1);
-                Err(crate::session::provider::ProviderError::NotConsumed)
+                Err(crate::session::provider::ProviderError::InputNotConsumed(
+                    None,
+                ))
             }
         })
     }
@@ -232,39 +234,44 @@ async fn deferred_check_steering_preserves_its_typed_input() -> Result<()> {
 async fn cancelled_terminal_releases_undispatched_steering_before_retention() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let mut broker = fixture_broker(repository.path(), data.path());
+    let mut session_state = fixture_state(repository.path(), data.path());
     let mut fixture = BoundarySteeringProvider::new();
     fixture.capability.native_steer = false;
     fixture.fail_response.store(true, Ordering::Release);
     let provider = Arc::new(fixture);
-    broker.provider = host_fixture_provider(
-        &broker.data_root,
-        broker.permission_coordinator.clone(),
+    session_state.set_provider_for_test(host_fixture_provider(
+        &session_state.data_root,
+        session_state.permission_coordinator.clone(),
         provider.fixture(),
-    );
-    let lane = broker.parent_input.clone();
-    let catalog = broker.provider_session_settings()?;
-    broker.turn_cancellation().arm();
+    ));
+    let lane = session_state.parent_input.clone();
+    let catalog = session_state.provider_session_settings()?;
+    session_state.turn_cancellation().arm();
     let input = admit_steering(
-        &broker.observer.input,
+        &session_state.observer.input,
         "cancelled-followup",
         ProviderInput::from_user_text("Retain café 東京"),
     )?;
-    let submission = broker.submission_store.prepare_input(
+    let submission = session_state.submission_store.prepare_input(
         &catalog,
         input,
-        broker.provider.descriptor().kind.clone(),
+        session_state
+            .provider_runtime
+            .provider
+            .descriptor()
+            .kind
+            .clone(),
         Some("cancelled-followup".into()),
     )?;
     let mut running = tokio::spawn(async move {
-        let result = broker
+        let result = session_state
             .run_interaction(
                 "initial request".into(),
                 PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into())),
             )
             .await;
-        (broker, result)
+        (session_state, result)
     });
     tokio::select! {
         started = await_boundary_barrier(&provider.initial_started) => started?,
@@ -281,7 +288,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     tokio::pin!(pending);
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     provider.initial_release.add_permits(1);
-    let (_broker, result) = running.await?;
+    let (_session_state, result) = running.await?;
     assert!(result.is_err());
     let rejected = pending.await.unwrap_err();
     assert!(
@@ -308,25 +315,25 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
     async {
         let repository = repository();
         let data = tempfile::tempdir()?;
-        let mut broker = fixture_broker(repository.path(), data.path());
+        let mut session_state = fixture_state(repository.path(), data.path());
         let provider = Arc::new(BoundarySteeringProvider::new());
-        broker.provider = host_fixture_provider(
-            &broker.data_root,
-            broker.permission_coordinator.clone(),
+        session_state.set_provider_for_test(host_fixture_provider(
+            &session_state.data_root,
+            session_state.permission_coordinator.clone(),
             provider.fixture(),
-        );
-        let provider_id = broker.provider.descriptor().kind.clone();
-        let lane = broker.parent_input.clone();
-        let catalog = broker.provider_session_settings()?;
-        let observer = broker.observer();
-        let history = broker.history_writer.clone();
-        let session_id = broker.session.id.clone();
+        ));
+        let provider_id = session_state.provider_runtime.provider.descriptor().kind.clone();
+        let lane = session_state.parent_input.clone();
+        let catalog = session_state.provider_session_settings()?;
+        let observer = session_state.observer();
+        let history = session_state.history_writer.clone();
+        let session_id = session_state.session.id.clone();
         let store = crate::history::SqliteStore::open(data.path())?;
         let journal = crate::session::provider::submission::SubmissionStore::open(data.path())?;
         let mut running = tokio::spawn(async move {
-            let result = broker.run_interaction("initial request".into(), PromptMode::Chat,
+            let result = session_state.run_interaction("initial request".into(), PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into()))).await;
-            (broker, result)
+            (session_state, result)
         });
         tokio::select! {
             started = await_boundary_barrier(&provider.initial_started) => started?,
@@ -372,7 +379,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             assert!(matches!(
                 error.kind(),
                 crate::error::HarnessError::ProviderError(provider_error)
-                    if matches!(provider_error.as_ref(), crate::session::provider::ProviderError::NotConsumed)
+                    if matches!(provider_error.as_ref(), crate::session::provider::ProviderError::InputNotConsumed(None))
             ));
             assert_eq!(submission.record()?.delivery, crate::session::provider::submission::SendAttemptState::Prepared);
             assert_eq!(*provider.input.lock().unwrap(), ["initial request"]);
@@ -393,9 +400,9 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         assert!(matches!(submission.record()?.delivery, crate::session::provider::submission::SendAttemptState::Accepted { .. }));
         assert!(!running.is_finished(), "steering acknowledgement waited for the full provider response");
         provider.continuation_release.add_permits(1);
-        let (broker, result) = running.await?;
+        let (session_state, result) = running.await?;
         result?;
-        let exchanges = broker.store.list_exchange(&broker.session.id)?;
+        let exchanges = session_state.store.list_exchange(&session_state.session.id)?;
         let [exchange] = exchanges.as_slice() else {
             panic!("continuation created a second execution record");
         };
@@ -408,7 +415,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
         assert_eq!(exchange.response().unwrap().1.text(), answer);
         assert!(exchange.input_node("boundary-message").is_none());
-        assert!(broker.pending.get("boundary-message").is_none());
+        assert!(session_state.pending.get("boundary-message").is_none());
         Ok::<(), crate::error::HarnessError>(())
     }.await
 }

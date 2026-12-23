@@ -1193,8 +1193,8 @@ name = "forge-checks"
 version = "0.1.0"
 dependencies = [
  "dunce",
- "forge-protocol",
  "forge-output",
+ "forge-protocol",
  "glob",
  "hex",
  "schemars 1.2.2",
@@ -1246,13 +1246,13 @@ dependencies = [
  "forge-checks",
  "forge-diff",
  "forge-exchange",
+ "forge-output",
  "forge-permissions",
  "forge-plan",
  "forge-protocol",
  "forge-provider-api",
  "forge-provider-runtime",
  "forge-shell",
- "forge-output",
  "forge-thread-identity",
  "serde",
  "serde_json",
@@ -1280,30 +1280,6 @@ dependencies = [
  "tokio",
  "toml",
  "windows",
-]
-
-[[package]]
-name = "forge-status"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "forge-buffer",
- "forge-diff",
- "forge-diff-view",
- "forge-git",
- "forge-syntax",
- "forge-test-support",
- "gix",
- "notify",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
- "tokio",
- "toml_edit",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1368,13 +1344,13 @@ dependencies = [
  "forge-protocol",
  "forge-provider-api",
  "forge-provider-bindings",
+ "forge-provider-fixtures",
  "forge-provider-runtime",
- "forge-timeline",
  "forge-shell",
  "forge-syntax",
- "forge-test",
  "forge-test-support",
  "forge-thread-identity",
+ "forge-timeline",
  "forge-tools",
  "forge-trace",
  "forge-transcript",
@@ -1386,7 +1362,6 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
- "sha2 0.11.2",
  "similar",
  "stacker",
  "strip-ansi-escapes",
@@ -1405,26 +1380,14 @@ dependencies = [
 name = "forge-harness-service"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "forge-buffer",
- "forge-checks",
  "forge-diff",
- "forge-exchange",
  "forge-git",
  "forge-harness",
- "forge-history",
- "forge-plan",
  "forge-protocol",
  "forge-provider-api",
- "forge-shell",
  "forge-syntax",
- "forge-test",
- "forge-test-support",
- "forge-thread-identity",
  "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -1463,7 +1426,6 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
- "forge-status",
  "forge-github",
  "forge-github-documents",
  "forge-harness",
@@ -1473,6 +1435,7 @@ dependencies = [
  "forge-providers",
  "forge-source-view",
  "forge-spelling",
+ "forge-status",
  "forge-syntax",
  "forge-test-support",
  "forge-trace",
@@ -1494,6 +1457,15 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "forge-output"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1583,7 +1555,6 @@ dependencies = [
  "agent-client-protocol",
  "async-trait",
  "base64 0.22.1",
- "dunce",
  "forge-process",
  "forge-provider-antigravity-definition",
  "forge-provider-api",
@@ -1748,6 +1719,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-provider-fixtures"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "forge-provider-antigravity-definition",
+ "forge-provider-api",
+ "forge-provider-claude-definition",
+ "forge-provider-codex-definition",
+ "forge-provider-copilot-definition",
+ "forge-provider-mock",
+ "forge-provider-runtime",
+ "forge-thread-identity",
+ "futures-util",
+ "serde",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "forge-provider-mock"
 version = "0.1.0"
 dependencies = [
@@ -1789,8 +1779,8 @@ dependencies = [
  "forge-provider-claude",
  "forge-provider-codex",
  "forge-provider-copilot",
+ "forge-provider-fixtures",
  "forge-provider-mock",
- "forge-test",
  "tempfile",
 ]
 
@@ -1799,24 +1789,6 @@ name = "forge-rpc-policy"
 version = "0.1.0"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "forge-timeline"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-checks",
- "forge-diff-view",
- "forge-exchange",
- "forge-markdown",
- "forge-provider-api",
- "forge-syntax",
- "forge-transcript",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]
@@ -1867,12 +1839,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-output"
+name = "forge-status"
 version = "0.1.0"
 dependencies = [
- "hex",
+ "base64 0.22.1",
+ "forge-buffer",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-git",
+ "forge-syntax",
+ "forge-test-support",
+ "gix",
+ "notify",
  "serde",
- "sha2 0.11.2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml_edit",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1936,23 +1923,20 @@ dependencies = [
  "forge-buffer",
  "forge-checks",
  "forge-diff",
+ "forge-exchange",
  "forge-git",
  "forge-harness",
  "forge-harness-service",
  "forge-history",
+ "forge-plan",
  "forge-protocol",
- "forge-provider-antigravity-definition",
  "forge-provider-api",
- "forge-provider-claude-definition",
- "forge-provider-codex-definition",
- "forge-provider-copilot-definition",
- "forge-provider-mock",
- "forge-provider-runtime",
+ "forge-provider-fixtures",
+ "forge-shell",
  "forge-syntax",
  "forge-test-support",
  "forge-thread-identity",
  "forge-tools",
- "futures-util",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1980,6 +1964,23 @@ dependencies = [
  "forge-provider-api",
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "forge-timeline"
+version = "0.1.0"
+dependencies = [
+ "forge-buffer",
+ "forge-checks",
+ "forge-diff-view",
+ "forge-exchange",
+ "forge-markdown",
+ "forge-provider-api",
+ "forge-syntax",
+ "forge-transcript",
+ "serde",
+ "tempfile",
  "thiserror",
 ]
 

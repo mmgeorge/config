@@ -17,7 +17,10 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
             .build()
     };
     let (session, id) = runtime()?.block_on(async {
-        let mut test = forge_test::Test::new().state(state.clone()).await?;
+        let mut test = forge_test::SessionFixture::builder()
+            .state(state.clone())
+            .open()
+            .await?;
         test.client.provider(&test.session).hold_interrupt().await?;
         test.client.hold_turn(&test.session).await?;
         let id = tokio::select! {
@@ -30,9 +33,10 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
     })?;
 
     runtime()?.block_on(async {
-        let test = forge_test::Test::new()
+        let test = forge_test::SessionFixture::builder()
             .state(state)
             .resume(session.clone())
+            .open()
             .await?;
         let exchanges = test.store.list_exchange(&session)?;
         let [recovered] = exchanges.as_slice() else {
@@ -48,7 +52,7 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.provider(session).hold_interrupt().await?;
@@ -96,7 +100,10 @@ async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instan
     use forge_harness::session::provider::mock_response::MockResponseCommand;
 
     let (providers, mut instances) = tracked_shared_provider();
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let failed = instances
         .try_recv()
         .context("missing initial provider instance")?;
@@ -131,7 +138,10 @@ async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instan
 async fn shared_binding_loss_preserves_partial_history_and_dispatches_queued_input_once()
 -> Result<()> {
     let (providers, mut instances) = tracked_shared_provider();
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     let client = &mut test.client;
     let first = instances.recv().await.context("missing shared instance")?;
@@ -204,7 +214,10 @@ async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_b
     };
 
     let (providers, mut instances) = tracked_shared_provider();
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     let client = &mut test.client;
     instances.recv().await.context("missing shared instance")?;
@@ -273,7 +286,10 @@ async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_
         }
         forge_test::provider::scripted(launch, path, purpose)
     });
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let client = &mut test.client;
     let sibling = client
         .rpc(Some(&test.session), NewSessionRequest::default())
@@ -391,7 +407,7 @@ async fn next_interrupt_notice(client: &mut super::Client) -> Result<super::Prov
 /// Stop discards unsent drafts but keeps a dispatched opening, even with a late acknowledgment.
 #[tokio::test(start_paused = true)]
 async fn stop_discards_drafts_and_preserves_a_dispatched_opening_once() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client
@@ -418,7 +434,7 @@ async fn stop_discards_drafts_and_preserves_a_dispatched_opening_once() -> Resul
 
 #[tokio::test]
 async fn stop_clears_idle_drafts_without_starting_a_turn() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.client.hold_turn(&test.session).await?;
     test.client.stop(&test.session, "suspend").await?;
     // Configuration waits for native collection before we exercise Stop while idle.
@@ -453,7 +469,7 @@ async fn hold_after(
 
 #[tokio::test(start_paused = true)]
 async fn stop_removes_only_unclassified_streamed_prose() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     hold_after(
@@ -527,7 +543,7 @@ fn answered_command() -> Result<Vec<TestPromptStep>> {
 
 #[tokio::test(start_paused = true)]
 async fn stopping_a_command_then_an_unanswered_steer_keeps_the_same_conversation() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     let provider_id = || -> Result<_> {
@@ -600,7 +616,7 @@ async fn stop_releases_a_refused_steer_after_the_next_explicit_prompt() -> Resul
 
 #[tokio::test(start_paused = true)]
 async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
@@ -648,7 +664,7 @@ async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() ->
 
 #[tokio::test]
 async fn closing_one_session_keeps_the_sibling_turn_alive() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
@@ -680,7 +696,7 @@ async fn closing_one_session_keeps_the_sibling_turn_alive() -> Result<()> {
 async fn closing_a_session_can_be_retried_before_resuming() -> Result<()> {
     use forge_harness::protocol::session::{ResumeSession, StopSession};
 
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let stopped = test.client.rpc(Some(session), StopSession {}).await?;
     assert_eq!(
@@ -704,7 +720,7 @@ async fn closing_a_session_can_be_retried_before_resuming() -> Result<()> {
 
 #[tokio::test]
 async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
@@ -753,7 +769,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
 
 #[tokio::test(start_paused = true)]
 async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
     let client = &mut test.client;
     let settings = client
@@ -811,7 +827,10 @@ async fn shared_binding_loss_does_not_resubmit_a_dispatched_prompt_without_a_rec
     };
 
     let (providers, mut instances) = tracked_shared_provider();
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let client = &mut test.client;
     instances.recv().await.context("missing shared instance")?;
     let sibling = client

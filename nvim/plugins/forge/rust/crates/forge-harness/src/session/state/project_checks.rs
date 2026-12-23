@@ -1,7 +1,7 @@
 use super::*;
 use crate::session::planning::WorkspaceDesign;
 
-impl HarnessBroker {
+impl SessionState {
     /// Preserves unfinished setup decisions across ordinary follow-ups without extending them to another task.
     pub(super) fn continued_check_setup(
         &self,
@@ -151,51 +151,4 @@ impl HarnessBroker {
         )?;
         Ok(true)
     }
-
-    pub(super) fn check_catalog(&self) -> Result<crate::session::checks::tools::Catalog> {
-        let task_id = self
-            .task_controller
-            .current()?
-            .filter(|task| !task.status().terminal())
-            .map(|task| task.id.as_str().to_owned());
-        self.check_runner.catalog(task_id.as_deref())
-    }
-    pub(super) async fn check_status(
-        &mut self,
-        request: CheckStatus,
-    ) -> Result<crate::session::checks::CheckRun> {
-        let wait_ms = request.wait_ms.unwrap_or(if request.wait_for_completion {
-            60000
-        } else {
-            0
-        });
-        self.check_runner
-            .status(&request.run_id, wait_ms, request.wait_for_completion)
-            .await
-    }
-
-    /// Delete one definition through the shared check configuration writer.
-    pub(super) async fn delete_check(
-        &mut self,
-        request: crate::protocol::settings::DeleteCheck,
-    ) -> Result<crate::session::checks::tools::Catalog> {
-        let result = self
-            .check_runner
-            .edit_definition(
-                request.check_id,
-                request.expected_revision,
-                crate::session::checks::UserDefinitionChange::Delete,
-                self.event_sink.as_ref(),
-            )
-            .await?;
-        Ok(result)
-    }
-}
-#[derive(Deserialize)]
-pub(super) struct CheckStatus {
-    run_id: String,
-    #[serde(default, deserialize_with = "parameter_hint")]
-    wait_for_completion: bool,
-    #[serde(default, deserialize_with = "parameter_hint")]
-    wait_ms: Option<u64>,
 }

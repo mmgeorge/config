@@ -605,7 +605,7 @@ impl CheckOwnerRuns {
         !self.workers.is_empty()
     }
 
-    /// Await one worker completion without retaining a broker lock or a caller-command slot.
+    /// Await one worker completion without retaining a session state lock or a caller-command slot.
     pub(crate) async fn next(&mut self) -> Option<CheckOwnerCompletion> {
         self.workers.next().await
     }
@@ -697,15 +697,15 @@ mod tests {
     async fn queued_fix_preserves_start_order() -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(root.path());
-        let broker = crate::session::state::HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let session_state = crate::session::state::SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             crate::session::state::test::initialize_request(
                 root.path(),
                 &root.path().join("data"),
                 "ordered",
             ),
         )?;
-        let mut owner = CheckOwnerRuns::new(broker.checks());
+        let mut owner = CheckOwnerRuns::new(session_state.checks());
         let scope = InvocationScope::new(
             crate::session::provider::ThreadOwner::root(&owner.runner.session_id),
             "exchange",
@@ -716,7 +716,7 @@ mod tests {
                 ids: vec![id.into()],
                 ..Default::default()
             });
-            let runner = broker.checks();
+            let runner = session_state.checks();
             let run = runner.prepare_request(
                 runner.session_owner(),
                 RunRequest::default(),
@@ -795,15 +795,15 @@ mod tests {
     -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(root.path());
-        let broker = crate::session::state::HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let session_state = crate::session::state::SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             crate::session::state::test::initialize_request(
                 root.path(),
                 &root.path().join("data"),
                 "lost",
             ),
         )?;
-        let runner = broker.checks();
+        let runner = session_state.checks();
         let mut owner = CheckOwnerRuns::new(Arc::clone(&runner));
         let scope = InvocationScope::new(
             crate::session::provider::ThreadOwner::root(&runner.session_id),

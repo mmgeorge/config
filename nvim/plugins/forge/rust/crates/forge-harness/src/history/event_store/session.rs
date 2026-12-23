@@ -74,14 +74,14 @@ impl row::SessionConfiguration for SessionSettings {
 
 /// Persist the selected settings and last applied provider configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(in crate::history) struct SessionSettings {
+pub(crate) struct SessionSettings {
     applied: AppliedSessionSettings,
     overrides: Option<PortableSettings>,
     application: Option<SettingsApplication>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(in crate::history) struct AppliedSessionSettings {
+pub(crate) struct AppliedSessionSettings {
     auto_compaction: AutoCompaction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     git_checkpoints_disabled: bool,

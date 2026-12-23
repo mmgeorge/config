@@ -1,4 +1,5 @@
 //! Share file result order, labels and lazy folds between resident and saved exchanges.
+use crate::session::presentation::saved_diff::DiffSource;
 
 use forge_buffer::{block::BufferBlock, identity::BlockId, node::NodeKind, width::WidthProfile};
 use forge_diff::patch::PatchStats;
@@ -36,9 +37,11 @@ impl Edits {
             stats: edits.stats,
             comparison: edits.comparison,
             action: (!edits.patch.is_empty()).then(|| TranscriptAction::Diff {
-                text: (*edits.patch).clone(),
+                source: DiffSource::Patch {
+                    text: edits.patch.clone(),
+                    checkpoint: None,
+                },
                 syntax: false,
-                checkpoint: None,
             }),
         }
     }
@@ -53,7 +56,10 @@ pub(crate) fn plan_edits(
     let id = BlockId(format!("{exchange}{PLAN_EDITS_SUFFIX}"));
     fold(
         renderer.literal(id, "▸ Edits · plan files", 2)?,
-        TranscriptAction::ProviderChanges { source },
+        TranscriptAction::Diff {
+            source: DiffSource::Reported(source),
+            syntax: false,
+        },
     )
 }
 

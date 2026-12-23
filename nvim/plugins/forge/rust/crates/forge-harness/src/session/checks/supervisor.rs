@@ -3044,7 +3044,7 @@ impl CheckSupervisor {
         patch: crate::session::updates::stream::TimelinePatch,
     ) {
         if !patch.is_empty() && (self.owner.get().is_some() || sink.is_some()) {
-            self.notification().publish(sink, patch);
+            self.notification().publish(sink, patch.into_change());
         }
     }
 

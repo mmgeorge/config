@@ -95,7 +95,7 @@ impl CopilotProvider {
             ));
         }
         if !state.turn.is_active() || active_scope.is_none() {
-            return Err(ProviderError::NotConsumed);
+            return Err(ProviderError::InputNotConsumed(None));
         }
         if let Some(input) = covered_input {
             state

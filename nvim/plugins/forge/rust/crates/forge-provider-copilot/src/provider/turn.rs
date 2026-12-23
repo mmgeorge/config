@@ -55,12 +55,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CopilotTurnDriver
                 .mark_submitted(&self.state.owner, &self.session)
                 .await
         };
-        if never_dispatched
-            || matches!(
-                outcome,
-                Err(ProviderError::NotConsumed | ProviderError::PreparationFailed(_))
-            )
-        {
+        if never_dispatched || matches!(outcome, Err(ProviderError::InputNotConsumed(_))) {
             self.state
                 .unconsumed
                 .lock()

@@ -100,9 +100,8 @@ pub fn operation_failure(
         | ProviderError::Execution(_)
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
-        | ProviderError::PreparationFailed(_)
-        | ProviderError::PreparationCleanup { .. }
-        | ProviderError::NotConsumed
+        | ProviderError::InputNotConsumed(_)
+        | ProviderError::OperationAndCleanupFailed { .. }
         | ProviderError::MutationUnconfirmed
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)
@@ -124,8 +123,8 @@ pub async fn reject_before_dispatch(
     cause: ProviderError,
 ) -> ProviderError {
     match receipt.clone().record_rejected(cause.clone()).await {
-        Ok(()) => ProviderError::PreparationFailed(Box::new(cause)),
-        Err(cleanup) => ProviderError::PreparationCleanup {
+        Ok(()) => ProviderError::InputNotConsumed(Some(Box::new(cause))),
+        Err(cleanup) => ProviderError::OperationAndCleanupFailed {
             cause: Box::new(cause),
             cleanup: Box::new(cleanup),
         },

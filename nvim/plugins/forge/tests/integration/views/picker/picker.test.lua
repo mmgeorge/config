@@ -45,7 +45,7 @@ T["model_jumplist"] = function()
     },
     is_current = function() return true end, on_close = function() end,
     on_select = function(entry) chosen = entry end,
-  })
+  }, require("forge.views.harness.model_picker").open)
   local function press(key)
     keymap.invoke(key, { buffer = picker._state_for_test().buf })
   end
@@ -1292,7 +1292,7 @@ local function open_scoped_settings(hold_catalogs, background_provider)
   local rpc = require("forge.rpc")
   local mock = mock_client.new()
   local layers = { global = { branch_prefix = "team/" }, user = {}, workspace = { branch_prefix = "orchard/" } }
-  stub(require("forge.client"), "generation_config", function(callback)
+  stub(require("forge.integrations.generation"), "config", function(callback)
     callback({ data_root = directory })
   end)
   local revision = 3
@@ -1568,17 +1568,20 @@ T["popup_parity"] = function()
   vim.ui.select = function() error("Legacy Forge interactions must not open a Snacks picker") end
   vim.ui.input = function() error("Legacy Forge dialogs must not open a Snacks input") end
   vim.notify = function() end
-  status._set_runner_for_test(function(_, params, callback)
+  local host = mock_client.new()
+  host:handle("repository.status.document", function(request)
+    local params = request.spec.params
+    if params.operation == "stash_list" then request:reply({}) return end
     if params.operation == "open" then
       local snapshot = fixture.snapshot(params.document)
       snapshot.file[2] = fixture.file("second.txt", 2)
       snapshot.section[1].file = { 1, 2 }
-      callback(snapshot)
+      request:reply(snapshot)
     elseif params.operation == "input" then
       input_count, last_input = input_count + 1, params
-      callback(nil, "fixture captured mutation")
-    elseif params.operation == "close" then callback({ closed = true })
-    elseif params.operation == "close_view" then callback({})
+      request:fail("fixture captured mutation")
+    elseif params.operation == "close" then request:reply({ closed = true })
+    elseif params.operation == "close_view" then request:reply({})
     else error("Unexpected request " .. params.operation) end
   end)
   local state = status.open({ workspace = vim.fn.getcwd() })
@@ -1835,25 +1838,31 @@ T["session_activity_follows_the_working_clock_without_reloading_the_preview"] = 
   eq(next(view.clock.ticks), nil)
 end
 
+local function publish_activity(view)
+  view.mock:publish("activity_changed", { activity = view.background.status }, view.other.id)
+  local processed = false
+  vim.schedule(function() processed = true end)
+  wait_until(function() return processed end, "The session picker did not process the activity change")
+end
+
 T["session_activity_starts_with_the_turn_and_returns_to_the_last_closure"] = function()
   local view = open_session_list({ kind = "working", activity = "handing_off" })
-  local controller = require("forge.views.harness.controller")
   eq(view.shows("3 minutes ago +Other"), true)
   eq(next(view.clock.ticks), nil)
   keymap.invoke("<Tab>", { buffer = view.list })
   view.background.status = { kind = "working", duration_ms = 7800, started_at_ms = vim.NIL }
-  controller.render()
+  publish_activity(view)
   eq(view.shows("7s working +◉  Other"), true)
   view.background.status.activity = "planning"
-  controller.render()
+  publish_activity(view)
   eq(view.shows("7s planning +◉  Other"), true)
   view.background.status = { kind = "finalizing" }
-  controller.render()
+  publish_activity(view)
   eq(progress_marker(view.list), nil)
   eq(next(view.clock.ticks), nil)
   view.background.status = { kind = "idle" }
   view.other.last_activity_at_ms = view.clock.seconds * 1000
-  controller.render()
+  publish_activity(view)
   eq(view.shows("just now +Other"), true)
 end
 
@@ -1863,7 +1872,7 @@ T["session_activity_refreshes_on_return_without_focusing_a_background_picker"] =
   vim.cmd.tabnew()
   local window = vim.api.nvim_get_current_win()
   view.background.status = { kind = "working", duration_ms = 0, started_at_ms = 1000500 }
-  require("forge.views.harness.controller").render()
+  publish_activity(view)
   eq(vim.api.nvim_get_current_win(), window)
   vim.api.nvim_set_current_tabpage(tab)
   eq(view.shows("0s working +◉  Other"), true)

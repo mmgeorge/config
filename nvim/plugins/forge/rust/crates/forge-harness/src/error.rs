@@ -498,6 +498,33 @@ impl From<&str> for HarnessError {
 }
 
 impl HarnessError {
+    /// Render the user-facing failure and explain SQLite lock contention when it prevented the operation.
+    pub fn display_message(&self) -> String {
+        if let Some(message) = crate::session::provider::lifecycle_error::provider_display(self) {
+            return message;
+        }
+        let sqlite = match self.kind() {
+            Self::Sqlite(error) => Some(error),
+            Self::StorageError(error) => storage_sqlite_error(error),
+            _ => None,
+        };
+        let reason = self.diagnostic().0;
+        match sqlite {
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                format!(
+                    "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {reason}"
+                )
+            }
+            Some(rusqlite::Error::SqliteFailure(..)) => format!("SQLite storage failure: {reason}"),
+            _ => reason,
+        }
+    }
+
     /// Report all completed operations in order, keeping the first failure primary.
     pub(crate) fn collect_failures(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
         results
@@ -634,6 +661,14 @@ impl HarnessError {
         std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
             error.source()
         })
+    }
+}
+
+fn storage_sqlite_error(error: &forge_history::StorageError) -> Option<&rusqlite::Error> {
+    match error {
+        forge_history::StorageError::Sqlite(error) => Some(error),
+        forge_history::StorageError::Context { source, .. } => storage_sqlite_error(source),
+        _ => None,
     }
 }
 

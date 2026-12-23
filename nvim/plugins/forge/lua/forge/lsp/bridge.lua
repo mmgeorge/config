@@ -1,5 +1,5 @@
 local rpc = require("forge.rpc")
-local query = require("forge.lsp.query")
+local client = require("forge.client")
 local M = {}
 
 ---@type table<string, fun()>
@@ -10,7 +10,6 @@ local pending = {}
 ---@param session_id string
 ---@param generation integer
 function M.handle(event, payload, session_id, generation)
-  local client = require("forge.client")
   if event == "lsp.cancel" then
     local cancel = pending[payload.id]
     pending[payload.id] = nil
@@ -26,6 +25,7 @@ function M.handle(event, payload, session_id, generation)
   local function current()
     return client.host_get_generation() == generation and client.host_is_accepting()
   end
+  if not current() then return end
   local function authorize(paths, receive)
     local allowed, index = {}, 1
     local function next_batch()
@@ -94,17 +94,24 @@ function M.handle(event, payload, session_id, generation)
   if payload.mutation then
     cancel = require("forge.lsp.rename").prepare(payload.id, payload.workspace, payload.mutation, authorize, analyze, respond)
   else
-    cancel = query.request(payload.workspace, payload.arguments, authorize, analyze, respond)
+    cancel = require("forge.lsp.query").request(payload.workspace, payload.arguments, authorize, analyze, respond)
   end
   if not completed then pending[payload.id] = cancel end
 end
 
 function M.close()
-  require("forge.lsp.rename").close()
+  local rename = package.loaded["forge.lsp.rename"]
+  if rename then rename.close() end
   local active = pending
   pending = {}
   for _, cancel in pairs(active) do cancel() end
-  require("forge.lsp.startup").close()
+  local startup = package.loaded["forge.lsp.startup"]
+  if startup then startup.close() end
+end
+
+--- Route editor LSP work from the client and retire it when the host closes.
+function M.install()
+  client.register_lsp(M.handle, M.close)
 end
 
 return M

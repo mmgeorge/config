@@ -8,7 +8,6 @@ local issue_gutter = require("github.issue_gutter")
 local document_window = require("github.document_window")
 local description_markdown = require("forge.description_markdown")
 local rpc = require("forge.rpc")
-local runner_for_test
 local apply_patch
 local retained = {}
 
@@ -219,17 +218,14 @@ local function request(state, operation, params, callback)
       else callback(result, failure) end
     end)
   end
-  if not runner_for_test and state.generation then
+  if state.generation then
     local client = require("forge.client")
     if state.generation ~= client.host_get_generation() or not client.host_is_accepting() then
       receive(nil, "Issue host was collected. Local text remains available in this buffer.")
       return
     end
   end
-  local accepted, failure = pcall(function()
-    if runner_for_test then runner_for_test("github.issue.document", params, receive)
-    else require("forge.client").request({ method = "github.issue.document", params = params }, receive) end
-  end)
+  local accepted, failure = pcall(rpc.github.issue_document, params, receive)
   if not accepted then receive(nil, tostring(failure)) end
 end
 
@@ -954,16 +950,12 @@ function M.open(options)
       return
     end
     state.opened = true
-    if not runner_for_test then state.generation = require("forge.client").host_get_generation() end
+    state.generation = require("forge.client").host_get_generation()
     adopt_save_state(state, result)
     if state.closing or not current(state) then finish_close(state) return end
     attach(state, result)
   end)
   return state
-end
-
-function M._set_runner_for_test(runner)
-  runner_for_test = runner
 end
 
 return M

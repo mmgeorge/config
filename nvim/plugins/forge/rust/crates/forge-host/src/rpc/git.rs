@@ -120,7 +120,7 @@ struct Cancellation {
 pub(crate) async fn request(
     repositories: &forge_git::store::RepositoryStore,
     writer: &forge_git::writer::GitWriteService,
-    prepared: &forge_git::prepared::PreparedWrites,
+    reservations: &forge_git::reservations::WriteReservations,
     request: WriteRequest,
     request_id: u64,
     sink: &MessageSender,
@@ -129,18 +129,18 @@ pub(crate) async fn request(
         WriteRequest::Trace { after } => Ok(Response::success(
             request_id,
             Trace {
-                host_id: &prepared.epoch,
+                host_id: &reservations.epoch,
                 trace: repositories.writes.trace(after),
             },
         )?),
         WriteRequest::Prepare { workspace, action } => {
-            let intent = prepared
-                .prepare(writer, workspace, action.into_action())
+            let intent = reservations
+                .reserve(writer, workspace, action.into_action())
                 .await?;
             Ok(Response::success(request_id, intent)?)
         }
         WriteRequest::Submit { intent } => {
-            let mut intent = prepared
+            let mut intent = reservations
                 .take(&intent)
                 .context("prepared Git intent is absent or belongs to another host")?;
             let sink = sink.clone();
@@ -192,7 +192,7 @@ pub(crate) async fn request(
                 "cancel requires exactly one intent or operation identity"
             );
             if let Some(intent) = intent {
-                prepared
+                reservations
                     .take(&intent)
                     .context("prepared Git intent is absent")?;
             } else if let Some(operation_id) = operation_id {

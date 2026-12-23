@@ -10,6 +10,8 @@ Source queries use the current editor text when available and otherwise read the
 
 ## Editor adapter
 
+Forge installs the LSP request handler during plugin setup. The handler checks the host generation before doing work or sending a reply. On disconnect it cancels pending requests and releases staged edits for that host. [Plugin setup](../../lua/forge/init.lua) · [LSP bridge](../../lua/forge/lsp/bridge.lua)
+
 Workspace discovery identifies project roots without launching servers. Semantic requests select a workspace by path and language. Forge uses Neovim's enabled configurations and reuses a matching client or starts the selected configuration. Ambiguous selection fails so that a single request cannot silently combine answers from different projects or servers.
 
 Each request waits for the selected client to initialize and report readiness. Concurrent requests can share startup work. Cancelling one request leaves editor-owned clients running.

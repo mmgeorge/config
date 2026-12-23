@@ -11,7 +11,7 @@ pub(crate) enum PlanTaskRequest {
     Replan { plan_id: String, revision: u32 },
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Get the plan the current Plan task works on.
     fn current_plan_record(&self) -> Result<Option<PlanRecord>> {
         Ok(self
@@ -86,61 +86,9 @@ impl HarnessBroker {
         }
         Ok(review)
     }
-
-    pub(super) fn commit_session_command(
-        &mut self,
-        command: crate::session::tasks::command::SessionCommand,
-    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
-        let current = self.task_controller.current()?;
-        let now_ms = self.clock.now_ms();
-        let prepared = self.observer.prepare_task_change(
-            &command.action,
-            current.as_ref(),
-            self.goal_max_turns,
-            now_ms,
-        )?;
-        let plan = prepared.effects.plan.last().cloned();
-        let lifecycle = prepared.effects.lifecycle.last().cloned();
-        let event_name = command
-            .action
-            .event_name(lifecycle.as_ref().map(|record| record.kind));
-        self.task_controller.change_with_effects(
-            &mut self.store,
-            current.as_ref().map(|task| &task.revision),
-            prepared.change,
-            prepared.effects,
-            now_ms,
-        )?;
-        self.session.active_task = self.task_controller.current()?;
-        let snapshot = self.snapshot()?;
-        let events = event_name
-            .map(|name| {
-                self.event(
-                    name,
-                    PlanLifecycle {
-                        plan: plan.as_ref(),
-                        lifecycle: lifecycle.as_ref(),
-                    },
-                )
-            })
-            .transpose()?
-            .into_iter()
-            .collect();
-        let response = match command.response {
-            crate::session::tasks::command::CommandResponse::Snapshot => {
-                CommandReply::snapshot(snapshot)
-            }
-            crate::session::tasks::command::CommandResponse::Receipt => CommandReply::Receipt {
-                id: command.operation_id,
-                state: crate::protocol::CommandCompletionState::Completed,
-                action: command.action.name(),
-            },
-        };
-        Ok((response, events))
-    }
 }
 
-impl BrokerObserver {
+impl SessionObserver {
     pub(crate) fn prepare_task_change(
         &self,
         action: &SessionAction,

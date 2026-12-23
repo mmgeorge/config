@@ -11,7 +11,6 @@ local stashes = require("forge.views.status.stashes")
 local perf = require("forge.infra.perf")
 local next_document = 0
 local MAX_CONCURRENT_DEMANDS = 4
-local runner_for_test
 local host_unavailable_message = "Forge host stopped or restarted; refresh or reopen this document"
 
 ---@param state ForgeNativeStatus
@@ -112,7 +111,7 @@ local function notice(message)
 end
 
 local function host_current(state)
-  if runner_for_test or not state.host_generation then return true end
+  if not state.host_generation then return true end
   local client = require("forge.client")
   return state.host_generation == client.host_get_generation() and client.host_is_accepting()
 end
@@ -165,7 +164,7 @@ local function request(state, params, callback, operation, prepare)
       local received_at = vim.uv.hrtime()
       require("forge.startup_log").write("status.response", { document = state.document, operation = params.operation,
         error = failure, elapsed_ms = math.floor((vim.uv.hrtime() - request_started) / 1e6) })
-      if result and not failure and not runner_for_test and not state.host_generation then
+      if result and not failure and not state.host_generation then
         state.host_generation = require("forge.client").host_get_generation()
       end
       local function deliver()
@@ -205,12 +204,11 @@ local function request(state, params, callback, operation, prepare)
     if not host_current(state) then receive(nil) return end
     local ok, failure = pcall(function()
       if prepare then prepare() end
-      if runner_for_test then runner_for_test(method, params, receive)
-      else send(params, receive, function(progress)
+      send(params, receive, function(progress)
         require("forge.startup_log").write("status.native.timing", {
           document = state.document, operation = params.operation, timing = progress,
         })
-      end) end
+      end)
     end)
     dispatched = true
     if not ok then receive(nil, tostring(failure)) end
@@ -750,10 +748,8 @@ function M.demand(state)
       and demand.document == state.document and state.pending_expansion[demand.location.id]) then return end
     if parallel_now and not (demand and demand_key ~= nil) then return end
     if not demand then
-      require("forge.views.status.line_counts").demand(state, function(params, receive)
-        if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
-        else rpc.repository_status_document(params, receive) end
-      end, function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
+      require("forge.views.status.line_counts").demand(state, rpc.repository_status_document,
+        function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
       local fold_open = state.fold_open
       state.fold_open = nil
       if fold_open then
@@ -771,16 +767,14 @@ function M.demand(state)
     if demand.commit then
       local owner = history.new(state.document, demand.commit, demand.stash, demand.side)
       state.replica.commit[demand.commit] = owner
-      if not runner_for_test then
-        owner.unsubscribe = require("forge.client").document_events_subscribe(owner.document, function(event, update, generation)
-          vim.schedule(function()
-            if not state.active or state.replica.commit[owner.oid] ~= owner
-              or state.host_generation and generation ~= state.host_generation then return end
-            if event == "status.resync" or not owner.snapshot then recover_commit(state, owner)
-            elseif event == "status.update" then M.apply_update(state, update) end
-          end)
+      owner.unsubscribe = require("forge.client").document_events_subscribe(owner.document, function(event, update, generation)
+        vim.schedule(function()
+          if not state.active or state.replica.commit[owner.oid] ~= owner
+            or state.host_generation and generation ~= state.host_generation then return end
+          if event == "status.resync" or not owner.snapshot then recover_commit(state, owner)
+          elseif event == "status.update" then M.apply_update(state, update) end
         end)
-      end
+      end)
       local params = demand.stash and { operation = "stash_open", parent = state.document, document = owner.document,
         target = demand.stash, side = demand.side, diff_view = state.replica.inventory.diff_view }
         or { operation = "comparison", document = owner.document, workspace = state.replica.inventory.context.workspace,
@@ -1083,7 +1077,7 @@ local function drop_stashes(state, window, visual, stash_only)
   if not controller or not state.replica.stash or #state.replica.stash == 0 then return false end
   local row = vim.api.nvim_win_get_cursor(window)[1] - 1
   local first, last = row, row
-  if visual then first, last = require("forge.document_commands").visual_row_range(window) end
+  if visual then first, last = require("forge.document_selection").visual_row_range(window) end
   local entries = {}
   for selected = first, last do
     local folded = vim.fn.foldclosed(selected + 1)
@@ -1132,7 +1126,7 @@ function M.stash_action(state, action, visual)
 
   local selection
   if visual then
-    local first, last = require("forge.document_commands").visual_row_range(window)
+    local first, last = require("forge.document_selection").visual_row_range(window)
     local ok, result = pcall(buffer.selection, state.replica, first, last, action)
     if not ok then notice(tostring(result)) return end
     selection = result
@@ -1257,7 +1251,7 @@ function M.action(state, action, visual)
   local restore_index = action == "restore_branch_index"
   local moves_changes = restore_index or review or action == "stage" or action == "unstage"
   if visual then
-    local first, last = require("forge.document_commands").visual_row_range(window)
+    local first, last = require("forge.document_selection").visual_row_range(window)
     if first == last and moves_changes then
       local _, _, omitted = require("forge.gutter").bounds(state.replica, first + 1)
       if omitted then return end
@@ -1483,7 +1477,7 @@ function M.apply_update(state, update, dispatched)
     local key = update.origin.view .. ":" .. update.origin.sequence
     update.origin = state.move_input[key] or update.origin
   end
-  if not runner_for_test and (update.phase == "accepted" or update.phase == "settled") then
+  if update.phase == "accepted" or update.phase == "settled" then
     require("forge.git.write").flush_trace()
   end
   if state.replacement then
@@ -1616,20 +1610,18 @@ function M.open(options)
     vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. state.replica.buffer)
   end
   state.group = vim.api.nvim_create_augroup("ForgeNativeStatus" .. next_document, { clear = true })
-  if not runner_for_test then
-    state.unsubscribe_document = require("forge.client").document_events_subscribe(document, function(event, update, generation)
-      local dispatched = vim.uv.hrtime()
-      vim.schedule(function()
-        if not state.active or (state.host_generation and generation ~= state.host_generation) then return end
-        if event == "status.changed" then
-          for _, diagnostic in ipairs(update.diagnostic or {}) do notice(diagnostic) end
-          state.worktree_changed = true
-          flush_worktree(state)
-        elseif event == "status.resync" then recover(state)
-        elseif event == "status.update" then M.apply_update(state, update, dispatched) end
-      end)
+  state.unsubscribe_document = require("forge.client").document_events_subscribe(document, function(event, update, generation)
+    local dispatched = vim.uv.hrtime()
+    vim.schedule(function()
+      if not state.active or (state.host_generation and generation ~= state.host_generation) then return end
+      if event == "status.changed" then
+        for _, diagnostic in ipairs(update.diagnostic or {}) do notice(diagnostic) end
+        state.worktree_changed = true
+        flush_worktree(state)
+      elseif event == "status.resync" then recover(state)
+      elseif event == "status.update" then M.apply_update(state, update, dispatched) end
     end)
-  end
+  end)
   local refresh_root = vim.fs.normalize(options.workspace or (options.filename and vim.fs.dirname(options.filename)) or vim.fn.getcwd())
   if vim.fn.has("win32") == 1 then refresh_root = refresh_root:lower() end
   refresh_root = refresh_root:gsub("/$", "") .. "/"
@@ -1734,7 +1726,7 @@ function M.open(options)
       require("forge.infra.notifications").warn("Activate a Harness session before changing thinking levels.", "Forge Status")
       return
     end
-    require("forge.views.harness.controller").change_effort(direction, harness)
+    require("forge.views.harness.model_settings").change_effort(direction, harness)
   end
   handler.effort_down = function() change_effort(-1) end
   handler.effort_up = function() change_effort(1) end
@@ -1867,7 +1859,7 @@ function M.open(options)
     if not state.active or (applied.kind ~= "Applied" and applied.kind ~= "Superseded")
       or state.replica.status ~= "Applied" then return end
     result = state.replica.inventory
-    if result.view.kind == "status" and not runner_for_test then
+    if result.view.kind == "status" then
       state.stashes = stashes.attach(state.replica, {
         request = function(params, callback) request(state, params, callback) end,
         refresh = function() M.refresh(state) end,
@@ -2086,11 +2078,6 @@ function M.close(state, on_closed)
     if on_closed then on_closed(failure) end
   end)
   buffer.close(state.replica)
-end
-
----@param runner? fun(method: string, params: table, callback: fun(result: table?, failure: string?))
-function M._set_runner_for_test(runner)
-  runner_for_test = runner
 end
 
 return M

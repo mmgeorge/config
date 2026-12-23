@@ -103,12 +103,6 @@ enum ToolUndoEdit {
     Metadata,
 }
 
-impl ToolSettlement {
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
 /// Track the entry allocator and cached response transition across provisional settlement.
 #[derive(Debug)]
 pub(super) struct MessageEntrySettlement {

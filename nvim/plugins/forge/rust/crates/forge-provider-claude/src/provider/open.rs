@@ -47,7 +47,7 @@ impl ClaudeProvider {
                     Interruption::new(
                         interruption.failure(
                             ProviderOperation::ThreadOpen,
-                            ProviderPhase::Preparation,
+                            ProviderPhase::TransportSetup,
                             FailureDisposition::Uncertain,
                         ),
                         async move { interrupt_cleanup.shutdown().await },
@@ -159,14 +159,6 @@ impl ClaudeProvider {
                 ));
             }
         }
-        let preparation = self
-            .preparation
-            .lock()
-            .await
-            .entry(request.thread_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _preparation = preparation.lock().await;
         let existing = self.owners.lock().await.get(&request.thread_id).cloned();
         if let Some(existing) = existing {
             self.close_session(&existing).await?;
@@ -250,7 +242,7 @@ impl ClaudeProvider {
                 state.invalidate_binding(error.clone()).await;
                 return Err(match cleanup.shutdown().await {
                     Ok(()) => error,
-                    Err(collection) => ProviderError::PreparationCleanup {
+                    Err(collection) => ProviderError::OperationAndCleanupFailed {
                         cause: Box::new(error),
                         cleanup: Box::new(collection),
                     },

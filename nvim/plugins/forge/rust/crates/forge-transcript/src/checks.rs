@@ -2,11 +2,11 @@ pub mod rows;
 
 use forge_checks::results::Severity;
 
-const SEVERITIES: [(Severity, &str, &str); 4] = [
-    (Severity::Error, "", "Errors"),
-    (Severity::Warning, "", "Warnings"),
-    (Severity::Info, "", "Information"),
-    (Severity::Hint, "󰌵", "Hints"),
+const SEVERITIES: [(Severity, &str, &str, &str); 4] = [
+    (Severity::Error, "", "Errors", "ForgeDiagnosticError"),
+    (Severity::Warning, "", "Warnings", "ForgeDiagnosticWarning"),
+    (Severity::Info, "", "Information", "ForgeDiagnosticInfo"),
+    (Severity::Hint, "󰌵", "Hints", "ForgeDiagnosticHint"),
 ];
 
 fn diagnostic_count(count: usize) -> String {
@@ -168,8 +168,8 @@ pub trait CheckRows {
     /// Place one row with its optional editor action.
     fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> Result<()>;
 
-    /// Place a run heading with its outcome and case highlights.
-    fn check_run_heading(&mut self, id: &str, heading: crate::heading::HeadingText) -> Result<()>;
+    /// Place a heading with highlights for its outcome or diagnostic severity.
+    fn check_heading(&mut self, id: &str, heading: crate::heading::HeadingText) -> Result<()>;
 
     /// Begin a nested group at the requested indentation.
     fn begin_group(&mut self, indent: usize) -> Self::Group;
@@ -195,17 +195,17 @@ pub trait CheckRows {
         let diagnostics_group = self.begin_group(2);
         let label_width = SEVERITIES
             .iter()
-            .filter(|(severity, _, _)| {
+            .filter(|(severity, _, _, _)| {
                 result
                     .diagnostics
                     .iter()
                     .any(|entry| entry.severity == *severity)
                     || result.truncated.get(severity).copied().unwrap_or_default() > 0
             })
-            .map(|(_, _, label)| self.display_cells(label))
+            .map(|(_, _, label, _)| self.display_cells(label))
             .max()
             .unwrap_or_default();
-        for (severity, icon, label) in SEVERITIES {
+        for (severity, icon, label, capture) in SEVERITIES {
             let mut files =
                 BTreeMap::<Option<&str>, Vec<(usize, &forge_checks::results::Diagnostic)>>::new();
             for (index, diagnostic) in result
@@ -226,10 +226,12 @@ pub trait CheckRows {
             let id = format!("{prefix}:{severity:?}");
             let count = files.values().map(Vec::len).sum::<usize>() + omitted;
             let padding = " ".repeat(label_width.saturating_sub(self.display_cells(label)));
-            self.check_row(
+            self.check_heading(
                 &id,
-                &format!("{icon} {label}{padding} · {}", diagnostic_count(count)),
-                None,
+                crate::heading::HeadingText {
+                    text: format!("{icon} {label}{padding} · {}", diagnostic_count(count)),
+                    spans: vec![(0..icon.len(), capture, 120)],
+                },
             )?;
             let section = self.begin_group(2);
             for (path, diagnostics) in files {

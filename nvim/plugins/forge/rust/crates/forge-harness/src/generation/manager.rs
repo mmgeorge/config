@@ -78,9 +78,9 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use super::BackgroundContext;
-use crate::generation::TextGenerationConfig;
 use crate::history::SqliteStore;
-use crate::session::state::{BrokerRuntime, HarnessBroker, InitializeRequest};
+use crate::session::state::{InitializeRequest, SessionRuntime, SessionState};
+use crate::settings::TextGenerationConfig;
 
 /// Captures all immutable inputs for a single Background exchange.
 pub struct BackgroundRequest {
@@ -109,7 +109,7 @@ pub struct BackgroundResult {
 
 /// Retain the native owner and its observer between tool-free generation requests.
 struct RetainedBackground {
-    runtime: Arc<BrokerRuntime>,
+    runtime: Arc<SessionRuntime>,
     ownership: Arc<fs::File>,
     trace: Arc<forge_trace::TraceStore>,
     session_id: String,
@@ -278,14 +278,14 @@ impl BackgroundManager {
             admitted = admitted => admitted,
         };
         let prepared = self.prepare(&request, &key, trace).await;
-        let (mut broker, runtime, model) = match prepared {
+        let (mut session_state, runtime, model) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = sender.send(Err(error));
                 return;
             }
         };
-        let session_id = broker
+        let session_id = session_state
             .snapshot()
             .expect("prepared Background snapshot")
             .session
@@ -320,17 +320,17 @@ impl BackgroundManager {
                 {
                     error = error.with_secondary(forward);
                 }
-                if let Err(release) = broker.release_lease() {
+                if let Err(release) = session_state.release_lease() {
                     error = error.with_secondary(release);
                 };
                 let _ = sender.send(Err(error));
                 return;
             }
         };
-        let cancellation = broker.turn_cancellation();
+        let cancellation = session_state.turn_cancellation();
         let input = request.purpose.background_input(&request.input);
         let result = {
-            let generation = broker.generate_background(input, model, policy, sink);
+            let generation = session_state.generate_background(input, model, policy, sink);
             tokio::pin!(generation);
             tokio::select! {
                 biased;
@@ -416,7 +416,7 @@ impl BackgroundManager {
                 match observed {
                     Ok(Ok(Some(events))) => {
                         for event in events {
-                            if let crate::session::provider::session_execution::QueueItem::Event(
+                            if let crate::session::provider::events::QueueItem::Event(
                                 crate::session::provider::HarnessEvent::Native {
                                     event: boxed_native_event,
                                     ..
@@ -441,7 +441,7 @@ impl BackgroundManager {
                                     None
                                 };
                             }
-                            if let Err(error) = broker.observe_session_event(event) {
+                            if let Err(error) = session_state.observe_session_event(event) {
                                 observation = ObservationContinuity::Lost;
                                 report(
                                     &request.delivery,
@@ -454,10 +454,11 @@ impl BackgroundManager {
                     }
                     _ => {
                         if let Some(id) = pending.take() {
-                            let marked = match broker.observed_compaction_observation_lost(&id) {
-                                Ok(delivery) => delivery.deliver().await.map(|_| ()),
-                                Err(error) => Err(error),
-                            };
+                            let marked =
+                                match session_state.observed_compaction_observation_lost(&id) {
+                                    Ok(delivery) => delivery.deliver().await.map(|_| ()),
+                                    Err(error) => Err(error),
+                                };
                             if let Err(error) = marked {
                                 report(&request.delivery, &session_id, format!("Could not retain unconfirmed Background compaction: {error:#}")).await;
                             }
@@ -477,7 +478,7 @@ impl BackgroundManager {
         if succeeded
             && reusable
             && !native_compaction_observed
-            && let Err(error) = broker.auto_compact().await
+            && let Err(error) = session_state.auto_compact().await
         {
             report(
                 &request.delivery,
@@ -500,7 +501,7 @@ impl BackgroundManager {
                 .await;
             }
         }
-        if let Err(error) = broker.release_lease() {
+        if let Err(error) = session_state.release_lease() {
             report(
                 &request.delivery,
                 &session_id,
@@ -508,7 +509,7 @@ impl BackgroundManager {
             )
             .await;
         }
-        drop(broker);
+        drop(session_state);
         if !succeeded || !reusable {
             self.prune_closed_presentation(&session_id).await;
         }
@@ -520,7 +521,7 @@ impl BackgroundManager {
         key: &str,
         trace: Arc<forge_trace::TraceStore>,
     ) -> Result<(
-        HarnessBroker,
+        SessionState,
         BackgroundLease,
         crate::settings::ValidatedModelSelection,
     )> {
@@ -591,7 +592,7 @@ impl BackgroundManager {
             _ => None,
         };
         let new_session_name = session_id.is_none().then_some("Background");
-        // Explicit generation settings are validated before the broker commits them.
+        // Explicit generation settings are validated before the session state commits them.
         let initialize = InitializeRequest {
             data_root: request
                 .config
@@ -633,13 +634,13 @@ impl BackgroundManager {
                 .get(&retained.retained.session_id)
                 .cloned()
                 .context("retained Background presentation is unavailable")?;
-            let mut broker = HarnessBroker::initialize_background(
+            let mut session_state = SessionState::initialize_background(
                 initialize,
                 retained.retained.runtime.clone(),
                 presentation,
             )?;
             let recovery = async {
-                let registry = broker.execution_registry();
+                let registry = session_state.execution_registry();
                 let owner =
                     crate::session::provider::ThreadOwner::root(&retained.retained.session_id);
                 let engine = registry.owner(owner.clone()).await?;
@@ -655,7 +656,7 @@ impl BackgroundManager {
                             Ok(events) if events.is_empty() => break,
                             Ok(events) => {
                                 for event in events {
-                                    broker.observe_session_event(event)?;
+                                    session_state.observe_session_event(event)?;
                                 }
                             }
                             Err(error) => return Err(error.into()),
@@ -666,15 +667,17 @@ impl BackgroundManager {
                         observer
                     } else {
                         let observer = registry.replace(owner).await?;
-                        let provider = broker.provider_handle();
+                        let provider = session_state.provider_handle();
                         if provider.session_lost() {
                             provider.await_disposal().await?;
-                            broker.replace_invalidated_instance()?
+                            session_state.replace_invalidated_instance()?
                         } else {
                             observer
                         }
                     };
-                    broker.observer().replace_session_events(observer.clone());
+                    session_state
+                        .observer()
+                        .replace_session_events(observer.clone());
                     let replacement = Arc::new(RetainedBackground {
                         runtime: retained.retained.runtime.clone(),
                         ownership: retained.retained.ownership.clone(),
@@ -698,14 +701,16 @@ impl BackgroundManager {
             let retained = match recovery {
                 Ok(retained) => retained,
                 Err(error) => {
-                    return match broker.release_lease() {
+                    return match session_state.release_lease() {
                         Ok(()) => Err(error),
                         Err(release) => Err(error.with_secondary(release)),
                     };
                 }
             };
-            let model = broker.configure_background_model(&request.config).await?;
-            return Ok((broker, retained, model));
+            let model = session_state
+                .configure_background_model(&request.config)
+                .await?;
+            return Ok((session_state, retained, model));
         }
         let evicted = {
             let mut cache = self.retained.lock().await;
@@ -759,7 +764,7 @@ impl BackgroundManager {
         if let Some(error) = cleanup_failure {
             return Err(error);
         }
-        let runtime = BrokerRuntime::initialize(
+        let runtime = SessionRuntime::initialize(
             self.provider_instances.clone(),
             &initialize,
             crate::workspace::WorkspaceKind::Git(PathBuf::from(&request.context.workspace)),
@@ -769,10 +774,11 @@ impl BackgroundManager {
             Arc::new(crate::session::checks::LocalCheckCommands),
         )?;
         // Publish the presentation with the new session before a viewer can open it.
-        let (mut broker, session_id, ownership) = {
+        let (mut session_state, session_id, ownership) = {
             let mut presentations = self.presentation.lock().await;
-            let broker = HarnessBroker::initialize_with_runtime(initialize, Arc::clone(&runtime))?;
-            let session_id = broker.snapshot()?.session.id;
+            let session_state =
+                SessionState::initialize_with_runtime(initialize, Arc::clone(&runtime))?;
+            let session_id = session_state.snapshot()?.session.id;
             let directory = crate::history::state::directory(&request.config.data_root)
                 .join("background-owner");
             fs::create_dir_all(&directory)?;
@@ -788,10 +794,10 @@ impl BackgroundManager {
             ownership
                 .try_lock()
                 .context("Background session already has a live owner")?;
-            presentations.insert(session_id.clone(), broker.presentation());
-            (broker, session_id, Arc::new(ownership))
+            presentations.insert(session_id.clone(), session_state.presentation());
+            (session_state, session_id, Arc::new(ownership))
         };
-        let registry = broker.execution_registry();
+        let registry = session_state.execution_registry();
         let owner = crate::session::provider::ThreadOwner::root(&session_id);
         let observation = async {
             registry.owner(owner.clone()).await?;
@@ -801,7 +807,7 @@ impl BackgroundManager {
         let observer = match observation {
             Ok(observer) => observer,
             Err(error) => {
-                drop(broker);
+                drop(session_state);
                 self.prune_closed_presentation(&session_id).await;
                 return Err(error);
             }
@@ -821,19 +827,21 @@ impl BackgroundManager {
             .await
             .insert(key.to_owned(), retained.clone());
         let prepared = async {
-            let model = broker.configure_background_model(&request.config).await?;
+            let model = session_state
+                .configure_background_model(&request.config)
+                .await?;
             request.context.verify(&self.repositories).await?;
             Ok::<_, crate::error::HarnessError>(model)
         }
         .await;
         match prepared {
-            Ok(model) => Ok((broker, lease, model)),
+            Ok(model) => Ok((session_state, lease, model)),
             Err(error) => {
                 drop(lease);
                 self.retained.lock().await.remove(key);
                 let session_id = retained.session_id.clone();
                 let cleanup = self.retire(retained).await;
-                drop(broker);
+                drop(session_state);
                 self.prune_closed_presentation(&session_id).await;
                 match cleanup {
                     Ok(()) => Err(error),
@@ -1151,8 +1159,8 @@ async fn forward_progress(
                         },
                     )?
                 }
-                crate::session::state::publication::SessionUpdate::DocumentChanged { patch } => {
-                    let Some(status) = patch.notification().status() else {
+                crate::session::state::publication::SessionUpdate::DocumentChanged(change) => {
+                    let Some(status) = change.status() else {
                         continue;
                     };
                     RequestEvent::new(

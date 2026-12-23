@@ -18,7 +18,7 @@ fn provider_error_message_operation_failure() {
         operation_failure(
             operation,
             cause,
-            ProviderPhase::Preparation,
+            ProviderPhase::TransportSetup,
             FailureDisposition::Unchanged,
         )
     };
@@ -29,10 +29,10 @@ fn provider_error_message_operation_failure() {
         Some(
             &original
                 .for_operation(operation)
-                .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged,)
+                .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged,)
         )
     );
-    let wrapped = project(&ProviderError::PreparationFailed(Box::new(error)));
+    let wrapped = project(&ProviderError::InputNotConsumed(Some(Box::new(error))));
     assert_eq!(wrapped.message(), leaf.message());
     assert_eq!(
         wrapped.primary_failure().unwrap().kind(),
@@ -42,11 +42,11 @@ fn provider_error_message_operation_failure() {
         wrapped
             .source()
             .and_then(|source| source.downcast_ref::<ProviderError>()),
-        Some(ProviderError::PreparationFailed(_))
+        Some(ProviderError::InputNotConsumed(Some(_)))
     ));
     let combined = ProviderError::Combined {
         primary: Box::new(ProviderError::Cancelled),
-        secondary: vec![ProviderError::NotConsumed],
+        secondary: vec![ProviderError::InputNotConsumed(None)],
     };
     let reclassified = project(&combined);
     let retained = reclassified

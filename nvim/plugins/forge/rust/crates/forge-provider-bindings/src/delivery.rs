@@ -111,10 +111,10 @@ impl SteeringHandoff {
 pub fn input_rejection(operation: ProviderOperation, error: ProviderError) -> ProviderError {
     if matches!(&error, ProviderError::Failure { failure, .. }
         if failure.operation() == operation
-            && matches!(failure.phase(), forge_provider_api::ProviderPhase::Admission | forge_provider_api::ProviderPhase::Preparation)
+            && matches!(failure.phase(), forge_provider_api::ProviderPhase::Admission | forge_provider_api::ProviderPhase::TransportSetup)
             && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
     {
-        return ProviderError::PreparationFailed(Box::new(error));
+        return ProviderError::InputNotConsumed(Some(Box::new(error)));
     }
     error
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::error::{Context, Result, ensure};
-use forge_buffer::identity::{DocumentId, DocumentRevision, InputSequence, ViewId};
+use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, InputSequence, ViewId};
 use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
@@ -44,8 +44,7 @@ pub enum Activation {
 }
 
 /// State of one open transcript shared by its attached editor views.
-pub struct OpenPresentation<Activity> {
-    pub entry: HashMap<String, crate::entry::EntryPresentation<Activity>>,
+pub struct OpenPresentation {
     pub display: DisplayRegistry,
     pub last_width: WidthProfile,
     pub transcript: TranscriptDocument,
@@ -64,7 +63,7 @@ pub struct OpenPresentation<Activity> {
     input: HashMap<ViewId, InputSequence>,
 }
 
-impl<Activity> OpenPresentation<Activity> {
+impl OpenPresentation {
     pub fn new(
         document: DocumentId,
         view: ViewId,
@@ -78,7 +77,6 @@ impl<Activity> OpenPresentation<Activity> {
         sections.register(view.clone());
         Ok(Self {
             display,
-            entry: HashMap::new(),
             batch_section_refresh,
             last_width: width,
             transcript,
@@ -168,20 +166,20 @@ impl<Activity> OpenPresentation<Activity> {
         Ok(())
     }
 
-    pub fn navigate_prompt(
+    /// Find the nearest prompt block in the requested direction.
+    pub fn navigate_prompt<'id>(
         &self,
         input: DocumentInput,
         previous: bool,
+        prompt_ids: impl IntoIterator<Item = &'id BlockId>,
     ) -> Result<PromptNavigation> {
         let current = self
             .transcript
             .document
             .block_index(&input.block)
             .context("transcript block disappeared")?;
-        let mut prompt = self
-            .entry
-            .values()
-            .flat_map(|entry| &entry.prompt)
+        let mut prompt = prompt_ids
+            .into_iter()
             .filter_map(|id| {
                 self.transcript
                     .document
@@ -506,7 +504,7 @@ mod tests {
             ViewId("view".into()),
             WidthProfile::default(),
         )?;
-        let mut presentation = OpenPresentation::<()>::new(
+        let mut presentation = OpenPresentation::new(
             DocumentId("doc".into()),
             ViewId("view".into()),
             WidthProfile::default(),

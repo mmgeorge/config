@@ -6,7 +6,7 @@ use forge_buffer::{
 use forge_harness::error::{Context, Result};
 use forge_harness::session::presentation::session::PresentationRequest;
 use forge_harness::{history::SqliteStore, session::ExchangeState};
-use forge_test::Test;
+use forge_test::SessionFixture;
 use std::time::Duration;
 
 mod branches;
@@ -19,7 +19,7 @@ mod review;
 mod streaming;
 mod tasks;
 
-async fn open_transcript(test: &Test) -> Result<DocumentId> {
+async fn open_transcript(test: &SessionFixture) -> Result<DocumentId> {
     let document = DocumentId("transcript".into());
     test.client
         .service
@@ -36,7 +36,7 @@ async fn open_transcript(test: &Test) -> Result<DocumentId> {
 }
 
 async fn transcript_snapshot(
-    test: &Test,
+    test: &SessionFixture,
     document: &DocumentId,
 ) -> Result<forge_buffer::patch::BufferSnapshot> {
     let snapshot = test

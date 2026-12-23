@@ -205,7 +205,7 @@ impl SessionTaskController {
                 };
                 goal.observed_checkpoint = Some(checkpoint);
             }
-            super::TaskEvent::EntryPreparationFinished => {
+            super::TaskEvent::EntryReady => {
                 task.entry
                     .as_mut()
                     .context("execution entry disappeared")?
@@ -1754,15 +1754,15 @@ impl SessionTaskController {
                     let turn = task
                         .turn
                         .as_ref()
-                        .ok_or(TaskCommandFailure::PreparationUnavailable)?;
+                        .ok_or(TaskCommandFailure::CommandUnavailable)?;
                     let continuation = turn
                         .continuation
                         .as_ref()
                         .filter(|input| input.delivery == super::TaskInputDelivery::Pending)
-                        .ok_or(TaskCommandFailure::PreparationUnavailable)?;
+                        .ok_or(TaskCommandFailure::CommandUnavailable)?;
                     (
                         InputId::new(continuation.id.as_str())
-                            .map_err(|_| TaskCommandFailure::PreparationUnavailable)?,
+                            .map_err(|_| TaskCommandFailure::CommandUnavailable)?,
                         None,
                     )
                 }
@@ -1778,7 +1778,7 @@ impl SessionTaskController {
                         _ => return Err(TaskCommandFailure::IdentityConflict.into()),
                     };
                     let input = InputId::new(uuid::Uuid::new_v4().to_string())
-                        .map_err(|_| TaskCommandFailure::PreparationUnavailable)?;
+                        .map_err(|_| TaskCommandFailure::CommandUnavailable)?;
                     let question = crate::session::questions::QuestionContinuationInput {
                         id: input.clone(),
                         exchange: exchange.clone(),
@@ -1918,6 +1918,7 @@ impl SessionTaskController {
             .context("task change unexpectedly reused a command")
     }
 
+    #[cfg(test)]
     pub(crate) fn change_with_effects(
         &self,
         store: &mut SqliteStore,

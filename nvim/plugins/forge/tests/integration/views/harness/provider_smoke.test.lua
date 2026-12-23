@@ -14,11 +14,9 @@ local function smoke(provider)
   local workspace = temp.directory("provider-smoke")
   MiniTest.finally(function() pcall(vim.fn.chdir, root) end)
   local started = host.start({ config = true })
-  local controller = require("forge.views.harness.controller")
   local state = require("forge.session").harness
   local errors = {}
   stub(require("forge.infra.notifications"), "error", function(message) errors[#errors + 1] = message end)
-  stub(controller, "resolve_runtime_model", function() end)
   -- Only the interactive provider has a scripted peer. Utility may select a different CLI.
   stub(require("forge.views.harness.session_name"), "rename", function() end)
   vim.fn.chdir(workspace)
@@ -28,13 +26,13 @@ local function smoke(provider)
   } })
   require("forge.views.harness").open()
   wait_until(function()
-    return state.ready and state.session and state.presentation and state.presentation.ready
+    return state.session and state.presentation and state.presentation.ready
   end, "Harness documents did not open",
     { timeout_ms = 4000, errors = errors })
   MiniTest.expect.equality(state.session.provider, provider)
 
   buffer.set(state.composer_buf, { "FORGE_SMOKE_PROMPT" })
-  controller.submit()
+  require("forge.views.harness.commands").submit()
   wait_until(function()
     return buffer.text(state.transcript_buf):find("FORGE_SMOKE_REPLY_" .. provider, 1, true)
   end, provider .. " reply did not reach the transcript", {

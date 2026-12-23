@@ -1,13 +1,11 @@
 //! Share input rendering, receipt handling, and native identity across prompts and steers.
 
 use super::session::CodexBinding;
-use crate::error::failure;
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::ProviderOperation;
 use forge_provider_api::events;
 use forge_provider_api::input::PromptInput;
-use forge_provider_api::session::PromptRequest;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -24,56 +22,42 @@ pub(super) async fn record_receipt_failure(
     }
 }
 
-pub(super) async fn fence_unobserved_acceptance(
+/// Interrupt the unconfirmed native turn and revoke the binding's input admission.
+pub(super) async fn interrupt_and_fence(
     session: &CodexBinding,
-    _request: &PromptRequest,
-    turn_id: Option<&str>,
+    turn_id: &str,
     primary: ProviderError,
 ) -> ProviderError {
-    let mut errors = vec![primary];
-    if let Some(turn_id) = turn_id {
-        let thread_id = session.history_id();
-        if let Err(error) = session
-            .rpc
-            .lock()
-            .await
-            .acknowledge(
-                "turn/interrupt",
-                requests::Interrupt {
-                    thread_id: thread_id.as_str(),
-                    turn_id,
-                },
-                ProviderOperation::TurnInterrupt,
-            )
-            .await
-        {
-            errors.push(error);
-        }
-    }
+    let thread_id = session.history_id();
+    let interrupt = session
+        .rpc
+        .lock()
+        .await
+        .acknowledge(
+            "turn/interrupt",
+            requests::Interrupt {
+                thread_id: thread_id.as_str(),
+                turn_id,
+            },
+            ProviderOperation::TurnInterrupt,
+        )
+        .await;
     session.fenced.store(true, Ordering::Release);
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }
-    let primary = errors
-        .first()
-        .expect("the acceptance failure is retained")
-        .clone();
     session.sink.fail(events::EventDeliveryError::Execution(
-        forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed
-            .with_cause("Codex input acceptance could not be observed", primary),
+        forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed.with_cause(
+            "Codex input acceptance could not be observed",
+            primary.clone(),
+        ),
     ));
-    let mut errors = errors.into_iter();
-    let primary = errors
-        .next()
-        .unwrap_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown));
-    let secondary = errors.collect::<Vec<_>>();
-    if secondary.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
+    match interrupt {
+        Ok(()) => primary,
+        Err(cleanup) => ProviderError::Combined {
             primary: Box::new(primary),
-            secondary,
-        }
+            secondary: vec![cleanup],
+        },
     }
 }
 

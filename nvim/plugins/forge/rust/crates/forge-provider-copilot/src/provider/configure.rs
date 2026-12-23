@@ -3,9 +3,7 @@
 use super::callbacks::NativeCallbackRouter;
 use super::{BindingState, CopilotProvider};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
-use forge_provider_api::control::ProviderTools;
 use forge_provider_api::generation::ReasoningSelection;
-use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::session::{BindingId, ModelSelection};
 use forge_provider_api::{
     ConfiguredSession, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
@@ -166,8 +164,6 @@ impl CopilotProvider {
             Ok((client, reasoning))
         };
         let options = super::profile::options(&next_request, state.callbacks.clone());
-        let permissions: Arc<dyn ProviderPermissions> = state.callbacks.clone();
-        let provider_tools: Arc<dyn ProviderTools> = state.callbacks.clone();
         let selection = SessionSelection {
             execution_owner: next_request.thread_id.clone(),
             correlation_id: next_request.thread_id.to_string(),
@@ -186,8 +182,6 @@ impl CopilotProvider {
             .acquire(
                 client,
                 selection,
-                permissions,
-                provider_tools,
                 move || async move { Ok(PreparedSession { options, lease }) },
                 |_| Ok(()),
             )
@@ -220,7 +214,7 @@ impl CopilotProvider {
                             crate::error::trace_failure_kind(&cause),
                         )
                         .at_phase(
-                            forge_provider_api::ProviderPhase::Preparation,
+                            forge_provider_api::ProviderPhase::TransportSetup,
                             forge_provider_api::FailureDisposition::Invalidated,
                         ),
                     ),

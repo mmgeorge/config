@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::RuntimeMethod;
 use forge_protocol::message::Request;
 
 #[derive(Clone, Debug, Serialize)]
@@ -11,22 +10,12 @@ pub struct SessionCommand {
     pub(crate) operation_id: String,
     #[serde(flatten)]
     pub(crate) action: SessionAction,
-    #[serde(rename = "_command_response")]
-    pub(crate) response: CommandResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) display_text: Option<String>,
     #[serde(rename = "_command", skip_serializing_if = "Option::is_none")]
     pub(crate) command: Option<crate::session::receipts::CommandIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) attachments: Option<Vec<crate::attachment::AttachmentSelection>>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CommandResponse {
-    #[default]
-    Receipt,
-    Snapshot,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -202,8 +191,6 @@ struct CommandParameters<T> {
     operation_id: Option<String>,
     #[serde(rename = "_command")]
     command: Option<crate::session::receipts::CommandIdentity>,
-    #[serde(default, rename = "_command_response", deserialize_with = "specified")]
-    response: Option<CommandResponse>,
     display_text: Option<String>,
     #[serde(rename = "action")]
     _action: Option<serde::de::IgnoredAny>,
@@ -237,7 +224,6 @@ impl SessionCommand {
         Self {
             operation_id: operation_id.into(),
             action,
-            response: CommandResponse::Receipt,
             display_text: None,
             command: None,
             attachments: None,
@@ -287,9 +273,7 @@ impl SessionCommand {
     }
 
     pub fn request_changes(id: impl Into<String>, review: PlanReviewRequest) -> Self {
-        let mut command = Self::new(id, SessionAction::RequestChanges { review });
-        command.response = CommandResponse::Snapshot;
-        command
+        Self::new(id, SessionAction::RequestChanges { review })
     }
 
     /// Get the acceptance a reviewer already decided for the submission now in review.
@@ -326,7 +310,6 @@ impl SessionCommand {
             action: SessionAction::Execute {
                 selection: request.clone(),
             },
-            response: CommandResponse::Snapshot,
             display_text: None,
             command: None,
             attachments: None,
@@ -334,22 +317,11 @@ impl SessionCommand {
     }
 
     /// Decode the payload using the action selected at admission.
-    pub(crate) fn parse_request(
-        method: RuntimeMethod,
-        request: &Request,
-        action: TaskRoute,
-    ) -> Result<Self> {
-        let default_response = if method == RuntimeMethod::SessionPlanAccept
-            || matches!(action, TaskRoute::RequestChanges | TaskRoute::CancelPlan)
-        {
-            CommandResponse::Snapshot
-        } else {
-            CommandResponse::Receipt
-        };
+    pub(crate) fn parse_request(request: &Request, action: TaskRoute) -> Result<Self> {
         let command = match action {
             TaskRoute::Execute => {
                 let fields = CommandParameters::<ExecuteSelection>::parse(request)?;
-                fields.into_command(default_response, |mut selection| {
+                fields.into_command(|mut selection| {
                     if selection.plan_id.as_deref() == Some("last") {
                         selection.plan_id = None;
                     }
@@ -358,7 +330,7 @@ impl SessionCommand {
             }
             TaskRoute::RequestChanges | TaskRoute::CancelPlan => {
                 let fields = CommandParameters::<PlanReviewRequest>::parse(request)?;
-                fields.into_command(default_response, |review| {
+                fields.into_command(|review| {
                     if matches!(action, TaskRoute::RequestChanges) {
                         SessionAction::RequestChanges { review }
                     } else {
@@ -367,13 +339,11 @@ impl SessionCommand {
                 })
             }
             TaskRoute::Resume => CommandParameters::<ResumeRequest>::parse(request)?
-                .into_command(default_response, |request| SessionAction::Resume {
-                    request,
-                }),
+                .into_command(|request| SessionAction::Resume { request }),
             TaskRoute::Goal | TaskRoute::Plan => {
                 let mut fields = CommandParameters::<TaskObjective>::parse(request)?;
                 let attachments = fields.payload.attachments.take();
-                let mut command = fields.into_command(default_response, |payload| {
+                let mut command = fields.into_command(|payload| {
                     if matches!(action, TaskRoute::Goal) {
                         SessionAction::NewGoal {
                             text: payload.text.or(payload.objective).unwrap_or_default(),
@@ -396,7 +366,7 @@ impl SessionCommand {
                     TaskRoute::Clear => SessionAction::Clear,
                     _ => request.decode_params()?,
                 };
-                fields.into_command(default_response, |_| action)
+                fields.into_command(|_| action)
             }
             TaskRoute::Other => unreachable!("unclassified task command"),
         };
@@ -428,74 +398,7 @@ pub(crate) enum TaskRoute {
     Other,
 }
 
-/// Map task aliases and explicit action names through the same route table.
-pub(crate) fn classify_task_route(
-    method: RuntimeMethod,
-    request: &Request,
-) -> Result<Option<TaskRoute>> {
-    #[derive(Deserialize)]
-    struct ActionName<'a> {
-        action: &'a str,
-    }
-    let route = match method {
-        RuntimeMethod::SessionCommandApply => {
-            let action = request
-                .decode_params::<ActionName>()
-                .context("task action is required")?
-                .action;
-            TaskRoute::deserialize(
-                serde::de::value::StrDeserializer::<serde::de::value::Error>::new(action),
-            )?
-        }
-        RuntimeMethod::SessionGoalSet => TaskRoute::Goal,
-        RuntimeMethod::SessionGoalPause => TaskRoute::Pause,
-        RuntimeMethod::SessionGoalResume => TaskRoute::Resume,
-        RuntimeMethod::SessionGoalClear => TaskRoute::Clear,
-        RuntimeMethod::SessionPlanAccept => TaskRoute::Execute,
-        RuntimeMethod::SessionPlanChangesRequest => TaskRoute::RequestChanges,
-        RuntimeMethod::SessionPlanCancel => TaskRoute::CancelPlan,
-        _ => return Ok(None),
-    };
-
-    Ok((!matches!(route, TaskRoute::Other)).then_some(route))
-}
-
 impl SessionAction {
-    pub(crate) fn name(&self) -> &'static str {
-        match self {
-            Self::NewGoal { .. } => "goal",
-            Self::NewPlan { .. } => "plan",
-            Self::PlanAccept { .. } => "plan_accept",
-            Self::Execute { .. } => "execute",
-            Self::Attach { .. } => "attach_plan",
-            Self::Fork { .. } => "fork",
-            Self::Replan { .. } => "replan",
-            Self::Pause => "pause",
-            Self::Resume { .. } => "resume",
-            Self::Clear => "clear",
-            Self::ReserveContinuation { .. } => "continue",
-            Self::RequestChanges { .. } => "request_changes",
-            Self::CancelPlan { .. } => "cancel_plan",
-        }
-    }
-
-    /// Report the committed review outcome rather than the requested acceptance action.
-    pub(crate) fn event_name(
-        &self,
-        lifecycle: Option<crate::session::planning::PlanLifecycleKind>,
-    ) -> Option<forge_protocol::contract::SessionEventName> {
-        use forge_protocol::contract::SessionEventName;
-        if lifecycle == Some(crate::session::planning::PlanLifecycleKind::ChangesRequested) {
-            return Some(SessionEventName::PlanChangesRequested);
-        }
-        match self {
-            Self::RequestChanges { .. } => Some(SessionEventName::PlanChangesRequested),
-            Self::CancelPlan { .. } => Some(SessionEventName::PlanCancelled),
-            Self::Execute { .. } => Some(SessionEventName::PlanAccepted),
-            _ => None,
-        }
-    }
-
     fn validate(&self) -> Result<()> {
         match self {
             Self::NewGoal { text } | Self::NewPlan { text } => {
@@ -515,11 +418,7 @@ impl SessionAction {
 }
 
 impl<T> CommandParameters<T> {
-    fn into_command(
-        self,
-        default_response: CommandResponse,
-        action: impl FnOnce(T) -> SessionAction,
-    ) -> SessionCommand {
+    fn into_command(self, action: impl FnOnce(T) -> SessionAction) -> SessionCommand {
         let operation_id = self
             .operation_id
             .or_else(|| self.command.as_ref().map(|command| command.id.clone()))
@@ -528,7 +427,6 @@ impl<T> CommandParameters<T> {
         SessionCommand {
             operation_id,
             action: action(self.payload),
-            response: self.response.unwrap_or(default_response),
             display_text: self.display_text,
             command: self.command,
             attachments: None,

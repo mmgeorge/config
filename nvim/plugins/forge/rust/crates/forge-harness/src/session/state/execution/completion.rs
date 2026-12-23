@@ -1,6 +1,6 @@
 use crate::session::state::*;
 
-impl HarnessBroker {
+impl SessionState {
     /// Stage clarification feedback and retain the original invocation's tool authority.
     pub(crate) fn prepare_owned_clarification(
         &mut self,
@@ -260,22 +260,22 @@ impl HarnessBroker {
         if let Err(error) = self.refresh_input_schedule() {
             result = Err(error.context("publish input deadline"));
         }
-        let patch = self.reconcile_after_dispatch()?;
+        let patch = self.reconcile_timeline()?;
         let id = admission.request.id;
         let (response, events) = match result {
-            Ok((value, events)) => (PreparedResponse::Success(id, value), events),
+            Ok((value, events)) => (PreparedResponse::Success(value), events),
             Err(error) => (
                 PreparedResponse::Failure(Response::failure(
                     id,
                     crate::session::state::request_failure_code(&error),
-                    crate::history::error_message(&error),
+                    error.display_message(),
                 )),
                 Vec::new(),
             ),
         };
         let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Effects(vec![
             submission_update,
-            AppliedProviderEvent::Timeline(patch),
+            AppliedProviderEvent::Timeline(patch.into_change()),
         ]))?;
         admission.command_response = Some(ForegroundResult {
             response,
@@ -311,13 +311,13 @@ impl HarnessBroker {
             ForegroundOutcome::NativeReady(Err(error))
                 if error.is_clean_cancellation()
                     || matches!(error, ProviderError::Interrupted)
-                    || (self.provider.session_lost()
-                        && matches!(error.outcome(), ProviderError::NotConsumed)) =>
+                    || (self.provider_runtime.provider.session_lost()
+                        && matches!(error.outcome(), ProviderError::InputNotConsumed(None))) =>
             {
                 let stopped = if transaction.collection.is_some() || error.is_clean_cancellation() {
                     ProviderError::Cancelled
                 } else {
-                    if self.provider.session_lost() {
+                    if self.provider_runtime.provider.session_lost() {
                         self.reject_terminal_requests(
                             transaction,
                             "provider session binding was lost",
@@ -336,8 +336,9 @@ impl HarnessBroker {
                     return self.settle_collected_cancellation(dispatch);
                 }
                 let paused = transaction.state.interaction.present_clock_stop(self)?;
-                let paused =
-                    self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
+                let paused = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(
+                    paused.into_change(),
+                ))?;
                 transaction.observation_publication_in_flight = true;
                 if let Some(finalization) = transaction.finalization.as_mut() {
                     // A continuation turn reuses the envelope that already owns the submission.
@@ -485,7 +486,8 @@ impl HarnessBroker {
         // editor counting from the last running snapshot until then, above the settled duration.
         // The paused snapshot is published before host effects run, which wait for it to drain.
         let paused = transaction.state.interaction.present_clock_stop(self)?;
-        let paused = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused))?;
+        let paused =
+            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(paused.into_change()))?;
         transaction.observation_publication_in_flight = true;
         if let Some(finalization) = transaction.finalization.as_mut() {
             finalization.mode = transaction.mode;

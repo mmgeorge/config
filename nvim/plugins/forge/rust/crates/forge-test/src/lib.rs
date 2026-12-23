@@ -5,23 +5,22 @@ pub mod client;
 pub mod provider;
 mod setup;
 pub mod storage;
-pub use forge_test_support::{diagnostics, git_repository, protocol};
-pub use setup::{QueuedInput, Setup, Submission, Test, TestState};
+pub use forge_provider_fixtures::{descriptor, model, with_models};
+pub use setup::{SessionFixture, TestState};
 pub mod prelude {
     pub use crate::{
-        Test, TestState,
+        SessionFixture, TestState,
         provider::{MockProvider, step},
     };
     pub use forge_harness::error::Result;
 }
-use crate::provider::{EventFixtureProvider, MockProvider};
+use crate::provider::MockProvider;
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
 use forge_harness::history::SqliteStore;
 use forge_harness::session::Exchange;
 use forge_harness::session::state::InitializeRequest;
 use forge_harness_service::HarnessService;
-use forge_protocol::message::{Message, Response};
 use std::sync::Arc;
 
 /// Exercise service routing without a host process or editor connection.
@@ -85,53 +84,6 @@ pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
         new_session_name: None,
         goal_max_turns: 20,
     })
-}
-
-/// Resolve the same mock identity as the service catalog.
-pub fn descriptor() -> forge_provider_api::ProviderDescriptor {
-    let catalog = provider::catalog();
-    catalog
-        .descriptor(&catalog.nonselectable_id().unwrap())
-        .unwrap()
-}
-
-/// Give a scripted provider the default model expected by the test client.
-pub fn with_models(native: Arc<EventFixtureProvider>) -> Result<Arc<EventFixtureProvider>> {
-    native.with_models(vec![model("fixture-model")]);
-    Ok(native)
-}
-
-/// Create a mock model with the standard reasoning levels.
-pub fn model(id: &str) -> forge_provider_api::ProviderModel {
-    forge_provider_api::ProviderModel {
-        id: id.into(),
-        reasoning: ["low", "medium", "high"].map(String::from).into(),
-        context_window: Vec::new(),
-        service_tiers: Vec::new(),
-        vision: false,
-        is_default: true,
-        default_reasoning: None,
-        selected_reasoning: None,
-        default_context_window: None,
-        selected_context_window: None,
-        label: None,
-        description: None,
-    }
-}
-
-/// Read the matching response, skipping interleaved publication events.
-pub async fn response_for(
-    output: &mut forge_protocol::outbound::MessageReceiver,
-    id: u64,
-) -> Result<Response> {
-    loop {
-        let frame = output.recv().await?.context("response stream closed")?;
-        if let Message::Response(response) = frame.decode()?
-            && response.id == id
-        {
-            return Ok(response);
-        }
-    }
 }
 
 /// Wait for the expected exchanges to settle in durable history.

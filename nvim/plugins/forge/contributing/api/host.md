@@ -94,7 +94,7 @@ With the runtime data directory `/tmp/forge`, a successful example is:
 {"id":3,"result":{"enabled":true,"configured":true,"path":"/tmp/forge/harness-trace.jsonl"}}
 ```
 
-[The trace control regression](../../rust/crates/forge-harness/src/harness/sessions.rs) exercises this operation while a provider owns the session broker. [`shared::trace`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs) owns its decoding and response.
+The registry handles this operation while the session is running a provider turn. [Trace handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs)
 
 ## `host.trace.status`
 
@@ -122,7 +122,7 @@ For an unconfigured runtime rooted at `/tmp/forge`:
 {"id":4,"result":{"enabled":false,"configured":false,"path":"/tmp/forge/harness-trace.jsonl"}}
 ```
 
-The [shared-runtime regression](../../rust/crates/forge-harness/src/harness/sessions.rs) checks this read without an interactive session. The [trace handler](../../rust/crates/forge-harness/src/harness/sessions/shared.rs) also validates explicit context.
+The trace handler supports this read without an interactive session and validates any explicit session context. [Trace handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs)
 
 ## `host.transport.consumed`
 

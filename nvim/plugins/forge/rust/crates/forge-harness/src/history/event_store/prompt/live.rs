@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use crate::error::{Context, Result, ensure};
+use forge_exchange::input::InputRoute;
 use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
 
 use crate::attachment::PromptDraft;
@@ -10,7 +11,6 @@ use crate::history::{
 };
 use crate::session::provider::{
     ScopeOwner,
-    session_execution::AcceptedInputDelivery,
     submission::{SendAttemptState, Submission, SubmissionRecord, SubmissionStore},
 };
 
@@ -43,7 +43,7 @@ impl SqliteStore {
             record.request.owner()? == owner
                 && record.attempt_id == attempt_id
                 && record.delivery == SendAttemptState::Prepared
-                && record.steering_target() == Some((&scope, AcceptedInputDelivery::Steering)),
+                && record.current_steering_attempt() == Some((&scope, InputRoute::Steering)),
             "steering receipt has no prepared target for this turn"
         );
         let (Some(_), Some(id)) = (record.authored_prompt(), record.input_message_id) else {
@@ -66,8 +66,8 @@ impl SqliteStore {
                 forge_history::ensure!(
                     current.attempt_id == attempt_id
                         && current.delivery == SendAttemptState::Prepared
-                        && current.steering_target()
-                            == Some((&scope, AcceptedInputDelivery::Steering)),
+                        && current.current_steering_attempt()
+                            == Some((&scope, InputRoute::Steering)),
                     "steering claim lost its prepared attempt before commit"
                 );
                 transaction.ensure_pending_for(&inbox, message)

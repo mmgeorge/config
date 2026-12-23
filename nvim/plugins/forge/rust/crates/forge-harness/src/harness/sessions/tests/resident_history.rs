@@ -299,7 +299,7 @@ async fn resident_exchange() -> Result<()> {
         };
         let active_checkpoint_count: i64 = database.query_row("SELECT count(*) FROM checkpoint", [], |row| row.get(0))?;
         assert_eq!(active_checkpoint_count, initial_checkpoint_count + 1);
-        drop(fixture.controller.broker.lock().await);
+        drop(fixture.controller.session_state.lock().await);
         let before_snapshot = *fixture.writer.commits().borrow();
         let snapshot = fixture.snapshot().await?;
         assert!(contains(&snapshot, "Applying resident work"));
@@ -334,7 +334,7 @@ async fn resident_exchange() -> Result<()> {
             tokio::task::yield_now().await;
         }
         finish_check()?;
-        fixture.controller.executor.input_ready(fixture.sink.clone()).await?;
+        fixture.controller.executor.schedule_next_message(fixture.sink.clone()).await?;
         fixture.wait_for_text("The resident exchange finished.").await?;
         wait_for_close(&database, exchange_id).await?;
         while fixture.controller.execution.available_permits() == 0 {
@@ -466,7 +466,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
         .await?;
         fixture.wait(&hold).await?;
         let exchange = fixture.wait_for_started_exchange(&database).await?;
-        drop(fixture.controller.broker.lock().await);
+        drop(fixture.controller.session_state.lock().await);
         assert!(
             fixture
                 .controller
@@ -763,10 +763,10 @@ impl LiveHistoryFixture {
 
     async fn arm(&self, audit: &Arc<SelectAudit>) -> Result<()> {
         {
-            let broker = self.controller.broker.lock().await;
+            let session_state = self.controller.session_state.lock().await;
             SelectAudit::install(
-                crate::session::state::test::owner_fixture_connection(&broker),
-                "broker connection",
+                crate::session::state::test::owner_fixture_connection(&session_state),
+                "session connection",
                 audit,
             )?;
         }
@@ -784,8 +784,8 @@ impl LiveHistoryFixture {
 
     async fn disarm(&self) -> Result<()> {
         {
-            let broker = self.controller.broker.lock().await;
-            crate::session::state::test::owner_fixture_connection(&broker)
+            let session_state = self.controller.session_state.lock().await;
+            crate::session::state::test::owner_fixture_connection(&session_state)
                 .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         }
         self.writer

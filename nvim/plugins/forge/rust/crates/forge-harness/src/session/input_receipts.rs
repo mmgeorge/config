@@ -581,7 +581,7 @@ impl PendingInputs {
         services: &ExecutionServices,
     ) -> Result<Option<InputUpdate>, InputReceiptError> {
         let record = submission.record().map_err(InputReceiptError::Receipt)?;
-        if record.request.settings.harness_session_id != services.observer.session_id()
+        if record.request.scope.harness_session_id != services.observer.session_id()
             || record.input_message_id.as_deref() != Some(input.id.as_str())
         {
             return Err(InputReceiptError::IdentityMismatch);
@@ -768,7 +768,8 @@ impl PendingInput {
             .submission
             .record()
             .map_err(InputReceiptError::Receipt)?;
-        Ok(record.steering_target().is_some() && !*self.submission.input_presentation().borrow())
+        Ok(record.current_steering_attempt().is_some()
+            && !*self.submission.input_presentation().borrow())
     }
 
     /// Atomically reject a stale worker before it can overwrite a newer input attempt.

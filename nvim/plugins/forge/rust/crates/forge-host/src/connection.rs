@@ -621,8 +621,8 @@ mod tests {
         );
         let error = host
             .services
-            .prepared
-            .prepare(
+            .reservations
+            .reserve(
                 &host.services.writer,
                 std::env::current_dir()?,
                 forge_git::writer::GitWriteAction::Push,

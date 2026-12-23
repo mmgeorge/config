@@ -93,8 +93,8 @@ impl Fixture {
         let coverage_for_prompt = coverage_by_scope.clone();
         let dispatch_count = Arc::new(AtomicUsize::new(0));
         let dispatches = dispatch_count.clone();
-        let mut descriptor = forge_test::provider::catalog().descriptor(
-            &forge_test::provider::catalog()
+        let mut descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
                 .nonselectable_id()
                 .context("fixture identity missing")?,
         )?;
@@ -141,7 +141,7 @@ impl Fixture {
                 .get(&request.scope)
                 .cloned();
             async move {
-                let (_, mut cancelled) = coverage.ok_or(ProviderError::NotConsumed)?;
+                let (_, mut cancelled) = coverage.ok_or(ProviderError::InputNotConsumed(None))?;
                 let (reply, response) = oneshot::channel();
                 sender
                     .send(SteeringCall { reply })
@@ -210,7 +210,7 @@ impl Fixture {
         let exchange_id = opened.id;
         history.admit_provider_scope(
             request,
-            forge_test::provider::catalog()
+            forge_provider_fixtures::catalog()
                 .nonselectable_id()
                 .context("fixture provider is unavailable")?
                 .as_str(),
@@ -275,11 +275,15 @@ fn steering(fixture: &Fixture, owner: &ThreadOwner) -> Result<SteeringInput> {
     Ok(SteeringInput::User {
         text: "continue".into(),
         attachments: vec![],
-        submission: Some(fixture.store.prepare_steering(
-            &catalog,
-            ProviderInput::from_user_text("continue"),
-            forge_test::provider::catalog().nonselectable_id().unwrap(),
-        )?),
+        submission: Some(
+            fixture.store.prepare_steering(
+                &catalog,
+                ProviderInput::from_user_text("continue"),
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )?,
+        ),
     })
 }
 

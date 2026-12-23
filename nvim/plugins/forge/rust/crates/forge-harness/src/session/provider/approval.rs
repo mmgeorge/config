@@ -2386,7 +2386,7 @@ fn now_ms() -> Result<i64> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::session::provider::session_execution::QueueItem;
+    use crate::session::provider::events::QueueItem;
     use crate::session::provider::{HarnessEvent, InvocationScope, ThreadOwner, TurnAddress};
     use forge_provider_api::permissions::{PermissionRequest, PermissionTarget};
 

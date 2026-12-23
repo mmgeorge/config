@@ -46,7 +46,7 @@ impl MutationReservation {
         Ok(())
     }
 
-    /// Release every retained copy after the broker commits the physical change record.
+    /// Release every retained copy after the session state commits the physical change record.
     pub(crate) fn recorded(&self) -> Result<()> {
         let mut reservation = self.0.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("mutation reservation lock poisoned")

@@ -6,7 +6,7 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> i64;
 }
 
-/// Provides system wall-clock time for the production broker.
+/// Provides system wall-clock time for the production session state.
 pub struct SystemClock;
 
 impl Clock for SystemClock {

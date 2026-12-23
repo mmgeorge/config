@@ -300,7 +300,6 @@ pub struct ClaudeProvider {
     runtime_root: PathBuf,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<ClaudeBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
-    preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
     history_admission: Arc<Mutex<()>>,
     history_reservations:
         Arc<Mutex<HashMap<forge_provider_api::ProviderSessionId, Vec<HistoryReservation>>>>,
@@ -336,7 +335,6 @@ impl ClaudeProvider {
             runtime_root,
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
-            preparation: Arc::new(Mutex::new(HashMap::new())),
             history_admission: Arc::new(Mutex::new(())),
             history_reservations: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(AtomicBool::new(true)),
@@ -380,9 +378,16 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         let manifest = match binding {
             Some(id) => {
                 let session = self.binding(id, ProviderOperation::Inspect)?;
-                let manifest = session.state.effective_capabilities().await.ok_or_else(|| {
-                    failure(ProviderOperation::Inspect, ProviderFailureKind::Initialization)
-                })?;
+                let manifest = session
+                    .state
+                    .effective_capabilities()
+                    .await
+                    .ok_or_else(|| {
+                        failure(
+                            ProviderOperation::Inspect,
+                            ProviderFailureKind::Initialization,
+                        )
+                    })?;
                 let selection = session.selection.lock().await;
                 native_agents = session.interactive && selection.native_agents;
                 session.state.ensure_admission(ProviderOperation::Inspect)?;
@@ -392,7 +397,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 crate::REGISTRATION.registration().descriptor(),
             ),
         };
-        Ok(forge_provider_claude_definition::capability_report(manifest, binding, native_agents))
+        Ok(forge_provider_claude_definition::capability_report(
+            manifest,
+            binding,
+            native_agents,
+        ))
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {

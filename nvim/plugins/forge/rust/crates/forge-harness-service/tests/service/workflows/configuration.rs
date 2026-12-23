@@ -12,8 +12,8 @@ async fn clearing_the_sandbox_override_reapplies_the_inherited_default() -> Resu
     let mut descriptor = descriptor();
     descriptor.capability.os_sandbox = true;
     let (peer, _) = forge_test::provider::recording_provider(descriptor);
-    providers.session(crate::with_models(peer)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(peer));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.chat("Count the orchard rows").await?;
     test.wait_idle().await?;
     let resume = ResumeSession {
@@ -53,7 +53,7 @@ async fn first_prompt_persists_and_requests_the_first_concrete_model() -> Result
     let mut older = forge_test::model("atlas-1");
     older.is_default = false;
     providers.session(peer.with_models(vec![forge_test::model("auto"), atlas, older]));
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.chat("Review").await?;
     let saved = test
         .store
@@ -194,8 +194,8 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
             },
         )
     };
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     test.client
         .submit(&test.session, "opening", "First prompt")
@@ -274,8 +274,8 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
             Ok(())
         }
     });
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     test.client
         .rpc(owner, SessionCommand::goal("start", "Resume after stop"))
@@ -313,7 +313,7 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
 }
 
 async fn connected_provider() -> Result<(
-    Test,
+    SessionFixture,
     Arc<forge_test::provider::EventFixtureProvider>,
     Arc<AtomicUsize>,
 )> {
@@ -330,7 +330,7 @@ async fn connected_provider() -> Result<(
             ))
         },
     );
-    crate::with_models(native.clone())?;
+    crate::with_models(native.clone());
     let opens = Arc::new(AtomicUsize::new(0));
     native.with_session_open({
         let opens = opens.clone();
@@ -340,7 +340,7 @@ async fn connected_provider() -> Result<(
         }
     });
     providers.session(native.clone());
-    let test = Test::new().provider(providers).await?;
+    let test = SessionFixture::builder().provider(providers).open().await?;
     Ok((test, native, opens))
 }
 
@@ -442,8 +442,8 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
                 ))
             }
         });
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let submission = test.submit("Keep this submitted request").await?;
     // Complete submission before failing the provider's observation stream.
     release.notify_one();
@@ -495,7 +495,7 @@ use forge_provider_api::{
     ProviderPhase,
 };
 
-fn configuration_provider() -> Result<Arc<forge_test::provider::EventFixtureProvider>> {
+fn configuration_provider() -> Arc<forge_test::provider::EventFixtureProvider> {
     crate::with_models(forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         |_, _, _, _| async { panic!("model configuration must not dispatch a native prompt") },
@@ -506,7 +506,7 @@ fn configuration_provider() -> Result<Arc<forge_test::provider::EventFixtureProv
 async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
     let providers = crate::MockProvider::default();
     let fail_catalog = Arc::new(AtomicBool::new(true));
-    let native = configuration_provider()?;
+    let native = configuration_provider();
     native.with_model_list_answer({
         let fail_catalog = fail_catalog.clone();
         move || {
@@ -527,7 +527,7 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
         }
     });
     providers.session(native);
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     let change = ConfigureSession::default()
         .model("fixture-model")?
@@ -558,9 +558,9 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
 async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_binding() -> Result<()>
 {
     let providers = crate::MockProvider::default();
-    let native = configuration_provider()?;
+    let native = configuration_provider();
     providers.session(native.clone());
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     let change = ConfigureSession::default()
         .model("fixture-model")?

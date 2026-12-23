@@ -1,4 +1,4 @@
-// Proving Send for the broker's nested async futures exceeds the default depth.
+// Checking the session registry's Send and Sync bounds exceeds the default depth.
 #![recursion_limit = "256"]
 // Tests build fixtures and inject storage faults through handles of their own, which the
 // production rule in `clippy.toml` forbids.

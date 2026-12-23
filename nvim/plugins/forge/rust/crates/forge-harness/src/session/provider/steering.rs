@@ -162,7 +162,8 @@ impl SteeringLane {
     /// Maximum number of ordinary controls owned by an active turn.
     pub(crate) const CAPACITY: usize = MAX_STEERING_REQUESTS;
 
-    /// Reports whether a provider turn or Harness continuation owns the input receiver.
+    /// Check whether a provider turn or Harness continuation owns the input receiver.
+    #[cfg(test)]
     pub(crate) fn is_active(&self) -> bool {
         self.state
             .lock()
@@ -290,7 +291,7 @@ impl SteerCommand {
         use forge_provider_api::forge::TurnKind;
         if record.transient() {
             if let Some(completion) = self.completion.take() {
-                let _ = completion.send(Err(ProviderError::NotConsumed));
+                let _ = completion.send(Err(ProviderError::InputNotConsumed(None)));
             }
             return Ok(None);
         }
@@ -312,7 +313,7 @@ impl SteerCommand {
             "deferred user steer crossed native dispatch"
         );
         if let Some(completion) = self.completion.take() {
-            let _ = completion.send(Err(ProviderError::NotConsumed));
+            let _ = completion.send(Err(ProviderError::InputNotConsumed(None)));
         }
         Ok(None)
     }
@@ -320,7 +321,7 @@ impl SteerCommand {
     /// Release a terminal owner's undispatched input without authorizing automatic replay.
     pub(crate) async fn cancel_undispatched(self) -> Result<()> {
         if let Some(submission) = self.input.submission() {
-            submission.persist(|submission| submission.cancel()).await?;
+            submission.cancel()?;
         }
         self.complete(Err(ProviderError::Cancelled.into())).await;
         Ok(())
@@ -405,10 +406,7 @@ impl SteerCommand {
             Err(error) => {
                 let not_consumed =
                     if let crate::error::HarnessError::ProviderError(error) = error.kind() {
-                        matches!(
-                            error.outcome(),
-                            ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
-                        )
+                        matches!(error.outcome(), ProviderError::InputNotConsumed(_))
                     } else {
                         false
                     };
@@ -458,10 +456,7 @@ impl SteerCommand {
             && let Some(submission) = self.input.submission()
         {
             let failure = super::lifecycle_error::display(error);
-            if let Err(persist) = submission
-                .persist(move |submission| submission.failed(failure))
-                .await
-            {
+            if let Err(persist) = submission.failed(failure) {
                 result = result.map_err(|original| {
                     original.with_secondary(persist.context("record failed steering"))
                 });
@@ -471,45 +466,7 @@ impl SteerCommand {
             && !matches!(self.input, SteeringInput::TaskNotice { .. })
             && let Some(event_sink) = self.event_sink.take()
         {
-            let publication = async {
-                let receipt = self
-                    .input
-                    .submission()
-                    .context("successful steering requires its journal receipt")?;
-                let record = receipt.record()?;
-                let (scope, delivery) = record
-                    .steering_target()
-                    .context("accepted steering has no recorded delivery target")?;
-                // A deferred input starts a successor invocation. Its journal, rather than
-                // the original receiver's sink, owns the accepted input's transcript boundary.
-                let event_sink = if event_sink.invocation_scope()? == scope {
-                    event_sink
-                } else {
-                    event_sink.successor_invocation_sink(scope)?
-                };
-                let presentation = match self.input.task_start().cloned() {
-                    Some(start) => super::session_execution::InputPresentation::TaskStarted {
-                        start,
-                        prompt: self.input.text().to_owned(),
-                    },
-                    None => {
-                        use super::session_execution::InputPresentation;
-                        InputPresentation::Message {
-                            turn: record.request.input.turn().clone(),
-                            text: self.input.text().to_owned(),
-                            delivery,
-                        }
-                    }
-                };
-                event_sink
-                    .send_acceptance(scope.clone(), receipt, presentation)
-                    .await?;
-                Ok::<(), crate::error::HarnessError>(())
-            }
-            .await;
-            if let Err(error) = publication {
-                result = Err(error);
-            }
+            result = self.publish_acceptance(event_sink);
         }
         if let Some(completion) = self.completion.take() {
             let _ = completion.send(result.map_err(|error| {
@@ -519,6 +476,38 @@ impl SteerCommand {
                 )
             }));
         }
+    }
+    /// Publish the committed input under the invocation recorded in its journal.
+    fn publish_acceptance(&self, event_sink: super::HarnessEventSink) -> Result<()> {
+        use super::events::InputPresentation;
+        let receipt = self
+            .input
+            .submission()
+            .context("successful steering requires its journal receipt")?;
+        let record = receipt.record()?;
+        let (scope, delivery) = record
+            .current_steering_attempt()
+            .context("accepted steering has no recorded delivery target")?;
+        // A deferred input starts a successor invocation. Its journal, rather than
+        // the original receiver's sink, owns the accepted input's transcript boundary.
+        let event_sink = if event_sink.invocation_scope()? == scope {
+            event_sink
+        } else {
+            event_sink.successor_invocation_sink(scope)?
+        };
+        let presentation = match self.input.task_start().cloned() {
+            Some(start) => InputPresentation::TaskStarted {
+                start,
+                prompt: self.input.text().to_owned(),
+            },
+            None => InputPresentation::Message {
+                turn: record.request.input.turn().clone(),
+                text: self.input.text().to_owned(),
+                delivery,
+            },
+        };
+        event_sink.send_acceptance(scope.clone(), receipt, presentation)?;
+        Ok(())
     }
 }
 
@@ -554,10 +543,10 @@ impl Drop for SteerCommand {
 
 /// Prove local rejection without fabricating a provider continuation capability.
 fn not_admitted() -> ProviderError {
-    ProviderError::PreparationFailed(Box::new(ProviderError::from(
+    ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from(
         forge_provider_api::ProviderFailure::new(
             forge_provider_api::ProviderOperation::TurnSteer,
             forge_provider_api::ProviderFailureKind::Rejected,
         ),
-    )))
+    ))))
 }

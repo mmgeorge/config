@@ -37,7 +37,7 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
 
 #[tokio::test]
 async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     // Let startup commit the provider binding before configuring the session.
     test.chat("Open without reporting context usage").await?;
     test.wait_idle().await?;
@@ -88,9 +88,10 @@ fn workspace() -> Result<tempfile::TempDir> {
 async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut receiver = providers.session_controls();
-    let mut test = Test::new()
+    let mut test = SessionFixture::builder()
         .provider(providers)
         .state(TestState::from(workspace()?))
+        .open()
         .await?;
     let control = receiver.recv().await.context("missing mock controls")?;
     test.client
@@ -158,7 +159,10 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
 
 #[tokio::test]
 async fn workspace_edits_are_frozen_separately_from_provider_changes() -> Result<()> {
-    let mut test = Test::new().state(TestState::from(workspace()?)).await?;
+    let mut test = SessionFixture::builder()
+        .state(TestState::from(workspace()?))
+        .open()
+        .await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -228,7 +232,7 @@ async fn unsupported_native_rewind_preserves_the_saved_conversation() -> Result<
             ))
         },
     );
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let (session, store) = client.open_with(request).await?;
     let session = session.as_str();
     client.submit(session, "first", "Retain me").await?;
@@ -317,7 +321,10 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
             second_call,
         ),
     ] {
-        let mut test = Test::new().state(state.clone()).await?;
+        let mut test = SessionFixture::builder()
+            .state(state.clone())
+            .open()
+            .await?;
         assert_eq!(
             &test.session,
             session.get_or_insert_with(|| test.session.clone())

@@ -1,5 +1,5 @@
 //! Operate on disposable history through fixture-owned failure and seeding boundaries.
-use crate::Test;
+use crate::SessionFixture;
 use forge_harness::error::{Context, Result};
 use forge_harness::history::{objects, state};
 use forge_harness::session::checks::CheckRun;
@@ -14,7 +14,7 @@ use std::path::Path;
 
 pub mod seed;
 
-impl Test {
+impl SessionFixture {
     /// Refuse matching writes until the fixture restores the writer or falls out of scope.
     pub fn reject_write(&self, failure: WriteFailure) -> Result<RejectedWrite> {
         failure.install(self.state.path().join("data"))
@@ -142,7 +142,7 @@ pub fn seed_malformed_pending_receipt(data: &Path, session: &str) -> Result<()> 
     Ok(())
 }
 
-impl Test {
+impl SessionFixture {
     /// An unreadable neighboring body detects accidental eager hydration.
     pub fn seed_paged_notice(&self, source: &str) -> Result<()> {
         let connection = archive(&self.state.path().join("data"))?;

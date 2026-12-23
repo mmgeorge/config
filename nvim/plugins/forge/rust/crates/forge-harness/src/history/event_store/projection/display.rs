@@ -1,5 +1,7 @@
 //! Render saved exchange rows and their pinned text ranges.
+
 use crate::clock::{Clock as _, SystemClock};
+use crate::session::presentation::saved_diff::DiffSource;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -143,13 +145,13 @@ pub(super) struct DisplayReader<'snapshot> {
 
 /// Width and permissions for projecting one viewer's saved timeline.
 #[derive(Clone, Copy)]
-pub(super) struct DisplayView<'viewer> {
+pub(crate) struct DisplayView<'viewer> {
     /// Session whose saved rows grant visibility of actions.
-    pub(super) session_id: &'viewer str,
+    pub(crate) session_id: &'viewer str,
     /// Presentation profile for the active document.
-    pub(super) width: &'viewer WidthProfile,
+    pub(crate) width: &'viewer WidthProfile,
     /// Effective token display preference.
-    pub(super) heading_display: HeadingDisplay,
+    pub(crate) heading_display: HeadingDisplay,
 }
 
 struct OrderedThoughtRow {
@@ -1602,35 +1604,36 @@ fn workspace_results(
                     .try_into()?,
             })
         };
-    let edits =
-        if let Some(files) = summary.edit_file_count {
-            let action = summary.edit_object_id.as_ref().map(|object_id| {
-                TranscriptAction::ProviderChanges {
-                    source: crate::history::IndexedFileChanges::reported(
-                        viewing_session_id,
-                        summary.exchange_id,
-                        object_id.clone(),
-                    ),
-                }
+    let edits = if let Some(files) = summary.edit_file_count {
+        let action = summary
+            .edit_object_id
+            .as_ref()
+            .map(|object_id| TranscriptAction::Diff {
+                source: DiffSource::Reported(crate::history::IndexedFileChanges::reported(
+                    viewing_session_id,
+                    summary.exchange_id,
+                    object_id.clone(),
+                )),
+                syntax: false,
             });
-            let comparison = match summary.edit_comparison.as_deref() {
-                _ if files > 0 && action.is_none() => EditComparison::Incomplete,
-                Some("matches") => EditComparison::Matches,
-                Some("differs") => EditComparison::Differs,
-                _ => EditComparison::Incomplete,
-            };
-            Some(Edits {
-                stats: stats(
-                    files,
-                    summary.edit_added_line_count,
-                    summary.edit_deleted_line_count,
-                )?,
-                comparison,
-                action,
-            })
-        } else {
-            None
+        let comparison = match summary.edit_comparison.as_deref() {
+            _ if files > 0 && action.is_none() => EditComparison::Incomplete,
+            Some("matches") => EditComparison::Matches,
+            Some("differs") => EditComparison::Differs,
+            _ => EditComparison::Incomplete,
         };
+        Some(Edits {
+            stats: stats(
+                files,
+                summary.edit_added_line_count,
+                summary.edit_deleted_line_count,
+            )?,
+            comparison,
+            action,
+        })
+    } else {
+        None
+    };
     ensure!(
         summary.file_edits_unavailable_reason.is_some() == summary.file_edits_diagnostic.is_some(),
         "checkpoint summary has incomplete failure details"
@@ -1652,13 +1655,14 @@ fn workspace_results(
                 summary.file_added_line_count,
                 summary.file_deleted_line_count,
             )?,
-            action: TranscriptAction::CheckpointDiff {
-                source: IndexedCheckpointDiff::new(
+            action: TranscriptAction::Diff {
+                source: DiffSource::Checkpoint(IndexedCheckpointDiff::new(
                     &exchange.session_id,
                     summary.exchange_id,
                     before,
                     after,
-                ),
+                )),
+                syntax: false,
             },
             suffix: "",
         }
@@ -1836,12 +1840,13 @@ pub(in crate::history::event_store) fn render_notice(
             plan_id: plan_id.clone(),
             revision: Some(*revision),
         }),
-        NoticeKind::HostFileChange(artifact_id) => Some(TranscriptAction::ProviderChanges {
-            source: crate::history::IndexedFileChanges::saved_host(
+        NoticeKind::HostFileChange(artifact_id) => Some(TranscriptAction::Diff {
+            source: DiffSource::Reported(crate::history::IndexedFileChanges::saved_host(
                 session_id,
                 notice.id,
                 *artifact_id,
-            ),
+            )),
+            syntax: false,
         }),
         NoticeKind::ImplementationReport(_) => {
             exchange_id.map(crate::session::planning::implementation_report::review_action)

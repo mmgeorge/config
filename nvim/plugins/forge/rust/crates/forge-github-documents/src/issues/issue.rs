@@ -2,7 +2,7 @@ use crate::draft::DraftFields;
 use crate::issues::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, EditableRegion, TextPosition, TextRange},
-    document::{BufferDocument, LocalEditPreparation, PreparedLocalEdit},
+    document::{BufferDocument, EditDecision, ValidatedEdit},
     editable::{EditAcknowledgement, LocalEdit},
     identity::{BlockId, DocumentId, RegionId, RegionRevision},
     patch::{BufferPatch, BufferSnapshot},
@@ -78,7 +78,7 @@ pub struct IssueFieldState {
 
 pub struct PreparedIssueEdit<'document> {
     field: forge_buffer::edit::PreparedRegionEdit<'document>,
-    buffer: Box<PreparedLocalEdit<'document>>,
+    buffer: Box<ValidatedEdit<'document>>,
     payload: DraftFields,
 }
 impl PreparedIssueEdit<'_> {
@@ -511,15 +511,15 @@ impl IssueDocument {
                 "issue scalar field exceeds its single-row bound"
             );
         }
-        let prepared = match self.buffer.prepare_local_edit(LocalEdit {
+        let prepared = match self.buffer.validate_local_edit(LocalEdit {
             document: edit.document.clone(),
             region: edit.region.clone(),
             base: edit.base,
             sequence: edit.sequence,
             text: BufferText::from_rows(edit.text.split('\n'))?,
         })? {
-            LocalEditPreparation::Prepared(prepared) => prepared,
-            LocalEditPreparation::Rejected(failure) => {
+            EditDecision::Ready(prepared) => prepared,
+            EditDecision::Rejected(failure) => {
                 crate::issues::error::bail!("issue document rejected local edit: {failure:?}")
             }
         };

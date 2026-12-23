@@ -1,4 +1,4 @@
-use super::super::{HarnessBroker, InitializeRequest, ProviderEvent, ProviderLaunch};
+use super::super::{InitializeRequest, ProviderEvent, ProviderLaunch, SessionState};
 use super::FixedClock;
 use std::path::Path;
 /// Create normalized completed message observations for a supplied turn.
@@ -16,7 +16,7 @@ pub(super) fn completed_message(
     )
 }
 
-/// Create a plain workspace directory holding the seed file. The broker opens a non-Git workspace
+/// Create a plain workspace directory holding the seed file. The session state opens a non-Git workspace
 /// without checkpoints, so tests that do not exercise checkpoints, rollback, or workspace changes
 /// avoid every Git process launch.
 pub(in crate::session::state) fn repository() -> tempfile::TempDir {
@@ -33,13 +33,13 @@ pub(in crate::session::state) fn repository() -> tempfile::TempDir {
 pub(crate) use forge_test_support::git_repository;
 
 /// Open a mock-backed owner with a fixed clock and no check commands.
-pub(in crate::session::state) fn fixture_broker(
+pub(in crate::session::state) fn fixture_state(
     repository: &Path,
     data_root: &Path,
-) -> HarnessBroker {
+) -> SessionState {
     crate::session::checks::configure_fixture(repository);
-    HarnessBroker::initialize_with_clock(
-        forge_test::provider::catalog(),
+    SessionState::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -50,7 +50,7 @@ pub(in crate::session::state) fn fixture_broker(
             workspace: repository.to_string_lossy().into_owned(),
             client_id: "planning-question-client".into(),
             provider: ProviderLaunch {
-                kind: forge_test::provider::catalog()
+                kind: forge_provider_fixtures::catalog()
                     .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],

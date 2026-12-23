@@ -28,7 +28,7 @@ use super::super::{
     activity, check::record as check, exchange::ExchangeOwner, notice,
     question::display as question,
 };
-use super::{Body, DocumentBodyPage, display};
+use super::{Body, DisplayView, DocumentBodyPage, HistorySource, display};
 
 impl SqliteStore {
     /// Project the recorded timeline and resolve an optional focus by its owning exchange and stream.
@@ -54,7 +54,16 @@ impl SqliteStore {
         focus: Option<(&str, &str)>,
     ) -> Result<SavedTranscriptSource> {
         self.read_snapshot(|| {
-            let page = self.collapsed_document(session_id, width, heading_display, false)?;
+            let page = self.history_window(
+                DisplayView {
+                    session_id,
+                    width,
+                    heading_display,
+                },
+                HistorySource::Recorded,
+                None,
+                None,
+            )?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);

@@ -1,4 +1,4 @@
-//! Retain and finalize an older exchange without borrowing the broker across I/O.
+//! Retain and finalize an older exchange without borrowing the session state across I/O.
 use super::*;
 
 pub(crate) struct PriorFinalization {
@@ -59,7 +59,7 @@ impl PriorInitialJob {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture the older exchange and retain its settlement fence.
     pub(crate) fn begin_prior_finalization(&mut self) -> Result<Option<PriorFinalization>> {
         let Some(exchange) = self.owner_finalizing_exchange()? else {
@@ -226,7 +226,7 @@ impl HarnessBroker {
                 .observed_children
                 .settled_children(&state.exchange.id)?;
             let store = &mut self.store;
-            state.exchange.commit_finish(outcome, now_ms, |closed, _| {
+            state.exchange.commit_finish(outcome, now_ms, |closed| {
                 if task_close {
                     store.exchange_close_commit_with_children(
                         closed,

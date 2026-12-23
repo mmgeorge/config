@@ -23,29 +23,15 @@ impl SqliteStore {
     }
 
     /// Read lifecycle and tool facts without opening message bodies.
-    pub(in crate::history) fn load_event_exchange_metadata(
-        &self,
-        id: &str,
-    ) -> Result<Option<Exchange>> {
+    pub(crate) fn load_exchange_metadata(&self, id: &str) -> Result<Option<Exchange>> {
         self.read_snapshot(|| {
             load(&self.connection, id, Some(&self.data_root), false)
                 .map_err(crate::HarnessError::from)
         })
     }
 
-    /// Read a saved exchange and its message bodies.
-    pub(crate) fn load_event_exchange_with_message_nodes(
-        &self,
-        id: &str,
-    ) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| {
-            load(&self.connection, id, Some(&self.data_root), true)
-                .map_err(crate::HarnessError::from)
-        })
-    }
-
     /// Read the saved exchange opened by the requested input.
-    pub(in crate::history) fn load_event_input_exchange(
+    pub(crate) fn load_input_exchange(
         &self,
         session: &str,
         input: &str,

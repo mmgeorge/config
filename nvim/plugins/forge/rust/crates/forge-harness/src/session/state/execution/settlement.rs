@@ -226,7 +226,7 @@ impl ForegroundFinalization {
     /// Advance only after the effects have been applied and their presentation delivered.
     pub(crate) fn effects_delivered(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         runtime: &mut ExchangeRuntime,
         exchange: &mut Exchange,
         outcome: crate::session::ExchangeOutcome,
@@ -238,12 +238,13 @@ impl ForegroundFinalization {
         );
         self.settlement.validate_effects_settled()?;
         self.events
-            .extend(broker.retire_foreground_observations(&exchange.id)?);
-        if outcome == crate::session::ExchangeOutcome::Interrupted && broker.provider.session_lost()
+            .extend(session_state.retire_foreground_observations(&exchange.id)?);
+        if outcome == crate::session::ExchangeOutcome::Interrupted
+            && session_state.provider_runtime.provider.session_lost()
         {
-            broker.retire_stopped_questions(Some(&exchange.id))?;
-            exchange.settle_running_turns(outcome, broker.clock.now_ms())?;
-            let (_, events) = broker.owner_cancel_local(None)?;
+            session_state.retire_stopped_questions(Some(&exchange.id))?;
+            exchange.settle_running_turns(outcome, session_state.clock.now_ms())?;
+            let (_, events) = session_state.owner_cancel_local(None)?;
             self.events.extend(events);
         }
         if outcome == crate::session::ExchangeOutcome::Cancelled
@@ -253,25 +254,25 @@ impl ForegroundFinalization {
                 self.phase = FinalizationPhase::InitialCheckpoint;
                 return Ok(ForegroundAction::Wait);
             }
-            return self.settle_collected_restart(broker, exchange);
+            return self.settle_collected_restart(session_state, exchange);
         }
         if outcome == crate::session::ExchangeOutcome::Cancelled {
             if matches!(self.collection, Some(ForegroundCollection::Cancel(_))) {
-                broker.interrupt_chat_questions(&exchange.id)?;
+                session_state.interrupt_chat_questions(&exchange.id)?;
             } else {
-                broker.retire_stopped_questions(Some(&exchange.id))?;
+                session_state.retire_stopped_questions(Some(&exchange.id))?;
             }
         } else if outcome == crate::session::ExchangeOutcome::Complete
-            && broker
+            && session_state
                 .questions
                 .has_required_exchange_work(&exchange.id, delivered_question_replies)?
         {
             // A detached answer can arrive before the native turn releases its required question.
             exchange.set_awaiting_input(true);
             {
-                let patch = broker.present_clock_stop(exchange)?;
+                let patch = session_state.present_clock_stop(exchange)?;
                 if !patch.is_empty() {
-                    self.events.push(broker.event(
+                    self.events.push(session_state.event(
                         forge_protocol::contract::SessionEventName::DocumentChanged,
                         patch.notification(),
                     )?);
@@ -285,12 +286,12 @@ impl ForegroundFinalization {
         if exchange.state() == ExchangeState::Running
             && outcome == crate::session::ExchangeOutcome::Complete
             && self.collection.is_none()
-            && broker.exchange_has_outstanding_deliverables(&exchange.id)?
+            && session_state.exchange_has_outstanding_deliverables(&exchange.id)?
         {
             // The open exchange owns delivery while the completed turn releases execution.
-            let patch = broker.present_clock_stop(exchange)?;
+            let patch = session_state.present_clock_stop(exchange)?;
             if !patch.is_empty() {
-                self.events.push(broker.event(
+                self.events.push(session_state.event(
                     forge_protocol::contract::SessionEventName::DocumentChanged,
                     patch.notification(),
                 )?);
@@ -326,7 +327,7 @@ impl ForegroundFinalization {
                     | crate::session::ExchangeOutcome::Interrupted
             )
         {
-            broker.persist_finalization_entry(exchange, outcome, broker.clock.now_ms())?;
+            exchange.begin_finalization(outcome, session_state.clock.now_ms())?;
         }
         if outcome == crate::session::ExchangeOutcome::Cancelled && runtime.tools_blocked() {
             runtime
@@ -345,13 +346,13 @@ impl ForegroundFinalization {
             self.phase = FinalizationPhase::InitialCheckpoint;
             return Ok(ForegroundAction::Wait);
         }
-        self.prepare_checkpoint(broker, exchange)
+        self.prepare_checkpoint(session_state, exchange)
     }
 
     /// Commit the completed initial barrier before starting final capture.
     pub(crate) fn initial_checkpoint_completed(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         runtime: &mut ExchangeRuntime,
         exchange: &mut Exchange,
         result: Result<crate::session::checkpoints::CheckpointRecord>,
@@ -359,56 +360,56 @@ impl ForegroundFinalization {
         // Baseline capture races native completion and host publication. Consume its
         // result immediately even when finalization has not reached its waiting phase.
         let waiting = self.phase == FinalizationPhase::InitialCheckpoint;
-        broker.finish_initial_checkpoint(runtime, exchange, result)?;
+        session_state.finish_initial_checkpoint(runtime, exchange, result)?;
         if !waiting {
             return Ok(ForegroundAction::Wait);
         }
         if matches!(self.outcome, Err(ProviderError::Cancelled))
             && self.collection == Some(ForegroundCollection::Restart)
         {
-            return self.settle_collected_restart(broker, exchange);
+            return self.settle_collected_restart(session_state, exchange);
         }
-        self.prepare_checkpoint(broker, exchange)
+        self.prepare_checkpoint(session_state, exchange)
     }
 
     /// Keep the original checkpoint and exchange open for the configuration continuation.
     fn settle_collected_restart(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         exchange: &mut Exchange,
     ) -> Result<ForegroundAction> {
-        let now_ms = broker.clock.now_ms();
+        let now_ms = session_state.clock.now_ms();
         let previous_clock = exchange.clock;
         exchange.pause_for_restart(now_ms)?;
         {
-            broker
+            session_state
                 .store
                 .save_event_restart_pause(exchange, previous_clock, now_ms)?;
         }
         if let Some(replaced) = exchange.turn.len().checked_sub(1) {
             exchange.retire_responses_through(replaced);
-            let patch = broker.reconcile_committed_live_interaction(exchange)?;
+            let patch = session_state.reconcile_committed_live_interaction(exchange)?;
             if !patch.is_empty() {
-                self.events.push(broker.event(
+                self.events.push(session_state.event(
                     forge_protocol::contract::SessionEventName::DocumentChanged,
                     patch.notification(),
                 )?);
             }
         }
-        broker.save_session_completion_metadata()?;
+        session_state.save_session_completion_metadata()?;
         self.phase = FinalizationPhase::Checks;
         Ok(ForegroundAction::Wait)
     }
 
     fn prepare_checkpoint(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         exchange: &mut Exchange,
     ) -> Result<ForegroundAction> {
         exchange
             .finalization_outcome()
             .context("exchange has no finalization outcome")?;
-        if broker.checkpoint.is_none() {
+        if session_state.checkpoint.is_none() {
             let mut changes = crate::session::ProviderDiffBuilder::default();
             changes.record(exchange);
             exchange.attributed_diff_text = changes.finish();
@@ -420,7 +421,7 @@ impl ForegroundFinalization {
 
     pub(crate) fn checkpoint_completed(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         exchange: &mut Exchange,
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
@@ -432,7 +433,8 @@ impl ForegroundFinalization {
         );
         let unavailable = match result {
             Ok(capture) => {
-                self.closing_checkpoint = broker.stage_final_checkpoint(exchange, capture)?;
+                self.closing_checkpoint =
+                    session_state.stage_final_checkpoint(exchange, capture)?;
                 self.closing_checkpoint
                     .is_none()
                     .then_some(FinalCheckpointCommit::Stale)
@@ -599,7 +601,7 @@ fn running_background_terminal(exchange: &Exchange) -> bool {
     exchange.has_running_background_terminals()
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Preserve a definite failed native result independently from its recorded terminal intent.
     pub(super) fn reject_terminal_requests(
         &mut self,
@@ -1095,7 +1097,8 @@ impl HarnessBroker {
                             PromptMode::Chat,
                         )?;
                         let applied = AppliedProviderEvent::Timeline(
-                            self.reconcile_committed_live_interaction(interaction)?,
+                            self.reconcile_committed_live_interaction(interaction)?
+                                .into_change(),
                         );
                         let delivery = self.prepare_provider_delivery(applied)?;
                         finalization.repair_request = Some(request);
@@ -1435,7 +1438,7 @@ impl HarnessBroker {
                     if let Some(warning) = unknown_outcome_warning(interaction.record())? {
                         admission.events.push(warning);
                     }
-                    if let Some(PreparedResponse::Success(_, CommandReply::Prompt(receipt))) =
+                    if let Some(PreparedResponse::Success(CommandReply::Prompt(receipt))) =
                         finalization.prepared_response.as_mut()
                     {
                         receipt.exchange.state = interaction.record().state();
@@ -1744,7 +1747,7 @@ impl HarnessBroker {
         let (checks, action) = if admission.automatic_check_owner.is_some()
             || finalization.collection.is_some()
             || transaction.pending_execution_phase.is_some()
-            || self.provider.session_lost()
+            || self.provider_runtime.provider.session_lost()
             || self.requires_explicit_continuation(interaction)?
             || matches!(
                 finalization.outcome,
@@ -1819,9 +1822,10 @@ impl HarnessBroker {
                 if matches!(
                     finalization.outcome,
                     Err(ProviderError::Interrupted | ProviderError::Cancelled)
-                ) && self.provider.session_lost()
+                ) && self.provider_runtime.provider.session_lost()
                 {
-                    requirement = SettlementRequirement::LostBinding(self.provider.clone());
+                    requirement =
+                        SettlementRequirement::LostBinding(self.provider_runtime.provider.clone());
                 }
                 // Retention preserves event ownership, never a pending input reply.
                 // End admission before draining so no command can enter the retired lane.
@@ -1910,7 +1914,7 @@ impl HarnessBroker {
         )
     }
 
-    /// Advance automatic checks without retaining the broker during discovery or execution.
+    /// Advance automatic checks without retaining the session state during discovery or execution.
     fn apply_final_check_action(
         &mut self,
         finalization: &mut ForegroundFinalization,
@@ -1978,7 +1982,7 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         if finalization.mode != PromptMode::Background
             && finalization.collection.is_none()
-            && !self.provider.session_lost()
+            && !self.provider_runtime.provider.session_lost()
             && finalization.closing_outcome != Some(crate::session::ExchangeOutcome::Unknown)
             && !matches!(
                 finalization.outcome,
@@ -2017,7 +2021,7 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         self.refresh_input_schedule()?;
         let response = if matches!(finalization.outcome, Err(ProviderError::Interrupted)) {
-            let (code, message) = if self.provider.session_lost() {
+            let (code, message) = if self.provider_runtime.provider.session_lost() {
                 ("provider_session_lost", "Provider session binding was lost")
             } else {
                 ("turn_interrupted", "Provider turn interrupted")
@@ -2036,9 +2040,8 @@ impl HarnessBroker {
             };
             PreparedResponse::Failure(Response::failure(request_id, code, message))
         } else {
-            PreparedResponse::Success(request_id, value)
+            PreparedResponse::Success(value)
         };
-        self.timeline_reconciled_after_dispatch = false;
         let exchange = self.owner_current_exchange()?;
         let linked_diff = match (&exchange, &self.workspace_kind, self.session.purpose) {
             (
@@ -2059,7 +2062,8 @@ impl HarnessBroker {
             Some(exchange) => self.publish_retained_root_status(&exchange)?,
             None => self.publish_idle_status()?,
         };
-        let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
+        let mut delivery =
+            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
         events.append(&mut delivery.events);
         delivery.events = events;
         finalization.prepared_response = Some(response);
@@ -2307,7 +2311,7 @@ impl HarnessBroker {
         self.schedule_remaining_host_effects(finalization, interaction)
     }
 
-    /// Capture goal evidence outside the broker and retain its per-turn receipt.
+    /// Capture goal evidence outside the session state and retain its per-turn receipt.
     fn schedule_remaining_host_effects(
         &mut self,
         finalization: &mut ForegroundFinalization,
@@ -2806,9 +2810,7 @@ mod cancellation_tests {
     async fn indexed_mock_exchange_closes_after_interrupted_check_and_native_ack() -> Result<()> {
         use crate::history::test::event_history;
         use crate::session::checks::{CheckState, ConfigSnapshot};
-        use crate::session::provider::{
-            mock_response::MockResponseCommand, session_execution::QueueItem,
-        };
+        use crate::session::provider::{events::QueueItem, mock_response::MockResponseCommand};
         use forge_provider_api::testing::{
             TestInputAcceptance, TestPromptScript, TestPromptTerminal,
         };
@@ -2816,17 +2818,18 @@ mod cancellation_tests {
         let workspace = crate::session::state::test::repository();
         let data = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(workspace.path());
-        let mut broker = HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let mut session_state = SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             crate::session::state::test::initialize_request(
                 workspace.path(),
                 data.path(),
                 "indexed-check-owner",
             ),
         )?;
-        let id = broker.session.id.clone();
-        broker.checkpoint = None;
-        broker
+        let id = session_state.session.id.clone();
+        session_state.checkpoint = None;
+        session_state
+            .provider_runtime
             .provider
             .mock_response_control()
             .context("mock provider control")?
@@ -2843,7 +2846,7 @@ mod cancellation_tests {
             .await?;
 
         let (publication, _updates) = publication::channel();
-        let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
+        let TurnTransaction::Admitting(mut admission) = session_state.begin_foreground_dispatch(
             Request::new(
                 1,
                 "session.active.prompt.submit",
@@ -2854,18 +2857,19 @@ mod cancellation_tests {
         else {
             crate::error::bail!("fixture did not admit a prompt");
         };
-        let mut staged = broker.stage_foreground_interaction(
+        let mut staged = session_state.stage_foreground_interaction(
             "finish",
             PromptMode::Chat,
             Some(&ExchangeAdmission::chat("finish".into())),
             ProviderInput::from_user_text("finish"),
         )?;
-        broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
-        let engine = broker
+        session_state.begin_exchange_runtime(&mut staged.exchange, session_state.clock.now_ms())?;
+        let engine = session_state
             .execution_registry()
             .owner(crate::session::provider::ThreadOwner::root(&id))
             .await?;
-        let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
+        let mut transaction =
+            session_state.construct_foreground_transaction(&mut Some(staged), engine)?;
 
         let exchange_id = transaction.state.interaction.record().id.clone();
         let mut check =
@@ -2881,7 +2885,12 @@ mod cancellation_tests {
             task_overrides: Default::default(),
             changed_files: Vec::new(),
         });
-        assert!(broker.store.event_check_write(&check, None)?.is_some());
+        assert!(
+            session_state
+                .store
+                .event_check_write(&check, None)?
+                .is_some()
+        );
 
         let attempt = transaction
             .native
@@ -2893,12 +2902,12 @@ mod cancellation_tests {
             crate::error::bail!("mock attempt was stale");
         };
         let outcome = (*outcome)?;
-        broker.collect_foreground_observations(&mut transaction)?;
+        session_state.collect_foreground_observations(&mut transaction)?;
         while let Some(observation) = transaction.pending_session_observations.pop_front() {
             if matches!(&observation, QueueItem::Event(crate::session::provider::HarnessEvent::Native { event, .. })
                 if matches!(event.as_ref(), forge_provider_api::ProviderEvent::Turn { .. }))
             {
-                broker
+                session_state
                     .apply_foreground_observation(&mut transaction, observation)?
                     .deliver()
                     .await?;
@@ -2925,7 +2934,7 @@ mod cancellation_tests {
         );
         finalization.phase = FinalizationPhase::AwaitingPublication;
         transaction.state.interaction.effects_delivered(
-            &mut broker,
+            &mut session_state,
             &mut finalization,
             transaction.state.runtime.as_mut().context("no runtime")?,
             crate::session::ExchangeOutcome::Complete,
@@ -2946,7 +2955,7 @@ mod cancellation_tests {
         );
         check.state = CheckState::Interrupted;
         check.completed_at_ms = Some(3);
-        broker.store.event_check_write(&check, None)?;
+        session_state.store.event_check_write(&check, None)?;
         assert_eq!(
             reopened
                 .load_exchange(&exchange_id)?
@@ -2959,7 +2968,8 @@ mod cancellation_tests {
             crate::session::command::CancelledInputPolicy::Retain,
         ));
         transaction.finalization = Some(finalization);
-        let action = broker.prepare_foreground_final_checks(&mut transaction, &mut admission)?;
+        let action =
+            session_state.prepare_foreground_final_checks(&mut transaction, &mut admission)?;
         let mut dispatch = TurnTransaction::Finalizing {
             transaction: Box::new(transaction),
             admission,
@@ -2970,12 +2980,12 @@ mod cancellation_tests {
             crate::error::bail!("check interruption did not prepare final publication");
         };
         let events = publication.deliver().await?;
-        broker.step_foreground(
+        session_state.step_foreground(
             &mut dispatch,
             ForegroundSignal::FinalResponsePublished(Ok(events), None),
         )?;
         let ForegroundAction::Effect(commit @ ForegroundJob::SettlementCommit { .. }) =
-            broker.step_foreground(&mut dispatch, ForegroundSignal::PublicationDrained)?
+            session_state.step_foreground(&mut dispatch, ForegroundSignal::PublicationDrained)?
         else {
             crate::error::bail!("final publication did not request native settlement");
         };
@@ -2999,7 +3009,7 @@ mod cancellation_tests {
             ExchangeState::Running
         );
         assert!(matches!(
-            broker.step_foreground(&mut dispatch, acknowledged)?,
+            session_state.step_foreground(&mut dispatch, acknowledged)?,
             ForegroundAction::Finish
         ));
         drop(reopened);
@@ -3023,7 +3033,7 @@ mod cancellation_tests {
 
     /// Build a finalizing mock-provider foreground without starting any native work.
     async fn finalizing_fixture() -> Result<(
-        HarnessBroker,
+        SessionState,
         ForegroundTransaction,
         Box<ForegroundAdmission>,
         tempfile::TempDir,
@@ -3031,10 +3041,11 @@ mod cancellation_tests {
     )> {
         let workspace = crate::session::state::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = crate::session::state::test::fixture_broker(workspace.path(), data.path());
-        broker.checkpoint = None;
+        let mut session_state =
+            crate::session::state::test::fixture_state(workspace.path(), data.path());
+        session_state.checkpoint = None;
         let (publication, _updates) = publication::channel();
-        let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
+        let TurnTransaction::Admitting(admission) = session_state.begin_foreground_dispatch(
             Request::new(
                 1,
                 "session.active.prompt.submit",
@@ -3045,21 +3056,22 @@ mod cancellation_tests {
         else {
             crate::error::bail!("fixture did not admit a prompt")
         };
-        let mut staged = broker.stage_foreground_interaction(
+        let mut staged = session_state.stage_foreground_interaction(
             "finish",
             PromptMode::Chat,
             Some(&ExchangeAdmission::chat("finish".into())),
             ProviderInput::from_user_text("finish"),
         )?;
-        broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
-        let engine = broker
+        session_state.begin_exchange_runtime(&mut staged.exchange, session_state.clock.now_ms())?;
+        let engine = session_state
             .execution_registry()
             .owner(crate::session::provider::ThreadOwner::root(
-                &broker.session.id,
+                &session_state.session.id,
             ))
             .await?;
-        let transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
-        Ok((broker, transaction, admission, workspace, data))
+        let transaction =
+            session_state.construct_foreground_transaction(&mut Some(staged), engine)?;
+        Ok((session_state, transaction, admission, workspace, data))
     }
 
     /// Keep late publications and stale continuations from restarting a cancelled turn.
@@ -3076,7 +3088,7 @@ mod cancellation_tests {
     }
 
     async fn cancelled_compaction_publication_advances_without_starting_work() -> Result<()> {
-        let (mut broker, mut transaction, mut admission, _workspace, _data) =
+        let (mut session_state, mut transaction, mut admission, _workspace, _data) =
             finalizing_fixture().await?;
         let mut finalization = ForegroundFinalization::new(
             admission.take_submission()?,
@@ -3091,9 +3103,9 @@ mod cancellation_tests {
         );
         finalization.phase = FinalizationPhase::AutoCompactionStart;
         finalization.check_result = Some((CommandReply::Empty, Vec::new()));
-        broker.capability.native_compact = true;
-        broker.session.provider_session_id = Some("fixture-history".into());
-        let (job, _) = broker.prepare_owned_compaction(
+        session_state.capability.native_compact = true;
+        session_state.session.provider_session_id = Some("fixture-history".into());
+        let (job, _) = session_state.prepare_owned_compaction(
             compaction::CompactionProvenance::Automatic {
                 turn_id: "fixture-turn".into(),
             },
@@ -3105,7 +3117,7 @@ mod cancellation_tests {
             transaction: Box::new(transaction),
             admission,
         };
-        let action = broker.step_foreground(
+        let action = session_state.step_foreground(
             &mut dispatch,
             ForegroundSignal::AutoCompactionPublished(Ok(Vec::new())),
         )?;
@@ -3116,7 +3128,7 @@ mod cancellation_tests {
             ),
             "cancelled compaction started work instead of publishing retirement"
         );
-        let action = broker.step_foreground(
+        let action = session_state.step_foreground(
             &mut dispatch,
             ForegroundSignal::AutoCompactionPublished(Ok(Vec::new())),
         )?;
@@ -3132,7 +3144,7 @@ mod cancellation_tests {
 
     /// Drive one publication race directly through its retained finalization state.
     async fn cancelled_continuation(phase: FinalizationPhase) -> Result<()> {
-        let (mut broker, mut transaction, mut admission, _workspace, _data) =
+        let (mut session_state, mut transaction, mut admission, _workspace, _data) =
             finalizing_fixture().await?;
         let mut finalization = ForegroundFinalization::new(
             admission.take_submission()?,
@@ -3162,7 +3174,7 @@ mod cancellation_tests {
             _ => unreachable!(),
         };
         assert!(matches!(
-            broker.step_foreground(&mut dispatch, signal)?,
+            session_state.step_foreground(&mut dispatch, signal)?,
             ForegroundAction::Wait
         ));
         let TurnTransaction::Finalizing { transaction, .. } = dispatch else {

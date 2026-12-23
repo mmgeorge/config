@@ -5,7 +5,7 @@ use crate::session::checks::owner::{
     AutomaticCheckRequest, CheckCompletionOutcome, CheckOwnerFailure,
 };
 
-/// Identify a detached automatic-check result without allowing workers to mutate broker state.
+/// Identify a detached automatic-check result without allowing workers to mutate session state.
 pub(crate) enum OwnedCheckResult {
     Refresh(Result<Box<check_admission::AutomaticCheckRefreshResult>>),
     Run(Result<Box<check_admission::AutomaticCheckResult>>),
@@ -43,11 +43,11 @@ pub(crate) struct OwnedCheckCompletion {
 impl OwnedCheckCompletion {
     /// Begin automatic completion only after the owner validates execution and resource availability.
     pub(crate) fn start(
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         request: AutomaticCheckRequest,
         sink: publication::SessionUpdateSink,
     ) -> Result<Self> {
-        let (transaction, action) = broker.begin_check_completion(sink.clone())?;
+        let (transaction, action) = session_state.begin_check_completion(sink.clone())?;
         Ok(Self {
             transaction,
             action: Some(action),
@@ -147,7 +147,7 @@ impl OwnedCheckCompletion {
     /// Apply a completed worker result synchronously in the owner's update phase.
     pub(crate) fn apply(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         result: OwnedCheckResult,
     ) -> Result<()> {
         if self.stopping {
@@ -160,20 +160,24 @@ impl OwnedCheckCompletion {
         self.action = Some(match result {
             OwnedCheckResult::Refresh(result) => {
                 let result = *result?;
-                match broker.saved_automatic_check_exchange(transaction)? {
-                    Some(exchange) => {
-                        broker.apply_automatic_check_refresh(transaction, &exchange, result)?
-                    }
+                match session_state.saved_automatic_check_exchange(transaction)? {
+                    Some(exchange) => session_state.apply_automatic_check_refresh(
+                        transaction,
+                        &exchange,
+                        result,
+                    )?,
                     None => AutomaticCheckAction::Revalidate,
                 }
             }
             OwnedCheckResult::Run(result) => {
-                broker.with_publication_sink(&self.sink, |broker| {
+                session_state.with_publication_sink(&self.sink, |session_state| {
                     let result = *result?;
-                    match broker.saved_automatic_check_exchange(transaction)? {
-                        Some(exchange) => {
-                            broker.apply_automatic_check_result(transaction, &exchange, result)
-                        }
+                    match session_state.saved_automatic_check_exchange(transaction)? {
+                        Some(exchange) => session_state.apply_automatic_check_result(
+                            transaction,
+                            &exchange,
+                            result,
+                        ),
                         None => Ok(AutomaticCheckAction::Revalidate),
                     }
                 })?
@@ -184,9 +188,9 @@ impl OwnedCheckCompletion {
     }
 
     /// Revalidate only after the owner has collected reopened execution and committed its settlement.
-    pub(crate) fn revalidate(&mut self, broker: &mut HarnessBroker) -> Result<()> {
+    pub(crate) fn revalidate(&mut self, session_state: &mut SessionState) -> Result<()> {
         self.action = Some(
-            broker.revalidate_automatic_checks(
+            session_state.revalidate_automatic_checks(
                 self.transaction
                     .as_mut()
                     .context("automatic check transaction is missing")?,
@@ -198,19 +202,19 @@ impl OwnedCheckCompletion {
     /// Apply the owner's completed repair foreground result without spawning a nested caller command.
     pub(crate) fn repaired(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         result: (CommandReply, Vec<SessionEvent>),
     ) -> Result<()> {
         let repair_id = result
             .0
             .exchange_id()
             .context("automatic repair response is missing its exchange")?;
-        let exchange = broker
+        let exchange = session_state
             .store
             .load_exchange(repair_id)?
             .context("repair exchange disappeared")?;
         self.action = Some(
-            broker.apply_automatic_check_repair(
+            session_state.apply_automatic_check_repair(
                 self.transaction
                     .as_mut()
                     .context("automatic check transaction is missing")?,

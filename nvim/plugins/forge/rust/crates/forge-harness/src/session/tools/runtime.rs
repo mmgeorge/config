@@ -5,7 +5,7 @@ use crate::session::tools::ToolResult as Result;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Carries the broker-owned control state visible to one provider turn.
+/// Carries the session state-owned control state visible to one provider turn.
 #[derive(Clone)]
 pub struct ControlTurnContext {
     pub(crate) provider_completion: Arc<crate::session::provider::CompletionSlot>,
@@ -256,7 +256,7 @@ impl ControlTurnContext {
             }
         }
     }
-    /// Build an inert context for provider calls without broker state.
+    /// Build an inert context for provider calls without session state.
     pub fn inactive(mode: PromptMode) -> Self {
         Self {
             provider_completion: Default::default(),
@@ -347,7 +347,7 @@ impl ControlToolResult {
 }
 
 impl ControlToolRuntime {
-    /// Build a runtime from the broker snapshot captured at turn start.
+    /// Build a runtime from the session state snapshot captured at turn start.
     pub fn new(context: ControlTurnContext) -> Self {
         Self {
             lsp_mutations: Arc::default(),
@@ -358,7 +358,7 @@ impl ControlToolRuntime {
         }
     }
 
-    /// Validate a control invocation and await broker persistence for execution controls.
+    /// Validate a control invocation and await session state persistence for execution controls.
     pub async fn invoke(
         &mut self,
         mut invocation: ControlToolInvocation,

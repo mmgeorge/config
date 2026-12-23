@@ -42,7 +42,7 @@ function M.review(session, window, visual)
     local current = locate(vim.api.nvim_win_get_cursor(window)[1] - 1)
     return current and { current.value } or {}
   end
-  local first, last = require("forge.document_commands").visual_row_range(window)
+  local first, last = require("forge.document_selection").visual_row_range(window)
   local selected = M.rows(first, last, locate)
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
   return selected

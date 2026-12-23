@@ -89,13 +89,13 @@ fn open(
 }
 
 struct Review {
-    test: Test,
+    test: SessionFixture,
     digest: String,
     plan: forge_plan::document::PlanDocument,
 }
 
 impl Review {
-    fn save(test: Test, design: DeclarationDesign) -> Result<Self> {
+    fn save(test: SessionFixture, design: DeclarationDesign) -> Result<Self> {
         let mut plan = forge_plan::document::test_fixture("review", "Review the changes.");
         plan.design = Some(design);
         let digest = save_revision(&test.state, &test.session, &plan)?;
@@ -253,7 +253,7 @@ async fn file_review() -> Result<Review> {
     design.document.background = "Three files change.".into();
     design.document.requirements = vec!["Track each file.".into()];
     design.document.design = "Add three functions.".into();
-    Review::save(Test::new().await?, design)
+    Review::save(SessionFixture::builder().open().await?, design)
 }
 
 fn headings(snapshot: &BufferSnapshot) -> Vec<&BufferBlock> {
@@ -371,7 +371,10 @@ fn highlighted_fence(snapshot: &BufferSnapshot) -> Result<&BufferBlock> {
 #[tokio::test]
 async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     use forge_buffer::{patch::apply_snapshot_reference, width::WidthProfile};
-    let review = Review::save(Test::new().await?, narrative_example()?)?;
+    let review = Review::save(
+        SessionFixture::builder().open().await?,
+        narrative_example()?,
+    )?;
     let snapshot = review.snapshot("fence-review").await?;
     let before = highlighted_fence(&snapshot)?;
     let response = review
@@ -394,7 +397,7 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
 }
 
 async fn behavior_review() -> Result<(Review, BufferSnapshot)> {
-    let test = Test::new().await?;
+    let test = SessionFixture::builder().open().await?;
     let path = "app.rs";
     let old = concat!(
         "pub fn app() -> App;\npub fn changed() -> u32;\npub fn removed();\n",
@@ -807,7 +810,7 @@ fn saved_line(rows: &[SourceAddress], block: &BufferBlock) -> Result<u32> {
 }
 
 async fn route_review(destination: &str, change: &str) -> Result<Review> {
-    let test = Test::new().await?;
+    let test = SessionFixture::builder().open().await?;
     let baseline = "route.rs";
     let text = format!("{ROUTE_SIGNATURE}\n");
     std::fs::write(test.state.path().join(baseline), &text)?;
@@ -1143,7 +1146,7 @@ async fn catalog_review() -> Result<Review> {
             description: "Display all entries in catalog order.".into(),
         }],
     });
-    let test = Test::new().await?;
+    let test = SessionFixture::builder().open().await?;
     std::fs::write(test.state.path().join("catalog.rs"), catalog)?;
     std::fs::write(test.state.path().join("ledger.rs"), "pub fn count();\n")?;
     Review::save(test, design)

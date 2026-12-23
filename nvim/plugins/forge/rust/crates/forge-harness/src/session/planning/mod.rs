@@ -1,7 +1,5 @@
 use crate::error::{Context, Result};
-pub use forge_plan::audit::{
-    PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
-};
+pub use forge_plan::audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use forge_plan::calls::{CallKind, FunctionBehavior, FunctionBody};
 pub use forge_plan::design::{CapturedSourceChanged, PlanSourceDrift};
 pub use forge_plan::design::{
@@ -10,10 +8,7 @@ pub use forge_plan::design::{
 pub use forge_plan::design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use forge_plan::design_document::DesignWalkthroughComment;
 pub use forge_plan::design_document::PlanTestScope;
-pub use forge_plan::deviation::{
-    EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
-    PlanDeviationRequest, build_effective_plan,
-};
+pub use forge_plan::deviation::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
 pub use forge_plan::document::*;
 pub use forge_plan::edit::{
     PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
@@ -22,12 +17,7 @@ pub use forge_plan::edit::{
 };
 pub use forge_plan::graph::{PlanGraph, ResolvedPlanEntity};
 pub use forge_plan::resolution::{
-    PlanResolutionEvidence, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary,
-    PlanTestSummary, build_plan_resolution,
-};
-pub use forge_plan::scheduler::{
-    PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
-    PlanTestResult, PlanTestStatus,
+    PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
 };
 pub use forge_plan::validation::{
     PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,
@@ -222,7 +212,7 @@ impl PlanRecord {
     }
 }
 
-/// Tracks broker-owned planning retries and canonical document progress.
+/// Tracks session state-owned planning retries and canonical document progress.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanGeneration {
     #[serde(flatten)]
@@ -480,7 +470,7 @@ pub struct PlanFileStore {
     workspace: PathBuf,
 }
 
-/// Select the submission input the broker received from Harness.
+/// Select the submission input the session state received from Harness.
 pub(crate) enum PlanSubmissionSource {
     /// Load a snapshot sealed by the submission tool after validation.
     AuthoringSnapshot(String),

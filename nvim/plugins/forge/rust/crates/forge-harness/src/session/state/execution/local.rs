@@ -1,47 +1,9 @@
-//! Drive the owned foreground lifecycle for result-oriented broker callers.
+//! Drive the owned foreground lifecycle for result-oriented session state callers.
 
 use crate::session::state::*;
 use futures_util::FutureExt;
 
-impl HarnessBroker {
-    /// Normalize a local prompt before entering the same owned admission as the service.
-    pub(crate) async fn dispatch_local_prompt(&mut self, request: Request) -> DispatchResult {
-        let id = request.id;
-        self.begin_foreground_request();
-        let result = async {
-            let attachments = self.request_attachments(&request)?;
-            let (sink, updates) = publication::channel();
-            let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
-            dispatch.set_attachments(attachments)?;
-            self.drive_local_foreground(dispatch, updates)
-                .await?
-                .publish()
-        }
-        .await;
-        match result {
-            Ok(result) => result,
-            Err(error) => {
-                let response =
-                    if let crate::error::HarnessError::TurnRetracted(retracted) = error.kind() {
-                        Response::failure_with_details(
-                            id,
-                            "turn_retracted",
-                            retracted.to_string(),
-                            retracted,
-                        )
-                        .expect("retracted prompt contains only text")
-                    } else {
-                        let code = crate::session::state::request_failure_code(&error);
-                        Response::failure(id, code, crate::history::error_message(&error))
-                    };
-                DispatchResult {
-                    response,
-                    event: Vec::new(),
-                }
-            }
-        }
-    }
-
+impl SessionState {
     /// Poll the same owned jobs and settlement phases used by the service driver.
     pub(crate) async fn drive_local_foreground(
         &mut self,
@@ -83,7 +45,7 @@ impl HarnessBroker {
                                 kind: "error",
                                 text: format!(
                                     "Session observation failed: {}",
-                                    crate::history::error_message(&error)
+                                    error.display_message()
                                 ),
                             },
                         )?);
@@ -107,7 +69,7 @@ impl HarnessBroker {
             jobs.spawn(local_foreground_job(job, publication));
         }
         loop {
-            // This standalone driver holds exclusive broker ownership; the previous
+            // This standalone driver holds exclusive session state ownership; the previous
             // reducer step is its command/effect boundary, with no service command queue.
             dispatch.authorize_submission();
             let (signal, completed_publication) = if let Some(error) = deferred_failure.take() {
@@ -198,11 +160,11 @@ impl HarnessBroker {
                 signal => signal,
             };
             let sink = dispatch.publication_sink()?;
-            let action = self.with_publication_sink(&sink, |broker| {
-                match broker.step_foreground(&mut dispatch, signal) {
-                    Ok(action) => Ok(action),
-                    Err(error) => broker.fail_foreground_dispatch(&mut dispatch, error),
-                }
+            let action = self.with_publication_sink(&sink, |session_state| match session_state
+                .step_foreground(&mut dispatch, signal)
+            {
+                Ok(action) => Ok(action),
+                Err(error) => session_state.fail_foreground_dispatch(&mut dispatch, error),
             })?;
             if completed_publication {
                 publication_active = false;

@@ -4,7 +4,7 @@ use forge_test::storage::WriteFailure;
 
 #[tokio::test]
 async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
         .rpc(

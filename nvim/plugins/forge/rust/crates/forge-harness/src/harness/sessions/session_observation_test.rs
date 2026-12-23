@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 
 fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
     forge_provider_api::ProviderDescriptor {
-        kind: forge_test::provider::catalog()
+        kind: forge_provider_fixtures::catalog()
             .nonselectable_id()
             .expect("mock fixture identity"),
         label: "session observation fixture".into(),
@@ -28,15 +28,15 @@ fn session_test_diagnostic(message: impl Into<String>) -> forge_provider_api::Ad
 }
 
 fn install_observation_provider(
-    broker: &mut HarnessBroker,
+    session_state: &mut SessionState,
     native: &Arc<crate::session::provider::test_support::EventFixtureProvider>,
 ) -> Arc<crate::session::provider::Provider> {
     let provider = crate::session::provider::test_support::host_fixture_provider(
-        &broker.data_root,
-        broker.permission_coordinator(),
+        &session_state.data_root,
+        session_state.permission_coordinator(),
         native.clone(),
     );
-    broker.set_provider_for_test(provider.clone());
+    session_state.set_provider_for_test(provider.clone());
     provider
 }
 
@@ -74,7 +74,7 @@ async fn open_root_binding_through_prompt(
     controller.attach_input(message_sink).await?;
     let store = SqliteStore::read_only(&controller.data_root)?;
     let session = controller.observer.session_id();
-    let prior_exchange_count = store.list_exchange_metadata(session)?.len();
+    let prior_exchange_count = store.list_exchange(session)?.len();
     prompt::apply(
         controller,
         forge_protocol::RpcRequest::into_request(
@@ -90,9 +90,9 @@ async fn open_root_binding_through_prompt(
     async {
         loop {
             let settled = {
-                let broker = controller.broker.lock().await;
-                let snapshot = broker.snapshot()?;
-                let exchanges = store.list_exchange_metadata(session)?;
+                let session_state = controller.session_state.lock().await;
+                let snapshot = session_state.snapshot()?;
+                let exchanges = store.list_exchange(session)?;
                 matches!(snapshot.status, SessionPhase::Idle)
                     && exchanges.len() == prior_exchange_count + 1
                     && exchanges.last().is_some_and(|exchange| {
@@ -112,15 +112,15 @@ async fn open_root_binding_through_prompt(
     .await
 }
 
-/// Drain bounded provider intake while execution owns the broker, then publish in source order.
+/// Drain bounded provider intake while execution owns the session state, then publish in source order.
 #[tokio::test]
-async fn session_observation_intake_does_not_block_on_foreground_broker() -> Result<()> {
+async fn session_observation_intake_does_not_block_on_foreground_state() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(
-        forge_test::provider::catalog(),
+    let mut session_state = SessionState::initialize(
+        forge_provider_fixtures::catalog(),
         mock_session(fixture.path(), "observation-fixture"),
     )?;
-    let session_id = broker.snapshot()?.session.id.clone();
+    let session_id = session_state.snapshot()?.session.id.clone();
     let owner = ThreadOwner::root(&session_id);
     let scope = EventScope::SessionOperation {
         thread_id: forge_provider_api::ThreadId::from(owner.clone()),
@@ -139,12 +139,12 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
             ))
         },
     );
-    install_observation_provider(&mut broker, &provider);
-    let controller = SessionControl::start(broker)?;
+    install_observation_provider(&mut session_state, &provider);
+    let controller = SessionControl::start(session_state)?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     controller.attach_session_events(&message_sink).await?;
     open_root_binding_through_first_prompt(&controller, &provider, &owner, &message_sink).await?;
-    let broker_guard = controller.broker.lock().await;
+    let state_guard = controller.session_state.lock().await;
     let exchange = SqliteStore::read_only(&controller.data_root)?
         .latest_exchange(&session_id)?
         .context("settled exchange missing")?;
@@ -210,7 +210,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     producer.await??;
     assert!(controller.observer.session_events().has_pending()?);
     // Publication delivery can still flush the first prompt's retained frames, which do not
-    // need the broker; only the fixture's own observations must wait for its release.
+    // need the session state; only the fixture's own observations must wait for its release.
     while let Ok(frame) = output.try_recv() {
         let message: forge_protocol::message::Message = frame.decode()?;
         let fixture_diagnostic = matches!(&message, forge_protocol::message::Message::Event(event)
@@ -218,10 +218,10 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         assert!(
             !fixture_diagnostic
                 && !std::str::from_utf8(frame.bytes())?.contains("\"durable-observation\""),
-            "observations published before broker release: {message:?}"
+            "observations published before the session lock was released: {message:?}"
         );
     }
-    drop(broker_guard);
+    drop(state_guard);
 
     async {
         let mut expected_sequence = 0;
@@ -314,11 +314,11 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let fixture = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(fixture.path());
     let data_root = fixture.path().join("data");
-    let mut broker = HarnessBroker::initialize(
-        forge_test::provider::catalog(),
+    let mut session_state = SessionState::initialize(
+        forge_provider_fixtures::catalog(),
         mock_session(fixture.path(), "shutdown-observation-fixture"),
     )?;
-    let session_id = broker.snapshot()?.session.id.clone();
+    let session_id = session_state.snapshot()?.session.id.clone();
     let recorded = Arc::new(std::sync::Mutex::new(None));
     let capture = recorded.clone();
     let provider = crate::session::provider::test_support::EventFixtureProvider::new(
@@ -400,9 +400,9 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
             Ok(())
         }
     });
-    install_observation_provider(&mut broker, &provider);
-    let execution = broker.execution_registry();
-    let controller = SessionControl::start(broker)?;
+    install_observation_provider(&mut session_state, &provider);
+    let execution = session_state.execution_registry();
+    let controller = SessionControl::start(session_state)?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -468,32 +468,36 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     .await
     .context("native Stop did not release its exchange")??;
     drop(released);
-    let broker_guard = controller.broker.lock().await;
+    let state_guard = controller.session_state.lock().await;
     let shutdown_controller = controller.clone();
     let shutdown_owner = ThreadOwner::root(&session_id);
     let shutdown = tokio::spawn(async move {
         execution.retire_for_shutdown(&shutdown_owner).await?;
         shutdown_controller.finish_session_events().await?;
-        shutdown_controller.broker.lock().await.release_lease()?;
+        shutdown_controller
+            .session_state
+            .lock()
+            .await
+            .release_lease()?;
         Ok::<_, crate::error::HarnessError>(())
     });
     while !controller.observer.session_events().has_pending()? {
         if shutdown.is_finished() {
-            drop(broker_guard);
+            drop(state_guard);
             shutdown.await.context("shutdown worker failed")??;
             crate::error::bail!("shutdown finished without publishing terminal evidence");
         }
         tokio::task::yield_now().await;
     }
     if shutdown.is_finished() {
-        drop(broker_guard);
+        drop(state_guard);
         let outcome = shutdown.await.context("shutdown worker failed")?;
         crate::error::bail!(
             "shutdown released its owner before queued evidence drained: {outcome:?}"
         );
     }
     assert!(SqliteStore::read_only(&data_root)?.session_owner_live(&session_id)?);
-    drop(broker_guard);
+    drop(state_guard);
     shutdown.await??;
 
     let store = SqliteStore::read_only(&data_root)?;
@@ -527,8 +531,8 @@ impl BackgroundTerminalFixture {
 
         let workspace = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(workspace.path());
-        let mut broker = HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let mut session_state = SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             mock_session(workspace.path(), "background-retention"),
         )?;
         let first = Arc::new(AtomicBool::new(true));
@@ -585,8 +589,8 @@ impl BackgroundTerminalFixture {
                 }
             },
         );
-        install_observation_provider(&mut broker, &native);
-        let controller = SessionControl::start(broker)?;
+        install_observation_provider(&mut session_state, &native);
+        let controller = SessionControl::start(session_state)?;
         let (sink, mut output) = forge_protocol::outbound::channel();
         let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
         let reported_errors = errors.clone();
@@ -780,9 +784,9 @@ impl BackgroundTerminalFixture {
         }
 
         {
-            let broker = self.controller.broker.lock().await;
+            let session_state = self.controller.session_state.lock().await;
             install(crate::session::state::test::owner_fixture_connection(
-                &broker,
+                &session_state,
             ))?;
         }
         let writer = crate::history::writer::HistoryWriter::for_root(&self.controller.data_root)?;
@@ -847,7 +851,12 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .await
     .context("the completed native turn did not release check continuation")??;
     assert_eq!(
-        fixture.controller.broker.lock().await.waiting_exchange_id(),
+        fixture
+            .controller
+            .session_state
+            .lock()
+            .await
+            .waiting_exchange_id(),
         Some(first.exchange_id.as_str()),
     );
     finish_check()?;
@@ -860,7 +869,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     fixture
         .controller
         .executor
-        .input_ready(fixture.sink.clone())
+        .schedule_next_message(fixture.sink.clone())
         .await?;
     let check_continuation = fixture.next_call("the owed check continuation").await?;
     assert_eq!(check_continuation.exchange_id, first.exchange_id);

@@ -3,18 +3,16 @@
 use crate::error::Result;
 use crate::session::planning::PlanRecord;
 use crate::session::provider::{
-    HarnessEvent, PromptMode, ProviderRequest, session_execution::InputPresentation,
+    HarnessEvent, PromptMode, ProviderRequest, events::InputPresentation,
 };
 use crate::session::state::{
     AppliedProviderEvent, AppliedQuestionEffect, CommittedPlanSubmission, ExchangeRuntime,
     ExecutionControlEvidence, ExecutionControlStage, FinalCheckpointCommit, FinalCheckpointResult,
-    ForegroundAction, ForegroundAdmission, ForegroundFinalization, HarnessBroker,
-    PlanQuestionResult, PlanSubmissionResult, StagedHostCompletion,
+    ForegroundAction, ForegroundAdmission, ForegroundFinalization, PlanQuestionResult,
+    PlanSubmissionResult, SessionState, StagedHostCompletion,
 };
 use crate::session::updates::stream::TimelinePatch;
-use crate::session::{
-    CheckpointSettlement, Exchange, ExchangeCollection, ExchangeNode, ExchangeOutcome, RunningTurn,
-};
+use crate::session::{Exchange, ExchangeCollection, ExchangeNode, ExchangeOutcome, RunningTurn};
 use forge_protocol::message::SessionEvent;
 use std::sync::Arc;
 
@@ -106,36 +104,42 @@ impl ActiveExchange {
 
     pub(crate) fn commit_owned_final_checkpoint(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         captured: FinalCheckpointResult,
         outcome: ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
         phase: Option<&crate::session::tasks::PreparedPhaseClose>,
     ) -> Result<FinalCheckpointCommit> {
-        broker.commit_final_checkpoint_as(&mut self.record, captured, outcome, Some(events), phase)
+        session_state.commit_final_checkpoint_as(
+            &mut self.record,
+            captured,
+            outcome,
+            Some(events),
+            phase,
+        )
     }
 
     pub(crate) fn commit_live_file_change(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         change: &crate::session::tools::lsp::HostFileChange,
         id: crate::session::provider::session_execution::HostEffectId,
         settlement: &Arc<crate::session::provider::session_execution::SettlementCell>,
     ) -> Result<()> {
-        broker.commit_host_file_change(&mut self.record, change, id, Some(settlement), false)
+        session_state.commit_host_file_change(&mut self.record, change, id, Some(settlement), false)
     }
 
     /// Preserve totals when finalizing a retained exchange with historical child records.
-    pub(crate) fn prepare_agent_totals(&mut self, broker: &HarnessBroker) -> Result<()> {
-        broker.prepare_agent_totals(&mut self.record)
+    pub(crate) fn prepare_agent_totals(&mut self, session_state: &SessionState) -> Result<()> {
+        session_state.prepare_agent_totals(&mut self.record)
     }
 
-    pub(crate) fn commit_finish<T>(
+    pub(crate) fn commit_finish(
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange) -> Result<()>,
+    ) -> Result<()> {
         self.record.commit_finish(outcome, now_ms, commit)
     }
 
@@ -168,23 +172,23 @@ impl ActiveExchange {
 
     pub(crate) fn finish_initial_checkpoint(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         runtime: &mut ExchangeRuntime,
         result: Result<crate::session::checkpoints::CheckpointRecord>,
     ) -> Result<()> {
-        broker.finish_initial_checkpoint(runtime, &mut self.record, result)
+        session_state.finish_initial_checkpoint(runtime, &mut self.record, result)
     }
 
     pub(crate) fn apply_provider_event(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         runtime: &mut ExchangeRuntime,
         observation: HarnessEvent,
         _events: &mut Vec<SessionEvent>,
         receipt: Option<&forge_provider_api::SubmissionId>,
         pending_message_ids: &[String],
     ) -> Result<AppliedProviderEvent> {
-        broker.apply_provider_event(
+        session_state.apply_provider_event(
             runtime,
             &mut self.record,
             observation,
@@ -196,89 +200,102 @@ impl ActiveExchange {
 
     pub(crate) fn apply_input_acceptance(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         runtime: &mut ExchangeRuntime,
         scope: &crate::session::provider::InvocationScope,
         receipt: &Arc<crate::session::provider::submission::Submission>,
         acknowledgement: &InputPresentation,
     ) -> Result<AppliedProviderEvent> {
-        broker.apply_input_acceptance(runtime, &mut self.record, scope, receipt, acknowledgement)
+        session_state.apply_input_acceptance(
+            runtime,
+            &mut self.record,
+            scope,
+            receipt,
+            acknowledgement,
+        )
     }
 
     pub(crate) fn present_clock_stop(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
     ) -> Result<TimelinePatch> {
-        broker.present_clock_stop(&mut self.record)
+        session_state.present_clock_stop(&mut self.record)
     }
 
     pub(crate) fn apply_owned_question_effect(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         staged: &mut StagedHostCompletion,
     ) -> Result<Option<AppliedQuestionEffect>> {
-        broker.apply_owned_question_effect(&mut self.record, staged)
+        session_state.apply_owned_question_effect(&mut self.record, staged)
     }
 
     pub(crate) fn stage_host_completion(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         output: crate::session::provider::ProviderCompletion,
         mode: PromptMode,
     ) -> Result<Box<StagedHostCompletion>> {
-        broker.stage_host_completion(&mut self.record, output, mode)
+        session_state.stage_host_completion(&mut self.record, output, mode)
     }
 
     pub(crate) fn commit_plan_submission(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         scope: &crate::session::provider::InvocationScope,
         current: &mut PlanRecord,
         permit: &crate::session::tasks::TaskPermit,
         entry_id: Option<&crate::session::tasks::TaskInputId>,
         result: PlanSubmissionResult,
     ) -> Result<CommittedPlanSubmission> {
-        broker.commit_plan_submission(&mut self.record, scope, current, permit, entry_id, result)
+        session_state.commit_plan_submission(
+            &mut self.record,
+            scope,
+            current,
+            permit,
+            entry_id,
+            result,
+        )
     }
 
     pub(crate) fn commit_plan_question(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         current: &mut PlanRecord,
         permit: &crate::session::tasks::TaskPermit,
         entry_id: Option<&crate::session::tasks::TaskInputId>,
         result: PlanQuestionResult,
     ) -> Result<Vec<SessionEvent>> {
-        broker.commit_plan_question(&mut self.record, current, permit, entry_id, result)
+        session_state.commit_plan_question(&mut self.record, current, permit, entry_id, result)
     }
 
     pub(crate) fn finish_failed_exchange(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         outcome: ExchangeOutcome,
     ) -> Result<()> {
-        broker.finish_failed_exchange(&mut self.record, outcome)
+        session_state.finish_failed_exchange(&mut self.record, outcome)
     }
 
     pub(crate) fn prepare_owned_clarification(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         previous: &ProviderRequest,
         admission: &mut ForegroundAdmission,
     ) -> Result<Option<(ProviderRequest, Vec<SessionEvent>)>> {
-        broker.prepare_owned_clarification(&mut self.record, previous, admission)
+        session_state.prepare_owned_clarification(&mut self.record, previous, admission)
     }
 
     pub(crate) fn effects_delivered(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         finalization: &mut ForegroundFinalization,
         runtime: &mut ExchangeRuntime,
         outcome: crate::session::ExchangeOutcome,
         delivered_question_replies: &[forge_provider_api::QuestionReply],
     ) -> Result<ForegroundAction> {
         finalization.effects_delivered(
-            broker,
+            session_state,
             runtime,
             &mut self.record,
             outcome,
@@ -288,36 +305,36 @@ impl ActiveExchange {
 
     pub(crate) fn initial_checkpoint_completed(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         finalization: &mut ForegroundFinalization,
         runtime: &mut ExchangeRuntime,
         result: Result<crate::session::checkpoints::CheckpointRecord>,
     ) -> Result<ForegroundAction> {
-        finalization.initial_checkpoint_completed(broker, runtime, &mut self.record, result)
+        finalization.initial_checkpoint_completed(session_state, runtime, &mut self.record, result)
     }
 
     pub(crate) fn checkpoint_completed(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         finalization: &mut ForegroundFinalization,
         result: Result<FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
-        finalization.checkpoint_completed(broker, &mut self.record, result)
+        finalization.checkpoint_completed(session_state, &mut self.record, result)
     }
 
     pub(crate) fn commit_final_checkpoint(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         captured: FinalCheckpointResult,
     ) -> Result<FinalCheckpointCommit> {
-        broker.commit_final_checkpoint(&mut self.record, captured)
+        session_state.commit_final_checkpoint(&mut self.record, captured)
     }
 
     pub(crate) fn apply_execution_control(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         evidence: ExecutionControlEvidence,
     ) -> Result<ExecutionControlStage> {
-        broker.apply_execution_control(evidence, &mut self.record)
+        session_state.apply_execution_control(evidence, &mut self.record)
     }
 }

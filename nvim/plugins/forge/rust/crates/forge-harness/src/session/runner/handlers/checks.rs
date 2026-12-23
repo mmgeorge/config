@@ -1,5 +1,6 @@
 //! Apply checks wakes for the exchange driver loop.
 
+use super::super::messages::SelectedMessage;
 use super::super::*;
 
 impl Session {
@@ -11,7 +12,9 @@ impl Session {
         step: u64,
         closed: bool,
     ) {
-        let _ = self.deliverable_dispatch(env, state, step, closed).await;
+        if let Err(error) = self.deliverable_dispatch(env, state, step, closed).await {
+            tracing::debug!(session = %env.session_id, step, %error, "deferred result delivery declined");
+        }
     }
 
     /// Claim a result only after its original exchange and provider destination remain eligible.
@@ -33,7 +36,7 @@ impl Session {
         let exchange_id = if let Some(scope) = &active_scope {
             Some(scope.exchange_id.as_str().to_owned())
         } else {
-            env.broker
+            env.session_state
                 .lock()
                 .await
                 .waiting_exchange_id()
@@ -70,17 +73,7 @@ impl Session {
             return Ok(());
         };
         if closed
-            || self.inbox.commands.has_pending()
-            || self.inbox.commands.storage_unavailable()
-            || state.command.is_some()
-            || !state.pending.is_empty()
-            || self
-                .inputs
-                .prompt
-                .as_ref()
-                .is_some_and(InputSend::blocks_input_admission)
-            || !matches!(self.execution_state, ExecutionState::Ready)
-            || services.tasks.configuration_is_uncertain()
+            || self.message_delivery_blocked(state, services)
             || services.observer.input_readiness()?.has_approval
         {
             return Ok(());
@@ -95,64 +88,23 @@ impl Session {
             id: super::super::super::command::InputId::new(message.id.clone())?,
             revision: message.revision,
         };
-        let (reply, _response) = oneshot::channel();
-        let reply = InputOfferReply::Ready {
-            id: InputReadinessId(uuid::Uuid::new_v4()),
-            reply,
+        let selected = SelectedMessage {
+            input,
+            direct: Some(message),
+            control,
         };
-        let event = match services.execution.clone().try_acquire_owned() {
-            Ok(execution) => OwnerEvent::InputOffer {
-                offer: PromptOffer {
-                    direct: Some(Box::new(message)),
-                    input,
-                    execution,
-                    control,
-                },
-                messages: output,
-                reply,
-            },
-            Err(_) => {
-                if !services.observer.native_steer_supported()?
-                    || self.inputs.steering.len()
-                        >= crate::session::provider::SteeringLane::CAPACITY
-                {
-                    return Ok(());
-                }
-                let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
-                    return Ok(());
-                };
-                OwnerEvent::SteeringOffer {
-                    offer: SteeringOffer {
-                        direct: Some(Box::new(message)),
-                        input,
-                        control,
-                        order,
-                    },
-                    messages: output,
-                    reply,
-                }
+        match services.execution.clone().try_acquire_owned() {
+            Ok(execution) => {
+                self.start_turn(selected, execution, &output, env, state, step)
+                    .await?;
             }
-        };
-        let checks_pending = state.checks_pending();
-        self.receive(
-            event,
-            &mut state.pending,
-            OwnerIntake {
-                checks_pending,
-                active: state.command.as_mut(),
-                foreground_target: state.foreground.as_ref().map(|turn| {
-                    crate::session::queue::StopTarget {
-                        foreground: turn.id,
-                        invocation: turn.transaction.invocation_scope().ok().flatten(),
-                    }
-                }),
-                steering: SteeringAdmission::from(state.foreground.as_ref()),
-            },
-            &mut state.command_messages,
-            &env.broker,
-            env.context(step),
-        )
-        .await;
+            Err(_) => {
+                if !services.observer.native_steer_supported()? {
+                    return Ok(());
+                }
+                self.steer_turn(selected, &output, env, state, step).await?;
+            }
+        }
         Ok(())
     }
 
@@ -197,7 +149,7 @@ impl Session {
         state: &mut RunnerState,
         wake: Option<Result<crate::session::state::OwnedCheckResult>>,
     ) -> WakeEnd {
-        let RunnerContext { broker, .. } = env;
+        let RunnerContext { session_state, .. } = env;
         let RunnerState {
             automatic_checks, ..
         } = state;
@@ -210,7 +162,7 @@ impl Session {
                 ))
             } else {
                 match result {
-                    Ok(result) => checks.apply(&mut *broker.lock().await, result),
+                    Ok(result) => checks.apply(&mut *session_state.lock().await, result),
                     Err(error) => Err(error),
                 }
             };
@@ -264,7 +216,7 @@ impl Session {
         state: &mut RunnerState,
         wake: Result<ForegroundResult>,
     ) -> WakeEnd {
-        let RunnerContext { broker, .. } = env;
+        let RunnerContext { session_state, .. } = env;
         let RunnerState {
             automatic_checks,
             automatic_repair,
@@ -274,7 +226,7 @@ impl Session {
         *automatic_repair = None;
         if let Some(checks) = automatic_checks.as_mut() {
             let result = result.and_then(|result| match result.response {
-                crate::session::state::PreparedResponse::Success(_, reply) => {
+                crate::session::state::PreparedResponse::Success(reply) => {
                     Ok((reply, result.event))
                 }
                 crate::session::state::PreparedResponse::Failure(_) => {
@@ -285,7 +237,7 @@ impl Session {
             });
             let result = match result {
                 Ok(result) if !self.inbox.commands.storage_unavailable() => {
-                    checks.repaired(&mut *broker.lock().await, result)
+                    checks.repaired(&mut *session_state.lock().await, result)
                 }
                 Ok(_) => Err(crate::error::HarnessError::Rejected(
                     "owner storage is unavailable for automatic repair".to_string(),

@@ -586,7 +586,7 @@ fn a_provider_continuation_owns_a_fresh_usage_history() -> Result<()> {
 
 use forge_history::Context;
 use forge_history::{
-    fork::{Boundary, commit, prepare},
+    fork::{Boundary, commit, select_fork},
     session::{
         SessionParent,
         row::{self, SessionConfiguration, SessionRow},
@@ -640,9 +640,9 @@ fn admit(
     child: SessionRow<(), Settings>,
     boundary: Boundary<'_>,
 ) -> Result<SessionRow<(), Settings>> {
-    let prepared = prepare(transaction, parent, child, boundary)?;
-    let copied = prepared.native.as_ref().map(|_| "native-copy");
-    commit(transaction, prepared, copied)
+    let selected = select_fork(transaction, parent, child, boundary)?;
+    let copied = selected.native.as_ref().map(|_| "native-copy");
+    commit(transaction, selected, copied)
 }
 
 fn seed_running_successor(transaction: &Connection) -> Result<()> {
@@ -753,10 +753,10 @@ fn historical_fork_requires_the_final_completed_turn_of_a_finished_exchange() ->
     );
     assert!(discussion.source_turn_id.is_none());
 
-    let prepared = prepare(&transaction, "source", child("child"), boundary("2", false))?;
-    assert_eq!(prepared.child.source_turn_id, Some(2));
+    let selected = select_fork(&transaction, "source", child("child"), boundary("2", false))?;
+    assert_eq!(selected.child.source_turn_id, Some(2));
     assert_eq!(
-        prepared
+        selected
             .native
             .context("expected native checkpoint")?
             .checkpoint_id
@@ -777,9 +777,9 @@ fn live_fork_pins_finished_history_without_restricting_the_native_copy() -> Resu
     let mut connection = database()?;
     let transaction = connection.transaction()?;
     seed_running_successor(&transaction)?;
-    let prepared = prepare(&transaction, "source", child("child"), Boundary::Live)?;
-    assert_eq!(prepared.child.source_turn_id, Some(1));
-    let native = prepared.native.context("live fork lost its source")?;
+    let selected = select_fork(&transaction, "source", child("child"), Boundary::Live)?;
+    assert_eq!(selected.child.source_turn_id, Some(1));
+    let native = selected.native.context("live fork lost its source")?;
     assert_eq!(native.provider_session_id, "native-source");
     assert_eq!(native.checkpoint_id, None);
     Ok(())
@@ -802,9 +802,9 @@ fn latest_fork_uses_the_last_completed_turn_while_a_later_turn_runs() -> Result<
     let latest = Boundary::Latest {
         stops_at_compaction: true,
     };
-    let prepared = prepare(&transaction, "source", child("child"), latest)?;
-    assert_eq!(prepared.child.source_turn_id, Some(1));
-    let native = prepared.native.context("child lost its native boundary")?;
+    let selected = select_fork(&transaction, "source", child("child"), latest)?;
+    assert_eq!(selected.child.source_turn_id, Some(1));
+    let native = selected.native.context("child lost its native boundary")?;
     assert_eq!(native.provider_session_id, "native-source");
     assert_eq!(native.checkpoint_id.as_deref(), Some("previous-checkpoint"));
 
@@ -928,12 +928,12 @@ fn completed_native_fork_inserts_one_session_with_its_immediate_parent() -> Resu
     let select_latest = || Boundary::Latest {
         stops_at_compaction: false,
     };
-    let first = prepare(&transaction, "source", child("first"), select_latest())?;
+    let first = select_fork(&transaction, "source", child("first"), select_latest())?;
     assert!(row::get::<(), Settings>(&transaction, "first")?.is_none());
     commit(&transaction, first, Some("native-first"))?;
     let mut second = child("second");
     second.parent = SessionParent::Fork("first".to_owned());
-    let second = prepare(&transaction, "first", second, select_latest())?;
+    let second = select_fork(&transaction, "first", second, select_latest())?;
     let native = second
         .native
         .as_ref()
@@ -952,7 +952,7 @@ fn completed_native_fork_inserts_one_session_with_its_immediate_parent() -> Resu
 fn missing_checkpoint_leaves_no_child_session() -> Result<()> {
     let mut connection = database()?;
     let transaction = connection.transaction()?;
-    let error = prepare(
+    let error = select_fork(
         &transaction,
         "source",
         child("child"),
@@ -1001,7 +1001,7 @@ fn fork_settlement_rejects_a_boundary_rolled_back_during_native_copy() -> Result
     let mut connection = database()?;
     let transaction = connection.transaction()?;
     seed_running_successor(&transaction)?;
-    let prepared = prepare(
+    let selected = select_fork(
         &transaction,
         "source",
         child("child"),
@@ -1013,7 +1013,7 @@ fn fork_settlement_rejects_a_boundary_rolled_back_during_native_copy() -> Result
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 5 WHERE id = 1",
         [],
     )?;
-    assert!(commit(&transaction, prepared, Some("native-copy")).is_err());
+    assert!(commit(&transaction, selected, Some("native-copy")).is_err());
     assert!(row::get::<(), Settings>(&transaction, "child")?.is_none());
     Ok(())
 }
@@ -1026,12 +1026,12 @@ fn fork_session_insert_failure_preserves_the_parent_and_leaves_no_child() -> Res
     let boundary = || Boundary::Latest {
         stops_at_compaction: false,
     };
-    let prepared = prepare(&transaction, "source", child("child"), boundary())?;
+    let selected = select_fork(&transaction, "source", child("child"), boundary())?;
     transaction.execute_batch(
         "CREATE TRIGGER refused_fork BEFORE INSERT ON session WHEN NEW.source_turn_id IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'fork insert refused'); END;",
     )?;
-    assert!(commit(&transaction, prepared, Some("native-copy")).is_err());
+    assert!(commit(&transaction, selected, Some("native-copy")).is_err());
     assert!(row::get::<(), Settings>(&transaction, "child")?.is_none());
     transaction.execute_batch("DROP TRIGGER refused_fork")?;
     let created = admit(&transaction, "source", child("child"), boundary())?;

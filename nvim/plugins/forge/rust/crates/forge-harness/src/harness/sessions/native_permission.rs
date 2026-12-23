@@ -5,16 +5,7 @@ use crate::protocol::configuration::{ConfigurationAction, ConfigurationReceipt, 
 use crate::session::command::{
     Command, CommandId, CommandRequest, ConfigurationChange, InputControl, PermissionChange,
 };
-use forge_protocol::RpcRequest;
 use serde::Deserialize;
-
-/// Recognize supported compatibility routes without exposing internal restart stages.
-pub(super) fn handles(request: &Request) -> bool {
-    request.method == SetPermission::METHOD
-        || request.method == "session.active.command.apply"
-            && requested_action(request) == Some("permission")
-}
-
 /// Decode execution-policy intent without accepting caller-controlled restart authority.
 pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     let SetPermission {

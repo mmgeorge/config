@@ -65,7 +65,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
     end
     if batched and hold_review then publish_review = publish else publish() end
   end)
-  local commands = require("forge.views.commands")
+  local commands = require("forge.views.review.open")
   local review = require("forge.views.review.document")
   local pr = { number = 9, repo = "owner/project" }
   local state = commands.open_pr(pr)

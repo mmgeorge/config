@@ -450,7 +450,7 @@ impl TaskCommandRun {
                 TaskStage::PreparingOperation { task, .. } => task.abort(),
                 _ => {}
             }
-            CommandFailure::Task(TaskCommandFailure::PreparationStopped)
+            CommandFailure::Task(TaskCommandFailure::CommandStopped)
         };
         self.stage = TaskStage::Ready(Box::new(Err(failure)));
     }
@@ -458,7 +458,7 @@ impl TaskCommandRun {
     /// Preserve task commit evidence when shared input work fails before confirmed dispatch.
     pub(super) fn input_ended(&mut self, input: &InputRevision) {
         if matches!(&self.stage, TaskStage::AwaitingInput(expected) if expected == input) {
-            let failure = self.failure(TaskSynchronizationFailure::InputPreparationUnavailable);
+            let failure = self.failure(TaskSynchronizationFailure::InputUnavailable);
             self.stage = TaskStage::Ready(Box::new(Err(failure)));
         } else if let TaskStage::AwaitingDispatch {
             input: expected,
@@ -486,18 +486,18 @@ impl TaskCommandRun {
             ),
             TaskStage::PreparingCreation { task, deadline } => tokio::select! {
                 biased;
-                prepared = task => TaskCommandEvent::Prepared(prepared.unwrap_or(Err(TaskCommandFailure::PreparationUnavailable))),
-                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::PreparationDeadline,
+                prepared = task => TaskCommandEvent::Prepared(prepared.unwrap_or(Err(TaskCommandFailure::CommandUnavailable))),
+                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::JobDeadline,
             },
             TaskStage::PreparingExecution { task, deadline } => tokio::select! {
                 biased;
-                prepared = task => TaskCommandEvent::ExecutionPrepared(prepared.unwrap_or(Err(TaskCommandFailure::PreparationUnavailable))),
-                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::PreparationDeadline,
+                prepared = task => TaskCommandEvent::ExecutionPrepared(prepared.unwrap_or(Err(TaskCommandFailure::CommandUnavailable))),
+                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::JobDeadline,
             },
             TaskStage::PreparingOperation { task, deadline } => tokio::select! {
                 biased;
-                prepared = task => TaskCommandEvent::OperationPrepared(prepared.unwrap_or_else(|_| Err(rejected(TaskCommandFailure::PreparationUnavailable)))),
-                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::PreparationDeadline,
+                prepared = task => TaskCommandEvent::OperationPrepared(prepared.unwrap_or_else(|_| Err(rejected(TaskCommandFailure::CommandUnavailable)))),
+                _ = tokio::time::sleep_until(*deadline) => TaskCommandEvent::JobDeadline,
             },
             TaskStage::Collecting(_) | TaskStage::SettlingFinalization { .. } => {
                 TaskCommandEvent::Transition(
@@ -532,7 +532,7 @@ impl TaskCommandRun {
         &mut self,
         event: TaskCommandEvent,
         foreground: TurnStatus,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
         services: &ExecutionServices,
         can_commit: bool,
         can_deliver: bool,
@@ -569,11 +569,11 @@ impl TaskCommandRun {
                 self.control = Some(result.map_err(|error| {
                     OperationFailure::Transition(TransitionFailure::Rejected(error))
                 })?);
-                self.prepare(broker, services, foreground)
+                self.prepare(session_state, services, foreground)
             }
             TaskCommandEvent::Preflight => {
                 self.stage = TaskStage::Consumed;
-                self.prepare(broker, services, foreground)
+                self.prepare(session_state, services, foreground)
             }
             TaskCommandEvent::Prepared(result) => {
                 let prepared = result.map_err(rejected)?;
@@ -603,13 +603,13 @@ impl TaskCommandRun {
                 self.stage = TaskStage::Commit(TaskCommit::Execution(prepared));
                 Ok(TaskCommandProgress::waiting())
             }
-            TaskCommandEvent::PreparationDeadline => Err(OperationFailure::JobDeadline),
+            TaskCommandEvent::JobDeadline => Err(OperationFailure::JobDeadline),
             TaskCommandEvent::Transition(event) => {
                 match self
                     .transition
                     .as_mut()
                     .expect("task transition events retain their collection")
-                    .update(event, foreground, broker, services)
+                    .update(event, foreground, session_state, services)
                     .map_err(OperationFailure::Transition)?
                 {
                     TransitionProgress::Waiting { events, input } => {
@@ -884,7 +884,7 @@ impl TaskCommandRun {
                 drop(store);
                 // A question collection retired is lost to the task only if the task survived the
                 // commit, refused or not; a control that cleared or replaced it ended it instead.
-                let mut notice_owners = broker
+                let mut notice_owners = session_state
                     .report_lost_questions(&std::mem::take(&mut self.lost_questions))
                     .map_err(OperationFailure::Domain)?;
                 if committed.is_ok() {
@@ -903,7 +903,7 @@ impl TaskCommandRun {
                 let mut closed = match &committed {
                     TaskCommitResult::Complete(_)
                     | TaskCommitResult::ScheduleInput(TaskCommandCheckpoint::Control { .. }) => {
-                        broker
+                        session_state
                             .owner_close_orphaned_parked_exchange()
                             .map_err(OperationFailure::Domain)?
                     }
@@ -923,7 +923,7 @@ impl TaskCommandRun {
                 };
                 if let Some(TaskCommandOutcome::AwaitingInput { source, .. }) = awaiting {
                     closed.extend(
-                        broker
+                        session_state
                             .owner_plan_review_question_event(source.id().as_str())
                             .map_err(OperationFailure::Domain)?,
                     );
@@ -936,7 +936,7 @@ impl TaskCommandRun {
                 // stay finalizing (and its transcript "Saving exchange") until unrelated work.
                 // Settle it through ordinary cancellation settlement before reporting completion.
                 let settle = |task: &mut Self, outcome: TaskCommandOutcome, events| {
-                    if !broker
+                    if !session_state
                         .owner_has_orphaned_finalization()
                         .map_err(OperationFailure::Domain)?
                     {
@@ -1037,14 +1037,12 @@ impl TaskCommandRun {
             TaskCommandEvent::Delivery(result) => {
                 if !can_deliver {
                     drop(result);
-                    return Ok(self.failed(TaskSynchronizationFailure::InputPreparationUnavailable));
+                    return Ok(self.failed(TaskSynchronizationFailure::InputUnavailable));
                 }
                 let capabilities = match result {
                     Ok(capabilities) => capabilities,
                     Err(_) => {
-                        return Ok(
-                            self.failed(TaskSynchronizationFailure::InputPreparationUnavailable)
-                        );
+                        return Ok(self.failed(TaskSynchronizationFailure::InputUnavailable));
                     }
                 };
                 self.prepare_input(services, capabilities)
@@ -1080,39 +1078,19 @@ impl TaskCommandRun {
             .unwrap_or_else(|| RetainedTransition::configuration(self.control));
         match self.stage {
             TaskStage::PreparingCreation { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }));
+                retained.retain_worker(task);
             }
             TaskStage::PreparingExecution { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }));
+                retained.retain_worker(task);
             }
             TaskStage::PreparingOperation { task, .. } => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }));
+                retained.retain_worker(task);
             }
             TaskStage::Acquiring(task) => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }));
+                retained.retain_worker(task);
             }
             TaskStage::AcquiringDelivery(task) => {
-                retained.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }));
+                retained.retain_worker(task);
             }
             TaskStage::Preflight
             | TaskStage::Collecting(_)
@@ -1129,7 +1107,7 @@ impl TaskCommandRun {
     /// Validate captured task authority before installing local commit or collection stages.
     fn prepare(
         &mut self,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
         services: &ExecutionServices,
         foreground: TurnStatus,
     ) -> Result<TaskCommandProgress, OperationFailure> {
@@ -1248,19 +1226,19 @@ impl TaskCommandRun {
                 .validate_target(current.as_ref())
                 .map_err(rejected)?;
             let now_ms = owner_now_ms()?;
-            let preparation = match services.observer.prepare_plan_execution(&selection, now_ms) {
-                Ok(preparation) => preparation,
+            let decision = match services.observer.resolve_plan_execution(&selection, now_ms) {
+                Ok(decision) => decision,
                 Err(failure) => {
                     self.withdraw_refused_acceptance(&failure, services)?;
                     return Err(rejected(failure));
                 }
             };
-            match preparation {
-                crate::session::state::PlanExecutionPreparation::AwaitingInput {
+            match decision {
+                crate::session::state::PlanExecutionDecision::AwaitingInput {
                     change,
                     question_set,
                 } => {
-                    self.outcome_owner = broker
+                    self.outcome_owner = session_state
                         .owner_task_outcome_notice()
                         .map_err(OperationFailure::Domain)?;
                     self.stage =
@@ -1272,7 +1250,7 @@ impl TaskCommandRun {
                         })));
                     return Ok(TaskCommandProgress::waiting());
                 }
-                crate::session::state::PlanExecutionPreparation::Ready(validated) => {
+                crate::session::state::PlanExecutionDecision::Ready(validated) => {
                     let prior = current.as_ref().map(|task| task.permit());
                     if matches!(foreground, TurnStatus::Idle) {
                         self.record_acceptance(&selection, &validated, None, services)
@@ -1280,7 +1258,7 @@ impl TaskCommandRun {
                         self.prepare_execution(selection, *validated, prior, services)?;
                         return Ok(TaskCommandProgress::waiting());
                     }
-                    let owner = broker
+                    let owner = session_state
                         .owner_task_outcome_notice()
                         .map_err(OperationFailure::Domain)?
                         .ok_or_else(|| rejected(TaskCommandFailure::Changed))?;
@@ -1288,7 +1266,7 @@ impl TaskCommandRun {
                         .exchange_id()
                         .ok_or_else(|| rejected(TaskCommandFailure::Changed))?
                         .to_owned();
-                    broker
+                    session_state
                         .review_approval_record(
                             exchange_id,
                             &self.command.record.request.id,
@@ -1358,7 +1336,7 @@ impl TaskCommandRun {
                         intent: Box::new(intent),
                         prior,
                     },
-                    broker,
+                    session_state,
                     services,
                 );
             }
@@ -1398,7 +1376,7 @@ impl TaskCommandRun {
             // turn, so the change neither cancels the turn nor parks its exchange.
             if matches!(foreground, TurnStatus::Running(_)) {
                 self.concurrent = Some(current.as_ref().map(|task| task.kind()));
-                self.outcome_owner = broker
+                self.outcome_owner = session_state
                     .owner_task_outcome_notice()
                     .map_err(OperationFailure::Domain)?;
                 self.prepare_creation(
@@ -1413,7 +1391,7 @@ impl TaskCommandRun {
                     request: Box::new(request),
                     prior: current.as_ref().map(|task| task.permit()),
                 },
-                broker,
+                session_state,
                 services,
             );
         }
@@ -1435,7 +1413,7 @@ impl TaskCommandRun {
             }
             TaskCommand::Pause(_) => unreachable!("Pause commits through Stop"),
             TaskCommand::Clear(_) => {
-                self.begin_collection(TaskCollection::Control(permit), broker, services)
+                self.begin_collection(TaskCollection::Control(permit), session_state, services)
             }
             TaskCommand::Resume(_)
             | TaskCommand::RequestPlanChanges(_)
@@ -1522,7 +1500,7 @@ impl TaskCommandRun {
                 let change = services
                     .observer
                     .prepare_task_change(&action, current.as_ref(), services.goal_max_turns, now_ms)
-                    .map_err(|error| rejected(TaskCommandFailure::preparation(&error)))?;
+                    .map_err(|error| rejected(TaskCommandFailure::rejected_with_cause(&error)))?;
                 Ok(TaskCommit::Mutation {
                     intent: Box::new(intent),
                     prior,
@@ -1566,7 +1544,7 @@ impl TaskCommandRun {
                     .validate_storage(&store, observer.session_id())?;
                 let (task, mut effects) = observer
                     .prepare_execution(validated.request(), budget, now_ms)
-                    .map_err(|error| TaskCommandFailure::preparation(&error))?;
+                    .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?;
                 effects.terminal_commit = Some(crate::history::TerminalCommit {
                     id: acceptance_id,
                     result: crate::history::TerminalResult::PlanAcceptance(
@@ -1654,7 +1632,7 @@ impl TaskCommandRun {
                 }
                 observer
                     .prepare_task_change(&action, current.as_ref(), budget, now_ms)
-                    .map_err(|error| TaskCommandFailure::preparation(&error))
+                    .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))
                     .and_then(|prepared| {
                         let crate::session::tasks::PreparedTaskChange {
                             change,
@@ -1672,7 +1650,7 @@ impl TaskCommandRun {
                             | crate::session::tasks::TaskChange::Resume
                             | crate::session::tasks::TaskChange::ResumeWithEntry(_)
                             | crate::session::tasks::TaskChange::Clear => {
-                                return Err(TaskCommandFailure::PreparationUnavailable);
+                                return Err(TaskCommandFailure::CommandUnavailable);
                             }
                         };
                         let prepared = crate::session::tasks::TaskInstallation::new(task, effects)?;
@@ -1688,14 +1666,14 @@ impl TaskCommandRun {
     fn begin_collection(
         &mut self,
         mutation: TaskCollection,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
         services: &ExecutionServices,
     ) -> Result<TaskCommandProgress, OperationFailure> {
-        self.outcome_owner = broker
+        self.outcome_owner = session_state
             .owner_task_outcome_notice()
             .map_err(OperationFailure::Domain)?;
         // Revoke delivery before collection releases waiting model tools.
-        let lost = broker
+        let lost = session_state
             .revoke_question_delivery()
             .map_err(OperationFailure::Domain)?;
         self.lost_questions.extend(lost);
@@ -1770,7 +1748,7 @@ impl TaskCommandRun {
                 return super::question_input::pending_explicit_continuation(services)
                     .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
                     .filter(|message| message.id == expected_input.as_str())
-                    .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable);
+                    .ok_or(TaskSynchronizationFailure::InputUnavailable);
             }
             let snapshot = services
                 .input
@@ -1779,7 +1757,7 @@ impl TaskCommandRun {
             super::task_input::pending(services, current.as_ref(), &snapshot)
                 .map_err(|_| TaskSynchronizationFailure::StateUnavailable)?
                 .filter(|message| message.id == expected_input.as_str())
-                .ok_or(TaskSynchronizationFailure::InputPreparationUnavailable)
+                .ok_or(TaskSynchronizationFailure::InputUnavailable)
         })();
         let message = match prepared {
             Ok(prepared) => prepared,
@@ -1808,8 +1786,7 @@ impl TaskCommandRun {
     ) -> Result<(), OperationFailure> {
         if !matches!(
             failure,
-            TaskCommandFailure::PreparationRefused { .. }
-                | TaskCommandFailure::PreparationUnavailable
+            TaskCommandFailure::CommandRejected { .. } | TaskCommandFailure::CommandUnavailable
         ) {
             return Ok(());
         }
@@ -1897,7 +1874,7 @@ pub(super) enum TaskCommandEvent {
     /// An owned local preparation completed while the owner kept admitting facts.
     OperationPrepared(Result<TaskCommit, OperationFailure>),
     /// Preparation observation expired; its actual worker remains retained for collection.
-    PreparationDeadline,
+    JobDeadline,
     /// Shared collection produced a fact for this active task command.
     Transition(TransitionEvent),
     /// Required collection/preflight completed; the owner may attempt its task transaction.
@@ -2411,7 +2388,7 @@ fn prepare_workflow_continuation(
                         .turn
                         .as_ref()
                         .and_then(|turn| turn.continuation.as_ref())
-                        .and_then(|input| input.work.instruction())
+                        .map(|input| input.work.instruction())
                         .cloned()
                         .ok_or_else(|| rejected(TaskCommandFailure::Changed))?,
                     _ => return Err(rejected(TaskCommandFailure::Changed)),

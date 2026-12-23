@@ -2,7 +2,7 @@ use super::PlanRecord;
 use crate::error::Result;
 pub use forge_plan::PlanEvent;
 
-/// Apply validated lifecycle changes to the broker's plan record.
+/// Apply validated lifecycle changes to the session state's plan record.
 pub struct PlanStateMachine;
 
 impl PlanStateMachine {

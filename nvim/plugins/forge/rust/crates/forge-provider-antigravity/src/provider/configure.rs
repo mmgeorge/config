@@ -63,7 +63,7 @@ impl AcpProvider {
             let error = operation_failure(
                 ProviderOperation::ThreadConfigure,
                 &error,
-                forge_provider_api::ProviderPhase::Preparation,
+                forge_provider_api::ProviderPhase::TransportSetup,
                 forge_provider_api::FailureDisposition::Invalidated,
             );
             session.invalidate(error.clone()).await;
@@ -249,7 +249,10 @@ pub(super) async fn configure_model(
                         ProviderOperation::ThreadConfigure,
                         ProviderFailureKind::Protocol,
                     )
-                    .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                    .at_phase(
+                        ProviderPhase::TransportSetup,
+                        FailureDisposition::Invalidated,
+                    ),
                     Some(message.to_owned()),
                 )
             }
@@ -258,7 +261,10 @@ pub(super) async fn configure_model(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Protocol,
                 )
-                .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                .at_phase(
+                    ProviderPhase::TransportSetup,
+                    FailureDisposition::Invalidated,
+                ),
                 Some(message),
             ),
         })?;
@@ -313,7 +319,7 @@ pub(super) async fn thread_configure(
                     cleanup_binding,
                     ProviderOperation::ThreadConfigure,
                     interruption,
-                    ProviderPhase::Preparation,
+                    ProviderPhase::TransportSetup,
                 )
             },
         )

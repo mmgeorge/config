@@ -51,7 +51,10 @@ async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
     let head = write_commit(&workspace, head_tree, &[parent, alternate], "Merge tip");
     set_reference(&workspace, "refs/heads/review-head", head);
     let state = TestState::from(root);
-    let mut test = Test::new().state(state.clone()).await?;
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .open()
+        .await?;
     let transcript = Transcript::open(&test, WidthProfile::default()).await?;
     let abbreviated = &head.to_string()[..12];
     let answer = format!(
@@ -73,8 +76,18 @@ async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
     std::fs::write(&file, "later\n")?;
     let later = stage_and_commit(&workspace, &["sample.ts"], "Later version");
     set_reference(&workspace, "refs/heads/review-head", later);
-    let resumed = Test::new().state(state).resume(session).await?;
+    let resumed = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&resumed, WidthProfile::default()).await?;
+    transcript
+        .resize(WidthProfile {
+            columns: 96,
+            ..WidthProfile::default()
+        })
+        .await?;
     let saved = text(&transcript.highlight().await?);
     assert_eq!(saved.matches(single).count(), 2, "{saved}");
     assert!(saved.contains(pair), "{saved}");
@@ -84,7 +97,7 @@ async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
 
 #[tokio::test]
 async fn signed_response_preview_survives_reopening() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, WidthProfile::default()).await?;
     for language in ["diff", "text"] {
         let reply = format!(
@@ -153,7 +166,7 @@ async fn signed_response_preview_survives_reopening() -> Result<()> {
 async fn live_heading_shrinks_while_commentary_is_visible() -> Result<()> {
     use forge_test::provider::step::{commentary, response};
 
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let width = WidthProfile {
         columns: 30,
         ..Default::default()
@@ -214,7 +227,7 @@ fn input_usage(id: &str, cached_input: Option<u64>) -> Result<TestPromptStep> {
 #[tokio::test]
 async fn newest_prose_replaces_an_earlier_answer_before_classification() -> Result<()> {
     use forge_test::provider::step::{commentary, read_file, response};
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let observed = |label: &str| TestPromptStep::Todos {
         todos: vec![Todo {
@@ -276,7 +289,7 @@ async fn newest_prose_replaces_an_earlier_answer_before_classification() -> Resu
 /// A canceled draft must not reappear as a saved answer.
 #[tokio::test]
 async fn reopened_cancellation_has_no_live_output() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     test.provider()
         .turn([
@@ -311,7 +324,7 @@ async fn reopened_cancellation_has_no_live_output() -> Result<()> {
 
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let transcript = Transcript::open(
         &test,
         WidthProfile {
@@ -418,7 +431,7 @@ fn streamed_steps() -> [TestPromptStep; 7] {
 #[tokio::test]
 async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_revision() -> Result<()>
 {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = super::plan_review::submit_plan(&mut test).await?;
     let session = &test.session;
 
@@ -480,7 +493,10 @@ async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
         &file,
         "fn harvest() {\n    pick();\n    sort();\n    wash();\n    pack();\n    ship();\n}\n",
     )?;
-    let mut test = Test::new().state(TestState::from(root)).await?;
+    let mut test = SessionFixture::builder()
+        .state(TestState::from(root))
+        .open()
+        .await?;
     let transcript = Transcript::open(&test, WidthProfile::default()).await?;
     test.provider()
         .respond("```suggestion 6-6\n    store();\n```")
@@ -536,7 +552,7 @@ async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
 
 #[tokio::test]
 async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let reply = format!(
         "Before.\n\n```suggestion 1-1\n{}```\n\nAfter.",
         "two\n".repeat(260)
@@ -576,7 +592,7 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
 
 #[tokio::test]
 async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = super::plan_review::submit_plan(&mut test).await?;
     let prompt = request_revision(
         &mut test,
@@ -611,7 +627,7 @@ async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> 
     use forge_harness::session::presentation::projection::TranscriptAction;
     use forge_plan::PlanReviewComment;
 
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = super::plan_review::submit_plan(&mut test).await?;
     let transcript = Transcript::open(&test, WidthProfile::default()).await?;
     let mut pan = comment("pan", None, "Grease the pan.");
@@ -773,7 +789,7 @@ fn recipe_feedback() -> ReviewAnnotation {
 }
 
 async fn request_revision(
-    test: &mut forge_test::Test,
+    test: &mut forge_test::SessionFixture,
     plan: &PlanRecord,
     draft_annotation: Vec<ReviewAnnotation>,
 ) -> Result<String> {

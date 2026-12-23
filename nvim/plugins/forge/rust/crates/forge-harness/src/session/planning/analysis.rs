@@ -1,4 +1,4 @@
-//! Bind broker observations to shared syntax. Reuse graph results only for verified source views.
+//! Bind session state observations to shared syntax. Reuse graph results only for verified source views.
 
 use crate::error::Result;
 use crate::history::objects::{FileStamp, source_stamp};

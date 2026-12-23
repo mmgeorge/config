@@ -5,7 +5,7 @@ mod input;
 mod test_support;
 
 pub(crate) use test_support::git_repository;
-pub(super) use test_support::{fixture_broker, repository};
+pub(super) use test_support::{fixture_state, repository};
 
 pub(super) struct FixedClock(pub(super) i64);
 
@@ -15,13 +15,19 @@ impl Clock for FixedClock {
     }
 }
 
-pub(crate) fn execute_owner_fixture_sql(broker: &HarnessBroker, sql: &str) -> rusqlite::Result<()> {
-    crate::history::test::execute_fixture_sql(&broker.store, sql)
+pub(crate) fn execute_owner_fixture_sql(
+    session_state: &SessionState,
+    sql: &str,
+) -> rusqlite::Result<()> {
+    crate::history::test::execute_fixture_sql(&session_state.store, sql)
 }
 
-pub(crate) fn park_fixture_exchange(broker: &mut HarnessBroker, exchange: &Exchange) -> Result<()> {
-    broker.resume_exchange_runtime(exchange)?;
-    broker
+pub(crate) fn park_fixture_exchange(
+    session_state: &mut SessionState,
+    exchange: &Exchange,
+) -> Result<()> {
+    session_state.resume_exchange_runtime(exchange)?;
+    session_state
         .exchange_runtime
         .as_mut()
         .context("fixture exchange runtime")?
@@ -29,9 +35,9 @@ pub(crate) fn park_fixture_exchange(broker: &mut HarnessBroker, exchange: &Excha
     Ok(())
 }
 
-/// Access the broker's live database handle without opening another connection.
-pub(crate) fn owner_fixture_connection(broker: &HarnessBroker) -> &rusqlite::Connection {
-    crate::history::test::fixture_connection(&broker.store)
+/// Access the session state's live database handle without opening another connection.
+pub(crate) fn owner_fixture_connection(session_state: &SessionState) -> &rusqlite::Connection {
+    crate::history::test::fixture_connection(&session_state.store)
 }
 
 pub(super) fn completed_interaction(
@@ -145,20 +151,20 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
 
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
-    let mut broker = fixture_broker(workspace.path(), data.path());
-    broker.clock = Arc::new(FixedClock(80));
+    let mut session_state = fixture_state(workspace.path(), data.path());
+    session_state.clock = Arc::new(FixedClock(80));
     let mut exchange = crate::history::test::running_exchange("observer-live");
-    exchange.session_id.clone_from(&broker.session.id);
+    exchange.session_id.clone_from(&session_state.session.id);
     exchange
         .agent_id
-        .clone_from(&broker.session.primary_agent_id);
+        .clone_from(&session_state.session.primary_agent_id);
     exchange.resume(30)?;
-    broker
+    session_state
         .store
         .save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let address = crate::history::test::allocate_fixture_turn(&broker.store, &exchange, 30)?;
-    broker.reconcile_timeline()?;
-    broker.present_admitted_interaction(exchange.clone())?;
+    let address = crate::history::test::allocate_fixture_turn(&session_state.store, &exchange, 30)?;
+    session_state.reconcile_timeline()?;
+    session_state.present_admitted_interaction(exchange.clone())?;
 
     let mut runtime = ExchangeRuntime {
         turn_status: None,
@@ -182,8 +188,8 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         connection.flush_prepared_statement_cache();
         connection.authorizer(Some(deny_all_sqlite))?;
     }
-    owner_fixture_connection(&broker).flush_prepared_statement_cache();
-    owner_fixture_connection(&broker).authorizer(Some(deny_all_sqlite))?;
+    owner_fixture_connection(&session_state).flush_prepared_statement_cache();
+    owner_fixture_connection(&session_state).authorizer(Some(deny_all_sqlite))?;
 
     let native =
         |event| crate::session::provider::test_support::native_event(address.scope.clone(), event);
@@ -206,13 +212,13 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         })
     };
     assert!(matches!(
-        broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?,
+        session_state.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?,
         AppliedProviderEvent::Update(SessionUpdate::TurnStatus { message: Some(_) })
     ));
     assert!(!exchange.has_turn(&address));
 
     // 1. Root turn start
-    broker.apply_exchange_content(
+    session_state.apply_exchange_content(
         &mut runtime,
         &mut exchange,
         native(ProviderEvent::Turn {
@@ -225,7 +231,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     )?;
 
     let AppliedProviderEvent::Update(paused) =
-        broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?
+        session_state.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?
     else {
         panic!("missing turn status");
     };
@@ -263,7 +269,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             changes: Default::default(),
         })),
     ] {
-        if let AppliedProviderEvent::Effects(effects) = broker.apply_exchange_content(
+        if let AppliedProviderEvent::Effects(effects) = session_state.apply_exchange_content(
             &mut runtime,
             &mut exchange,
             item(&tool_id, event),
@@ -293,7 +299,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         summary: forge_provider_api::SanitizedMessage::new("Interacted with Scout").unwrap(),
         detail: Some("Survey the trail".into()),
     };
-    broker.apply_provider_event(
+    session_state.apply_provider_event(
         &mut runtime,
         &mut exchange,
         native(ProviderEvent::Agent {
@@ -320,7 +326,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             outcome: MessageOutcome::Completed,
         })),
     ] {
-        broker.apply_exchange_content(
+        session_state.apply_exchange_content(
             &mut runtime,
             &mut exchange,
             item(&msg_id, event),
@@ -330,7 +336,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     }
 
     // 4. Turn completion
-    broker.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?;
+    session_state.apply_exchange_content(&mut runtime, &mut exchange, pause(), None, &[])?;
     let completed = crate::session::provider::test_support::completed_turn(
         address.scope.clone(),
         TurnResult::new(
@@ -344,7 +350,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             None,
         )?,
     )?;
-    let settlement = broker.apply_exchange_content(
+    let settlement = session_state.apply_exchange_content(
         &mut runtime,
         &mut exchange,
         native(ProviderEvent::Turn {
@@ -366,15 +372,15 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     writer.connection()?.authorizer(
         None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
     )?;
-    owner_fixture_connection(&broker).authorizer(
+    owner_fixture_connection(&session_state).authorizer(
         None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
     )?;
 
     exchange.finish(crate::session::ExchangeOutcome::Complete, 82)?;
-    broker.store.save_event_exchange_close(&exchange)?;
+    session_state.store.save_event_exchange_close(&exchange)?;
     assert_eq!(*writer.commits().borrow(), commits_before + 1);
     let notices = forge_history::notice::current_for_exchanges(
-        owner_fixture_connection(&broker),
+        owner_fixture_connection(&session_state),
         &[exchange.id.parse().unwrap()],
     )?;
     let notice = notices
@@ -387,7 +393,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     );
     assert!(notice.body.is_some());
 
-    let reopened = broker
+    let reopened = session_state
         .store
         .load_exchange(&exchange.id)?
         .context("settled exchange")?;
@@ -416,18 +422,18 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
 
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
-    let mut broker = fixture_broker(workspace.path(), data.path());
-    broker.clock = Arc::new(FixedClock(10));
+    let mut session_state = fixture_state(workspace.path(), data.path());
+    session_state.clock = Arc::new(FixedClock(10));
 
     let mut settled = crate::history::test::running_exchange("settled");
-    settled.session_id.clone_from(&broker.session.id);
+    settled.session_id.clone_from(&session_state.session.id);
     settled
         .agent_id
-        .clone_from(&broker.session.primary_agent_id);
-    broker
+        .clone_from(&session_state.session.primary_agent_id);
+    session_state
         .store
         .save_allocated_exchange_opening(&mut settled, None, None)?;
-    let address = crate::history::test::allocate_fixture_turn(&broker.store, &settled, 1)?;
+    let address = crate::history::test::allocate_fixture_turn(&session_state.store, &settled, 1)?;
     let scope = address.scope.clone().into();
     let start = crate::session::fixture::start(
         &mut settled,
@@ -439,7 +445,7 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         },
     )?
     .context("start")?;
-    broker
+    session_state
         .store
         .stage_root_native_turn_start(&mut settled, &start, &[], None, None)?;
     let receipt = crate::session::provider::test_support::completed_turn(
@@ -460,8 +466,8 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         .context("terminal")?;
     settled.apply_terminal_turn(&terminal);
     settled.finish(crate::session::ExchangeOutcome::Complete, 6)?;
-    broker.store.save_event_exchange_close(&settled)?;
-    broker.reconcile_timeline()?;
+    session_state.store.save_event_exchange_close(&settled)?;
+    session_state.reconcile_timeline()?;
 
     let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
     let commits_before = *writer.commits().borrow();
@@ -508,14 +514,14 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         let native =
             crate::session::provider::test_support::native_event(address.scope.clone(), event);
         assert!(
-            broker
+            session_state
                 .observe_session_event(QueueItem::Event(native))?
                 .is_empty()
         );
     }
 
     assert_eq!(*writer.commits().borrow(), commits_before);
-    let reopened = broker
+    let reopened = session_state
         .store
         .load_exchange(&settled.id)?
         .context("settled exchange")?;
@@ -539,7 +545,7 @@ pub(crate) fn initialize_request(
         workspace: workspace.to_string_lossy().into_owned(),
         client_id: client.into(),
         provider: ProviderLaunch {
-            kind: forge_test::provider::catalog()
+            kind: forge_provider_fixtures::catalog()
                 .nonselectable_id()
                 .expect("mock provider"),
             command: Vec::new(),

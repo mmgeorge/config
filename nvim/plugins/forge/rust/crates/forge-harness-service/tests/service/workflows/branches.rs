@@ -90,7 +90,7 @@ async fn fork(
 
 #[tokio::test]
 async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember the word harbor").await?;
     let completed = history(&mut test.client, &test.session).await?;
     assert_eq!(completed.len(), 1);
@@ -146,7 +146,7 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
 
 #[tokio::test]
 async fn live_fork_adopts_its_binding_and_stops_without_interrupting_the_source() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Inspect the orchid").await?;
     let parent_hold = test.client.hold_turn(&test.session).await?;
     let fork = test
@@ -230,8 +230,12 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
         async { Ok(()) }
     });
     let providers = crate::MockProvider::default();
-    providers.session(crate::with_models(native.clone())?);
-    let mut test = Test::new().state(state).provider(providers).await?;
+    providers.session(crate::with_models(native.clone()));
+    let mut test = SessionFixture::builder()
+        .state(state)
+        .provider(providers)
+        .open()
+        .await?;
     test.chat("Inspect the orchard").await?;
     let failure = test
         .client
@@ -256,7 +260,7 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
 async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut turns = providers.record_turns("claude", "alternate-model")?;
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -305,7 +309,7 @@ async fn attached_provider_switch_starts_with_fresh_access() -> Result<()> {
 
 #[tokio::test]
 async fn fork_starts_with_workspace_access_after_source_elevation() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Index the orchard varieties").await?;
     test.client
         .rpc(
@@ -379,8 +383,8 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
         }
     });
     let providers = crate::MockProvider::default();
-    providers.session(crate::with_models(native.clone())?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native.clone()));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.chat("Inspect the orchard").await?;
     if !warm {
         for prompt in [
@@ -477,7 +481,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
 
 #[tokio::test]
 async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     for prompt in ["First", "Second", "Excluded"] {
         test.chat(prompt).await?;
     }
@@ -541,7 +545,7 @@ fn discussion(root: &tempfile::TempDir) -> OpenThread {
 async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Result<()> {
     let providers = crate::MockProvider::default();
     providers.record_turns("claude", "alternate-model")?;
-    let mut test = Test::new().provider(providers).await?;
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let mut opening = discussion(&test.state);
     opening.provider = Some("claude".into());
     let id = test
@@ -653,7 +657,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
 }
 
 struct InlineDiscussion {
-    test: Test,
+    test: SessionFixture,
     hold: String,
     id: String,
     scope: SourceScope,
@@ -668,7 +672,7 @@ fn status_snapshot() -> StatusDiffSnapshot {
 }
 
 async fn inline_discussion() -> Result<InlineDiscussion> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember the word harbor").await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let mut opening = discussion(&test.state);
@@ -807,7 +811,7 @@ async fn thread_archive_stops_the_discussion_and_leaves_its_origin_running() -> 
     test.shutdown().await
 }
 
-fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInput {
+fn status_change(test: &SessionFixture, discussion_session_id: Option<String>) -> ApplyInput {
     let draft = PromptDraft {
         text: "Make the change.".into(),
         attachments: Vec::new(),
@@ -855,7 +859,7 @@ fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInp
 
 #[tokio::test]
 async fn status_request_follows_only_its_exchange_in_the_active_session() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Earlier unrelated question").await?;
     let hold = "active-change";
     test.provider()
@@ -917,7 +921,7 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
 
 #[tokio::test]
 async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;
     let request = status_change(&test, None);
     test.client.rpc(Some(&test.session), request).await?;
@@ -964,7 +968,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
     };
     use forge_harness::protocol::session::{ListSessions, StopSession};
 
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let workspace = test.state.path().to_string_lossy().into_owned();
     let scope = ReviewThreadScope::Worktree {
         workspace: workspace.clone(),
@@ -1057,7 +1061,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
 
 #[tokio::test]
 async fn thread_archive_leaves_a_later_unrelated_turn_running() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let request = status_change(&test, None);
     test.client.rpc(Some(&test.session), request).await?;
     settled(&test.store, &test.session, 1).await?;
@@ -1122,7 +1126,7 @@ async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Resul
 
 #[tokio::test]
 async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember this").await?;
     let hold = test.client.hold_turn(&test.session).await?;
     test.seed_missing_native_checkpoint()?;
@@ -1145,7 +1149,7 @@ async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Re
 
 #[tokio::test]
 async fn nested_aside_keeps_its_original_session() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember this").await?;
     let aside = fork(
         &mut test.client,
@@ -1174,7 +1178,7 @@ async fn nested_aside_keeps_its_original_session() -> Result<()> {
 
 #[tokio::test]
 async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.chat("Remember this").await?;
     let aside = fork(
         &mut test.client,

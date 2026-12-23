@@ -28,7 +28,7 @@ impl TaskInstallation {
         effects: TaskEffects<'static>,
     ) -> Result<Self, TaskCommandFailure> {
         if task.status().terminal() {
-            return Err(TaskCommandFailure::PreparationUnavailable);
+            return Err(TaskCommandFailure::CommandUnavailable);
         }
         let work = if let Some(entry) = task.entry.as_ref().filter(|entry| {
             entry.delivery == TaskInputDelivery::Pending
@@ -52,11 +52,11 @@ impl TaskInstallation {
                 WorkflowSnapshot::Plan { .. }
                 | WorkflowSnapshot::Goal { .. }
                 | WorkflowSnapshot::Implement { .. } => {
-                    return Err(TaskCommandFailure::PreparationUnavailable);
+                    return Err(TaskCommandFailure::CommandUnavailable);
                 }
             }
         } else {
-            return Err(TaskCommandFailure::PreparationUnavailable);
+            return Err(TaskCommandFailure::CommandUnavailable);
         };
         Ok(Self {
             task,

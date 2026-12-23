@@ -6,6 +6,8 @@ use forge_provider_api::{
     ProviderFailureKind, ProviderOperation, ProviderPhase, SessionRequest,
 };
 
+use forge_provider_bindings::binding::BindingCollection;
+
 use super::operation::OperationControl;
 
 /// Retain one exact open request while its native disposition remains unresolved.
@@ -65,7 +67,7 @@ impl SessionOpening {
     pub(super) async fn collect(
         &self,
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
-        collection: Arc<super::bridge::BindingCollection>,
+        collection: Arc<BindingCollection>,
     ) -> Result<Option<OpenedSession>, ProviderError> {
         self.cancel();
         if let Some(opened) = self
@@ -104,16 +106,14 @@ impl SessionOpening {
             return Ok(None);
         };
         let owner = request.owner().clone();
-        let result = super::operation::observe_owned(
+        let result = super::operation::observe(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
-            super::operation::OperationTarget {
-                scope: forge_provider_api::EventScope::Binding {
-                    thread_id: owner.thread_id(),
-                },
-                binding: None,
+            forge_provider_api::EventScope::Binding {
+                thread_id: owner.thread_id(),
             },
+            None,
             collection.opener()?.thread_open(operation.clone(), request),
         )
         .await;
@@ -153,20 +153,18 @@ impl SessionOpening {
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
         request: SessionRequest,
         resources: Arc<crate::settings::SessionResources>,
-        collection: Arc<super::bridge::BindingCollection>,
+        collection: Arc<BindingCollection>,
     ) -> Result<(OpenedSession, Arc<crate::settings::SessionResources>), ProviderError> {
         let (operation, request, resources) = self.begin(request, resources)?;
         let owner = request.owner().clone();
-        let result = super::operation::observe_owned(
+        let result = super::operation::observe(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
-            super::operation::OperationTarget {
-                scope: forge_provider_api::EventScope::Binding {
-                    thread_id: owner.thread_id(),
-                },
-                binding: None,
+            forge_provider_api::EventScope::Binding {
+                thread_id: owner.thread_id(),
             },
+            None,
             collection.opener()?.thread_open(operation.clone(), request),
         )
         .await;
@@ -183,7 +181,7 @@ impl SessionOpening {
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
         operation: &OperationContext,
         opened: OpenedSession,
-        collection: &super::bridge::BindingCollection,
+        collection: &BindingCollection,
         history: &forge_provider_api::ProviderSessionId,
     ) -> Result<OpenedSession, ProviderError> {
         self.resolve_observation(core, operation, Ok(opened), collection, Some(history))
@@ -196,7 +194,7 @@ impl SessionOpening {
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
         operation: &OperationContext,
         observed: Result<OpenedSession, ProviderError>,
-        collection: &super::bridge::BindingCollection,
+        collection: &BindingCollection,
         fork_history: Option<&forge_provider_api::ProviderSessionId>,
     ) -> Result<OpenedSession, ProviderError> {
         let opened = match observed {
@@ -257,7 +255,7 @@ impl SessionOpening {
     /// Drain the retained stream while closing its exact binding; explicit retries allocate a new cleanup attempt.
     async fn collect_failed_output(
         &self,
-        collection: &super::bridge::BindingCollection,
+        collection: &BindingCollection,
     ) -> Result<(), ProviderError> {
         let target = {
             let mut failed = self
@@ -382,7 +380,7 @@ impl SessionOpening {
                     || (matches!(
                         failure.phase(),
                         ProviderPhase::Admission
-                            | ProviderPhase::Preparation
+                            | ProviderPhase::TransportSetup
                             | ProviderPhase::Persistence
                     ) && failure.disposition() == FailureDisposition::Unchanged)
             }

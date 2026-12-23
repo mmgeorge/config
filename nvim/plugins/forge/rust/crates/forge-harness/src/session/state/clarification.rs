@@ -5,7 +5,7 @@ use super::*;
 use crate::session::command::InputSubmissionTarget;
 use crate::session::updates::TimelineOwner;
 
-impl HarnessBroker {
+impl SessionState {
     /// Retire the questions of a stopped exchange and say in the transcript which ones a task lost.
     ///
     /// A question's waiting tool cannot return an answer once its turn has stopped, by an

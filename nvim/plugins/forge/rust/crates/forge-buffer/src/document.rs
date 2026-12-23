@@ -33,7 +33,7 @@ impl<'document> IntoIterator for &'document BufferDocument {
 
 /// A validated edit retains its body and affected fold owners and exclusively borrows its document.
 /// Dropping the preparation leaves text, revisions, and accepted sequences unchanged.
-pub struct PreparedLocalEdit<'document> {
+pub struct ValidatedEdit<'document> {
     replacement: PreparedDocumentEdit<'document>,
     acknowledgement: EditAcknowledgement,
 }
@@ -61,12 +61,12 @@ impl PreparedDocumentEdit<'_> {
     }
 }
 
-pub enum LocalEditPreparation<'document> {
-    Prepared(Box<PreparedLocalEdit<'document>>),
+pub enum EditDecision<'document> {
+    Ready(Box<ValidatedEdit<'document>>),
     Rejected(LocalEditRejection),
 }
 
-impl PreparedLocalEdit<'_> {
+impl ValidatedEdit<'_> {
     /// Publishes the validated replacement after the caller admits its canonical edit.
     /// The exclusive borrow prevents the document from changing between validation and commit.
     pub fn commit(self) -> AcceptedLocalEdit {
@@ -300,18 +300,18 @@ impl BufferDocument {
     /// Accepts exact region text without requiring a matching layout revision.
     /// Conflicts and stale sequences leave text, metadata, and both revisions unchanged.
     pub fn accept_local_edit(&mut self, edit: LocalEdit) -> Result<LocalEditResult, ContractError> {
-        Ok(match self.prepare_local_edit(edit)? {
-            LocalEditPreparation::Prepared(prepared) => prepared.commit().into(),
-            LocalEditPreparation::Rejected(result) => result.into(),
+        Ok(match self.validate_local_edit(edit)? {
+            EditDecision::Ready(prepared) => prepared.commit().into(),
+            EditDecision::Rejected(result) => result.into(),
         })
     }
 
     /// Validates one region replacement without publishing text or acknowledgement state.
     /// A prepared edit holds the document exclusively until committed or dropped.
-    pub fn prepare_local_edit(
+    pub fn validate_local_edit(
         &mut self,
         edit: LocalEdit,
-    ) -> Result<LocalEditPreparation<'_>, ContractError> {
+    ) -> Result<EditDecision<'_>, ContractError> {
         edit.document.validate()?;
         edit.region.validate()?;
         edit.base.validate()?;
@@ -320,18 +320,14 @@ impl BufferDocument {
             return Err(ContractError("local edit has invalid document or sequence"));
         }
         let Some(block) = self.sequence.region_block(&edit.region) else {
-            return Ok(LocalEditPreparation::Rejected(
-                LocalEditRejection::UnknownRegion,
-            ));
+            return Ok(EditDecision::Rejected(LocalEditRejection::UnknownRegion));
         };
         if self
             .accepted_edit
             .get(&edit.region)
             .is_some_and(|accepted| edit.sequence <= *accepted)
         {
-            return Ok(LocalEditPreparation::Rejected(
-                LocalEditRejection::StaleSequence,
-            ));
+            return Ok(EditDecision::Rejected(LocalEditRejection::StaleSequence));
         }
         let region_index = block
             .metadata
@@ -341,16 +337,12 @@ impl BufferDocument {
             .expect("indexed region");
         let region = &block.metadata.editable_region[region_index];
         if edit.sequence <= region.sequence {
-            return Ok(LocalEditPreparation::Rejected(
-                LocalEditRejection::StaleSequence,
-            ));
+            return Ok(EditDecision::Rejected(LocalEditRejection::StaleSequence));
         }
         if edit.base != region.revision {
-            return Ok(LocalEditPreparation::Rejected(
-                LocalEditRejection::Conflict {
-                    current: region.revision,
-                },
-            ));
+            return Ok(EditDecision::Rejected(LocalEditRejection::Conflict {
+                current: region.revision,
+            }));
         }
         let acknowledgement = EditAcknowledgement {
             document: self.id.clone(),
@@ -390,12 +382,10 @@ impl BufferDocument {
         let replacement = self
             .prepare_edits(edits)?
             .expect("region revision advanced");
-        Ok(LocalEditPreparation::Prepared(Box::new(
-            PreparedLocalEdit {
-                replacement,
-                acknowledgement,
-            },
-        )))
+        Ok(EditDecision::Ready(Box::new(ValidatedEdit {
+            replacement,
+            acknowledgement,
+        })))
     }
 
     pub fn edit(

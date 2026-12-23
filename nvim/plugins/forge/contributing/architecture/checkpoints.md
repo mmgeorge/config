@@ -14,13 +14,13 @@ Restore leaves out paths excluded by either checkpoint so a missing snapshot ent
 
 ## Tool barrier
 
-Providers with a pre-tool hook can start reasoning during capture. Others wait before sending the request. The broker releases tools only after the baseline commits. If capture fails or the barrier expires, Forge denies the blocked operations.
+Providers with a pre-tool hook can start reasoning during capture. Others wait before sending the request. The exchange owner releases tools only after the baseline commits. If capture fails or the barrier expires, Forge denies the blocked operations.
 
 ## Change attribution
 
 The timeline offers two accounts of an exchange. **Checkpoint** compares the complete snapshots, including changes from commands, formatters and external writers. **Edits** replays successful structured operations from the parent, children and host in commit order. A missing starting version or uncertain ordering can leave that replay incomplete.
 
-The broker forwards a structured child edit under the child turn that produced it. An LSP operation can also supply host-side evidence. A shell command may change the checkpoint without reporting a structured edit. Overlapping activity and a later disk read cannot supply a missing original version or establish authorship.
+Harness forwards a structured child edit under the child turn that produced it. An LSP operation can also supply host-side evidence. A shell command may change the checkpoint without reporting a structured edit. Overlapping activity and a later disk read cannot supply a missing original version or establish authorship.
 
 A path alone cannot identify who wrote each part of a file. Undo compares the recorded endpoints and warns about discrepancies, including edits between exchanges. Only the checkpoint pair determines which paths it restores.
 

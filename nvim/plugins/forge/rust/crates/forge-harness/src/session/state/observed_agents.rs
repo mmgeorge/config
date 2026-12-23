@@ -1,5 +1,5 @@
 //! Attach observations to the delegating exchange without acquiring child execution authority.
-use super::{AppliedProviderEvent, HarnessBroker, SessionUpdate};
+use super::{AppliedProviderEvent, SessionState, SessionUpdate};
 use crate::error::{Context, Result, ensure};
 use crate::session::agents::{ObservedAgent, ObservedAgentKey};
 use crate::session::provider::{HarnessEvent, InvocationScope, ScopeOwner};
@@ -123,7 +123,7 @@ impl ObservedChildren {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Foreground observation ends with its owner. This neither releases a
     /// provider lease nor claims that an unobserved writer stopped.
     pub(super) fn retire_foreground_observations(
@@ -329,7 +329,7 @@ impl HarnessBroker {
                 let Some(invocation) = scope.invocation() else {
                     return Ok(AppliedProviderEvent::Update(update));
                 };
-                let proof = self.provider.observed_scope(invocation)?;
+                let proof = self.provider_runtime.provider.observed_scope(invocation)?;
                 ensure!(
                     proof.turn() == invocation,
                     "native host event changed invocation"
@@ -555,7 +555,7 @@ impl HarnessBroker {
             }));
         }
         if !patch.is_empty() {
-            effects.push(AppliedProviderEvent::Timeline(patch));
+            effects.push(AppliedProviderEvent::Timeline(patch.into_change()));
         }
         Ok(match effects.len() {
             0 => AppliedProviderEvent::None,

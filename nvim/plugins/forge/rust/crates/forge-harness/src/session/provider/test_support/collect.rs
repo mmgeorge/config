@@ -52,7 +52,7 @@ impl ProviderTestSession {
         directory: Arc<tempfile::TempDir>,
     ) -> crate::error::Result<Self> {
         let provider = Arc::new(crate::session::provider::Provider::new(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             registration,
             permissions,
             directory.path().to_path_buf(),

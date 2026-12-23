@@ -7,26 +7,13 @@ use crate::session::rollback::{
 };
 use serde::Deserialize;
 
-/// Identify mutation aliases owned by this adapter; recovery status stays a query.
-pub(super) fn handles(method: RuntimeMethod, request: &Request) -> bool {
-    match method {
-        RuntimeMethod::SessionExchangeRollbackPrepare
-        | RuntimeMethod::SessionExchangeRollbackApply => true,
-        RuntimeMethod::SessionExchangeRecovery => {
-            matches!(requested_action(request), Some("continue" | "undo"))
-        }
-        RuntimeMethod::SessionCommandApply => requested_action(request) == Some("undo"),
-        _ => false,
-    }
-}
-
 /// Reuse retained intent before capturing mutable preview or journal authority.
 pub(super) async fn apply(
     controller: &SessionControl,
     request: &Request,
     method: RuntimeMethod,
     sink: &MessageSender,
-) -> Result<CommandReply> {
+) -> Result<()> {
     let id = CommandId::new(
         OperationIdentity::deserialize(&request.params)?
             .id()
@@ -45,7 +32,13 @@ pub(super) async fn apply(
         command
     } else {
         let command = capture_rollback(controller, method, request).await?;
-        Command::Rollback(controller.broker.lock().await.capture_rollback(&command)?)
+        Command::Rollback(
+            controller
+                .session_state
+                .lock()
+                .await
+                .capture_rollback(&command)?,
+        )
     };
     let result = controller
         .execute_command(
@@ -57,22 +50,47 @@ pub(super) async fn apply(
             sink,
         )
         .await;
-    match result {
+    let response = match result {
         Ok(result) => {
             let body = match &result.outcome {
                 CommandOutcome::Rollback(outcome) => rollback_response(outcome),
                 _ => crate::error::bail!("owner returned a different command family"),
             };
-            Ok(CommandReply::Completed(Box::new(CommandCompletion {
-                body,
-                command_result: result,
-            })))
+            #[derive(serde::Serialize)]
+            struct Undo {
+                id: String,
+                operation_id: String,
+                #[serde(flatten)]
+                state: crate::protocol::CommandCompletionState,
+                action: &'static str,
+            }
+            #[derive(serde::Serialize)]
+            struct Completed {
+                #[serde(flatten)]
+                body: OwnerReply,
+                command_result: crate::session::command::CommandResult,
+                #[serde(flatten)]
+                undo: Option<Undo>,
+            }
+            let undo = (method == RuntimeMethod::SessionCommandApply).then(|| Undo {
+                id: result.id.as_str().to_owned(),
+                operation_id: result.id.as_str().to_owned(),
+                state: crate::protocol::CommandCompletionState::Completed,
+                action: "undo",
+            });
+            Response::success(
+                request.id,
+                Completed {
+                    body,
+                    command_result: result,
+                    undo,
+                },
+            )?
         }
-        Err(error) => Ok(CommandReply::Rejected {
-            code: error.code(),
-            message: error.to_string(),
-        }),
-    }
+        Err(error) => Response::failure(request.id, error.code(), error.to_string()),
+    };
+    sink.send_control_response(response).await?;
+    Ok(())
 }
 
 /// Capture fresh authority only after ruling out a retained command with this identity.
@@ -116,14 +134,14 @@ async fn capture_rollback(
             );
             Ok(RollbackCommand::Apply(
                 controller
-                    .broker
+                    .session_state
                     .lock()
                     .await
                     .rollback_token(&input.preview_id)?,
             ))
         }
         RuntimeMethod::SessionExchangeRecovery => {
-            let revision = controller.broker.lock().await.restore_revision()?;
+            let revision = controller.session_state.lock().await.restore_revision()?;
             if let Some(expected) = RollbackTarget::deserialize(&request.params)?.preview_id {
                 ensure!(expected == revision.preview_id, "restore journal changed");
             }

@@ -139,7 +139,7 @@ function M.submit(state, draft, changed, accepted)
   if type(draft) == "string" then draft = { text = draft, attachments = {} } end
   local close, finish, input_id
   changed({ model = model(state.session), label = "Queued" })
-  input_id = input_state.submit(state, draft.text, draft.attachments, "queue", nil, function(failure)
+  input_id = input_state.submit(state, draft, "queue", nil, function(failure)
     vim.schedule(function()
       if failure then finish(nil, failure)
       elseif accepted then accepted(input_id) end

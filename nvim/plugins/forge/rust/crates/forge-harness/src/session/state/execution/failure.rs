@@ -50,7 +50,7 @@ enum FailureBaselinePhase {
     Complete,
 }
 
-/// Collect a failed pre-baseline owner before optional cancellation rollback, without the broker lock.
+/// Collect a failed pre-baseline owner before optional cancellation rollback, without the session state lock.
 pub(crate) struct FailureBaselineJob {
     provider: Arc<Provider>,
     exchange_id: String,
@@ -329,7 +329,7 @@ impl std::fmt::Display for ForegroundFailureContext {
 
 impl std::error::Error for ForegroundFailureContext {}
 
-impl HarnessBroker {
+impl SessionState {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         let observed_children = self.observed_children.settled_children(&exchange.id)?;
         self.store.save_event_foreground_failure_with_children(
@@ -353,7 +353,7 @@ impl HarnessBroker {
     ) -> Result<()> {
         self.prepare_agent_totals(exchange)?;
         let now_ms = self.clock.now_ms();
-        exchange.commit_finish(outcome, now_ms, |settled, _| {
+        exchange.commit_finish(outcome, now_ms, |settled| {
             self.commit_failed_exchange(settled, now_ms)
         })?;
         self.reported_edits.take();
@@ -883,7 +883,8 @@ impl HarnessBroker {
                 self.exchange_runtime = None;
             }
             failure.admission_effects = Some(AppliedProviderEvent::Timeline(
-                self.present_live_retraction(staged.exchange.clone())?,
+                self.present_live_retraction(staged.exchange.clone())?
+                    .into_change(),
             ));
             admission.staged_interaction = None;
             return self.prepare_foreground_failure_publication(admission);
@@ -979,7 +980,10 @@ impl HarnessBroker {
             .exchange;
         let patch = self.present_admitted_interaction(exchange);
         match patch {
-            Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
+            Ok(patch) => {
+                failure.admission_effects =
+                    Some(AppliedProviderEvent::Timeline(patch.into_change()))
+            }
             Err(error) => tracing::warn!(%error, "could not present failed exchange"),
         }
         self.prepare_foreground_failure_publication(admission)
@@ -1222,7 +1226,7 @@ impl HarnessBroker {
             if !settles_now {
                 return Ok(ForegroundAction::Effect(ForegroundJob::FailureBaseline(
                     FailureBaselineJob {
-                        provider: self.provider.clone(),
+                        provider: self.provider_runtime.provider.clone(),
                         exchange_id: transaction.state.interaction.record().id.clone(),
                         baseline,
                         policy,
@@ -1261,7 +1265,7 @@ impl HarnessBroker {
             failure.checkpoint_done = true;
             return Ok(ForegroundAction::Effect(ForegroundJob::FailureBaseline(
                 FailureBaselineJob {
-                    provider: self.provider.clone(),
+                    provider: self.provider_runtime.provider.clone(),
                     exchange_id: interaction.record().id.clone(),
                     baseline,
                     policy,
@@ -1400,7 +1404,7 @@ impl HarnessBroker {
                 })();
                 match patch {
                     Ok(timeline) => {
-                        let settled = AppliedProviderEvent::Timeline(timeline);
+                        let settled = AppliedProviderEvent::Timeline(timeline.into_change());
                         failure.admission_effects = Some(match failure.admission_effects.take() {
                             Some(staged) => AppliedProviderEvent::Effects(vec![staged, settled]),
                             None => settled,
@@ -1448,7 +1452,8 @@ impl HarnessBroker {
                 }
                 .into();
                 failure.admission_effects = Some(AppliedProviderEvent::Timeline(
-                    self.present_live_retraction(transaction.state.interaction.record().clone())?,
+                    self.present_live_retraction(transaction.state.interaction.record().clone())?
+                        .into_change(),
                 ));
             }
             Ok(BaselineDisposition::Retained) => {}
@@ -1599,7 +1604,7 @@ impl HarnessBroker {
                     let diagnostic = crate::session::state::publication::DiagnosticView {
                         kind: forge_provider_api::ProviderFailureKind::Unknown,
                         message: forge_provider_api::SanitizedMessage::new(
-                            crate::history::error_message(&failure.original),
+                            failure.original.display_message(),
                         )
                         .expect("host diagnostic is nonempty"),
                         severity: crate::session::state::publication::DiagnosticSeverity::Error,

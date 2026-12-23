@@ -471,7 +471,7 @@ pub struct CheckCommand {
     pub purpose: super::CheckPurpose,
     /// Retain source snapshots even when preparation fails or is interrupted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation: Option<PreparationSnapshot>,
+    pub preparation: Option<SetupCheckpoints>,
     #[serde(default)]
     /// Configured operation before named inputs resolve.
     pub operation: Option<super::CheckOperation>,
@@ -496,7 +496,7 @@ pub struct CheckCommand {
 /// Distinguish an unfinished preparation capture from known edits or capture failure.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum PreparationSnapshot {
+pub enum SetupCheckpoints {
     /// The command may have started, but no after-snapshot was recorded yet.
     Started {
         before: Box<forge_checkpoint::CheckpointRecord>,
@@ -675,9 +675,9 @@ impl CommandCheck {
             .and_then(|context| context.preparation.as_ref())
         {
             match preparation {
-                PreparationSnapshot::Started { before }
-                | PreparationSnapshot::Unknown { before, error: _ } => visit(before)?,
-                PreparationSnapshot::Captured { before, after } => {
+                SetupCheckpoints::Started { before }
+                | SetupCheckpoints::Unknown { before, error: _ } => visit(before)?,
+                SetupCheckpoints::Captured { before, after } => {
                     visit(before)?;
                     visit(after)?;
                 }

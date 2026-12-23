@@ -110,56 +110,18 @@ impl SessionDocument<'_> {
                 crate::error::HarnessError::Poisoned("session presentation lock poisoned")
             })?
             .action(input)?;
-        match action {
-            crate::session::presentation::projection::TranscriptAction::Diff {
-                text,
-                checkpoint,
-                ..
-            } => {
-                let data_root = controller.data_root.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::session::presentation::saved_diff::capture(
-                        &data_root,
-                        checkpoint.as_ref(),
-                        text,
-                    )
-                })
-                .await
-                .context("saved diff source worker failed")
-            }
-            crate::session::presentation::projection::TranscriptAction::CheckpointDiff {
-                source,
-            } => {
-                crate::session::presentation::saved_diff::capture_indexed(
-                    &controller.data_root,
-                    source,
-                    &self.runtime.repositories.reads,
-                    &self.runtime.diff,
-                )
-                .await
-            }
-            crate::session::presentation::projection::TranscriptAction::ProviderChanges {
-                source,
-            } => {
-                crate::session::presentation::saved_diff::capture_reported(
-                    &controller.data_root,
-                    source,
-                    &self.runtime.repositories.reads,
-                )
-                .await
-            }
-            crate::session::presentation::projection::TranscriptAction::IndexedPlanPatch {
-                source,
-            } => {
-                crate::session::presentation::saved_diff::capture_plan_patch(
-                    &controller.data_root,
-                    source,
-                    &self.runtime.repositories.reads,
-                )
-                .await
-            }
-            _ => crate::error::bail!("transcript target is not a saved diff"),
-        }
+        let crate::session::presentation::projection::TranscriptAction::Diff { source, .. } =
+            action
+        else {
+            crate::error::bail!("transcript target is not a saved diff")
+        };
+        source
+            .load(
+                &controller.data_root,
+                &self.runtime.repositories.reads,
+                &self.runtime.diff,
+            )
+            .await
     }
 
     /// Apply a diff operation before considering any other document action.

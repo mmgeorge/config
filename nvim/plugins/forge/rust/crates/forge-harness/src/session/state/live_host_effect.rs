@@ -105,7 +105,7 @@ impl LiveHostState {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     pub(super) fn begin_live_host_effect(
         &mut self,
         dispatch: &mut TurnTransaction,
@@ -163,7 +163,8 @@ impl HarnessBroker {
                 entry: None,
                 id,
             });
-            let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
+            let delivery = self
+                .prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
             return Ok(ForegroundAction::Effect(
                 ForegroundJob::PlanTerminalPublication {
                     delivery,
@@ -354,7 +355,8 @@ impl HarnessBroker {
             Some(patch) => patch,
             None => self.reconcile_timeline()?,
         };
-        let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
+        let mut delivery =
+            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
         delivery.events = submission.events;
         Ok(ForegroundAction::Effect(
             ForegroundJob::PlanTerminalPublication {
@@ -458,7 +460,7 @@ mod tests {
     use crate::session::provider::session_execution::{HostEffectId, HostEffectKind};
     use crate::session::provider::{HostEffectBatch, InvocationScope, LiveHostCommit, ThreadOwner};
 
-    // Provider calls cannot pause between sealing the draft and the broker's second check.
+    // Provider calls cannot pause between sealing the draft and the session state's second check.
     #[tokio::test]
     async fn changed_checks_reject_only_the_pending_submission() -> Result<()> {
         let workspace = tempfile::tempdir()?;

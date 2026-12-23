@@ -3,11 +3,11 @@ use super::*;
 /// Initialize the actual question owner without a native provider protocol.
 pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionControl>)> {
     let root = tempfile::tempdir()?;
-    let broker = HarnessBroker::initialize(
-        forge_test::provider::catalog(),
+    let session_state = SessionState::initialize(
+        forge_provider_fixtures::catalog(),
         mock_session(root.path(), "question-owner-events"),
     )?;
-    let controller = SessionControl::start(broker)?;
+    let controller = SessionControl::start(session_state)?;
     Ok((root, controller))
 }
 

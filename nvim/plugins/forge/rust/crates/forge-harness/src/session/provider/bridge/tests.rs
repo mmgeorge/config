@@ -32,7 +32,7 @@ async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared(
     )
     .await
     .unwrap_err();
-    assert!(matches!(failed, ProviderError::PreparationFailed(_)));
+    assert!(matches!(failed, ProviderError::InputNotConsumed(Some(_))));
     assert!(failed.to_string().contains(path.to_string_lossy().as_ref()));
 
     let bytes: &[u8] = b"\x89PNG\r\n\x1a\nnew file contents";
@@ -158,7 +158,7 @@ impl BridgeFixtureProvider {
 
     fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
         forge_provider_api::ProviderDescriptor {
-            kind: forge_test::provider::catalog()
+            kind: forge_provider_fixtures::catalog()
                 .nonselectable_id()
                 .expect("fixture provider identity"),
             label: "bridge fixture".into(),
@@ -358,7 +358,7 @@ impl NativeProvider for BridgeFixtureProvider {
             } else {
                 reason.failure(
                     ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                 )
             });
@@ -611,7 +611,7 @@ async fn bridge(
     let descriptor = native.descriptor();
     crate::history::layout::prepare(root)?;
     Ok(Provider::new(
-        forge_test::provider::catalog(),
+        forge_provider_fixtures::catalog(),
         forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
         PermissionCoordinator::load(root.join("permissions.toml"), root)?,
         root.to_owned(),
@@ -682,7 +682,10 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         let original = provider.binding_collection.registry(&binding)?;
         let original_scope =
             forge_provider_api::InvocationScope::new(first_owner.clone(), "original-exchange");
-        original.lock().unwrap().prepare(original_scope.clone())?;
+        original
+            .lock()
+            .unwrap()
+            .register_turn(original_scope.clone())?;
         let original_sink = native.sinks.lock().unwrap().get(&binding).unwrap().clone();
         let child_scope = forge_provider_api::InvocationScope::new(
             ThreadOwner::new(
@@ -732,7 +735,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             );
             let unrelated =
                 forge_provider_api::InvocationScope::new(first_owner.clone(), "different-parent");
-            registry.prepare(unrelated.clone())?;
+            registry.register_turn(unrelated.clone())?;
             assert!(registry.live_child(&unrelated, &child_address).is_err());
             let mut forged = child_address.clone();
             forged.scope = unrelated;
@@ -892,10 +895,14 @@ async fn assert_native_rejection(
     let store = super::super::submission::SubmissionStore::open(root.path())?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
-    request.submission = Some(store.prepare(
-        &request,
-        forge_test::provider::catalog().nonselectable_id().unwrap(),
-    )?);
+    request.submission = Some(
+        store.prepare(
+            &request,
+            forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )?,
+    );
     let scope = admit_turn_start(
         root.path(),
         &request,
@@ -908,7 +915,7 @@ async fn assert_native_rejection(
             failure, message, ..
         } => {
             let cause = match error {
-                ProviderError::PreparationFailed(cause) if unconsumed => *cause,
+                ProviderError::InputNotConsumed(Some(cause)) if unconsumed => *cause,
                 error if !unconsumed => error,
                 error => panic!("positive native admission proof was lost: {error:?}"),
             };
@@ -916,7 +923,9 @@ async fn assert_native_rejection(
             assert_eq!(cause.primary_failure(), Some(&failure));
             assert_eq!(cause.message(), message.as_deref());
         }
-        ProviderError::NotConsumed => assert!(matches!(error, ProviderError::NotConsumed)),
+        ProviderError::InputNotConsumed(None) => {
+            assert!(matches!(error, ProviderError::InputNotConsumed(None)))
+        }
         other => panic!("unexpected fixture rejection: {other:?}"),
     }
     assert_eq!(
@@ -952,7 +961,7 @@ async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<(
         forge_provider_api::FailureDisposition::Unchanged,
     );
     for (cause, released) in [
-        (ProviderError::NotConsumed, true),
+        (ProviderError::InputNotConsumed(None), true),
         (
             ProviderError::from_failure(failure, Some("native refusal".into())),
             true,
@@ -1023,7 +1032,6 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     endpoint.begin(context.clone(), sink).await;
     let (_event_sink, event_stream) = crate::session::provider::events::channel(scope.clone());
     let relay = crate::session::provider::host_invocation::HostEventRelay::start(
-        bound.binding.id.clone(),
         event_stream,
         host.sender.clone(),
     );
@@ -1218,7 +1226,7 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> crat
             ProviderFailureKind::ResourceConflict,
         )
         .at_phase(
-            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
         );
         *native.open_failure.lock().unwrap() = Some(ProviderError::from_failure(
@@ -1317,10 +1325,17 @@ async fn configure_admission_wait_ends_at_its_deadline() -> crate::error::Result
     });
     native.open_started.notified().await;
 
+    let desired = || ThreadConfiguration {
+        workspace: root.path().to_string_lossy().into_owned(),
+        model: provider_request(root.path()).model_selection(),
+        access: Default::default(),
+        approval: Default::default(),
+    };
     let configured = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         bridge.thread_configure(
-            session_request(root.path(), "configuring-session"),
+            &ThreadOwner::root("configuring-session"),
+            desired(),
             &crate::settings::PortableSettings::default(),
             None,
         ),
@@ -1332,7 +1347,8 @@ async fn configure_admission_wait_ends_at_its_deadline() -> crate::error::Result
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let error = bridge
         .thread_configure(
-            session_request(root.path(), "busy-session"),
+            &ThreadOwner::root("busy-session"),
+            desired(),
             &crate::settings::PortableSettings::default(),
             Some(deadline),
         )
@@ -1361,6 +1377,52 @@ async fn configure_admission_wait_ends_at_its_deadline() -> crate::error::Result
 /// Get the bridge's workspace root for requests built inside spawned tasks.
 fn root_path_owned(bridge: &Provider) -> std::path::PathBuf {
     bridge.root.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_collects_a_terminal_read_after_its_caller_drops() -> crate::error::Result<()> {
+    let root = tempfile::tempdir()?;
+    let native = BridgeFixtureProvider::new(false);
+    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
+    let request = provider_request(root.path());
+    let owner = request.owner()?;
+    let settings = crate::session::provider::ProviderSessionSettings {
+        execution_owner: None,
+        harness_session_id: request.harness_session_id.clone(),
+        workspace: request.workspace.clone(),
+        access: request.access.clone(),
+        approval_mode: request.approval_mode,
+        provider_session_id: None,
+    };
+    bridge.thread_open(request).await?;
+    let reader = bridge.clone();
+    let read = tokio::spawn(async move { reader.terminal_list(settings).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        native.terminal_started.notified(),
+    )
+    .await
+    .expect("the read reached the provider");
+    read.abort();
+    assert!(read.await.unwrap_err().is_cancelled());
+
+    let close = bridge.session_close_owner(&owner);
+    tokio::pin!(close);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), close.as_mut())
+            .await
+            .is_err()
+    );
+    assert_eq!(native.retire_calls.load(Ordering::Acquire), 1);
+    native.terminal_release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), close)
+            .await
+            .expect("close collected the completed read")?
+            .is_some()
+    );
+    bridge.shutdown().await?;
+    Ok(())
 }
 
 /// A close waits only for positions its owner can still consume: a position the fenced owner

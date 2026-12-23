@@ -103,7 +103,7 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
     let transaction = connection.transaction()?;
     let mut row = session::SessionRow::from_session(&child, None);
     row.parent = session::SessionParent::Aside(source.id.clone());
-    let fork = forge_history::fork::prepare(
+    let fork = forge_history::fork::select_fork(
         &transaction,
         &source.id,
         row,

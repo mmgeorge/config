@@ -6,7 +6,7 @@ use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    harness::sessions::{self, HarnessHost, InitializationMode, SessionQuestion},
+    harness::sessions::{HarnessHost, InitializationMode},
     markdown_math::MarkdownMath,
     protocol::RuntimeMethod,
     session::presentation::session::PresentationRequest,
@@ -149,46 +149,14 @@ impl HarnessService {
         })
     }
 
-    /// Resolve aliases and prepare a question payload without selecting a session.
-    fn normalize_request(
-        method: RuntimeMethod,
-        request: &mut Request,
-    ) -> Result<Option<SessionQuestion>> {
-        if method == RuntimeMethod::SessionQuestionAnswerBatch {
-            return Ok(Some(SessionQuestion::prepare_batch(request)?));
-        }
-        if matches!(
-            method,
-            RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-        ) {
-            if let Some(command) = SessionQuestion::prepare_command(request)? {
-                return Ok(Some(command));
-            }
-            normalize_operation_id(request)?;
-            return Ok(None);
-        }
-        normalize_operation_id(request)?;
-        Ok(None)
-    }
-
     /// Route an operation through the same owner admission as the transport.
     pub async fn dispatch(
         &self,
         session_id: Option<String>,
         method: RuntimeMethod,
-        mut request: Request,
+        request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        let question = Self::normalize_request(method, &mut request)?;
-        let owner = self
-            .sessions
-            .prepare_owner(session_id.as_deref(), &request)
-            .await?;
-        let method = if question.is_some() {
-            RuntimeMethod::SessionQuestionAnswer
-        } else {
-            method
-        };
         // A present command, including null, requires coordinator validation.
         if request.params.get("_command").is_none() {
             if method == RuntimeMethod::SessionPreview {
@@ -205,11 +173,16 @@ impl HarnessService {
             ) {
                 let history = self.sessions.history(sink).await?;
                 let id = session_id.context("an explicit session_id is required")?;
-                sink.send_response(history.transcript(id, request).await?)
-                    .await?;
+                let response = if method == RuntimeMethod::SessionTranscriptGet {
+                    history.transcript(id, request).await?
+                } else {
+                    history.detail(id, request).await?
+                };
+                sink.send_response(response).await?;
                 return Ok(());
             }
             if method == RuntimeMethod::HostShutdown {
+                self.sessions.ensure_open()?;
                 let initialized = self.sessions.initialized().await;
                 self.sessions.shutdown(Duration::from_secs(2)).await?;
                 let result = if initialized {
@@ -234,73 +207,16 @@ impl HarnessService {
                 }
             }
         }
-        if let Some(reply) = self
-            .sessions
-            .dispatch(session_id, method, request, sink, owner, question)
-            .await?
-        {
-            reply
-                .publish(sink, |completion| command_response(method, completion))
-                .await?;
-        }
-        Ok(())
+        self.sessions
+            .dispatch(session_id, method, request, sink)
+            .await
     }
-}
-
-/// Use the caller's command identity unless the operation already has an explicit one.
-fn normalize_operation_id(request: &mut Request) -> Result<()> {
-    if request.params.get("operation_id").is_some() {
-        return Ok(());
-    }
-    if let Some(id) = request
-        .params
-        .get("_command")
-        .and_then(|command| command.get("id"))
-        .and_then(|id| id.as_str())
-        .map(str::to_owned)
-    {
-        sessions::identify_operation(request, &id)?;
-    }
-    Ok(())
-}
-
-/// Preserve legacy undo fields while attaching the complete durable receipt.
-fn command_response(
-    method: RuntimeMethod,
-    completion: sessions::CommandCompletion,
-) -> impl Serialize {
-    #[derive(Serialize)]
-    struct UndoCompletion {
-        id: String,
-        operation_id: String,
-        #[serde(flatten)]
-        state: forge_harness::protocol::CommandCompletionState,
-        action: &'static str,
-    }
-    #[derive(Serialize)]
-    struct CommandResponse {
-        #[serde(flatten)]
-        completion: sessions::CommandCompletion,
-        #[serde(flatten)]
-        undo: Option<UndoCompletion>,
-    }
-    let undo = (method == RuntimeMethod::SessionCommandApply).then(|| UndoCompletion {
-        id: completion.id().to_owned(),
-        operation_id: completion.id().to_owned(),
-        state: forge_harness::protocol::CommandCompletionState::Completed,
-        action: "undo",
-    });
-    CommandResponse { completion, undo }
 }
 
 fn initialize_failure(request_id: u64, error: &forge_harness::HarnessError) -> Response {
     eprintln!("Forge initialization failed: {error:#}");
     session_lease_conflict_response(request_id, error).unwrap_or_else(|| {
-        Response::failure(
-            request_id,
-            "initialize_failed",
-            forge_harness::history::error_message(error),
-        )
+        Response::failure(request_id, "initialize_failed", error.display_message())
     })
 }
 
@@ -332,9 +248,5 @@ pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessE
         forge_harness::HarnessError::TranscriptProjectionFailure(_) => "invalid_state",
         _ => forge_harness::session::state::request_failure_code(error),
     };
-    Response::failure(
-        request_id,
-        code,
-        forge_harness::history::error_message(error),
-    )
+    Response::failure(request_id, code, error.display_message())
 }

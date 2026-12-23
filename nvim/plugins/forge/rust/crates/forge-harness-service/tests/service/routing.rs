@@ -120,7 +120,7 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
         type Response = TaskReceipt;
     }
 
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = Some(test.session.as_str());
     let hold = test.client.hold(&test.session).await?;
     test.client
@@ -160,7 +160,7 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
 /// Queries and edits to other sessions must still complete while the provider holds a turn.
 #[tokio::test]
 async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let id = &test.session;
     let hold = client.hold_turn(id).await?;
@@ -191,7 +191,7 @@ async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<
 
 #[tokio::test]
 async fn session_queries_complete_during_a_running_turn() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let id = &test.session;
     let inactive = crate::startup::saved_session(client, id).await?;
@@ -239,8 +239,11 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
 
     let providers = MockProvider::default();
     let (native, mut turns) = held_provider(super::descriptor());
-    providers.session(super::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    providers.session(super::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let source = "pub fn callback_source() {}\n";
     let path = test.state.path().join("source.rs");
     std::fs::write(&path, source)?;
@@ -394,7 +397,7 @@ async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> 
         let interrupted = interrupted.clone();
         async move {
             interrupted.notified().await;
-            Err(ProviderError::NotConsumed)
+            Err(ProviderError::InputNotConsumed(None))
         }
     });
     native.with_interrupt_settlement(move |_| {
@@ -445,10 +448,13 @@ async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> 
 
 async fn ledger_lsp_session(
     native: std::sync::Arc<forge_test::provider::EventFixtureProvider>,
-) -> Result<forge_test::Test> {
+) -> Result<forge_test::SessionFixture> {
     let providers = forge_test::provider::MockProvider::default();
-    providers.session(super::with_models(native)?);
-    let test = forge_test::Test::new().provider(providers).await?;
+    providers.session(super::with_models(native));
+    let test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     std::fs::write(test.state.path().join("ledger.rs"), "fn subtotal() {}\n")?;
     Ok(test)
 }

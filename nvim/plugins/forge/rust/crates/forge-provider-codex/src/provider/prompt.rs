@@ -7,7 +7,7 @@ use super::background::{
 use super::callback::handle_native_request;
 use super::configure::{resolve_model, validate_model_selection};
 use super::input::{
-    fence_unobserved_acceptance, joined, native_input_id, record_receipt_failure, user_text,
+    interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text,
 };
 use super::recovery::delivery_token;
 use super::session::{
@@ -206,7 +206,10 @@ impl CodexProvider {
         }
         let native_agents = session.native_agents.load(Ordering::Acquire);
         if native_agents && !model.supports_v2 {
-            return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Policy));
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Policy,
+            ));
         }
         let params = requests::StartTurn::new(
             thread_id.as_str(),
@@ -261,7 +264,7 @@ impl CodexProvider {
                         .clone()
                         .record_rejected(error.clone())
                         .await?;
-                    return Err(ProviderError::PreparationFailed(Box::new(error)));
+                    return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
                 }
                 return Err(record_receipt_failure(request.receipt.clone(), error).await);
             }
@@ -285,7 +288,7 @@ impl CodexProvider {
                         .clone()
                         .record_rejected(error.clone())
                         .await?;
-                    return Err(ProviderError::PreparationFailed(Box::new(error)));
+                    return Err(ProviderError::InputNotConsumed(Some(Box::new(error))));
                 }
                 return Err(record_receipt_failure(request.receipt.clone(), error).await);
             }
@@ -298,13 +301,7 @@ impl CodexProvider {
         ) {
             Ok(token) => token,
             Err(error) => {
-                return Err(fence_unobserved_acceptance(
-                    &session,
-                    &request,
-                    Some(turn_id.as_str()),
-                    error,
-                )
-                .await);
+                return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
             }
         };
         if let Err(error) = request
@@ -314,19 +311,17 @@ impl CodexProvider {
             .await
         {
             let error = record_receipt_failure(request.receipt.clone(), error).await;
-            return Err(fence_unobserved_acceptance(
-                &session,
-                &request,
-                Some(turn_id.as_str()),
-                error,
-            )
-            .await);
+            return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
         }
         let native_address = NativeTurnAddress {
             thread_id: session.history_id().as_str().to_owned(),
             turn_id: NativeTurnId::new(turn_id.clone())?,
         };
-        session.rpc.lock().await.bind_turn(&native_address.thread_id, native_address.turn_id.as_str());
+        session
+            .rpc
+            .lock()
+            .await
+            .bind_turn(&native_address.thread_id, native_address.turn_id.as_str());
         let address = match session.normalization.lock().await.admit_turn(
             &native_address.thread_id,
             native_address.turn_id.as_str(),
@@ -334,13 +329,7 @@ impl CodexProvider {
         ) {
             Ok(address) => address,
             Err(error) => {
-                return Err(fence_unobserved_acceptance(
-                    &session,
-                    &request,
-                    Some(turn_id.as_str()),
-                    error,
-                )
-                .await);
+                return Err(interrupt_and_fence(&session, turn_id.as_str(), error).await);
             }
         };
         let (cancel, receiver) = mpsc::unbounded_channel();
@@ -355,7 +344,6 @@ impl CodexProvider {
             native_turn_id: turn_id,
             turn_updates,
             submissions: submissions.clone(),
-            request: request.clone(),
             cancel,
             task: None,
             cleanup_errors: cleanup_errors.clone(),

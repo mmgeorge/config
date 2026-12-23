@@ -59,7 +59,11 @@ impl Provider {
             return Ok(false);
         }
         let native_retained = match host.initialized.get() {
-            Some(bound) => !bound.retired.try_lock().is_ok_and(|retired| *retired),
+            Some(bound) => !bound
+                .lifetime
+                .retired
+                .try_lock()
+                .is_ok_and(|retired| *retired),
             None => host.open_operation.pending_id().is_some(),
         };
         if !native_retained
@@ -94,6 +98,7 @@ impl Provider {
         }
         if let Some(bound) = host.initialized.get() {
             bound
+                .lifetime
                 .retiring
                 .store(true, std::sync::atomic::Ordering::Release);
             let forwarded = host
@@ -149,7 +154,7 @@ impl Provider {
             task.abort();
         }
         self.binding_collection
-            .record_retired(owner, Some(bound.binding.id.clone()));
+            .record_retired(owner, bound.binding.id.clone());
         Ok(())
     }
 }

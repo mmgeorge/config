@@ -5,40 +5,6 @@ local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 
----Include the named option in a clarification. Freeform questions need no framing.
----@param text string
----@param option_label? string
----@return string
-function M.clarification_text(text, option_label)
-  if not option_label then return text end
-  local option = "Option: " .. option_label
-  if require("forge.shared.prompt").has_leading_skill(text) then return text .. "\n\n" .. option end
-  return option .. "\n\n" .. text
-end
-
----Put recommended choices first without changing the labels or values sent on submission.
----@param options table[] Fresh picker rows in question order.
----@return table[]
-function M.ordered_options(options)
-  local recommended, remaining = {}, {}
-  for _, option in ipairs(options) do
-    option.columns = { option.label }
-    if option.detail and option.detail ~= "" then
-      option.child_content_list = { { text = option.detail, group = "ForgePickerHint" } }
-    end
-    if option.recommended then
-      local legacy_suffix = option.label:lower():find("%s*%(recommended%)$")
-      local name = legacy_suffix and option.label:sub(1, legacy_suffix - 1) or option.label
-      option.columns[1] = "Recommended. " .. name
-      option.column_segments = { { { "Recommended.", "ForgePickerRecommended" } } }
-      recommended[#recommended + 1] = option
-    else
-      remaining[#remaining + 1] = option
-    end
-  end
-  return vim.list_extend(recommended, remaining)
-end
-
 ---@param active_elicitation table?
 ---@return string?
 function M.key(active_elicitation)
@@ -195,8 +161,9 @@ function M.present_plan_question(state, force, view)
         question_id = params.question_id, option_label = params.option_label, text = params.text, authored = authored }
       state.question_draft = pending_draft
       state.question_clarification = pending_draft
-      require("forge.views.harness.input_state").submit(state, M.clarification_text(authored.text, params.option_label),
-        authored.attachments, "auto", nil, function(failure)
+      local text = require("forge.views.harness.question_options").clarification_text(authored.text, params.option_label)
+      require("forge.views.harness.input_state").submit(state, { text = text, attachments = authored.attachments },
+        "auto", nil, function(failure)
         if not failure and state.question_draft == pending_draft then state.question_draft = nil end
         M.reset(state)
         -- The clarification suppresses plan-question popups only until this read settles, whether
@@ -206,7 +173,7 @@ function M.present_plan_question(state, force, view)
           state.question_clarification = nil
           if not sync_failure then view.reconcile(state) end
         end, state)
-      end, nil, vim.tbl_extend("force", question_target, { question_id = params.question_id }))
+      end, nil, nil, vim.tbl_extend("force", question_target, { question_id = params.question_id }))
     end,
     pending = function()
       state.execution_notice = "Submitting answers"

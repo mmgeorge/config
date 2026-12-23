@@ -194,7 +194,7 @@ struct SavedReads<'store> {
 
 impl SavedReads<'_> {
     fn exchange_list(&self) -> Result<Vec<ExchangeRollbackReview>> {
-        let exchanges = self.store.list_exchange_metadata(&self.session.id)?;
+        let exchanges = self.store.list_exchange(&self.session.id)?;
         let capability = self.provider_capability()?;
         let provider = self.rewind_provider(&capability)?;
         Ok(ExchangeRollbackReview::list(

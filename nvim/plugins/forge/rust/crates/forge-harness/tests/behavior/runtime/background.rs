@@ -3,9 +3,10 @@ use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
 use forge_harness::generation::{
     BackgroundContext, BackgroundManager, BackgroundPresentation, BackgroundRequest,
-    BackgroundTimelineRequest, TextGenerationConfig,
+    BackgroundTimelineRequest,
 };
 use forge_harness::session::presentation::session::PresentationRequest;
+use forge_harness::settings::TextGenerationConfig;
 use std::sync::Arc;
 
 /// Reject model output that could select a different namespace or filesystem path.
@@ -39,7 +40,7 @@ async fn background_request(
         config: TextGenerationConfig {
             data_root: root.join("data"),
             provider: forge_harness::session::provider::ProviderLaunch {
-                kind: forge_test::provider::catalog()
+                kind: forge_provider_fixtures::catalog()
                     .nonselectable_id()
                     .context("missing mock provider")?,
                 command: Vec::new(),
@@ -81,7 +82,7 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
     );
     let manager = || {
         BackgroundManager::new(
-            forge_test::provider::catalog(),
+            forge_provider_fixtures::catalog(),
             repositories.clone(),
             diff.clone(),
             syntax.clone(),

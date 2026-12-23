@@ -62,16 +62,15 @@ end
 ---@param action string
 local function activate(current, action)
   if not unchanged(current) then return end
-  local controller = require("forge.views.harness.controller")
   local editor = require("forge.views.harness.editor_prompt")
   if action == "quote" then
-    if current.transcript then controller.quote_selection() else editor.prefill() end
+    if current.transcript then require("forge.views.harness.commands").quote_selection() else editor.prefill() end
     return
   end
 
   local state = current.transcript and session.selected_harness() or session.harness_by_id[current.destination]
   if not state or not state.session or state.session.id ~= current.destination then return end
-  local document = require("forge.document_commands")
+  local document = require("forge.document_selection")
   local lines, source
   if current.transcript then
     lines = document.selection_lines(state.presentation and state.presentation.transcript)
@@ -82,7 +81,7 @@ local function activate(current, action)
   vim.list_extend(question, source or {})
   vim.list_extend(question, document.quote_lines(lines))
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
-  controller.fork_session(nil, { aside_prompt = { text = table.concat(question, "\n"), attachments = {} } }, state)
+  require("forge.views.harness.session_actions").fork_session(nil, { aside_prompt = { text = table.concat(question, "\n"), attachments = {} } }, state)
 end
 
 local function show()

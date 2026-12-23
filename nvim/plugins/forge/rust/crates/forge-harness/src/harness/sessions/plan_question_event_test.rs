@@ -72,7 +72,7 @@ async fn question_output(controller: &SessionControl) -> Result<(MessageSender, 
     let (sink, output) = forge_protocol::outbound::channel();
     tokio::time::timeout(
         OWNER_TEST_BOUND,
-        controller.executor.input_ready(sink.clone()),
+        controller.executor.schedule_next_message(sink.clone()),
     )
     .await
     .context("the plan question owner did not attach outbound delivery")??;

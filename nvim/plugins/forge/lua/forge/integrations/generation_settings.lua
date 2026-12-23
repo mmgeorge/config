@@ -1,7 +1,7 @@
 local rpc = require("forge.rpc")
 local function create(purpose)
   local M = {}
-  local client = require("forge.client")
+  local generation = require("forge.integrations.generation")
   local config = require("forge.infra.config")
 
   ---@class ForgeBackgroundModel
@@ -38,7 +38,7 @@ local function create(purpose)
   ---@param callback fun(snapshot: ForgeBackgroundSettings?, failure: string?)
   ---@param target? {scope?: string, workspace?: string}
   function M.request(snapshot, preferences, callback, target)
-    client.generation_config(function(generation, failure)
+    generation.config(function(generation, failure)
       if not generation then callback(nil, failure) return end
       local baseline = defaults()
       rpc.background_settings({

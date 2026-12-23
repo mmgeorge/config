@@ -40,8 +40,8 @@ async fn verify_consumption(report: ConsumptionReport) -> Result<()> {
     let providers = crate::MockProvider::default();
     let started = Arc::new(tokio::sync::Semaphore::new(0));
     let native = steering_provider(report, started.clone(), None);
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.client
         .submit(&test.session, "original", "Explain")
         .await?;
@@ -82,8 +82,8 @@ async fn fast_steering_echo_skips_status() -> Result<()> {
         started.clone(),
         Some(advance.clone()),
     );
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let opening = test.submit("Explain").await?;
     started.acquire().await?.forget();
@@ -121,8 +121,8 @@ async fn acknowledged_steering_moves_to_the_timeline_on_echo() -> Result<()> {
         started.clone(),
         Some(advance.clone()),
     );
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let opening = test.submit("Explain").await?;
     started.acquire().await?.forget();

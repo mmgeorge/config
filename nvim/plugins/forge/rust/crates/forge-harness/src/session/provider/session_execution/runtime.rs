@@ -11,7 +11,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use forge_provider_api::lifecycle::{ExecutionFault, SubmissionId};
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
-use super::{DeliveryState, ExecutionReadiness, ExecutionState, InputPresentation, QueueItem};
+use super::{DeliveryState, ExecutionReadiness, ExecutionState};
+use crate::session::provider::events::{InputPresentation, ProviderObservation, QueueItem};
 use crate::session::provider::{
     HarnessEvent, HarnessEventSink, InvocationScope, Provider, ProviderCompletion, ProviderError,
     ProviderRequest, ThreadOwner, TurnId,
@@ -84,6 +85,10 @@ impl OwnerExecution {
 }
 
 impl ThreadRegistry {
+    pub(crate) fn matches(&self, provider: &Arc<Provider>) -> bool {
+        Arc::ptr_eq(&self.provider, provider)
+    }
+
     /// Check whether every execution owner has finished draining this generation.
     pub(crate) fn has_owners(&self) -> bool {
         !self
@@ -115,10 +120,6 @@ impl ThreadRegistry {
             closed: AtomicBool::new(false),
             cleanup: super::cleanup::CleanupLedger::default(),
         }
-    }
-
-    pub(crate) fn matches(&self, provider: &Arc<Provider>) -> bool {
-        Arc::ptr_eq(&self.provider, provider)
     }
 
     /// Create replacement infrastructure while preserving the host's observer handle.
@@ -2132,7 +2133,7 @@ impl ThreadExecution {
                         reply.complete_with_withdrawal(result);
                     }
                     Command::Execute { reply, .. } if binding_lost => {
-                        let _ = reply.send(Err(ProviderError::NotConsumed));
+                        let _ = reply.send(Err(ProviderError::InputNotConsumed(None)));
                     }
                     _ => {}
                 }
@@ -2575,11 +2576,8 @@ impl Driver {
         }
     }
     /// Reduce a binding event before acknowledging its stream position to operation waiters.
-    async fn native_event(
-        &mut self,
-        envelope: crate::session::provider::bridge::ProviderObservation,
-    ) {
-        let crate::session::provider::bridge::ProviderObservation { event, native } = envelope;
+    async fn native_event(&mut self, envelope: ProviderObservation) {
+        let ProviderObservation { event, native } = envelope;
         let event = match event {
             QueueItem::Event(event) => {
                 if let HarnessEvent::Native {
@@ -3287,13 +3285,10 @@ impl Driver {
                         let result = async {
                             if let Some((receipt, attempt, scope)) = target {
                                 receipt
-                                    .persist(move |receipt| {
-                                        receipt.bind_steering_scope(attempt, scope)
-                                    })
-                                    .await
+                                    .bind_steering_scope(attempt, scope)
                                     .map_err(crate::session::provider::submission::journal_failure)
                                     .map_err(|error| {
-                                        ProviderError::PreparationFailed(Box::new(error))
+                                        ProviderError::InputNotConsumed(Some(Box::new(error)))
                                     })?;
                             }
                             provider
@@ -3315,7 +3310,7 @@ impl Driver {
                 if let Err(error) = admitted
                     && let Some(reply) = reply
                 {
-                    let _ = reply.send(Err(ProviderError::PreparationFailed(Box::new(error))));
+                    let _ = reply.send(Err(ProviderError::InputNotConsumed(Some(Box::new(error)))));
                 }
             }
             Command::Execute {
@@ -3332,7 +3327,7 @@ impl Driver {
                 let mut request = *request;
                 let completion = *completion;
                 if self.provider.session_lost() {
-                    let _ = reply.send(Err(ProviderError::NotConsumed));
+                    let _ = reply.send(Err(ProviderError::InputNotConsumed(None)));
                     return;
                 }
                 if self.failed {
@@ -3640,17 +3635,13 @@ impl Driver {
                                 || receipt
                                     .record()
                                     .map_err(crate::session::provider::submission::journal_failure)?
-                                    .has_steering_target())
+                                    .has_steering_history())
                         {
-                            let fallback_scope = scope.clone();
                             receipt
-                                .persist(move |receipt| {
-                                    receipt.bind_steering_fallback(fallback_attempt, fallback_scope)
-                                })
-                                .await
+                                .bind_steering_fallback(fallback_attempt, scope.clone())
                                 .map_err(crate::session::provider::submission::journal_failure)
                                 .map_err(|error| {
-                                    ProviderError::PreparationFailed(Box::new(error))
+                                    ProviderError::InputNotConsumed(Some(Box::new(error)))
                                 })?;
                         }
                         provider.turn_start(request, scope.clone()).await
@@ -3846,9 +3837,7 @@ impl Driver {
         let delivery = match &result {
             Ok(()) => DeliveryState::Accepted,
             Err(_) if accepted => DeliveryState::Accepted,
-            Err(ProviderError::NotConsumed | ProviderError::PreparationFailed(_)) => {
-                DeliveryState::NotConsumed
-            }
+            Err(ProviderError::InputNotConsumed(_)) => DeliveryState::NotConsumed,
             Err(ProviderError::Cancelled)
                 if matches!(
                     receipt_state,
@@ -4383,9 +4372,9 @@ impl Driver {
             && self.invocations.get(id).is_some_and(|invocation| {
                 matches!(
                     &invocation.terminal,
-                    Some(Err(ProviderError::PreparationFailed(_)
-                        | ProviderError::NotConsumed
-                        | ProviderError::Cancelled))
+                    Some(Err(
+                        ProviderError::InputNotConsumed(_) | ProviderError::Cancelled
+                    ))
                 )
             })
         {
@@ -5006,10 +4995,10 @@ fn protocol(_message: &str) -> ProviderError {
 }
 
 fn not_admitted() -> ProviderError {
-    ProviderError::PreparationFailed(Box::new(ProviderError::failure(
+    ProviderError::InputNotConsumed(Some(Box::new(ProviderError::failure(
         forge_provider_api::ProviderOperation::TurnSteer,
         forge_provider_api::ProviderFailureKind::Rejected,
-    )))
+    ))))
 }
 
 #[cfg(test)]
@@ -5122,13 +5111,13 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let trace = Arc::new(crate::trace::open(directory.path())?);
             let registry = forge_provider_api::registry::ProviderInstanceRegistry::from(
-                forge_test::provider::catalog(),
+                forge_provider_fixtures::catalog(),
             );
             let provider: Arc<Provider> = Provider::acquire(
                 &registry,
                 forge_provider_api::registry::ProviderPurpose::Session,
                 ProviderLaunch {
-                    kind: forge_test::provider::catalog()
+                    kind: forge_provider_fixtures::catalog()
                         .nonselectable_id()
                         .expect("registry supplies a nonselectable fixture identity"),
                     command: Vec::new(),
@@ -5307,7 +5296,7 @@ mod tests {
                 reply,
             });
             let response = response.await?;
-            let Err(ProviderError::PreparationFailed(cause)) = response else {
+            let Err(ProviderError::InputNotConsumed(Some(cause))) = response else {
                 panic!("collected owner admitted stale steering: {response:?}");
             };
             assert!(

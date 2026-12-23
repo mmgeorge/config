@@ -6,9 +6,8 @@ use super::transition::CheckCollectionPolicy;
 use crate::session::provider::{ConfigurationResources, ProviderModel};
 use crate::session::state::publication::SessionUpdate;
 use crate::session::state::{
-    ConfigurationCandidate, ConfigurationCatalogResult, ConfigurationEffect,
-    ConfigurationPreparation, ConfigurationReconcileJob, ConfigurationReconcileResult,
-    HarnessBroker,
+    ConfigurationCatalogResult, ConfigurationEffect, ConfigurationReconcileJob,
+    ConfigurationReconcileResult, SessionState, SettingsDraft, ValidatedSettings,
 };
 
 /// Retain validation, provider work, and host commit for one immutable settings patch.
@@ -30,7 +29,7 @@ impl SettingsRun {
         Self {
             patch,
             owner: SettingsOwner::Command(command),
-            stage: SettingsStage::Preparing(PreparationPurpose::Inspect),
+            stage: SettingsStage::Drafting(SettingsMode::Inspect),
             resources: None,
             deadline: Some(admitted_at + std::time::Duration::from_secs(30)),
         }
@@ -43,7 +42,7 @@ impl SettingsRun {
         Ok(Self {
             patch: SessionConfigurationPatch::queued_model(settings)?,
             owner: SettingsOwner::Input,
-            stage: SettingsStage::Preparing(PreparationPurpose::Inspect),
+            stage: SettingsStage::Drafting(SettingsMode::Inspect),
             resources: None,
             deadline: None,
         })
@@ -52,7 +51,7 @@ impl SettingsRun {
     /// Rebuild authority after collection instead of committing the preflight snapshot.
     pub(super) fn collected(&mut self) {
         assert!(matches!(self.stage, SettingsStage::AwaitingCollection));
-        self.stage = SettingsStage::Preparing(PreparationPurpose::Apply);
+        self.stage = SettingsStage::Drafting(SettingsMode::Apply);
     }
 
     /// Time the commit and replay only after the admitted work has reached the interrupt boundary.
@@ -64,7 +63,7 @@ impl SettingsRun {
     pub(super) fn can_abandon_before_apply(&self, event: &SettingsEvent) -> bool {
         matches!(
             (&self.stage, event),
-            (SettingsStage::Preparing(_), SettingsEvent::Ready)
+            (SettingsStage::Drafting(_), SettingsEvent::Ready)
                 | (SettingsStage::Catalog { .. }, SettingsEvent::Catalog(_))
                 | (SettingsStage::Resources { .. }, SettingsEvent::Resources(_))
         )
@@ -77,7 +76,7 @@ impl SettingsRun {
             .get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_secs(30))
     }
 
-    /// Await one correlated settings fact without holding the broker or choosing a transition.
+    /// Await one correlated settings fact without holding the session state or choosing a transition.
     pub(super) async fn next(&mut self) -> SettingsEvent {
         let deadline = self.operation_deadline();
         match &mut self.stage {
@@ -96,7 +95,7 @@ impl SettingsRun {
                 result = task => SettingsEvent::Reconciled(result.unwrap_or_else(|error| Err(OperationFailure::JobObservationLost(error)))),
                 _ = tokio::time::sleep_until(deadline) => SettingsEvent::Deadline,
             },
-            SettingsStage::Preparing(_) | SettingsStage::Committing(_) => SettingsEvent::Ready,
+            SettingsStage::Drafting(_) | SettingsStage::Committing(_) => SettingsEvent::Ready,
             SettingsStage::AwaitingCollection | SettingsStage::Consumed => {
                 std::future::pending().await
             }
@@ -107,10 +106,10 @@ impl SettingsRun {
     pub(super) fn update(
         &mut self,
         event: SettingsEvent,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         can_commit: bool,
     ) -> Result<SettingsProgress, OperationFailure> {
-        match self.advance(event, broker, can_commit) {
+        match self.advance(event, session_state, can_commit) {
             Err(OperationFailure::Reconciliation(source))
                 if ConfigurationReconcileJob::unchanged_failure(&source) =>
             {
@@ -133,7 +132,7 @@ impl SettingsRun {
     fn advance(
         &mut self,
         event: SettingsEvent,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         can_commit: bool,
     ) -> Result<SettingsProgress, OperationFailure> {
         // A deadline never consumes its task; recovery must join it before collecting execution.
@@ -148,18 +147,18 @@ impl SettingsRun {
         }
         match event {
             SettingsEvent::Ready => match stage {
-                SettingsStage::Preparing(purpose) => {
-                    let preparation = broker
-                        .prepare_configuration(self.patch.fields())
+                SettingsStage::Drafting(mode) => {
+                    let draft = session_state
+                        .draft_settings(self.patch.fields())
                         .map_err(OperationFailure::Domain)?;
-                    if preparation.needs_catalog() {
-                        let mut job = broker
+                    if draft.needs_catalog() {
+                        let mut job = session_state
                             .prepare_configuration_catalog()
                             .map_err(OperationFailure::Domain)?;
                         job.restrict_deadline(self.operation_deadline());
                         self.stage = SettingsStage::Catalog {
-                            purpose,
-                            preparation,
+                            mode,
+                            draft,
                             task: tokio::spawn(async move {
                                 job.run().await.map_err(|error| {
                                     let operation =
@@ -176,12 +175,12 @@ impl SettingsRun {
                         };
                         return Ok(SettingsProgress::Waiting);
                     }
-                    self.validate(broker, purpose, preparation, &[])
+                    self.validate(session_state, mode, draft, &[])
                 }
-                SettingsStage::Committing(mut candidate) => {
-                    candidate.retry_commit_until(self.operation_deadline().into_std());
-                    broker
-                        .commit_configuration_candidate(candidate)
+                SettingsStage::Committing(mut validated) => {
+                    validated.retry_commit_until(self.operation_deadline().into_std());
+                    session_state
+                        .commit_settings(validated)
                         .map_err(OperationFailure::Domain)?;
                     let immutable_resources = match &self.resources {
                         Some(ConfigurationResources::Immutable(resources)) => {
@@ -192,7 +191,7 @@ impl SettingsRun {
                     if let SettingsOwner::Command(command) = &self.owner
                         && let Some(revision) = self.patch.application_revision()
                     {
-                        broker
+                        session_state
                             .confirm_configuration_application(
                                 command.as_str(),
                                 revision,
@@ -210,14 +209,14 @@ impl SettingsRun {
                     let updates = match resources {
                         None => Vec::new(),
                         Some(resources) => {
-                            let mut notices = broker
+                            let mut notices = session_state
                                 .prepare_configuration_mcp_notices(resources)
                                 .map_err(OperationFailure::Domain)?;
                             let updates = std::mem::take(&mut notices.deliveries)
                                 .into_iter()
                                 .flat_map(|delivery| delivery.into_updates())
                                 .collect();
-                            broker
+                            session_state
                                 .commit_configuration_mcp_notices(notices)
                                 .map_err(OperationFailure::Domain)?;
                             updates
@@ -235,37 +234,37 @@ impl SettingsRun {
             },
             SettingsEvent::Catalog(result) => {
                 let SettingsStage::Catalog {
-                    purpose,
-                    preparation,
+                    mode,
+                    draft,
                     task: _,
                 } = stage
                 else {
                     unreachable!("catalog facts belong to the retained catalog task")
                 };
-                let models = broker
+                let models = session_state
                     .commit_configuration_catalog(result?)
                     .map_err(OperationFailure::Domain)?;
-                self.validate(broker, purpose, preparation, &models)
+                self.validate(session_state, mode, draft, &models)
             }
             SettingsEvent::Resources(result) => {
-                let SettingsStage::Resources { candidate, .. } = stage else {
-                    unreachable!("resource facts belong to the retained candidate task")
+                let SettingsStage::Resources { validated, .. } = stage else {
+                    unreachable!("resources belong to the retained settings operation")
                 };
                 self.resources = Some(result?);
-                self.reconcile(broker, candidate)
+                self.reconcile(session_state, validated)
             }
             SettingsEvent::Reconciled(result) => {
                 let SettingsStage::Reconcile {
-                    mut candidate,
+                    mut validated,
                     task: _,
                 } = stage
                 else {
-                    unreachable!("reconciliation facts belong to the retained candidate task")
+                    unreachable!("reconciliation belongs to the retained settings operation")
                 };
-                broker
-                    .certify_candidate_reconcile(&mut candidate, result?)
+                session_state
+                    .record_settings_reconciliation(&mut validated, result?)
                     .map_err(OperationFailure::Domain)?;
-                self.stage = SettingsStage::Committing(candidate);
+                self.stage = SettingsStage::Committing(validated);
                 Ok(SettingsProgress::Waiting)
             }
             SettingsEvent::Deadline => {
@@ -279,10 +278,8 @@ impl SettingsRun {
         self,
     ) -> Option<tokio::task::JoinHandle<Result<(), crate::session::provider::ProviderError>>> {
         match self.stage {
-            SettingsStage::Catalog {
-                task, preparation, ..
-            } => Some(tokio::spawn(async move {
-                let _preparation = preparation;
+            SettingsStage::Catalog { task, draft, .. } => Some(tokio::spawn(async move {
+                let _draft = draft;
                 match task.await {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(_)) | Err(_) => {
@@ -295,9 +292,9 @@ impl SettingsRun {
                 Ok(())
             })),
             SettingsStage::Reconcile {
-                task, candidate, ..
+                task, validated, ..
             } => Some(tokio::spawn(async move {
-                let _candidate = candidate;
+                let _validated = validated;
                 match task.await {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(OperationFailure::Reconciliation(error)))
@@ -310,7 +307,7 @@ impl SettingsRun {
                     }
                 }
             })),
-            SettingsStage::Preparing(_)
+            SettingsStage::Drafting(_)
             | SettingsStage::AwaitingCollection
             | SettingsStage::Committing(_)
             | SettingsStage::Consumed => None,
@@ -320,16 +317,16 @@ impl SettingsRun {
     /// Validate the effective selection before deciding whether collection is necessary.
     fn validate(
         &mut self,
-        broker: &HarnessBroker,
-        purpose: PreparationPurpose,
-        preparation: Box<ConfigurationPreparation>,
+        session_state: &SessionState,
+        mode: SettingsMode,
+        draft: Box<SettingsDraft>,
         models: &[ProviderModel],
     ) -> Result<SettingsProgress, OperationFailure> {
-        let candidate = broker
-            .build_configuration_candidate(preparation, models)
+        let validated = session_state
+            .validate_settings(draft, models)
             .map_err(OperationFailure::Domain)?;
-        if matches!(purpose, PreparationPurpose::Inspect) {
-            let checks = match candidate.effect {
+        if matches!(mode, SettingsMode::Inspect) {
+            let checks = match validated.effect {
                 ConfigurationEffect::Local => None,
                 ConfigurationEffect::WriteScope => {
                     self.stage = SettingsStage::AwaitingCollection;
@@ -341,7 +338,7 @@ impl SettingsRun {
                         Immediate | NextTurn => None,
                         Idle => Some(CheckCollectionPolicy::Preserve),
                         ReopenSession | RestartProcess => Some(CheckCollectionPolicy::Collect),
-                        RestartHost | Unsupported => unreachable!("rejected during preparation"),
+                        RestartHost | Unsupported => unreachable!("rejected during validation"),
                     }
                 }
             };
@@ -350,13 +347,13 @@ impl SettingsRun {
                 return Ok(SettingsProgress::Collect(checks));
             }
         }
-        if candidate.has_resource_selection() {
-            let request = broker
+        if validated.has_resource_selection() {
+            let request = session_state
                 .provider_session_settings()
                 .map_err(OperationFailure::Domain)?;
-            let provider = broker.provider_handle();
+            let provider = session_state.provider_handle();
             self.stage = SettingsStage::Resources {
-                candidate,
+                validated,
                 task: tokio::spawn(async move {
                     provider
                         .configuration_resources(&request)
@@ -366,14 +363,14 @@ impl SettingsRun {
             };
             return Ok(SettingsProgress::Waiting);
         }
-        self.reconcile(broker, candidate)
+        self.reconcile(session_state, validated)
     }
 
-    /// Reconcile the candidate after capturing any resource settings it will confirm.
+    /// Reconcile validated settings after capturing any resource selection they will confirm.
     fn reconcile(
         &mut self,
-        broker: &HarnessBroker,
-        candidate: Box<ConfigurationCandidate>,
+        session_state: &SessionState,
+        validated: Box<ValidatedSettings>,
     ) -> Result<SettingsProgress, OperationFailure> {
         if let Some(revision) = self.patch.application_revision() {
             let SettingsOwner::Command(command) = &self.owner else {
@@ -381,18 +378,18 @@ impl SettingsRun {
                     "restricted queued settings cannot apply an external settings revision"
                 )
             };
-            broker
+            session_state
                 .owner_begin_configuration_application(command, revision)
                 .map_err(OperationFailure::Domain)?;
         }
-        self.stage = match broker
-            .prepare_candidate_reconcile(&candidate)
+        self.stage = match session_state
+            .settings_reconcile_job(&validated)
             .map_err(OperationFailure::Domain)?
         {
             Some(mut job) => {
                 job.restrict_deadline(self.operation_deadline());
                 SettingsStage::Reconcile {
-                    candidate,
+                    validated,
                     task: tokio::spawn(async move {
                         job.run().await.map_err(|error| {
                             OperationFailure::Reconciliation(
@@ -405,13 +402,13 @@ impl SettingsRun {
                     }),
                 }
             }
-            None => SettingsStage::Committing(candidate),
+            None => SettingsStage::Committing(validated),
         };
         Ok(SettingsProgress::Waiting)
     }
 }
 
-/// Distinguish journaled caller configuration from restricted internal input preparation.
+/// Distinguish journaled settings commands from model selection for queued input.
 enum SettingsOwner {
     Command(CommandId),
     Input,
@@ -448,27 +445,27 @@ pub(super) enum SettingsProgress {
 }
 
 #[derive(Clone, Copy)]
-enum PreparationPurpose {
+enum SettingsMode {
     Inspect,
     Apply,
 }
 
 enum SettingsStage {
-    Preparing(PreparationPurpose),
+    Drafting(SettingsMode),
     Catalog {
-        purpose: PreparationPurpose,
-        preparation: Box<ConfigurationPreparation>,
+        mode: SettingsMode,
+        draft: Box<SettingsDraft>,
         task: tokio::task::JoinHandle<Result<ConfigurationCatalogResult, OperationFailure>>,
     },
     Resources {
-        candidate: Box<ConfigurationCandidate>,
+        validated: Box<ValidatedSettings>,
         task: tokio::task::JoinHandle<Result<ConfigurationResources, OperationFailure>>,
     },
     AwaitingCollection,
     Reconcile {
-        candidate: Box<ConfigurationCandidate>,
+        validated: Box<ValidatedSettings>,
         task: tokio::task::JoinHandle<Result<ConfigurationReconcileResult, OperationFailure>>,
     },
-    Committing(Box<ConfigurationCandidate>),
+    Committing(Box<ValidatedSettings>),
     Consumed,
 }

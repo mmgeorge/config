@@ -8,7 +8,7 @@ use forge_provider_api::CompactionState;
 #[tokio::test]
 async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result<()> {
     for declined in [false, true] {
-        let mut test = Test::new().await?;
+        let mut test = SessionFixture::builder().open().await?;
         test.client.hold_turn(&test.session).await?;
         let explanation = "Not enough messages to compact.";
         if declined {
@@ -55,7 +55,7 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
     Ok(())
 }
 
-async fn active_task(test: &mut Test) -> Result<Task> {
+async fn active_task(test: &mut SessionFixture) -> Result<Task> {
     test.client
         .state(&test.session)
         .await?
@@ -67,7 +67,7 @@ async fn active_task(test: &mut Test) -> Result<Task> {
 #[tokio::test]
 async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Result<()> {
     for kind in [TaskKind::Goal, TaskKind::Plan] {
-        let mut test = Test::new().await?;
+        let mut test = SessionFixture::builder().open().await?;
         let chat = test.client.hold_turn(&test.session).await?;
         let successor = test.client.hold(&test.session).await?;
         let command = if kind == TaskKind::Goal {
@@ -114,7 +114,7 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
 
 #[tokio::test]
 async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let original = SessionCommand::goal("original", "First goal");
     let first = test.client.hold(&test.session).await?;
     test.client
@@ -154,7 +154,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
 
 #[tokio::test]
 async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
         .rpc(

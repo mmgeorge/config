@@ -1085,8 +1085,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure()
     let mut exchange = running()?;
     let before = exchange.clone();
     let tool_duration = exchange.tool_duration(8);
-    let failure = exchange.commit_finish(ExchangeOutcome::Failed, 9, |staged, receipt| {
-        assert!(receipt.is_none());
+    let failure = exchange.commit_finish(ExchangeOutcome::Failed, 9, |staged| {
         assert!(staged.is_finished());
         assert_eq!(staged.tool_counter.running, 0);
         assert_eq!(staged.tool_counter.failed, 1);
@@ -1109,7 +1108,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure()
 
     let mut expected = running()?;
     expected.finish(ExchangeOutcome::Failed, 9)?;
-    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| {
+    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_| {
         Ok::<_, forge_exchange::ExchangeError>(())
     })?;
     assert_eq!(exchange, expected);

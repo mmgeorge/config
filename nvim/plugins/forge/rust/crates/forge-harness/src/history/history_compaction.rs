@@ -140,7 +140,11 @@ mod tests {
             },
         )?
         .context("missing native start")?;
-        assert!(store.save_native_turn_start(&exchange, &started, &[])?);
+        assert!(
+            store
+                .stage_root_native_turn_start(&mut exchange, &started, &[], None, None)?
+                .0
+        );
         Ok((exchange, address))
     }
 
@@ -165,7 +169,6 @@ mod tests {
         let terminal = exchange
             .prepare_terminal_turn_with_compactions(address, &receipt, 47, policy)?
             .context("missing terminal evidence")?;
-        store.save_terminal_turn(exchange, &terminal, &[])?;
         exchange.apply_terminal_turn(&terminal);
         exchange.finish(crate::session::ExchangeOutcome::Complete, 48)?;
         store.save_event_exchange_close(exchange)

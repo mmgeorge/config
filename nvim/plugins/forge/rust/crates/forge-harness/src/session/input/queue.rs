@@ -13,7 +13,7 @@ use crate::error::{Context, Result, ensure};
 use super::{
     InputAction, InputDelivery, InputDeliveryGuard, InputDeliveryPolicy, InputDraft, InputIntent,
     InputMessage, InputOperation, InputPurpose, InputPurposeExt, InputRejection, InputRoute,
-    InputSnapshot, InputUpdate, STOP_DRAFT_RESTORED, SteeringSelection, StopDisposition, journal,
+    InputSnapshot, InputUpdate, STOP_DRAFT_RESTORED, StopDisposition, journal,
     mutation::QueueMutation, stop_draft_prefix, task_input_retirable,
 };
 
@@ -1321,7 +1321,7 @@ impl SessionInputQueue {
             return Ok(None);
         }
         let blocked = if steering_order {
-            !matches!(snapshot.select_steering(), SteeringSelection::Ready(selected) if selected == index)
+            snapshot.select_steering() != Some(index)
         } else {
             snapshot.messages[..index].iter().any(|previous| {
                 let input_precedes_task = matches!(

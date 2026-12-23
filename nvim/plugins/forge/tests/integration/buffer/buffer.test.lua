@@ -322,8 +322,7 @@ local function diff_selection(overlay, header, omitted)
   vim.api.nvim__inspect_cell(1, 0, 0)
   local replica = require("forge.buffer")
   local owner = replica.open("diff-selection")
-  local commands = require("forge.document_commands")
-  local selection = commands.attach_selection(owner, { normalize = not overlay })
+  local selection = require("forge.document_selection").attach_selection(owner, { normalize = not overlay })
   MiniTest.finally(function()
     pcall(keymap.feed, "<Esc>")
     pcall(selection.close)
@@ -610,15 +609,15 @@ end
 
 T["ordinary selection and yanks omit bars while W keeps each control once"] = function()
   local owner = gap_document()
-  local commands = require("forge.document_commands")
+  local selection = require("forge.document_selection")
   keymap.feed("ggV5j")
   vim.cmd("redraw!")
-  eq(commands.selection_lines(owner), { "alpha", "", "...", "beta" })
+  eq(selection.selection_lines(owner), { "alpha", "", "...", "beta" })
   eq(vim.api.nvim__inspect_cell(1, 4, 20)[2].background, 0x101010)
   keymap.feed("y")
   eq(vim.fn.getreg('"', 1, true), { "alpha", "", "...", "beta" })
   keymap.feed("ggW6j")
-  eq(commands.selection_lines(owner), { "alpha", "", "↑ 19", "...", "↑ 19 ↓", "beta", "↓ 19" })
+  eq(selection.selection_lines(owner), { "alpha", "", "↑ 19", "...", "↑ 19 ↓", "beta", "↓ 19" })
 end
 
 T["gap colors and focus follow each window and retain single arrow spacing"] = function()
@@ -662,7 +661,7 @@ T["ordinary diff selection skips headers and gutter cells in both directions"] =
     move("$")
     eq({ selected(1, 3), selected(1, 7), selected(2, 3), selected(3, 1), selected(3, 20), selected(4, 3) },
       { false, true, false, false, false, false })
-    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "@@ source" })
+    eq(require("forge.document_selection").selection_lines(owner), { "alpha", "", "@@ source" })
     move("k")
     eq(vim.fn.line("."), 2)
     eq(vim.fn.wincol(), 7)
@@ -672,7 +671,7 @@ T["ordinary diff selection skips headers and gutter cells in both directions"] =
   selection.start()
   move("2j")
   eq({ vim.fn.line("."), selected(2, 3), selected(3, 1) }, { 3, true, true })
-  eq(require("forge.document_commands").selection_lines(owner), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
+  eq(require("forge.document_selection").selection_lines(owner), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
   move("y")
   eq(vim.fn.getreg('"', 1, true), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
 end
@@ -684,7 +683,7 @@ T["ordinary Visual skips omitted context but keeps a literal ellipsis in source"
     eq(vim.fn.line("."), 4)
     move("$")
     eq({ selected(3, 2), selected(3, 11), selected(4, 7) }, { false, false, true })
-    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "..." })
+    eq(require("forge.document_selection").selection_lines(owner), { "alpha", "", "..." })
     move("k")
     eq(vim.fn.line("."), 2)
     move("<Esc>gg0")
@@ -692,14 +691,14 @@ T["ordinary Visual skips omitted context but keeps a literal ellipsis in source"
   selection.start()
   move("2j")
   eq({ vim.fn.line("."), selected(3, 11) }, { 3, true })
-  eq(require("forge.document_commands").selection_lines(owner)[3], "  1       ...")
+  eq(require("forge.document_selection").selection_lines(owner)[3], "  1       ...")
 end
 
 T["timeline omitted context leaves both padding and dots unselected"] = function()
   local owner, _, move = diff_selection(true, nil, true)
   move("V3j")
   eq({ selected(3, 1), selected(3, 6), selected(3, 13), selected(4, 9) }, { false, false, false, true })
-  eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "..." })
+  eq(require("forge.document_selection").selection_lines(owner), { "alpha", "", "..." })
 end
 
 T["timeline selections exclude physical padding and keep empty source rows"] = function()
@@ -710,7 +709,7 @@ T["timeline selections exclude physical padding and keep empty source rows"] = f
     eq(vim.fn.wincol(), 9)
     move("2j$")
     eq({ selected(2, 1), selected(2, 5), selected(3, 4), selected(4, 5) }, { false, false, false, false })
-    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "@@ source" })
+    eq(require("forge.document_selection").selection_lines(owner), { "alpha", "", "@@ source" })
     move("y")
     eq(vim.fn.getreg('"', 1, true), { "alpha", "", "@@ source" })
     move("gg0")
@@ -722,12 +721,12 @@ T["blank inline diff rows have a display cursor but no selected whitespace"] = f
   move("j")
   eq(vim.fn.wincol(), 7)
   move("V")
-  eq(require("forge.document_commands").selection_lines(owner), { "" })
+  eq(require("forge.document_selection").selection_lines(owner), { "" })
   move("y")
   eq(vim.fn.getreg('"', 1, true), { "" })
   move("k0v")
   move("j")
-  eq(require("forge.document_commands").selection_lines(owner), { "alpha", "" })
+  eq(require("forge.document_selection").selection_lines(owner), { "alpha", "" })
   move("y")
   eq(vim.fn.getreg('"', 1, true), { "alpha", "" })
 end
@@ -783,11 +782,10 @@ T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
     if location then location.display_indent = #prefix end
     return location
   end
-  local commands = require("forge.document_commands")
   vim.api.nvim_win_set_cursor(0, { 1, #prefix })
-  selection = commands.attach_selection(owner, { normalize = true })
+  selection = require("forge.document_selection").attach_selection(owner, { normalize = true })
   selection.start()
-  assert(vim.deep_equal(commands.selection_lines(owner), { prefix .. source }))
+  assert(vim.deep_equal(require("forge.document_selection").selection_lines(owner), { prefix .. source }))
 
   local function backgrounds()
     vim.cmd("redraw!")
@@ -827,7 +825,6 @@ end
 
 local function prefix_selection()
   local replica = require("forge.buffer")
-  local commands = require("forge.document_commands")
   local owner = replica.open("row-prefix")
   local selection, clipboard
   vim.g.clipboard = { name = "Prefix fixture", copy = {
@@ -839,7 +836,7 @@ local function prefix_selection()
   end)
   vim.api.nvim_set_current_buf(owner.buffer)
   vim.wo.virtualedit = "all"
-  selection = commands.attach_selection(owner, { normalize = true })
+  selection = require("forge.document_selection").attach_selection(owner, { normalize = true })
   return owner, selection, function() return clipboard end
 end
 
@@ -1020,11 +1017,10 @@ T["wrapped_transcript_diff_gutter"] = function()
       visible_decoration = { span("@property.json", 100, #"START"), span("ForgeInlineAddBg", 200, #"START word") },
     } },
   } }).kind == "Applied")
-  local commands = require("forge.document_commands")
-  selection = commands.attach_selection(owner, { normalize = true })
+  selection = require("forge.document_selection").attach_selection(owner, { normalize = true })
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   selection.start()
-  assert(commands.selection_lines(owner)[1] == string.rep(" ", indent) .. gutter .. source)
+  assert(require("forge.document_selection").selection_lines(owner)[1] == string.rep(" ", indent) .. gutter .. source)
   selection.close()
   vim.cmd("normal! \27")
   for _, width in ipairs({ 56, 80 }) do

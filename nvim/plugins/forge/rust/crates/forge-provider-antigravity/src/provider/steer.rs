@@ -31,11 +31,11 @@ impl AcpProvider {
             ));
         }
         if !session.state.execution_started().await {
-            return Err(ProviderError::NotConsumed);
+            return Err(ProviderError::InputNotConsumed(None));
         }
         let cancellation = session
             .active_cancellation(&request.scope)
-            .ok_or(ProviderError::NotConsumed)?;
+            .ok_or(ProviderError::InputNotConsumed(None))?;
         let text = user_text(&request.input);
         let mut rendered = forge_provider_api::forge::input_block(&request.input);
         rendered.push_str(&text);
@@ -50,7 +50,7 @@ impl AcpProvider {
                 let error = error.for_operation(ProviderOperation::TurnSteer);
                 return Err(match &receipt {
                     Some(receipt) => reject_before_dispatch(receipt, error).await,
-                    None => ProviderError::PreparationFailed(Box::new(error)),
+                    None => ProviderError::InputNotConsumed(Some(Box::new(error))),
                 });
             }
         };
@@ -103,7 +103,7 @@ impl AcpProvider {
             active.steer_completions.push(completion);
         });
         if registered.is_none() {
-            return Err(ProviderError::NotConsumed);
+            return Err(ProviderError::InputNotConsumed(None));
         }
         let _ = admit.send(());
         match acceptance.await {
@@ -197,7 +197,7 @@ async fn finish_steer(
                     .discard_steer_consumption(covered.submission_id())
                     .await;
             }
-            if !matches!(error, ProviderError::NotConsumed) {
+            if !matches!(error, ProviderError::InputNotConsumed(None)) {
                 cancellation.seal();
                 session.state.retain_failure(error).await;
             }

@@ -34,7 +34,7 @@ fn root_with_collection_gate(gate: Option<Arc<tokio::sync::Semaphore>>) -> Inter
             if pending {
                 interrupted.notified().await;
             }
-            Err(forge_provider_api::ProviderError::NotConsumed)
+            Err(forge_provider_api::ProviderError::InputNotConsumed(None))
         }
     });
     let (interrupt, interrupts) = tokio::sync::mpsc::unbounded_channel();
@@ -66,9 +66,10 @@ async fn steering_interrupt_preserves_running_check_and_delivers_its_result_once
         mut offers,
         mut interrupts,
     } = interruptible_root();
-    let mut test = forge_test::Test::new()
+    let mut test = forge_test::SessionFixture::builder()
         .provider(providers)
         .checks(["first"])
+        .open()
         .await?;
     let session = &test.session;
     test.client
@@ -130,9 +131,10 @@ async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
         mut offers,
         mut interrupts,
     } = root_with_collection_gate(Some(gate.clone()));
-    let mut test = forge_test::Test::new()
+    let mut test = forge_test::SessionFixture::builder()
         .provider(providers)
         .checks(["first"])
+        .open()
         .await?;
     let session = &test.session;
     test.client
@@ -254,7 +256,10 @@ async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
         async { Err(forge_provider_api::ProviderError::MutationUnconfirmed) }
     });
     providers.session(native.with_models(vec![forge_test::model("mock-model")]));
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let session = &test.session;
     test.client
         .submit(session, "bird-count", "Count the finches")
@@ -341,11 +346,11 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
                     tokio::select! {
                         result = wait_gate(&replacement_gate) => result?,
                         _ = cancelled.wait_for(|cancelled| *cancelled) => {
-                            return Err(forge_provider_api::ProviderError::NotConsumed);
+                            return Err(forge_provider_api::ProviderError::InputNotConsumed(None));
                         }
                     }
                     if replacement_start == ReplacementStart::Failed {
-                        return Err(forge_provider_api::ProviderError::NotConsumed);
+                        return Err(forge_provider_api::ProviderError::InputNotConsumed(None));
                     }
                 }
                 start.observed(1).await?;
@@ -374,11 +379,13 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
                 }
                 let _ = before_dispatch.send(());
                 wait_gate(&pre_dispatch_gate).await?;
-                Err(forge_provider_api::ProviderError::NotConsumed)
+                Err(forge_provider_api::ProviderError::InputNotConsumed(None))
             }
         });
     }
-    native.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
+    native.with_steering(|_| async {
+        Err(forge_provider_api::ProviderError::InputNotConsumed(None))
+    });
     let collect_after_interrupt = collect.clone();
     let interrupted = std::sync::atomic::AtomicBool::new(false);
     native.with_interrupt_settlement(move |_| {
@@ -394,7 +401,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         }
     });
 
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     let mut options = super::super::initialize(&root)?;

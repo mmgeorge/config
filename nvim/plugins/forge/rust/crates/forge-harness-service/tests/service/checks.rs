@@ -12,7 +12,7 @@ use forge_provider_api::{
     TurnMetadataEvent,
 };
 use forge_test::{
-    Test,
+    SessionFixture,
     checks::Command,
     provider::{HeldTurn, activity, address, call_tool, held_provider, message, step},
 };
@@ -186,13 +186,15 @@ fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
     Ok(target)
 }
 
-async fn cross_workspace_check_session() -> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>)> {
+async fn cross_workspace_check_session()
+-> Result<(SessionFixture, mpsc::UnboundedReceiver<HeldTurn>)> {
     let providers = crate::MockProvider::default();
     let (provider, turns) = held_provider(super::descriptor());
-    providers.session(crate::with_models(provider)?);
-    let test = Test::new()
+    providers.session(crate::with_models(provider));
+    let test = SessionFixture::builder()
         .provider(providers)
         .checks(["local-build", "target-build"])
+        .open()
         .await?;
     Ok((test, turns))
 }
@@ -242,7 +244,7 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     test.shutdown().await
 }
 
-async fn set_tool_timeout(test: &mut Test, amount: u32) -> Result<()> {
+async fn set_tool_timeout(test: &mut SessionFixture, amount: u32) -> Result<()> {
     let session = Some(test.session.as_str());
     let settings = test
         .client
@@ -273,11 +275,14 @@ async fn set_tool_timeout(test: &mut Test, amount: u32) -> Result<()> {
 async fn duplicate_checks_replace_running_and_queued_requests() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
-    provider.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
-    providers.session(crate::with_models(provider)?);
-    let mut test = Test::new()
+    provider.with_steering(|_| async {
+        Err(forge_provider_api::ProviderError::InputNotConsumed(None))
+    });
+    providers.session(crate::with_models(provider));
+    let mut test = SessionFixture::builder()
         .provider(providers)
         .checks(["local-build"])
+        .open()
         .await?;
     let prompt = test.submit("Verify the latest changes").await?;
     let turn = turns.recv().await.context("missing provider turn")?;
@@ -380,7 +385,10 @@ async fn parked(
 /// Settle one exchange after a failure and a success arrive on separate continuations.
 #[tokio::test]
 async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> Result<()> {
-    let mut test = Test::new().checks(["first", "second"]).await?;
+    let mut test = SessionFixture::builder()
+        .checks(["first", "second"])
+        .open()
+        .await?;
     test.provider()
         .turn([
             step::run_check("first"),
@@ -436,8 +444,12 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
 async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
-    providers.session(crate::with_models(provider)?);
-    let mut test = Test::new().provider(providers).checks(["verify"]).await?;
+    providers.session(crate::with_models(provider));
+    let mut test = SessionFixture::builder()
+        .provider(providers)
+        .checks(["verify"])
+        .open()
+        .await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -554,10 +566,14 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
     let (offered, mut offers) = mpsc::unbounded_channel();
     provider.with_steering(move |_| {
         let _ = offered.send(());
-        async { Err(forge_provider_api::ProviderError::NotConsumed) }
+        async { Err(forge_provider_api::ProviderError::InputNotConsumed(None)) }
     });
     providers.session(provider.with_models(vec![forge_test::model("mock-model")]));
-    let mut test = Test::new().provider(providers).checks(["first"]).await?;
+    let mut test = SessionFixture::builder()
+        .provider(providers)
+        .checks(["first"])
+        .open()
+        .await?;
     let client = &mut test.client;
     let session = &test.session;
     client
@@ -676,7 +692,7 @@ async fn checked_chat(
 /// Resume the goal even when the replaced chat still owes a cancelled check result.
 #[tokio::test]
 async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()> {
-    let mut test = Test::new().checks(["first"]).await?;
+    let mut test = SessionFixture::builder().checks(["first"]).open().await?;
     let client = &mut test.client;
     let session = &test.session;
     let store = &test.store;
@@ -733,7 +749,7 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
 /// Accept the replacement prompt before the check worker finishes collection.
 #[tokio::test]
 async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> {
-    let mut test = Test::new().checks(["first"]).await?;
+    let mut test = SessionFixture::builder().checks(["first"]).open().await?;
     let client = &mut test.client;
     let session = &test.session;
 

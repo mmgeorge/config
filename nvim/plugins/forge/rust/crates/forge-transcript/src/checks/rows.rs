@@ -132,9 +132,9 @@ fn run_heading<R: CheckRows>(
         .elapsed_ms(now_ms)
         .map_or_else(String::new, duration_label);
     let (icon, capture) = state_icon(leaf.state());
-    let spans = capture
+    let mut spans: Vec<_> = capture
         .into_iter()
-        .map(|capture| (0..icon.len(), capture))
+        .map(|capture| (0..icon.len(), capture, 110))
         .collect();
     let mut heading = format!(
         "{} {} · {} {}{}",
@@ -145,7 +145,7 @@ fn run_heading<R: CheckRows>(
         scope,
     );
     if let Some(AdapterResult::Diagnostics(result)) = &check.result {
-        for (severity, icon, _) in super::SEVERITIES {
+        for (severity, icon, _, capture) in super::SEVERITIES {
             let count = result
                 .diagnostics
                 .iter()
@@ -153,7 +153,10 @@ fn run_heading<R: CheckRows>(
                 .count()
                 + result.truncated.get(&severity).copied().unwrap_or_default();
             if count > 0 {
-                heading.push_str(&format!(" · {icon} {}", super::diagnostic_count(count)));
+                heading.push_str(" · ");
+                let start = heading.len();
+                heading.push_str(&format!("{icon} {}", super::diagnostic_count(count)));
+                spans.push((start..heading.len(), capture, 120));
             }
         }
     }
@@ -267,7 +270,7 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
             let check = leaf.check;
             let run_number = numbers.get(&check.id).copied().unwrap_or(1);
             let run_id = format!("{category_id}:run:{}", R::source_key(check.id.as_bytes()));
-            rows.check_run_heading(
+            rows.check_heading(
                 &run_id,
                 run_heading(rows, leaf, run_number, now_ms, &columns),
             )?;
@@ -350,9 +353,9 @@ fn test_runs<R: CheckRows>(
             title.text.push_str(&format!("{missing} not found"));
             title
                 .spans
-                .push((start..title.text.len(), "ForgeDeleteRange"));
+                .push((start..title.text.len(), "ForgeDeleteRange", 110));
         }
-        rows.check_run_heading(&id, title)?;
+        rows.check_heading(&id, title)?;
         let section = rows.begin_group(2);
         let runner_failure = check
             .result

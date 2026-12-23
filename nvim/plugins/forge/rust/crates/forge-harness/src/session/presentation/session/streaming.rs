@@ -39,7 +39,7 @@ pub(super) fn extend(
     if source.get(append.offset..) != Some(append.text.as_str()) {
         return Ok(None);
     }
-    let Some(entry) = open.view.entry.get_mut(owner) else {
+    let Some(entry) = open.entry.get_mut(owner) else {
         return Ok(None);
     };
     let Some(stream) = entry.streams.get_mut(id) else {
@@ -109,11 +109,7 @@ fn replace(
         .document
         .block(&anchor)
         .context("missing Markdown fragment")?;
-    let entry = open
-        .view
-        .entry
-        .get_mut(owner)
-        .context("missing message owner")?;
+    let entry = open.entry.get_mut(owner).context("missing message owner")?;
     for target in &previous.metadata.target {
         entry.target.remove(&target.id);
         open.action.remove(&target.id);

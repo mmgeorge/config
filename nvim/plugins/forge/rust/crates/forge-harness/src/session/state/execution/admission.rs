@@ -42,7 +42,7 @@ pub(crate) struct ForegroundAdmission {
     pub(crate) request: Request,
     pub(crate) sink: Option<publication::SessionUpdateSink>,
     pub(crate) submission: Option<PromptSubmission>,
-    /// Retain this admission's native receipt instead of borrowing the broker's next-input slot.
+    /// Retain this admission's native receipt instead of borrowing the session state's next-input slot.
     pub(super) input_submission: Option<Arc<crate::session::provider::submission::Submission>>,
     pub(crate) text: String,
     attachments: Vec<crate::attachment::InputAttachment>,
@@ -52,7 +52,7 @@ pub(crate) struct ForegroundAdmission {
     turn: Option<forge_provider_api::forge::TurnInput>,
     pub(crate) command_result: Option<Result<(CommandReply, Vec<SessionEvent>)>>,
     pub(crate) command_response: Option<ForegroundResult>,
-    pub(crate) command_delivery: Option<PendingProviderDelivery>,
+    pub(crate) command_delivery: Option<PendingUpdates>,
     pub(crate) admission_published: bool,
     task_preparation: Option<(
         crate::session::tasks::TaskPermit,
@@ -213,27 +213,27 @@ impl ForegroundAdmission {
     }
 
     /// Decide whether question selection needs I/O.
-    pub(crate) fn requires_question_catalog(&self, broker: &HarnessBroker) -> Result<bool> {
+    pub(crate) fn requires_question_catalog(&self, session_state: &SessionState) -> Result<bool> {
         if !matches!(
             self.purpose,
             crate::session::input::InputPurpose::Question { .. }
                 | crate::session::input::InputPurpose::Clarification { .. }
-        ) && !broker.questions.snapshot()?.required_pending()
+        ) && !session_state.questions.snapshot()?.required_pending()
         {
             return Ok(false);
         }
-        let selection = crate::settings::SettingsStore::read_only(&broker.data_root)?
+        let selection = crate::settings::SettingsStore::read_only(&session_state.data_root)?
             .get(
-                &broker.session.workspace,
-                &broker.session.id,
-                &broker.session.provider,
+                &session_state.session.workspace,
+                &session_state.session.id,
+                &session_state.session.provider,
             )?
             .ask_model()?;
         Ok(selection.model.is_some())
     }
 }
 
-/// Acquire the exact session execution owner without retaining broker state.
+/// Acquire the exact session execution owner without retaining session state.
 pub(crate) struct ProviderPrepareJob {
     cancellation: Arc<TurnCancellationSignal>,
     registry: Arc<crate::session::provider::session_execution::ThreadRegistry>,
@@ -335,7 +335,7 @@ impl TaskCompactionJob {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture an owner's validated queued input without leaving mutable next-input state behind.
     pub(crate) fn begin_queued_input_dispatch(
         &mut self,
@@ -349,8 +349,8 @@ impl HarnessBroker {
         let previous_purpose = std::mem::replace(&mut self.input_purpose, message.purpose);
         let previous_submission = self.input_submission.take();
         let scoped = sink.clone();
-        let result = self.with_publication_sink(&scoped, |broker| {
-            broker.begin_foreground_dispatch_inner(
+        let result = self.with_publication_sink(&scoped, |session_state| {
+            session_state.begin_foreground_dispatch_inner(
                 Request::new(
                     0,
                     "session.active.prompt.submit",
@@ -599,7 +599,7 @@ impl HarnessBroker {
             Some(submission) => submission,
             None => self.submission_store.prepare(
                 &self.provider_request(input.clone(), mode)?,
-                self.provider.descriptor().kind.clone(),
+                self.provider_runtime.provider.descriptor().kind.clone(),
             )?,
         };
         let user_opening = match admission {
@@ -715,7 +715,7 @@ impl HarnessBroker {
         self.save_session()
     }
 
-    /// Apply one admission result under the broker lock and schedule owned I/O.
+    /// Apply one admission result under the session state lock and schedule owned I/O.
     pub(crate) fn step_foreground_admission(
         &mut self,
         admission: &mut ForegroundAdmission,
@@ -980,15 +980,15 @@ impl HarnessBroker {
         }
     }
 
-    /// Capture prompt admission without retaining a broker borrow across external work.
+    /// Capture prompt admission without retaining a session state borrow across external work.
     pub(crate) fn begin_foreground_dispatch(
         &mut self,
         request: Request,
         sink: publication::SessionUpdateSink,
     ) -> Result<TurnTransaction> {
         let scoped = sink.clone();
-        self.with_publication_sink(&scoped, |broker| {
-            broker.begin_foreground_dispatch_inner(request, sink, None)
+        self.with_publication_sink(&scoped, |session_state| {
+            session_state.begin_foreground_dispatch_inner(request, sink, None)
         })
     }
 
@@ -1059,8 +1059,8 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
-    /// Capture provider-facing tools and their task authority before releasing the broker.
+impl SessionState {
+    /// Capture provider-facing tools and their task authority before releasing the session state.
     pub(crate) fn prepare_foreground_provider_context(
         &mut self,
         staged: &StagedInteraction,
@@ -1168,7 +1168,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Continue a detached required tool answer under its original exchange and task authority.
     fn prepare_required_question_continuation(
         &mut self,
@@ -1462,7 +1462,7 @@ impl HarnessBroker {
                     .turn
                     .as_ref()
                     .and_then(|turn| turn.continuation.as_ref())
-                    .and_then(|continuation| continuation.work.instruction().cloned()),
+                    .map(|continuation| continuation.work.instruction().clone()),
             });
             let input = typed.map_or_else(
                 || ProviderInput::from_user_text(text.clone()),
@@ -1572,7 +1572,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Advance admission only after each owned presentation and preparation has completed.
     pub(crate) fn admit_prepared_foreground(
         &mut self,
@@ -1668,13 +1668,11 @@ impl HarnessBroker {
                             crate::session::tasks::PermissionChange::SetApproval {
                                 mode: preparation.approval_mode,
                             },
-                            None,
-                            None,
                         )?;
-                        let result = self.commit_permission_configuration(captured)?;
+                        let delivery = self.commit_permission_configuration(captured)?;
                         admission.phase = AdmissionPhase::PermissionPublishing;
                         return Ok(ForegroundAction::Effect(
-                            ForegroundJob::PermissionPublication(result.delivery),
+                            ForegroundJob::PermissionPublication(delivery),
                         ));
                     }
                     admission.task_configuration = Some(TaskInvocationConfiguration {
@@ -1692,7 +1690,7 @@ impl HarnessBroker {
                     self.task_controller.apply(
                         &mut self.store,
                         &permit,
-                        crate::session::tasks::TaskEvent::EntryPreparationFinished,
+                        crate::session::tasks::TaskEvent::EntryReady,
                         self.clock.now_ms(),
                     )?;
                     admission.task_preparation = None;
@@ -1827,12 +1825,12 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Persist the start of task-entry compaction and return its unlocked native job.
     pub(crate) fn prepare_task_compaction(
         &mut self,
         permit: crate::session::tasks::TaskPermit,
-    ) -> Result<(TaskCompaction, TaskCompactionJob, PendingProviderDelivery)> {
+    ) -> Result<(TaskCompaction, TaskCompactionJob, PendingUpdates)> {
         permit.validate(self.task_controller.current()?.as_ref())?;
         crate::error::ensure!(
             self.capability.native_compact,
@@ -1871,7 +1869,8 @@ impl HarnessBroker {
         };
         self.store.save_session_event(&record)?;
         let patch = self.reconcile_timeline()?;
-        let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
+        let delivery =
+            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
         Ok((
             TaskCompaction {
                 permit,
@@ -1879,7 +1878,7 @@ impl HarnessBroker {
                 record,
             },
             TaskCompactionJob {
-                provider: self.provider.clone(),
+                provider: self.provider_runtime.provider.clone(),
                 request,
             },
             delivery,
@@ -1895,7 +1894,7 @@ impl HarnessBroker {
             crate::session::provider::ProviderError,
         >,
         allow_metadata: bool,
-    ) -> Result<(PendingProviderDelivery, Option<crate::error::HarnessError>)> {
+    ) -> Result<(PendingUpdates, Option<crate::error::HarnessError>)> {
         state.compaction.completed_at_ms = Some(self.clock.now_ms());
         let evidence = match result {
             Ok(evidence) => evidence,
@@ -1912,7 +1911,9 @@ impl HarnessBroker {
                 self.store.save_session_event(&state.record)?;
                 let patch = self.reconcile_timeline()?;
                 return Ok((
-                    self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?,
+                    self.prepare_provider_delivery(AppliedProviderEvent::Timeline(
+                        patch.into_change(),
+                    ))?,
                     Some(error.into()),
                 ));
             }
@@ -1942,7 +1943,9 @@ impl HarnessBroker {
         if failure.is_some() || !allow_metadata {
             let patch = self.reconcile_timeline()?;
             return Ok((
-                self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?,
+                self.prepare_provider_delivery(AppliedProviderEvent::Timeline(
+                    patch.into_change(),
+                ))?,
                 failure,
             ));
         }
@@ -1950,7 +1953,7 @@ impl HarnessBroker {
         let snapshot = self.snapshot()?;
         let patch = self.reconcile_timeline()?;
         let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Effects(vec![
-            AppliedProviderEvent::Timeline(patch),
+            AppliedProviderEvent::Timeline(patch.into_change()),
             AppliedProviderEvent::Update(SessionUpdate::ContextCompacted {
                 snapshot: Box::new(snapshot),
             }),
@@ -1959,7 +1962,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     fn abort_admission_prior(
         &mut self,
         admission: &mut ForegroundAdmission,
@@ -1998,7 +2001,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Capture planning postprocessing evidence for a planning, plan-discussion, or check-setup
     /// turn of a Plan task. Check setup runs in Chat mode, yet its completion must still advance
     /// the retained plan, so setup turns carry their starting configuration digest.
@@ -2029,7 +2032,7 @@ impl HarnessBroker {
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Drop approval-timeout feedback that a normally completed exchange already answered.
     ///
     /// The provider receives an expiry as the tool's rejection inside the running turn. When
@@ -2062,11 +2065,11 @@ impl HarnessBroker {
             )
     }
 
-    /// Stage approval-timeout feedback without borrowing broker state across provider work.
+    /// Stage approval-timeout feedback without borrowing session state across provider work.
     pub(crate) fn begin_approval_timeout_dispatch(
         &mut self,
         sink: publication::SessionUpdateSink,
-    ) -> Result<(Option<TurnTransaction>, PendingProviderDelivery)> {
+    ) -> Result<(Option<TurnTransaction>, PendingUpdates)> {
         let owner = crate::session::provider::ThreadOwner::root(&self.session.id);
         let feedback = self.permission_coordinator.take_timeout_feedback(&owner)?;
         let mut dispatch = None;
@@ -2148,13 +2151,14 @@ impl HarnessBroker {
             }
         }
         self.refresh_input_schedule()?;
-        let patch = self.reconcile_after_dispatch()?;
-        let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
+        let patch = self.reconcile_timeline()?;
+        let delivery =
+            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
         Ok((dispatch, delivery))
     }
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Get the still-resident exchange whose provider turn is waiting for a continuation.
     pub(crate) fn waiting_exchange_id(&self) -> Option<&str> {
         self.exchange_runtime
@@ -2242,7 +2246,7 @@ impl HarnessBroker {
         };
         let scope = self.store.admit_provider_scope(
             &request,
-            self.provider.descriptor().kind.as_str(),
+            self.provider_runtime.provider.descriptor().kind.as_str(),
             crate::session::provider::ExchangeId::from(staged.exchange.id.as_str()),
             prompt_id,
             self.clock.now_ms(),
@@ -2515,10 +2519,12 @@ mod tests {
             request.session_id = session.map(str::to_owned);
             request
         };
-        let mut broker =
-            HarnessBroker::initialize(forge_test::provider::catalog(), initialize("first", None))?;
-        let session = broker.session.id.clone();
-        let queue = broker.observer().input.clone();
+        let mut session_state = SessionState::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize("first", None),
+        )?;
+        let session = session_state.session.id.clone();
+        let queue = session_state.observer().input.clone();
         let input = crate::session::command::InputId::new("opening-input")?;
         let text = "Retain this interrupted opening";
         let admitted = queue.apply(InputOperation {
@@ -2541,11 +2547,16 @@ mod tests {
             .claim(input.as_str(), revision, InputRoute::Turn)?
             .context("claimed input")?
             .message;
-        let request = broker
+        let request = session_state
             .input_submission_request(ProviderInput::from_message(&message), PromptMode::Chat)?;
-        let submission = broker.submission_store.prepare_input_request(
+        let submission = session_state.submission_store.prepare_input_request(
             &request,
-            broker.provider.descriptor().kind.clone(),
+            session_state
+                .provider_runtime
+                .provider
+                .descriptor()
+                .kind
+                .clone(),
             SubmissionPolicy::Editable(input.clone()),
         )?;
         queue.delivery(
@@ -2556,7 +2567,7 @@ mod tests {
         )?;
 
         let (sink, _stream) = publication::channel();
-        let mut dispatch = broker.begin_queued_input_dispatch(
+        let mut dispatch = session_state.begin_queued_input_dispatch(
             message,
             submission.clone(),
             Vec::new(),
@@ -2566,18 +2577,18 @@ mod tests {
         let requested = dispatch.next().await?;
         assert!(matches!(&requested, ForegroundSignal::AdmissionRequested));
         let ForegroundAction::Effect(catalog @ ForegroundJob::QuestionCatalog(_)) =
-            broker.step_foreground(&mut dispatch, requested)?
+            session_state.step_foreground(&mut dispatch, requested)?
         else {
             crate::error::bail!("opening must verify the inherited model before dispatch");
         };
         assert!(matches!(
-            broker.step_foreground(&mut dispatch, catalog.run().await?)?,
+            session_state.step_foreground(&mut dispatch, catalog.run().await?)?,
             ForegroundAction::Wait
         ));
         let prepared = dispatch.next().await?;
         assert!(matches!(&prepared, ForegroundSignal::AdmissionPrepared));
         assert!(matches!(
-            broker.step_foreground(&mut dispatch, prepared)?,
+            session_state.step_foreground(&mut dispatch, prepared)?,
             ForegroundAction::Effect(ForegroundJob::Publication(_))
         ));
         let TurnTransaction::Admitting(admission) = &dispatch else {
@@ -2611,10 +2622,10 @@ mod tests {
         assert_eq!(authored_text, text);
         drop(dispatch);
         drop(queue);
-        drop(broker);
+        drop(session_state);
 
-        let recovered = HarnessBroker::initialize(
-            forge_test::provider::catalog(),
+        let recovered = SessionState::initialize(
+            forge_provider_fixtures::catalog(),
             initialize("replacement", Some(&session)),
         )?;
         let exchanges = recovered.store.list_exchange(&session)?;

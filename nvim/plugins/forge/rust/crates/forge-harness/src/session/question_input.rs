@@ -417,7 +417,7 @@ pub(super) fn pending_continuation(
 /// A waiting `question_ask` hands a committed answer to the provider without any provider event
 /// that would redraw the exchange, so the owner redraws it after each committed question change
 /// and before acknowledging the change. The redraw keeps the retained session status and takes
-/// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
+/// no session_state lock, because a caller may hold the session state while it waits for the acknowledgement.
 pub(super) fn present_question_change(services: &ExecutionServices) -> crate::error::Result<()> {
     let exchange_id = {
         let presentation = services.presentation.lock().map_err(|_| {

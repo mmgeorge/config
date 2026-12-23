@@ -8,7 +8,7 @@ use crate::session::command::{
 
 /// Select a supported transport spelling before entering the typed configuration path.
 #[derive(Clone, Copy)]
-enum ConfigurationRoute {
+pub(super) enum ConfigurationRoute {
     CheckEditing,
     TuiTest,
     CheckPreferences,
@@ -17,7 +17,7 @@ enum ConfigurationRoute {
 
 impl ConfigurationRoute {
     /// Decode external method spelling without exposing it to the owner.
-    fn decode(request: &Request) -> Option<Self> {
+    pub(super) fn decode(request: &Request) -> Option<Self> {
         match request.method.as_str() {
             "session.active.check.override" => Some(Self::CheckOverrides),
             "session.active.check.editing.set" => Some(Self::CheckEditing),
@@ -42,15 +42,11 @@ impl ConfigurationRoute {
     }
 }
 
-/// Recognize session policy routes handled by the configuration owner.
-pub(super) fn handles(request: &Request) -> bool {
-    ConfigurationRoute::decode(request).is_some()
-}
-
 /// Normalize a local policy patch, execute it in FIFO order, and translate only at the RPC boundary.
 pub(super) async fn apply(
     controller: &SessionControl,
     request: &Request,
+    route: ConfigurationRoute,
     messages: &MessageSender,
 ) -> Result<()> {
     #[derive(Deserialize)]
@@ -72,9 +68,7 @@ pub(super) async fn apply(
             .operation_id
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let change = match ConfigurationRoute::decode(request)
-        .context("method is not a local configuration command")?
-    {
+    let change = match route {
         ConfigurationRoute::CheckEditing => {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]

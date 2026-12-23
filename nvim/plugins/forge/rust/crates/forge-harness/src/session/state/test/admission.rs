@@ -1,5 +1,5 @@
-use super::super::{ExchangeState, PromptMode, Request};
-use super::test_support::{fixture_broker, repository};
+use super::super::{ExchangeState, PromptMode, Request, publication};
+use super::test_support::{fixture_state, repository};
 use crate::error::{Context, Result};
 use std::sync::Arc;
 
@@ -18,15 +18,15 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
     for answer_before_completion in [false, true] {
         let repository = repository();
         let data = tempfile::tempdir()?;
-        let mut broker = fixture_broker(repository.path(), data.path());
-        let (mut original, _, _) = broker
+        let mut session_state = fixture_state(repository.path(), data.path());
+        let (mut original, _, _) = session_state
             .test_stage_interaction_for_turn("Choose a format then produce a sample", true, 1)
             .await?;
 
-        broker.begin_exchange_runtime(&mut original, 1)?;
-        broker.present_admitted_interaction(original.clone())?;
+        session_state.begin_exchange_runtime(&mut original, 1)?;
+        session_state.present_admitted_interaction(original.clone())?;
 
-        let optional = broker
+        let optional = session_state
             .questions
             .ask(
                 "optional-tool",
@@ -40,7 +40,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                 }],
             )?
             .remove(0);
-        let question_id = broker
+        let question_id = session_state
             .questions
             .ask(
                 "required-tool",
@@ -67,8 +67,8 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         };
         if answer_before_completion {
             let answer = Arc::new(std::sync::Mutex::new(Some(answer.clone())));
-            let questions = broker.questions.clone();
-            let descriptor = broker.provider.descriptor().clone();
+            let questions = session_state.questions.clone();
+            let descriptor = session_state.provider_runtime.provider.descriptor().clone();
             let provider = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
                 let answer = answer.clone();
                 let questions = questions.clone();
@@ -92,20 +92,20 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                     .expect("fixture coverage"))
                 }
             });
-            broker.provider = host_fixture_provider(
-                &broker.data_root,
-                broker.permission_coordinator.clone(),
+            session_state.set_provider_for_test(host_fixture_provider(
+                &session_state.data_root,
+                session_state.permission_coordinator.clone(),
                 provider,
-            );
+            ));
         }
-        let (discussion, _) = broker
+        let (discussion, _) = session_state
             .run_interaction(
                 "Explain the two formats without selecting one".into(),
                 PromptMode::Chat,
                 None,
             )
             .await?;
-        let waiting = broker.owner_current_exchange()?.with_context(|| {
+        let waiting = session_state.owner_current_exchange()?.with_context(|| {
             format!(
                 "exchange {} lost its required question wait (answer_before_completion={answer_before_completion}, discussion={})",
                 original.id, discussion.exchange_id().unwrap_or("none"),
@@ -121,15 +121,15 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         );
         assert_eq!(waiting.state(), ExchangeState::Running);
         if !answer_before_completion {
-            broker.questions.apply(answer)?;
+            session_state.questions.apply(answer)?;
         }
-        let packet = broker
+        let packet = session_state
             .questions
             .outbox()?
             .into_iter()
             .find(|message| message.kind == QuestionMessageKind::Answer)
             .unwrap();
-        broker.input_purpose = crate::session::input::InputPurpose::Question {
+        session_state.input_purpose = crate::session::input::InputPurpose::Question {
             additional_replies: Vec::new(),
             content_revision: None,
             question_id,
@@ -137,25 +137,32 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             message_kind: QuestionMessageKind::Answer,
             reply: packet.reply.clone(),
         };
-        let result = broker
-            .dispatch(Request::new(
+        let (sink, updates) = publication::channel();
+        let dispatch = session_state.begin_foreground_dispatch(
+            Request::new(
                 2,
                 "session.active.prompt.submit",
                 crate::session::state::PromptParameters { text: &packet.text },
-            )?)
-            .await;
+            )?,
+            sink,
+        )?;
+        let result = session_state
+            .drive_local_foreground(dispatch, updates)
+            .await?;
         assert!(
             result.response.error().is_none(),
             "answer_before_completion={answer_before_completion}: {:?}",
             result.response.error()
         );
-        let exchanges = broker.store.list_exchange(&broker.session.id)?;
+        let exchanges = session_state
+            .store
+            .list_exchange(&session_state.session.id)?;
         assert_eq!(exchanges.len(), 1, "answer created another exchange");
         assert_eq!(exchanges[0].id, original.id);
         assert_eq!(exchanges[0].state(), ExchangeState::Complete);
         assert_eq!(exchanges[0].turn.len(), 2);
         assert!(
-            broker
+            session_state
                 .questions
                 .snapshot()?
                 .questions
@@ -163,7 +170,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                 .any(|question| question.id == optional && question.pending())
         );
         assert!(
-            !broker.question_discussion,
+            !session_state.question_discussion,
             "required continuation used the temporary Ask model"
         );
     }

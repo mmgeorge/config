@@ -23,7 +23,7 @@ The [support directory](../tests/support/) contains helpers for common boundarie
 | `keymap.lua`, `buffer.lua` | Invoke mappings, feed keys and inspect buffer text |
 | `stub.lua`, `notify.lua` | Replace a collaborator or capture notifications for one case |
 | `wait.lua`, `isolation.lua` | Wait for a condition or drain scheduled work |
-| `mock_client.lua`, `harness_controller.lua` | Script host replies and open Harness at a known state |
+| `mock_client.lua`, `harness_view.lua` | Script host replies and open Harness at a known state |
 | `harper_server.lua`, `plan_review_host.lua` | Control diagnostics and review responses |
 | `temp.lua`, `git_repository.lua` | Create disposable files and Git repositories |
 

@@ -77,7 +77,7 @@ impl CheckRows for TimelineRenderer<'_> {
         crate::session::planning::digest(source)
     }
 
-    fn check_run_heading(
+    fn check_heading(
         &mut self,
         id: &str,
         heading: forge_transcript::heading::HeadingText,
@@ -111,49 +111,7 @@ impl CheckRows for TimelineRenderer<'_> {
                 TranscriptAction::File { path, line, column }
             }
         });
-        self.literal(id, text, action)?;
-        if id.contains(":run:")
-            && (!id.contains(":diagnostics:")
-                || matches!(
-                    id.rsplit(':').next(),
-                    Some("Error" | "Warning" | "Info" | "Hint")
-                ))
-        {
-            let block = self.block.last_mut().expect("literal created a block");
-            let mut markers = Vec::new();
-            for (row, line) in block.text.wire_rows().into_iter().enumerate() {
-                for (column, marker) in line.char_indices() {
-                    let capture = match marker {
-                        '' => "ForgeDiagnosticError",
-                        '' => "ForgeDiagnosticWarning",
-                        '' => "ForgeDiagnosticInfo",
-                        '󰌵' => "ForgeDiagnosticHint",
-                        _ => continue,
-                    };
-                    let after = column + marker.len_utf8();
-                    let count = line[after..]
-                        .trim_start_matches(' ')
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default();
-                    let end = if count.starts_with(|ch: char| ch.is_ascii_digit()) {
-                        line[after..].find(count).unwrap_or_default() + after + count.len()
-                    } else {
-                        after
-                    };
-                    markers.push(Decoration {
-                        range: TextRange {
-                            start: TextPosition { row, column },
-                            end: TextPosition { row, column: end },
-                        },
-                        capture: capture.into(),
-                        priority: 120,
-                    });
-                }
-            }
-            block.metadata.decoration.extend(markers);
-        }
-        Ok(())
+        self.literal(id, text, action).map_err(Into::into)
     }
 
     fn begin_group(&mut self, indent: usize) -> Self::Group {

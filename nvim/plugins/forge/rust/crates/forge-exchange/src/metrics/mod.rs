@@ -154,8 +154,8 @@ impl PartialEq for ExchangeMetrics {
     }
 }
 
-#[derive(Clone)]
-pub struct ActivityBeforeSettlement {
+/// Retain the activity clocks and blockers for a failed settlement.
+pub(super) struct ActivityBeforeSettlement {
     observed_elapsed_ms: u64,
     blocked_duration_ms: u64,
     blocked_started_ms: Option<u64>,
@@ -189,28 +189,6 @@ pub struct WaitBlockerState {
     pub blocked_started_ms: Option<u64>,
     pub blocker_count: usize,
     pub user_wait_resume: bool,
-}
-
-impl ActivityBeforeSettlement {
-    pub fn matches(&self, metrics: &ExchangeMetrics) -> bool {
-        self.observed_elapsed_ms == metrics.observed_elapsed_ms
-            && self.blocked_duration_ms == metrics.blocked_duration_ms
-            && self.blocked_started_ms == metrics.blocked_started_ms
-            && self.tool_duration_ms == metrics.tool_duration_ms
-            && self.tool_started_ms == metrics.tool_started_ms
-            && self.user_wait_resume == metrics.user_wait_resume
-            && self.tool == metrics.tool
-            && self.blocker == metrics.blocker
-    }
-
-    pub fn counts(&self) -> (usize, usize) {
-        (self.tool.len(), self.blocker.len())
-    }
-
-    pub fn has_tool(&self, turn: &str, item: &str) -> bool {
-        self.tool
-            .contains(&ExchangeMetrics::tool_blocker_id(turn, item))
-    }
 }
 
 /// The tool clock and completeness needed to draw a live duration.
@@ -630,7 +608,7 @@ impl ExchangeMetrics {
         self.user_wait_resume = false;
     }
 
-    pub fn stage_settlement(&mut self, elapsed_ms: u64) -> ActivityBeforeSettlement {
+    pub(super) fn stage_settlement(&mut self, elapsed_ms: u64) -> ActivityBeforeSettlement {
         let previous = ActivityBeforeSettlement {
             observed_elapsed_ms: self.observed_elapsed_ms,
             blocked_duration_ms: self.blocked_duration_ms,
@@ -645,7 +623,7 @@ impl ExchangeMetrics {
         previous
     }
 
-    pub fn restore_activity(&mut self, previous: ActivityBeforeSettlement) {
+    pub(super) fn restore_activity(&mut self, previous: ActivityBeforeSettlement) {
         self.observed_elapsed_ms = previous.observed_elapsed_ms;
         self.blocked_duration_ms = previous.blocked_duration_ms;
         self.blocked_started_ms = previous.blocked_started_ms;

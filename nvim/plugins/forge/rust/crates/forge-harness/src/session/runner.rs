@@ -1,4 +1,4 @@
-//! Advance the session's exchange owner through update steps: intake, admission, effects, and wakes.
+//! Run a session's commands, turns, and retained work.
 
 use crate::session::input::InputDeliveryPolicy;
 use std::{
@@ -25,7 +25,7 @@ use super::input_command::{
 };
 use super::input_delivery::{
     InputCleanup, InputDeliveryEvent, InputDeliveryProgress, InputForegroundSource, InputSend,
-    PromptOffer, SteeringOffer, SteeringRoute,
+    SteeringRoute,
 };
 use super::input_receipts::{InputOutcome, InputReceiptWake, PendingInputs};
 use super::journal::CommandJournalError;
@@ -36,24 +36,25 @@ use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::ExecutionServices;
 use super::task_command::TaskCommandProgress;
 use super::transition::{RetainedTransition, TransitionFailure, TurnStatus};
-use crate::session::input::{InputOfferError, InputReadiness};
+use crate::session::input::{ScheduleError, ScheduleResult};
 use crate::session::provider::ScopeOwner;
 use crate::session::state::{
-    ForegroundAction, ForegroundJob, ForegroundResult, ForegroundSignal, HarnessBroker,
+    ForegroundAction, ForegroundJob, ForegroundResult, ForegroundSignal, SessionState,
     TurnTransaction,
 };
 
 mod admission;
 mod check_admission;
+mod events;
 mod execution_state;
 mod handlers;
-mod intake;
+mod messages;
 mod state;
 mod step;
 mod wake;
 use super::owner::{
-    self, InputOfferReply, InputReadinessId, OWNER_QUEUE_CAPACITY, OwnerEvent, OwnerInbox,
-    ProviderObservationError, QuestionUpdatePermit, SessionSender,
+    self, OWNER_QUEUE_CAPACITY, OwnerEvent, OwnerInbox, ProviderObservationError,
+    QuestionUpdatePermit, SessionSender,
 };
 use execution_state::ExecutionState;
 use state::{FailedWork, RunnerContext, RunnerState, RunningTasks};
@@ -61,14 +62,6 @@ use step::StepGate;
 use wake::WakeEnd;
 
 const OWNER_INTAKE_BUDGET: usize = 32;
-
-/// Carry the current command and steering gate for one owner intake decision.
-struct OwnerIntake<'a> {
-    checks_pending: bool,
-    active: Option<&'a mut ActiveCommand>,
-    foreground_target: Option<super::queue::StopTarget>,
-    steering: SteeringAdmission,
-}
 
 /// Keep one owner update's services and diagnostic identity together across helpers.
 #[derive(Clone, Copy)]
@@ -87,10 +80,7 @@ pub(crate) struct Session {
     deferred_configuration: Option<DeferredConfiguration>,
     /// A command that may have parked an exchange for its turn to run again failed; the owner
     /// settles that exchange once no work remains to own it.
-    failed_parking_command: Option<CommandId>,
-    /// Why the failed command's parked exchange did not run again, when the failure names it.
-    failed_parking_reason: Option<String>,
-    failed_steering_exchange: Option<crate::session::provider::ExchangeId>,
+    parked_failure: Option<ParkedExchangeFailure>,
     /// Active sends and durable acceptance for this session.
     inputs: Inputs,
     question_inputs: super::question_input::QuestionInputs,
@@ -103,13 +93,29 @@ pub(crate) struct Session {
         VecDeque<oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>>,
 }
 
+struct ParkedExchangeFailure {
+    command: CommandId,
+    reason: Option<String>,
+    exchange: Option<crate::session::provider::ExchangeId>,
+}
+
+impl ParkedExchangeFailure {
+    fn new(command: CommandId) -> Self {
+        Self {
+            command,
+            reason: None,
+            exchange: None,
+        }
+    }
+}
+
 /// Independently schedule the opening prompt, steering sends and provider acceptance.
 struct Inputs {
     /// Opening prompt being prepared or sent.
     prompt: Option<InputSend>,
     /// Steering sends indexed by the exact input identity.
     steering: HashMap<super::command::InputId, InputSend>,
-    /// Preparation order for this session's steering sends.
+    /// FIFO order for this session's steering sends.
     order: Arc<tokio::sync::Semaphore>,
     /// Submissions awaiting a host commit.
     pending: PendingInputs,
@@ -153,17 +159,16 @@ impl Session {
     pub(crate) fn open(
         root: &std::path::Path,
         session: &str,
+        publications: Arc<super::publication::SessionPublications>,
     ) -> Result<(SessionSender, Self), CommandJournalError> {
-        let (sender, inbox) = owner::open(root, session)?;
+        let (sender, inbox) = owner::open(root, session, publications)?;
         let runner = Self {
             inbox,
             execution_state: ExecutionState::Ready,
             failure_reason: None,
             configuration_attempt: None,
             deferred_configuration: None,
-            failed_parking_command: None,
-            failed_parking_reason: None,
-            failed_steering_exchange: None,
+            parked_failure: None,
             inputs: Inputs {
                 prompt: None,
                 steering: HashMap::new(),
@@ -183,13 +188,13 @@ impl Session {
     /// Drive command and foreground transitions for the complete session lifetime.
     pub(crate) async fn run(
         mut self,
-        broker: Arc<Mutex<HarnessBroker>>,
+        session_state: Arc<Mutex<SessionState>>,
         session_id: String,
         services: ExecutionServices,
         check_runs: crate::session::checks::owner::CheckOwnerRuns,
     ) {
         let env = RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
         };
@@ -198,9 +203,6 @@ impl Session {
             services,
             ..
         } = &env;
-        self.inbox
-            .commands
-            .bind_publications(services.publications.clone());
         let (check_sender, check_events) =
             crate::session::checks::owner::CheckOwnerSender::channel();
         let mut state = RunnerState::new(services, check_events, check_runs);
@@ -215,13 +217,12 @@ impl Session {
         {
             self.startup_fail(services, "Install check owner", &error);
         }
-        match self.inbox.commands.restore_task_delivery(services) {
+        match super::task_input::restore_delivery(services) {
             Ok(Some(update)) => {
                 publish_input_observation(update, None, services, session_id, step);
             }
             Ok(None) => {}
             Err(error) => {
-                let error = crate::error::HarnessError::from(error);
                 self.startup_fail(services, "Restore task input", &error);
             }
         }
@@ -253,13 +254,13 @@ impl Session {
             // Intent received at this step's entry runs its effect phase before further ready
             // events, and a run of ready events ends as soon as the inbox holds more intent. A
             // request therefore waits only for the event being applied.
-            let (ready_wake, _) = self.ready_wake_poll(
+            let ready_wake = self.ready_wake_poll(
                 &env,
                 &mut state,
                 closed,
                 if received { 0 } else { event_budget },
             );
-            let mut broker_deferred = false;
+            let mut waiting_for_state = false;
             continuing_event_phase = ready_wake.is_some() && self.inbox.receiver.is_empty();
             if continuing_event_phase {
                 event_budget = event_budget.saturating_sub(1);
@@ -273,16 +274,22 @@ impl Session {
                 self.compaction_wait_publish(&env, &mut state, step).await;
                 self.question_tools_admit(&env, &mut state, step, closed)
                     .await;
-                self.checks_admit(&env, &mut state, step, closed, &mut broker_deferred)
+                self.checks_admit(&env, &mut state, step, closed, &mut waiting_for_state)
                     .await;
-                self.automatic_checks_advance(&env, &mut state, step, closed, &mut broker_deferred)
-                    .await;
+                self.automatic_checks_advance(
+                    &env,
+                    &mut state,
+                    step,
+                    closed,
+                    &mut waiting_for_state,
+                )
+                .await;
                 self.deferred_configuration_retry(
                     &env,
                     &mut state,
                     step,
                     closed,
-                    &mut broker_deferred,
+                    &mut waiting_for_state,
                 )
                 .await;
                 self.turns_advance(&env, &mut state, step, closed, foreground_at_entry)
@@ -296,35 +303,16 @@ impl Session {
                 StepGate::Restart => continue,
                 StepGate::Exit => return,
             }
-            let foreground_status = self.collection_status(&state);
-            if let Some(runtime) = state.foreground.as_mut() {
-                if let Some(command) = state.command.as_mut() {
-                    collection_signals_move(Some(&mut *runtime), || {
-                        command.take_collection_signal()
-                    });
-                }
-                if let Some(shutdown) = state.shutdown.as_mut() {
-                    collection_signals_move(Some(&mut *runtime), || {
-                        shutdown.take_collection_signal()
-                    });
-                }
-            }
+            state.collect_signals();
             let Some(wake) = ready_wake else {
-                self.wait_for_wake(&env, &mut state, step, closed, broker_deferred)
+                self.wait_for_wake(&env, &mut state, step, closed, waiting_for_state)
                     .await;
                 continuing_event_phase = false;
                 continue;
             };
             let command_wake = matches!(&wake, Wake::Command(_));
             let wake_end = self
-                .wake_apply(
-                    &env,
-                    &mut state,
-                    step,
-                    &foreground_status,
-                    &mut closed,
-                    wake,
-                )
+                .wake_apply(&env, &mut state, step, &mut closed, wake)
                 .await;
             // Admission, an attempt's start, and a command's end all arrive as wakes.
             self.compaction_wait_publish(&env, &mut state, step).await;
@@ -358,7 +346,7 @@ impl Session {
             Err(_) => return TurnStatus::Blocked,
         };
         let has_work = state.foreground.is_some()
-            || !state.pending.is_empty()
+            || state.staged_turn.is_some()
             || !self.inputs.steering.is_empty()
             || !state.tasks.input_stops.is_empty()
             || checks_active;
@@ -393,7 +381,7 @@ impl Session {
     /// Serialize snapshot leases after earlier output offers settle, without blocking the owner.
     async fn advance_reconnect(
         &mut self,
-        broker: &Arc<Mutex<HarnessBroker>>,
+        session_state: &Arc<Mutex<SessionState>>,
         context: OwnerUpdateContext<'_>,
     ) {
         let OwnerUpdateContext {
@@ -409,15 +397,17 @@ impl Session {
                 let _ = request.send(Err(super::ReconnectError::OwnerClosed));
                 continue;
             }
-            // A running turn may hold the broker for its whole duration. Reconnect then reads the
+            // A running turn may hold the session state for its whole duration. Reconnect then reads the
             // committed state with the last published runtime metadata instead of waiting.
             // The capture may read saved history, so it runs on the blocking pool.
-            let capture_broker = broker.clone();
+            let capture_state = session_state.clone();
             let capture_services = services.clone();
             let result = tokio::task::spawn_blocking(move || {
                 super::reconnect::capture(
-                    || match capture_broker.try_lock() {
-                        Ok(broker) => capture_services.observer.publish_client_snapshot(&broker),
+                    || match capture_state.try_lock() {
+                        Ok(session_state) => capture_services
+                            .observer
+                            .publish_client_snapshot(&session_state),
                         Err(_) => capture_services.observer.client_snapshot(),
                     },
                     &capture_services,
@@ -460,7 +450,7 @@ impl Session {
         &mut self,
         run: InputCommandRun,
         prepared: AttachmentAvailability,
-        broker: &Mutex<crate::session::state::HarnessBroker>,
+        session_state: &Mutex<crate::session::state::SessionState>,
         messages: Option<&MessageSender>,
         context: OwnerUpdateContext<'_>,
     ) {
@@ -526,7 +516,7 @@ impl Session {
                 // The change can withdraw or supply the message an idle status predicts, so the
                 // status is re-projected before the command completes.
                 refresh_idle_status(
-                    &mut *broker.lock().await,
+                    &mut *session_state.lock().await,
                     services,
                     session,
                     step,
@@ -575,200 +565,6 @@ impl Session {
             }
         }
     }
-
-    /// Select current input and acquire its capabilities only at the owner mutation boundary.
-    async fn prepare_candidate_offer(
-        &mut self,
-        messages: &MessageSender,
-        work_pending: bool,
-        checks_pending: bool,
-        steering_admission: SteeringAdmission,
-        broker: &Mutex<HarnessBroker>,
-        context: OwnerUpdateContext<'_>,
-    ) -> Result<CandidateAdmission, InputOfferError> {
-        let OwnerUpdateContext {
-            services,
-            session,
-            step,
-        } = context;
-        use crate::session::input::{InputQueuePolicy, PendingInput, select_pending_input};
-        // Preserve caller command ordering before acquiring an internal delivery lane.
-        if work_pending
-            || matches!(steering_admission, SteeringAdmission::Closed)
-            || self.inbox.receiver.is_closed()
-            || self.inbox.commands.has_pending()
-            || services.binding_lost()
-            || services.tasks.configuration_is_uncertain()
-            || self.inbox.commands.storage_unavailable()
-            || self
-                .inputs
-                .prompt
-                .as_ref()
-                .is_some_and(InputSend::blocks_input_admission)
-            || !matches!(self.execution_state, ExecutionState::Ready)
-        {
-            return Ok(CandidateAdmission::Waiting);
-        }
-        let Ok(control) = services.control.clone().try_acquire_owned() else {
-            return Ok(CandidateAdmission::Waiting);
-        };
-
-        // Consume normalized observations before selecting from the current queue.
-        let mut broker = broker.lock().await;
-        let view = broker
-            .owner_control_view()
-            .map_err(InputOfferError::Queue)?;
-        for event in view.events {
-            if let Err(error) = retain_publication(event, Some(messages), services, session, step) {
-                tracing::warn!(session, step, %error, "owner control publication failed");
-            }
-        }
-        let ready = services
-            .observer
-            .input_readiness()
-            .map_err(InputOfferError::Queue)?;
-        let steerable = broker
-            .parent_input
-            .capture()
-            .is_some_and(|parent| parent.is_open());
-        let checks_running =
-            checks_pending || ready.checks_running || view.waiting_for_deliverables;
-        let policy = if checks_running || services.execution.available_permits() == 0 && steerable {
-            InputQueuePolicy::AllowSteering
-        } else {
-            InputQueuePolicy::Ordered
-        };
-        let at_task_boundary =
-            matches!(policy, InputQueuePolicy::Ordered) && view.selection.is_none();
-        let reply_scope = if steerable
-            && services.execution.available_permits() == 0
-            && matches!(steering_admission, SteeringAdmission::Open)
-            && services
-                .observer
-                .native_steer_supported()
-                .map_err(InputOfferError::Queue)?
-        {
-            view.steering_scope.as_ref()
-        } else {
-            None
-        };
-        let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
-        let queued = match select_pending_input(snapshot.clone(), &services.questions, policy)? {
-            PendingInput::Ready(message) => Some(*message),
-            PendingInput::Empty | PendingInput::Waiting => None,
-            PendingInput::WaitExecution if reply_scope.is_some() => None,
-            PendingInput::WaitExecution
-                if services.execution.available_permits() > 0 && view.selection.is_some() =>
-            {
-                None
-            }
-            PendingInput::WaitExecution if checks_running => {
-                return Ok(CandidateAdmission::Waiting);
-            }
-            PendingInput::WaitExecution => return Ok(CandidateAdmission::WaitExecution),
-        };
-        let after_steers = queued.as_ref().is_none_or(|message| {
-            message.purpose.is_composer_input() && !message.is_direct_prompt()
-        });
-        let reply_turn_available = !checks_running && services.execution.available_permits() > 0;
-        let reply = if after_steers && (reply_scope.is_some() || reply_turn_available) {
-            let reply = super::question_input::pending_reply(services, reply_scope, |id| {
-                self.inputs
-                    .steering
-                    .keys()
-                    .any(|input| input.as_str() == id)
-            })
-            .map_err(InputOfferError::Queue)?;
-            if reply.is_none() && reply_turn_available {
-                super::question_input::pending_clarification(services)
-                    .map_err(InputOfferError::Queue)?
-            } else {
-                reply
-            }
-        } else {
-            None
-        };
-        let direct = if reply.is_some() {
-            reply
-        } else if at_task_boundary && after_steers {
-            let continuation = super::question_input::pending_continuation(services, &snapshot)
-                .map_err(InputOfferError::Queue)?;
-            if continuation.is_some() {
-                continuation
-            } else {
-                let current = services.tasks.current().map_err(InputOfferError::Queue)?;
-                super::task_input::pending(services, current.as_ref(), &snapshot)?
-            }
-        } else {
-            None
-        };
-        let Some(message) = direct.as_ref().or(queued.as_ref()) else {
-            return Ok(CandidateAdmission::Waiting);
-        };
-        if !super::question_input::delivery_is_current(services, message, direct.is_some())
-            .map_err(InputOfferError::Queue)?
-        {
-            return Ok(CandidateAdmission::Waiting);
-        }
-        let input = super::command::InputRevision {
-            id: super::command::InputId::new(message.id.clone())
-                .map_err(|error| InputOfferError::Queue(error.into()))?,
-            revision: message.revision,
-        };
-
-        // Install root or captured steering admission without lending permits to the readiness observer.
-        match services.execution.clone().try_acquire_owned() {
-            Ok(execution) => {
-                let gates = crate::session::input::TurnOfferGates {
-                    checks_running,
-                    ..ready.turn_offer_gates()
-                };
-                if !gates.admit(message) {
-                    return Ok(CandidateAdmission::Waiting);
-                }
-                if message.purpose.is_composer_input()
-                    && !(view.waiting_for_deliverables
-                        && message.steering_kind()
-                            == Some(crate::session::input::SteeringInputKind::User))
-                    && broker
-                        .exchange_waits_for_deliverables()
-                        .map_err(InputOfferError::Queue)?
-                {
-                    return Ok(CandidateAdmission::Waiting);
-                }
-                return Ok(CandidateAdmission::Foreground(PromptOffer {
-                    input,
-                    direct: direct.map(Box::new),
-                    execution,
-                    control,
-                }));
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => return Ok(CandidateAdmission::Waiting),
-            Err(tokio::sync::TryAcquireError::NoPermits) => {}
-        }
-        if !steerable
-            || !steering_input_eligible(message, services, direct.is_some(), steering_admission)?
-        {
-            return Ok(CandidateAdmission::WaitExecution);
-        }
-        let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
-            return Ok(CandidateAdmission::Waiting);
-        };
-        Ok(CandidateAdmission::Steering(SteeringOffer {
-            input,
-            direct: direct.map(Box::new),
-            control,
-            order,
-        }))
-    }
-}
-
-/// Hold owner-acquired capabilities until admission installs their retained delivery pipeline.
-enum CandidateAdmission {
-    Foreground(PromptOffer),
-    Steering(SteeringOffer),
-    Waiting,
-    WaitExecution,
 }
 
 /// Retry only when native execution blocked configuration before any mutation.
@@ -779,7 +575,7 @@ fn configuration_waits_for_execution(error: &crate::session::provider::ProviderE
                 && failure.kind() == forge_provider_api::ProviderFailureKind::ExecutionActive
                 && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
         }
-        crate::session::provider::ProviderError::PreparationFailed(source) => {
+        crate::session::provider::ProviderError::InputNotConsumed(Some(source)) => {
             configuration_waits_for_execution(source)
         }
         crate::session::provider::ProviderError::Combined { primary, secondary } => {
@@ -900,87 +696,6 @@ enum InputCleanupPhase {
     },
 }
 
-/// Validate steering without allowing task execution preparation to be skipped.
-fn steering_input_eligible(
-    message: &crate::session::input::InputMessage,
-    services: &ExecutionServices,
-    outbox_reply: bool,
-    admission: SteeringAdmission,
-) -> Result<bool, InputOfferError> {
-    use crate::session::input::{InputDelivery, InputPurpose};
-    if matches!(admission, SteeringAdmission::Closed)
-        || message.steering_kind().is_none()
-        || message.delivery() != InputDelivery::Queued
-        || message.reservation().is_some()
-    {
-        return Ok(false);
-    }
-    Ok(match &message.purpose {
-        InputPurpose::User => true,
-        InputPurpose::CheckResult { .. } => services
-            .observer
-            .native_steer_supported()
-            .map_err(InputOfferError::Queue)?,
-        InputPurpose::Question { task_id, .. } => {
-            let task = services.tasks.current().map_err(InputOfferError::Queue)?;
-            outbox_reply && task_id.is_none()
-                || task.as_ref().map(|task| task.id.as_str()) == task_id.as_deref()
-        }
-        _ => false,
-    })
-}
-
-/// Notify a readiness observer without transferring any admitted delivery ownership.
-fn notify_input_readiness(
-    id: InputReadinessId,
-    reply: oneshot::Sender<Result<InputReadiness, InputOfferError>>,
-    outcome: Result<InputReadiness, InputOfferError>,
-    session: &str,
-    input: Option<&super::command::InputRevision>,
-    step: u64,
-) {
-    let disposition = outcome.as_ref().ok().map(|outcome| match outcome {
-        InputReadiness::Started => "started",
-        InputReadiness::WaitExecution => "wait_execution",
-        InputReadiness::Waiting => "waiting",
-    });
-    let code = outcome.as_ref().err().map(InputOfferError::code);
-    let observed = reply.send(outcome).is_ok();
-    tracing::debug!(session, step, readiness_id = %id.0, revision = ?input.map(|input| input.revision), ?disposition, ?code, observed, "input readiness resolved");
-}
-
-/// Notify readiness completion independently of whether its retained delivery still has a waiter.
-fn notify_input_offer(
-    reply: InputOfferReply,
-    outcome: Result<bool, InputOfferError>,
-    session: &str,
-    input: &super::command::InputRevision,
-    step: u64,
-) {
-    match reply {
-        InputOfferReply::Ready { id, reply } => {
-            notify_input_readiness(
-                id,
-                reply,
-                outcome.map(|started| {
-                    if started {
-                        InputReadiness::Started
-                    } else {
-                        InputReadiness::Waiting
-                    }
-                }),
-                session,
-                Some(input),
-                step,
-            );
-        }
-        #[cfg(test)]
-        InputOfferReply::Offered(reply) => {
-            let _ = reply.send(outcome);
-        }
-    }
-}
-
 /// Publish task state without turning a lost notification into a failed task mutation or native effect.
 async fn publish_task_state(env: &RunnerContext, command: &CommandId, step: u64) {
     if let Err(error) = publish_session_snapshot(env).await {
@@ -1000,8 +715,8 @@ async fn publish_session_snapshot(env: &RunnerContext) -> Result<()> {
     let services = &env.services;
     let session = &env.session_id;
     let (snapshot, patch) = {
-        let broker = env.broker.lock().await;
-        let snapshot = services.observer.publish_resident(&broker)?;
+        let session_state = env.session_state.lock().await;
+        let snapshot = services.observer.publish_resident(&session_state)?;
         let checks = services.checks.snapshot()?.status;
         let patch = services
             .presentation
@@ -1088,18 +803,20 @@ fn publish_input_observation(
 /// turn that failed before it started, leaves the prediction standing unless the status is
 /// projected again.
 pub(super) fn refresh_idle_status(
-    broker: &mut HarnessBroker,
+    session_state: &mut SessionState,
     services: &ExecutionServices,
     session: &str,
     step: u64,
     source: &str,
 ) {
-    let published = broker.owner_refresh_idle_status().and_then(|events| {
-        if !events.is_empty() {
-            services.publications.publish_batch(events)?;
-        }
-        Ok(())
-    });
+    let published = session_state
+        .owner_refresh_idle_status()
+        .and_then(|events| {
+            if !events.is_empty() {
+                services.publications.publish_batch(events)?;
+            }
+            Ok(())
+        });
     if let Err(error) = published {
         tracing::warn!(session, step, source, %error, "idle status publication failed");
     }
@@ -1182,7 +899,7 @@ fn flush_visual_batch(services: &ExecutionServices, session: &str, step: u64) {
     }
 }
 
-/// Publish committed control observations without retaining the mutable broker guard.
+/// Publish committed control observations without retaining the mutable session state guard.
 fn publish_control<'a>(
     mut events: Vec<forge_protocol::message::SessionEvent>,
     input: impl IntoIterator<Item = &'a crate::session::input::InputUpdate>,
@@ -1357,7 +1074,7 @@ enum StopCollection {
 
 /// Select native work to perform while retiring a foreground runtime.
 enum ForegroundRetirement {
-    /// The broker already collected native work and settled the failed invocation.
+    /// The session state already collected native work and settled the failed invocation.
     Settled(Recovery),
     Interrupt,
     /// Collect an explicit Stop that the owner already committed.
@@ -1383,13 +1100,13 @@ type StopInvocation = (
 );
 
 /// Own the exchange to release and the invocation eligible for native interruption.
-struct StopTarget {
+struct InterruptTarget {
     engine: StopEngine,
     scope: crate::session::provider::InvocationScope,
     background: Option<Box<crate::session::provider::InvocationScope>>,
 }
 
-impl StopTarget {
+impl InterruptTarget {
     fn resolve(
         engine: Result<Option<StopEngine>, crate::session::provider::ProviderError>,
         invocation: Option<StopInvocation>,
@@ -1521,7 +1238,7 @@ async fn collect_failed_foreground(
                 ..
             } => {
                 stop = Some(StopCollection::Collected);
-                let target = match StopTarget::resolve(engine, invocation, background_interrupt) {
+                let target = match InterruptTarget::resolve(engine, invocation, background_interrupt) {
                     Ok(Some(target)) => target,
                     Ok(None) => return Ok(()),
                     Err(error) => {
@@ -1860,7 +1577,6 @@ struct QueuedTurn {
     id: uuid::Uuid,
     transaction: TurnTransaction,
     messages: Option<MessageSender>,
-    initial: Option<ForegroundJob>,
     completion: ForegroundCompletion,
     updates: Option<crate::session::state::publication::SessionUpdateStream>,
     /// Hold the root execution permit from admission through settlement, so queued input sees
@@ -1872,24 +1588,6 @@ enum ForegroundProgress {
     Waiting,
     Finished,
     Failed(crate::error::HarnessError, Recovery),
-}
-
-/// Snapshot foreground steering authority before owner intake awaits unrelated work.
-#[derive(Clone, Copy)]
-enum SteeringAdmission {
-    Open,
-    Closed,
-}
-
-impl From<Option<&ActiveTurn>> for SteeringAdmission {
-    /// Capture the exact foreground state without retaining its non-Sync runtime across await.
-    fn from(foreground: Option<&ActiveTurn>) -> Self {
-        if foreground.is_some_and(|runtime| !runtime.transaction.accepts_steering()) {
-            Self::Closed
-        } else {
-            Self::Open
-        }
-    }
 }
 
 /// Authorize reducer commits and new effects only while owner storage remains certified.
@@ -1967,12 +1665,11 @@ impl ActiveTurn {
             id,
             transaction,
             messages,
-            initial,
             completion,
             updates,
             execution,
         } = prepared;
-        let mut runtime = Self {
+        Self {
             publisher,
             id,
             transaction,
@@ -1990,19 +1687,14 @@ impl ActiveTurn {
             handoff: TurnDispatch::NotStarted,
             updates,
             _execution: execution,
-        };
-        if let Some(job) = initial {
-            runtime.effect(job);
         }
-        runtime
     }
 
     /// Retire admitted but undispatched work without starting its native preparation effect.
     fn stopping(
-        mut prepared: QueuedTurn,
+        prepared: QueuedTurn,
         publisher: Arc<super::publication::SessionPublications>,
     ) -> Self {
-        prepared.initial.take();
         let mut runtime = Self::new(prepared, publisher);
         runtime.jobs.spawn(async {
             Ok(ForegroundSignal::EffectFailed(
@@ -2076,7 +1768,7 @@ impl ActiveTurn {
         }
     }
 
-    /// Read one observation or owned job result without retaining a broker lock.
+    /// Read one observation or owned job result without retaining a session state lock.
     async fn next(&mut self) -> ForegroundInput {
         if let Some(signal) = self.collection_signals.pop_front() {
             return ForegroundInput::Signal(Box::new(signal), false);
@@ -2120,7 +1812,7 @@ impl ActiveTurn {
     /// Commit one reducer transition before launching its authorized effects.
     async fn update(
         &mut self,
-        broker: &Arc<Mutex<HarnessBroker>>,
+        session_state: &Arc<Mutex<SessionState>>,
         signal: ForegroundSignal,
         completed_publication: bool,
         commit: ForegroundCommit,
@@ -2132,7 +1824,7 @@ impl ActiveTurn {
             self.pending_live_effects.stage(request);
             return Ok(ForegroundProgress::Waiting);
         }
-        self.apply_update(broker, signal, completed_publication, commit)
+        self.apply_update(session_state, signal, completed_publication, commit)
             .await
     }
 
@@ -2176,7 +1868,7 @@ impl ActiveTurn {
 
     async fn apply_update(
         &mut self,
-        broker: &Arc<Mutex<HarnessBroker>>,
+        session_state: &Arc<Mutex<SessionState>>,
         signal: ForegroundSignal,
         completed_publication: bool,
         commit: ForegroundCommit,
@@ -2201,7 +1893,7 @@ impl ActiveTurn {
             }
             return Ok(ForegroundProgress::Waiting);
         }
-        // An empty streaming publication acknowledgement changes no broker state while running
+        // An empty streaming publication acknowledgement changes no session state while running
         // with no queued observations, so advance queued publications directly on the driver task.
         if matches!(&signal, ForegroundSignal::PublicationDelivered(events) if events.is_empty())
             && matches!(
@@ -2222,18 +1914,21 @@ impl ActiveTurn {
         }
         let action = {
             let publication_sink = self.transaction.publication_sink()?;
-            let mut broker = broker.clone().lock_owned().await;
+            let mut session_state = session_state.clone().lock_owned().await;
             // The reducer step commits to SQLite and projects the timeline, so it runs on the
             // blocking pool. The transaction travels with it and returns with the outcome.
             let mut transaction =
                 std::mem::replace(&mut self.transaction, TurnTransaction::Transitioning);
             let (transaction, action) = tokio::task::spawn_blocking(move || {
-                let action = broker.with_publication_sink(&publication_sink, |broker| match broker
-                    .step_foreground(&mut transaction, signal)
-                {
-                    Ok(action) => Ok(action),
-                    Err(error) => broker.fail_foreground_dispatch(&mut transaction, error),
-                });
+                let action =
+                    session_state.with_publication_sink(&publication_sink, |session_state| {
+                        match session_state.step_foreground(&mut transaction, signal) {
+                            Ok(action) => Ok(action),
+                            Err(error) => {
+                                session_state.fail_foreground_dispatch(&mut transaction, error)
+                            }
+                        }
+                    });
                 (transaction, action)
             })
             .await
@@ -2305,7 +2000,7 @@ impl ActiveTurn {
     /// Dispatch retained effects only from the owner's post-command effect phase.
     async fn dispatch_live_effects(
         &mut self,
-        broker: &Arc<Mutex<HarnessBroker>>,
+        session_state: &Arc<Mutex<SessionState>>,
         gate: ForegroundEffectGate,
     ) {
         if self.settled {
@@ -2328,7 +2023,7 @@ impl ActiveTurn {
             .take_authorized(super::live_effect_queue::LiveEffectAdmission::Open)
             && let Err(error) = self
                 .apply_update(
-                    broker,
+                    session_state,
                     ForegroundSignal::LiveHost(request),
                     false,
                     ForegroundCommit::Certified,
@@ -2465,13 +2160,13 @@ fn stop_collect_spawn(
     });
 }
 
-/// Fail every queued turn with one reason, because the owner can no longer start them.
-fn queued_turns_reject(
-    pending: &mut VecDeque<QueuedTurn>,
+/// Reject the staged turn when the owner cannot start it.
+fn staged_turn_reject(
+    staged_turn: &mut Option<QueuedTurn>,
     reason: &'static str,
     context: OwnerUpdateContext<'_>,
 ) {
-    for queued in pending.drain(..) {
+    if let Some(queued) = staged_turn.take() {
         notify(
             queued.completion,
             queued.id,

@@ -5,7 +5,6 @@ local input = require("forge.input")
 local keymap_setup = require("forge.shared.keymap_setup")
 local winbar = require("forge.shared.winbar")
 local layout = require("forge.views.harness.layout")
-local notifications = require("forge.infra.notifications")
 local replica = require("forge.buffer")
 local session_fork = require("forge.views.harness.session_fork")
 local session_open = require("forge.views.harness.session_open")
@@ -50,7 +49,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field selection? {start: fun(), close: fun()}
 
 ---@type table<integer, ForgeSavedTranscriptView>
-local view_by_tab = {}
+local view_by_tab = require("forge.session").saved_harness_by_tab
 
 ---@param tab integer
 ---@return ForgeSavedTranscriptView?
@@ -148,17 +147,6 @@ local function picker_host(view)
 end
 
 ---@param view ForgeSavedTranscriptView
----@param boundary? ForgeSessionForkBoundary
-local function request_fork(view, boundary)
-  session_fork.open(view.session.id, {
-    source_window = assert(view.destination).window,
-    exchange_id = boundary and boundary.id, turn_id = boundary and boundary.turn_id,
-    workspace = view.session.workspace,
-    current = function() return M.is_displayed(view) end,
-  })
-end
-
----@param view ForgeSavedTranscriptView
 ---@param previous boolean
 local function navigate_prompt(view, previous)
   local window = assert(view.destination).window
@@ -182,19 +170,19 @@ local function navigate_prompt(view, previous)
 end
 
 ---@param view ForgeSavedTranscriptView
----@param retry fun()
+---@param actions ForgeSavedTranscriptActions
 ---@return ForgeViewCommandSet
-local function commands(view, retry)
+local function commands(view, actions)
   local set = command_set.new()
-  command_set.register(set, "retry_saved", retry)
+  command_set.register(set, "retry_saved", actions.retry)
   command_set.register(set, "open_timeline", function()
     if require("forge.shared.diff_jump").open_diff_line(view.transcript, view.session.workspace) then return end
     if not view.refreshing and M.is_displayed(view) then
       local cursor = vim.api.nvim_win_get_cursor(assert(view.destination).window)
       local location = replica.locate(view.transcript, cursor[1] - 1, cursor[2])
       local source = location and location.target and location.target:match("^fork%-source:(.+)$")
-      if source then
-        require("forge.views.harness.session_navigation").open_parent(source)
+      if source and actions.open_parent then
+        actions.open_parent(source)
         return
       end
     end
@@ -210,14 +198,14 @@ local function commands(view, retry)
     if not jump.back(vim.api.nvim_get_current_win()) then jump.native_back() end
   end)
   local provider = client.provider_map()[view.session.provider]
-  if provider and provider.capability and provider.capability.native_fork == true then
-    command_set.register(set, "fork_saved", function() request_fork(view) end)
+  if actions.fork and provider and provider.capability and provider.capability.native_fork == true then
+    command_set.register(set, "fork_saved", actions.fork)
     command_set.register(set, "fork_saved_at", function()
       session_fork.pick_exchange({
         owner = view.transcript.document, id = view.session.id, host = function() return picker_host(view) end,
         current = function() return M.is_displayed(view)
           and vim.api.nvim_get_current_tabpage() == assert(view.destination).tab end,
-        choose = function(boundary) request_fork(view, boundary) end,
+        choose = actions.fork,
       })
     end)
   end
@@ -230,10 +218,15 @@ local function commands(view, retry)
   return set
 end
 
+---@class ForgeSavedTranscriptActions
+---@field retry fun()
+---@field open_parent? fun(id: string)
+---@field fork? fun(boundary?: ForgeSessionForkBoundary)
+
 ---@param view ForgeSavedTranscriptView
 ---@param window integer
----@param retry fun()
-function M.attach(view, window, retry)
+---@param actions ForgeSavedTranscriptActions
+function M.attach(view, window, actions)
   local buffer, tab = view.transcript.buffer, vim.api.nvim_win_get_tabpage(window)
   view.destination = { tab = tab, window = window, buffer = buffer }
   view_by_tab[tab] = view
@@ -241,8 +234,8 @@ function M.attach(view, window, retry)
   vim.api.nvim_win_set_buf(window, buffer)
   layout.configure_transcript_window(window)
   view.input = layout.open_transcript_view(view.transcript, window)
-  view.selection = require("forge.document_commands").attach_selection(view.transcript, { normalize = false })
-  view.commands = commands(view, retry)
+  view.selection = require("forge.document_selection").attach_selection(view.transcript, { normalize = false })
+  view.commands = commands(view, actions)
   keymap_setup.setup_view_keymaps(buffer, "harness", view.commands)
   local hint = keymap_setup.view_hint_entries("harness", view.commands, view, "saved_status")[1]
   local status = "Read-only · Saved transcript"

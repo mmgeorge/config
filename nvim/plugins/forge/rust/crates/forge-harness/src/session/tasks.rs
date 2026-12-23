@@ -84,20 +84,6 @@ impl PermissionChange {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-/// Retains the cumulative policy selected by admitted permission intents.
-pub struct PermissionSelection {
-    /// Selected provider sandbox enablement.
-    pub sandbox: bool,
-    /// Selected read boundary, independent of directory grants.
-    pub read_access: DirectoryScope,
-    /// Selected write boundary, independent of directory grants.
-    pub write_access: WriteScope,
-    /// Selected approval behavior.
-    pub approval_mode: ApprovalMode,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 /// Records whether a workflow can admit another attempt.
 pub enum TaskStatus {

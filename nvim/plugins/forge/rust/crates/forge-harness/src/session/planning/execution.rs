@@ -17,7 +17,7 @@ pub(crate) fn scan_progress(
     })
 }
 
-/// Carries an execution control operation back to the broker that owns persistence.
+/// Carries an execution control operation back to the session state that owns persistence.
 pub enum ExecutionOperation {
     Complete {
         markdown: String,
@@ -30,7 +30,7 @@ pub enum ExecutionOperation {
     },
 }
 
-/// Associates one broker request with the execution generation captured at turn start.
+/// Associates one session state request with the execution generation captured at turn start.
 pub struct ExecutionControl {
     pub(crate) task_permit: crate::session::tasks::TaskPermit,
     /// Identify the authenticated invocation that requested the operation.
@@ -42,7 +42,7 @@ pub struct ExecutionControl {
 }
 
 #[derive(Clone)]
-/// Restricts provider execution controls to their admitted broker turn.
+/// Restricts provider execution controls to their admitted session state turn.
 pub struct ExecutionControlSender {
     pub(crate) task_controller: std::sync::Arc<crate::session::tasks::SessionTaskController>,
     pub(crate) task_permit: crate::session::tasks::TaskPermit,
@@ -62,7 +62,7 @@ impl std::fmt::Debug for ExecutionControlSender {
 }
 
 impl ExecutionControlSender {
-    /// Await a committed broker result before acknowledging the provider's request.
+    /// Await a committed session state result before acknowledging the provider's request.
     pub async fn send(
         &self,
         scope: &crate::session::provider::InvocationScope,

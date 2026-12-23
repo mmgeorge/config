@@ -122,7 +122,7 @@ impl RollbackRun {
         &mut self,
         event: RollbackEvent,
         foreground: TurnStatus,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
         services: &ExecutionServices,
         can_commit: bool,
     ) -> Result<RollbackProgress, OperationFailure> {
@@ -188,7 +188,7 @@ impl RollbackRun {
                     .transition
                     .as_mut()
                     .expect("rollback transition remains owned")
-                    .update(event, foreground, broker, services)
+                    .update(event, foreground, session_state, services)
                     .map_err(OperationFailure::Transition)?
                 {
                     TransitionProgress::Waiting { events, input } => {
@@ -225,7 +225,7 @@ impl RollbackRun {
                     }));
                     return Ok(RollbackProgress::waiting());
                 }
-                match broker.prepare_rollback_effect(intent.clone()) {
+                match session_state.reserve_rollback(intent.clone()) {
                     Ok(effect) => {
                         self.stage = RollbackStage::Working {
                             task: tokio::spawn(effect.run()),
@@ -265,7 +265,7 @@ impl RollbackRun {
                 else {
                     unreachable!("rollback commit consumes one completed effect")
                 };
-                match broker.commit_rollback_effect(*result) {
+                match session_state.commit_rollback_effect(*result) {
                     Ok((outcome, events)) => Ok(RollbackProgress::Finished {
                         outcome: Ok(outcome),
                         events,
@@ -367,12 +367,12 @@ impl RollbackRecovery {
     /// Commit late file evidence before releasing the retained transition's control ownership.
     pub(super) fn apply(
         &mut self,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
     ) -> Result<Vec<SessionEvent>, RollbackFailure> {
         let stage = std::mem::replace(&mut self.stage, RollbackStage::Consumed);
         match stage {
             RollbackStage::Commit(result) => {
-                let (_, events) = broker.commit_rollback_effect(*result)?;
+                let (_, events) = session_state.commit_rollback_effect(*result)?;
                 Ok(events)
             }
             RollbackStage::Acquiring(_)

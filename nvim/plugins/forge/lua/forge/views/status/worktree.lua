@@ -407,7 +407,7 @@ function M.for_issue(workspace, number, title, prompt)
       local index = selected_base(repository.bases, settings.default_branch)
       local base = index and repository.bases[index]
       if not base then return notifications.error("Cannot determine the default worktree branch", "ForgeStatus") end
-      require("forge.views.harness.worktree").name_branch(repository.source, vim.json.encode(title), function(name)
+      require("forge.integrations.worktree_name").request(repository.source, vim.json.encode(title), function(name)
         create(repository, base, stem .. "_" .. name, settings, nil, launch)
       end)
     end)

@@ -311,7 +311,7 @@ local function show(options, owner, pinned_id_set)
               options.on_confirm({ model = entry.model, effort = entry.effort,
                 service_tier = entry.service_tier, context_window = entry.context_window or vim.NIL })
             end,
-          })
+          }, ModelPicker.open)
         end,
       }
     end

@@ -37,7 +37,7 @@ impl CopilotProvider {
         let state = self.binding(binding, ProviderOperation::TurnStart).await?;
         pending.check_admission(ProviderOperation::TurnStart)?;
         crate::operation::check()
-            .map_err(|cause| ProviderError::PreparationFailed(Box::new(cause)))?;
+            .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         let weak_state = Arc::downgrade(&state);
         let target_scope = request.scope.clone();
         crate::operation::fence(move || {
@@ -343,16 +343,14 @@ impl CopilotProvider {
         let collecting_turn = retained.clone();
         let collector = tokio::spawn(async move {
             let result = collecting_turn.join().await;
-            let rejected = result.as_ref().is_err_and(|error| {
-                matches!(
-                    error,
-                    ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
-                )
-            }) || collecting
-                .unconsumed
-                .lock()
-                .await
-                .contains(&collecting_submission);
+            let rejected = result
+                .as_ref()
+                .is_err_and(|error| matches!(error, ProviderError::InputNotConsumed(_)))
+                || collecting
+                    .unconsumed
+                    .lock()
+                    .await
+                    .contains(&collecting_submission);
             collecting
                 .settlements
                 .lock()
@@ -400,10 +398,9 @@ impl CopilotProvider {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(error) => {
-                let failure = ProviderError::Execution(
-                    forge_provider_api::ExecutionFault::EventStreamClosed,
-                )
-                .with_source(error);
+                let failure =
+                    ProviderError::Execution(forge_provider_api::ExecutionFault::EventStreamClosed)
+                        .with_source(error);
                 return Err(match retained.join().await {
                     Err(collection) => crate::error::combine(failure, collection),
                     Ok(_) => failure,

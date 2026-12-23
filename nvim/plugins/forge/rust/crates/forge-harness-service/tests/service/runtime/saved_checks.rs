@@ -266,7 +266,10 @@ async fn saved_check_detail_pages_only_runs_owned_by_this_workspace() -> Result<
     let providers = crate::MockProvider::default();
     let other = tempfile::tempdir()?;
     let mut turns = capture(&providers)?;
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     save_results(
         &test.state.path().join("data"),
         test.store

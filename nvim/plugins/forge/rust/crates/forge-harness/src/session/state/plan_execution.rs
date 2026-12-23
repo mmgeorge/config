@@ -1,4 +1,4 @@
-use super::HarnessBroker;
+use super::SessionState;
 use crate::error::{Context, Result};
 use crate::session::checkpoints::GitCheckpoint;
 use crate::session::goals::GoalState;
@@ -119,7 +119,7 @@ pub(crate) struct ExecutionControlJob {
     evidence: Option<ExecutionConformanceJob>,
 }
 
-/// Completed control evidence awaiting revision-checked broker application.
+/// Completed control evidence awaiting revision-checked session state application.
 pub(crate) struct ExecutionControlEvidence {
     job: ExecutionControlJob,
     comparison: Option<CompletionEvidence>,
@@ -299,7 +299,7 @@ impl PlanCompletionWorkspace {
 }
 
 impl ExecutionControlJob {
-    /// Collect phase evidence without holding a broker guard.
+    /// Collect phase evidence without holding a session state guard.
     pub(super) async fn run(mut self) -> Result<ExecutionControlEvidence> {
         let baseline = self.evidence.as_ref().and_then(|job| job.initial.clone());
         let comparison = match self.evidence.take() {
@@ -314,7 +314,7 @@ impl ExecutionControlJob {
     }
 }
 
-/// Own the immutable inputs needed to scan one execution without a broker borrow.
+/// Own the immutable inputs needed to scan one execution without a session state borrow.
 pub(crate) struct ExecutionScanJob {
     permit: crate::session::tasks::TaskPermit,
     execution: PlanExecutionRecord,
@@ -322,7 +322,7 @@ pub(crate) struct ExecutionScanJob {
     workspace: PathBuf,
 }
 
-/// Retain the task permit alongside a completed scan until its broker commit.
+/// Retain the task permit alongside a completed scan until its session state commit.
 pub(crate) struct ExecutionScanResult {
     permit: crate::session::tasks::TaskPermit,
     execution_id: String,
@@ -363,7 +363,7 @@ impl ReservedWorkspace {
 }
 
 impl WorkspaceCaptureJob {
-    /// Acquire repository read access outside broker ownership and retain it with the snapshot.
+    /// Acquire repository read access outside session state ownership and retain it with the snapshot.
     pub(super) async fn run_reserved(self) -> Result<ReservedWorkspace> {
         let reservation = crate::session::checks::CheckReservation::acquire(
             &self.data_root,
@@ -376,7 +376,7 @@ impl WorkspaceCaptureJob {
         })
     }
 
-    /// Capture repository or directory state without borrowing the broker.
+    /// Capture repository or directory state without borrowing the session state.
     pub(super) async fn run(self) -> Result<crate::session::checkpoints::CheckpointRecord> {
         let Self {
             workspace,
@@ -473,7 +473,7 @@ impl ExecutionConformanceJob {
 }
 
 impl ExecutionScanJob {
-    /// Scan immutable inputs without holding the broker or its task-store locks.
+    /// Scan immutable inputs without holding the session state or its task-store locks.
     pub(super) async fn run(self) -> ExecutionScanResult {
         let Self {
             permit,
@@ -510,7 +510,7 @@ fn control_fence_digest(execution: &PlanExecutionRecord) -> Result<String> {
     Ok(forge_plan::digest_serialized(&fenced)?)
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Stage the lightweight revalidation of an admitted completion request.
     #[cfg(test)]
     pub(super) fn prepare_plan_completion_workspace(
@@ -585,7 +585,7 @@ impl HarnessBroker {
         }))
     }
 
-    /// Capture conformance inputs for a scan that runs outside broker ownership.
+    /// Capture conformance inputs for a scan that runs outside session state ownership.
     pub(super) fn prepare_execution_conformance(
         &self,
         execution: &PlanExecutionRecord,

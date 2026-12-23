@@ -21,17 +21,7 @@ pub(super) async fn respond_plan_freshness(
     Ok(())
 }
 
-pub(super) async fn apply_task(
-    controller: &SessionControl,
-    method: RuntimeMethod,
-    request: &Request,
-    action: crate::session::tasks::command::TaskRoute,
-    sink: &MessageSender,
-) -> Result<()> {
-    let command = SessionCommand::parse_request(method, request, action)?;
-    apply_command(controller, &command, Some(request.id), sink).await
-}
-
+/// Apply a task command and send its receipt when a caller is waiting.
 pub(super) async fn apply_command(
     controller: &SessionControl,
     command: &SessionCommand,
@@ -44,16 +34,6 @@ pub(super) async fn apply_command(
     ) {
         return apply_legacy_continuation(controller, command, request_id, sink).await;
     }
-    apply_owned_command(controller, command, request_id, sink).await
-}
-
-/// Normalize legacy task controls once, then await the owner's durable command result.
-async fn apply_owned_command(
-    controller: &SessionControl,
-    command: &SessionCommand,
-    request_id: Option<u64>,
-    sink: &MessageSender,
-) -> Result<()> {
     use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
     let id = CommandId::new(command.operation_id.clone())?;
     let result = async {
@@ -191,9 +171,8 @@ async fn apply_owned_command(
             Ok(())
         };
         prepare_sources().map_err(|error| {
-            ExecuteCommandError::Failed(CommandFailure::Task(TaskCommandFailure::preparation(
-                &error,
-            )))
+            let failure = TaskCommandFailure::rejected_with_cause(&error);
+            ExecuteCommandError::Failed(CommandFailure::Task(failure))
         })?;
         let intent = TaskCommand::from_session_action(
             &action,
@@ -222,7 +201,7 @@ async fn apply_owned_command(
             if let Some(request_id) = request_id {
                 let response = match &error {
                     ExecuteCommandError::Failed(CommandFailure::Task(
-                        TaskCommandFailure::PreparationRefused { stale_paths, .. },
+                        TaskCommandFailure::CommandRejected { stale_paths, .. },
                     )) if !stale_paths.is_empty() => Response::failure_with_details(
                         request_id,
                         error.code(),
@@ -260,10 +239,7 @@ pub(super) async fn apply_continuation(
     controller: &SessionControl,
     request: &Request,
     sink: &MessageSender,
-) -> Result<bool> {
-    if request.method != "session.active.question.continue" {
-        return Ok(false);
-    }
+) -> Result<()> {
     let mut intent: ContinueQuestion = request.decode_params()?;
     if intent.operation_id.is_none() {
         intent.operation_id = request
@@ -271,8 +247,7 @@ pub(super) async fn apply_continuation(
             .ok()
             .and_then(OperationIdentity::id);
     }
-    submit_continuation(controller, intent, Some(request.id), sink).await?;
-    Ok(true)
+    submit_continuation(controller, intent, Some(request.id), sink).await
 }
 
 /// Route legacy resume and continue aliases through one immutable continuation envelope.
@@ -549,45 +524,12 @@ fn capture_continuation(
     })
 }
 
-/// Identify the direct document edits owned by the task command FIFO.
-pub(super) fn is_plan_edit_method(method: &str) -> bool {
-    matches!(
-        method,
-        "session.active.plan.entity.rename"
-            | "session.active.plan.test.delete"
-            | "session.active.plan.check.update"
-    )
-}
-
-/// Normalize a direct review edit and retain its selected source before command admission.
+/// Execute a plan edit and refresh the review document when present.
 pub(super) async fn apply_plan_edit(
     controller: &SessionControl,
     request: &Request,
     sink: &MessageSender,
-) -> Result<()> {
-    apply_plan_edit_inner(controller, request, sink, None).await
-}
-
-/// Execute direct plan edits and optionally refresh the existing read-only review projection.
-pub(super) async fn apply_plan_edit_review(
-    controller: &SessionControl,
-    request: &Request,
-    sink: &MessageSender,
     syntax: &Arc<SourceAnalysis>,
-) -> Result<bool> {
-    if !is_plan_edit_method(&request.method) {
-        return Ok(false);
-    }
-    apply_plan_edit_inner(controller, request, sink, Some(syntax)).await?;
-    Ok(true)
-}
-
-/// Preserve the edit's durable result independently of an optional presentation refresh.
-async fn apply_plan_edit_inner(
-    controller: &SessionControl,
-    request: &Request,
-    sink: &MessageSender,
-    syntax: Option<&Arc<SourceAnalysis>>,
 ) -> Result<()> {
     use crate::session::command::{
         Command, CommandId, CommandRequest, InputControl, PlanEdit, TaskCommand,
@@ -640,10 +582,9 @@ async fn apply_plan_edit_inner(
                 #[serde(default, deserialize_with = "supplied")]
                 review_document: Option<forge_buffer::identity::DocumentId>,
             }
-            let refresh = if let Some(syntax) = syntax
-                && let Some(document) = request
-                    .decode_params::<ReviewPresentation>()?
-                    .review_document
+            let refresh = if let Some(document) = request
+                .decode_params::<ReviewPresentation>()?
+                .review_document
             {
                 match refresh_edited_review(controller, &result, &document, syntax).await {
                     Ok(review) => ReviewRefresh::Updated {

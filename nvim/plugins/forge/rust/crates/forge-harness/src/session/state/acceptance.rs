@@ -46,7 +46,7 @@ impl ValidatedPlanExecution {
 }
 
 /// Separate a frozen executable request from a durable request for reviewer input.
-pub(crate) enum PlanExecutionPreparation {
+pub(crate) enum PlanExecutionDecision {
     Ready(Box<ValidatedPlanExecution>),
     AwaitingInput {
         change: Box<crate::session::tasks::PreparedTaskChange>,
@@ -70,7 +70,7 @@ struct ExecutionFeedback {
     attachments: Vec<crate::attachment::AttachmentSelection>,
 }
 
-impl BrokerObserver {
+impl SessionObserver {
     /// Apply one captured plan-document edit and return guarded finite domain effects.
     ///
     pub(crate) async fn prepare_owner_plan_edit(
@@ -102,9 +102,9 @@ impl BrokerObserver {
         let document = self
             .plan_file
             .read_working_document(&self.session_id, &plan.id)
-            .map_err(|error| TaskCommandFailure::preparation(&error))?;
+            .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?;
         let current_digest = forge_plan::digest_serialized(&document)
-            .map_err(|error| TaskCommandFailure::preparation(&error.into()))?;
+            .map_err(|error| TaskCommandFailure::rejected_with_cause(&error.into()))?;
         if document.version != plan.document_version || current_digest != digest {
             return Err(TaskCommandFailure::PlanChanged);
         }
@@ -194,7 +194,7 @@ impl BrokerObserver {
         }
         .await;
         let (document, checksum, edits) =
-            changed.map_err(|error| TaskCommandFailure::preparation(&error))?;
+            changed.map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?;
         plan.document_version = document.version;
         plan.title = document.title;
         plan.review_digest = Some(checksum);
@@ -203,7 +203,7 @@ impl BrokerObserver {
         plan.updated_at_ms = now_ms;
         self.plan_file
             .seal_plan_artifacts(&plan)
-            .map_err(|error| TaskCommandFailure::preparation(&error))?;
+            .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?;
         let mut effects = crate::history::TaskEffects::default();
         effects
             .source_plan
@@ -221,7 +221,7 @@ impl BrokerObserver {
             }
             crate::session::tasks::TaskChange::Update(Box::new(
                 crate::session::tasks::Task::try_from(draft)
-                    .map_err(|error| TaskCommandFailure::preparation(&error))?,
+                    .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?,
             ))
         } else {
             crate::session::tasks::TaskChange::Preserve
@@ -697,9 +697,9 @@ impl BrokerObserver {
     ) -> std::result::Result<ValidatedPlanExecution, crate::session::command::TaskCommandFailure>
     {
         let request = selection.normalized_request();
-        let captured = self
-            .capture_execution(&request)
-            .map_err(|error| crate::session::command::TaskCommandFailure::preparation(&error))?;
+        let captured = self.capture_execution(&request).map_err(|error| {
+            crate::session::command::TaskCommandFailure::rejected_with_cause(&error)
+        })?;
         selection.source().validate(&captured.plan)?;
         let store = crate::history::HistoryReader::current(&self.data_root)
             .map_err(|_| crate::session::command::TaskCommandFailure::StateUnavailable)?;
@@ -715,12 +715,12 @@ impl BrokerObserver {
         })
     }
 
-    /// Prepare reviewer input without writing plan artifacts or replacing an accepted execution.
-    pub(crate) fn prepare_plan_execution(
+    /// Resolve whether a plan can run now or needs its review recorded first.
+    pub(crate) fn resolve_plan_execution(
         &self,
         selection: &crate::session::command::PlanExecutionSelection,
         now_ms: i64,
-    ) -> std::result::Result<PlanExecutionPreparation, crate::session::command::TaskCommandFailure>
+    ) -> std::result::Result<PlanExecutionDecision, crate::session::command::TaskCommandFailure>
     {
         use crate::session::command::TaskCommandFailure;
         let mut validated = self.validate_plan_execution(selection)?;
@@ -764,7 +764,7 @@ impl BrokerObserver {
                 validated.request.approval_mode = Some(
                     review
                         .approval_mode()
-                        .map_err(|error| TaskCommandFailure::preparation(&error))?,
+                        .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?,
                 );
             }
         }
@@ -793,7 +793,7 @@ impl BrokerObserver {
                 if active.artifact.id == plan.id && active.paused)
         });
         if validated.request.approval_mode.is_some() && !paused {
-            return Ok(PlanExecutionPreparation::Ready(Box::new(validated)));
+            return Ok(PlanExecutionDecision::Ready(Box::new(validated)));
         }
         let mut review = match matching_review {
             Some(review) => review.clone(),
@@ -805,7 +805,7 @@ impl BrokerObserver {
                     .ok_or(TaskCommandFailure::PlanChanged)?,
                 &validated.approval_modes,
             )
-            .map_err(|error| TaskCommandFailure::preparation(&error))?,
+            .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?,
         };
         review.saved_source_digest = validated.request.saved_source_digest.clone();
         review.overall_comment = validated.request.comment.clone();
@@ -833,12 +833,12 @@ impl BrokerObserver {
                 }
                 crate::session::tasks::TaskChange::Update(Box::new(
                     crate::session::tasks::Task::try_from(draft)
-                        .map_err(|error| TaskCommandFailure::preparation(&error))?,
+                        .map_err(|error| TaskCommandFailure::rejected_with_cause(&error))?,
                 ))
             }
             None | Some(_) => crate::session::tasks::TaskChange::Preserve,
         };
-        Ok(PlanExecutionPreparation::AwaitingInput {
+        Ok(PlanExecutionDecision::AwaitingInput {
             change: Box::new(crate::session::tasks::PreparedTaskChange { change, effects }),
             question_set,
         })
@@ -1330,7 +1330,7 @@ pub(super) struct RecordedPlanApproval {
     receipt_id: String,
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Build the `question` event for the review questions a plan's acceptance is waiting on.
     ///
     /// Returns no event when the plan has no pending review questions, such as after a refused
@@ -1339,7 +1339,7 @@ impl HarnessBroker {
         &self,
         plan_id: &str,
     ) -> Result<Vec<SessionEvent>> {
-        // Read committed history: the observer recorded the questions outside this broker's
+        // Read committed history: the observer recorded the questions outside this session state's
         // store, which may still hold the plan as it was before acceptance.
         let Some(plan) =
             crate::history::HistoryReader::current(&self.data_root)?.load_plan(plan_id)?
@@ -1625,7 +1625,7 @@ impl HarnessBroker {
                 executor: session.plan_executor.clone(),
                 compact: session.plan_compact,
             };
-            BrokerObserver::implementation_task_prepare(
+            SessionObserver::implementation_task_prepare(
                 &session,
                 &plan,
                 &document,
@@ -1665,6 +1665,27 @@ impl HarnessBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::tasks::command::{ExecuteSelection, SessionAction};
+
+    fn accept_review(session_state: &mut SessionState, selection: ExecuteSelection) -> Result<()> {
+        let current = session_state.task_controller.current()?;
+        let now = session_state.clock.now_ms();
+        let prepared = session_state.observer.prepare_task_change(
+            &SessionAction::Execute { selection },
+            current.as_ref(),
+            session_state.goal_max_turns,
+            now,
+        )?;
+        session_state.task_controller.change_with_effects(
+            &mut session_state.store,
+            current.as_ref().map(|task| &task.revision),
+            prepared.change,
+            prepared.effects,
+            now,
+        )?;
+        session_state.session.active_task = session_state.task_controller.current()?;
+        Ok(())
+    }
     use crate::session::planning::execution::ExecutionOperation;
 
     /// Create the submitted fixture plan with the given manual verification actions.
@@ -1673,13 +1694,13 @@ mod tests {
     ) -> Result<(
         tempfile::TempDir,
         tempfile::TempDir,
-        HarnessBroker,
+        SessionState,
         PlanRecord,
     )> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
-        broker.save_session()?;
+        let mut session_state = super::super::test::fixture_state(workspace.path(), data.path());
+        session_state.save_session()?;
         let mut document =
             crate::session::planning::test_fixture("review-plan", "Review ownership");
         let mut design = crate::session::planning::DeclarationDesign::open(workspace.path())?;
@@ -1695,17 +1716,17 @@ mod tests {
             crate::session::planning::DeclarationDesign::scratch(design.proposed_source.clone())?
                 .parsed;
         document.design = Some(design);
-        let mut plan = broker
+        let mut plan = session_state
             .plan_file
             .prepare_entry(
-                &broker.session.id,
+                &session_state.session.id,
                 "Review ownership".into(),
                 Some(document),
                 1,
             )?
             .record;
-        let (document, _, digest) = broker.plan_file.submit_document_revision(
-            &broker.session.id,
+        let (document, _, digest) = session_state.plan_file.submit_document_revision(
+            &session_state.session.id,
             &plan.id,
             1,
             plan.document_version,
@@ -1715,14 +1736,14 @@ mod tests {
         plan.model_revision = 1;
         plan.review_digest = Some(digest.clone());
         plan.state = PlanState::AwaitingReview;
-        broker.store.save_plan(&plan)?;
-        broker.snapshot()?;
-        Ok((workspace, data, broker, plan))
+        session_state.store.save_plan(&plan)?;
+        session_state.snapshot()?;
+        Ok((workspace, data, session_state, plan))
     }
 
     /// An execution in its Resolve phase with one accepted revision and a source exchange.
     struct ResolvingExecution {
-        broker: HarnessBroker,
+        session_state: SessionState,
         plan: PlanRecord,
         exchange: Exchange,
         // Declared last: fields drop in order, and Windows cannot delete files still open.
@@ -1754,7 +1775,8 @@ mod tests {
         checkpointed_source: &[(&str, &str)],
         manual_checks: &[&str],
     ) -> Result<ResolvingExecution> {
-        let (workspace, data, mut broker, plan) = reviewed_execution_fixture_with(manual_checks)?;
+        let (workspace, data, mut session_state, plan) =
+            reviewed_execution_fixture_with(manual_checks)?;
         for (path, source) in checkpointed_source {
             let target = workspace.path().join(path);
             std::fs::create_dir_all(target.parent().context("source path has a parent")?)?;
@@ -1764,33 +1786,43 @@ mod tests {
             .review_digest
             .clone()
             .context("review digest missing")?;
-        broker.accept_review(ExecuteSelection {
-            plan_id: Some(plan.id.clone()),
-            digest: Some(digest),
-            approval_mode: Some(ApprovalMode::Ask),
-            plan_compact: Some(false),
-            ..Default::default()
-        })?;
-        broker.ensure_execution_baseline().await?;
-        let task = broker.task_controller.current()?.unwrap();
-        broker
-            .task_controller
-            .update(&mut broker.store, &task.permit(), 2, |task| {
+        accept_review(
+            &mut session_state,
+            ExecuteSelection {
+                plan_id: Some(plan.id.clone()),
+                digest: Some(digest),
+                approval_mode: Some(ApprovalMode::Ask),
+                plan_compact: Some(false),
+                ..Default::default()
+            },
+        )?;
+        session_state.ensure_execution_baseline().await?;
+        let task = session_state.task_controller.current()?.unwrap();
+        session_state.task_controller.update(
+            &mut session_state.store,
+            &task.permit(),
+            2,
+            |task| {
                 task.entry.as_mut().unwrap().delivery =
                     crate::session::tasks::TaskInputDelivery::Accepted;
                 Ok(())
-            })?;
-        let mut exchange =
-            review_exchange(&broker.session.id, "review-exchange", "Revise ownership", 1);
+            },
+        )?;
+        let mut exchange = review_exchange(
+            &session_state.session.id,
+            "review-exchange",
+            "Revise ownership",
+            1,
+        );
         {
-            broker
+            session_state
                 .store
                 .save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         Ok(ResolvingExecution {
             _workspace: workspace,
             _data: data,
-            broker,
+            session_state,
             plan,
             exchange,
         })
@@ -1798,13 +1830,14 @@ mod tests {
 
     /// Record a fixture invocation through the ordinary indexed start boundary.
     fn start_indexed_review_turn(
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         exchange: &mut Exchange,
         now: i64,
     ) -> Result<crate::session::provider::TurnAddress> {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
-        let address = crate::history::test::allocate_fixture_turn(&broker.store, exchange, now)?;
+        let address =
+            crate::history::test::allocate_fixture_turn(&session_state.store, exchange, now)?;
         let start = crate::session::fixture::start(
             exchange,
             &address.scope.clone().into(),
@@ -1815,13 +1848,17 @@ mod tests {
             },
         )?
         .context("fixture native turn was not admitted")?;
-        assert!(broker.store.save_native_turn_start(exchange, &start, &[])?);
+        assert!(
+            session_state
+                .store
+                .stage_root_native_turn_start(exchange, &start, &[], None, None)?
+                .0
+        );
         Ok(address)
     }
 
-    /// Commit the normal collection for a started fixture turn before applying terminal effects.
+    /// Apply normal collection to the retained fixture turn before settlement.
     fn complete_indexed_review_turn(
-        broker: &mut HarnessBroker,
         exchange: &mut Exchange,
         address: &crate::session::provider::TurnAddress,
         now: i64,
@@ -1841,7 +1878,6 @@ mod tests {
         let terminal = exchange
             .prepare_terminal_turn(address, &completed, now)?
             .context("fixture native turn was not available for collection")?;
-        broker.store.save_terminal_turn(exchange, &terminal, &[])?;
         exchange.apply_terminal_turn(&terminal);
         Ok(())
     }
@@ -1855,18 +1891,13 @@ mod tests {
                 .last()
                 .map(|turn| turn.provider().clone())
             {
-                complete_indexed_review_turn(
-                    &mut fixture.broker,
-                    &mut fixture.exchange,
-                    &address,
-                    5,
-                )?;
+                complete_indexed_review_turn(&mut fixture.exchange, &address, 5)?;
             }
             fixture
                 .exchange
                 .finish(crate::session::ExchangeOutcome::Complete, 6)?;
             fixture
-                .broker
+                .session_state
                 .store
                 .save_event_exchange_close(&fixture.exchange)?;
         }
@@ -1887,11 +1918,11 @@ mod tests {
             fixture._workspace.path().join("src/owner.rs"),
             "pub struct Owner;\n",
         )?;
-        let broker = &mut fixture.broker;
-        let address = start_indexed_review_turn(broker, &mut fixture.exchange, 3)?;
-        let task = broker.task_controller.current()?.unwrap();
-        let execution = broker.current_execution()?.unwrap();
-        let evidence = broker
+        let session_state = &mut fixture.session_state;
+        let address = start_indexed_review_turn(session_state, &mut fixture.exchange, 3)?;
+        let task = session_state.task_controller.current()?.unwrap();
+        let execution = session_state.current_execution()?.unwrap();
+        let evidence = session_state
             .prepare_execution_control(
                 &execution.id,
                 execution.generation,
@@ -1905,7 +1936,7 @@ mod tests {
             .run()
             .await?;
         let crate::session::state::plan_execution::ExecutionControlStage::Pending(pending) =
-            broker.apply_execution_control(evidence, &mut fixture.exchange)?
+            session_state.apply_execution_control(evidence, &mut fixture.exchange)?
         else {
             crate::error::bail!("matched completion must capture a report");
         };
@@ -1913,28 +1944,30 @@ mod tests {
             pending.acknowledgement(),
             crate::session::state::ExecutionControlReply::Requested { .. }
         ));
-        let current = broker.current_execution()?.unwrap();
+        let current = session_state.current_execution()?.unwrap();
         assert_eq!(current.state, PlanExecutionState::Active);
         assert_eq!(current.generation, execution.generation);
-        let workspace = broker
+        let workspace = session_state
             .prepare_plan_completion_workspace(&pending)?
             .run()
             .await?;
         assert!(
-            broker
+            session_state
                 .settle_execution_phase((*pending).clone(), &workspace, &mut fixture.exchange)
                 .is_err()
         );
         drop(workspace);
         assert_eq!(
-            broker.current_execution()?.unwrap().state,
+            session_state.current_execution()?.unwrap().state,
             PlanExecutionState::Active
         );
-        broker
-            .store
-            .record_terminal_request(&broker.session.id, pending.request_id(), &pending)?;
+        session_state.store.record_terminal_request(
+            &session_state.session.id,
+            pending.request_id(),
+            &pending,
+        )?;
         {
-            complete_indexed_review_turn(broker, &mut fixture.exchange, &address, 5)?;
+            complete_indexed_review_turn(&mut fixture.exchange, &address, 5)?;
         }
         if changed {
             std::fs::write(
@@ -1942,7 +1975,7 @@ mod tests {
                 "late writer",
             )?;
         }
-        let reservation = broker
+        let reservation = session_state
             .prepare_plan_completion_workspace(&pending)?
             .run()
             .await;
@@ -1955,7 +1988,7 @@ mod tests {
                     .contains("Workspace changed")
             );
             assert_eq!(
-                broker.current_execution()?.unwrap().state,
+                session_state.current_execution()?.unwrap().state,
                 PlanExecutionState::Active
             );
             return Ok(());
@@ -1969,7 +2002,7 @@ mod tests {
             )
             .is_err()
         );
-        let committed = broker.settle_execution_phase(
+        let committed = session_state.settle_execution_phase(
             (*pending).clone(),
             &reservation,
             &mut fixture.exchange,
@@ -1978,7 +2011,7 @@ mod tests {
             matches!(committed,crate::session::state::ExecutionControlReply::Committed { status,.. } if status.status == crate::session::planning::PlanExecutionState::Complete)
         );
         let replay =
-            broker.settle_execution_phase(*pending, &reservation, &mut fixture.exchange)?;
+            session_state.settle_execution_phase(*pending, &reservation, &mut fixture.exchange)?;
         assert!(
             matches!(replay,crate::session::state::ExecutionControlReply::Replay(status) if status.status == crate::session::planning::PlanExecutionState::Complete)
         );
@@ -1997,24 +2030,24 @@ mod tests {
         revision: u32,
     ) -> Result<PlanRecord> {
         let ResolvingExecution {
-            broker,
+            session_state,
             plan,
             exchange,
             ..
         } = execution_fixture;
-        let task = broker.task_controller.current()?.unwrap();
-        let execution = broker.current_execution()?.unwrap();
-        let mut document = broker
+        let task = session_state.task_controller.current()?.unwrap();
+        let execution = session_state.current_execution()?.unwrap();
+        let mut document = session_state
             .plan_file
-            .read_working_document(&broker.session.id, &plan.id)?;
+            .read_working_document(&session_state.session.id, &plan.id)?;
         document.version += 1;
         document.design.as_mut().unwrap().document.design =
             format!("Keep state in its owner, revision {revision}.");
-        let baseline = broker
+        let baseline = session_state
             .plan_file
-            .read_working_document(&broker.session.id, &plan.id)?;
-        let address = start_indexed_review_turn(broker, exchange, 4)?;
-        broker
+            .read_working_document(&session_state.session.id, &plan.id)?;
+        let address = start_indexed_review_turn(session_state, exchange, 4)?;
+        session_state
             .handle_execution_control(
                 &execution.id,
                 execution.generation,
@@ -2029,7 +2062,7 @@ mod tests {
                 &address.scope,
             )
             .await?;
-        Ok(broker.store.load_plan(&plan.id)?.unwrap())
+        Ok(session_state.store.load_plan(&plan.id)?.unwrap())
     }
 
     /// A file first captured during Resolve takes its baseline from the execution checkpoint
@@ -2042,7 +2075,7 @@ mod tests {
         let mut execution_fixture = resolving_execution(&[("src/extra.rs", checkpointed)]).await?;
         close_indexed_review_source(&mut execution_fixture)?;
         let ResolvingExecution {
-            broker,
+            session_state,
             _workspace: workspace,
             ..
         } = &mut { execution_fixture };
@@ -2050,8 +2083,8 @@ mod tests {
             workspace.path().join("src/extra.rs"),
             "/// Help once.\nfn helper() {}\n/// Run the helper twice.\nfn run() {\n    helper();\n    helper();\n}\n",
         )?;
-        let execution = broker.current_execution()?.unwrap();
-        let scope = broker.amendment_scope(&execution)?;
+        let execution = session_state.current_execution()?.unwrap();
+        let scope = session_state.amendment_scope(&execution)?;
         scope.prepare_capture("src/extra.rs")?()?;
         let (_, saved) = scope.snapshot()?;
         let design = saved.design.unwrap();
@@ -2070,14 +2103,14 @@ mod tests {
         let mut execution_fixture = resolving_execution(&[]).await?;
         close_indexed_review_source(&mut execution_fixture)?;
         execution_fixture.exchange = review_exchange(
-            &execution_fixture.broker.session.id,
+            &execution_fixture.session_state.session.id,
             "resolve-exchange",
             "Resolve the plan",
             2,
         );
         {
             execution_fixture
-                .broker
+                .session_state
                 .store
                 .save_allocated_exchange_opening(&mut execution_fixture.exchange, None, None)?;
         }
@@ -2087,19 +2120,26 @@ mod tests {
             "/// Implemented.\npub fn owner() {}\n",
         )?;
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
-        let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
-        let before = broker.task_controller.current()?.unwrap();
-        broker.accept_review(ExecuteSelection {
-            plan_id: Some(plan.id.clone()),
-            digest: submitted.review_digest.clone(),
-            approval_mode: Some(ApprovalMode::Ask),
-            ..Default::default()
-        })?;
+        let ResolvingExecution {
+            session_state,
+            plan,
+            ..
+        } = &mut execution_fixture;
+        let before = session_state.task_controller.current()?.unwrap();
+        accept_review(
+            session_state,
+            ExecuteSelection {
+                plan_id: Some(plan.id.clone()),
+                digest: submitted.review_digest.clone(),
+                approval_mode: Some(ApprovalMode::Ask),
+                ..Default::default()
+            },
+        )?;
         assert_eq!(
-            broker.store.load_plan(&plan.id)?.unwrap().state,
+            session_state.store.load_plan(&plan.id)?.unwrap().state,
             PlanState::Accepted
         );
-        let after = broker.task_controller.current()?.unwrap();
+        let after = session_state.task_controller.current()?.unwrap();
         assert_ne!(after.revision, before.revision);
         let generation = |task: &crate::session::tasks::Task| match &task.workflow {
             crate::session::tasks::WorkflowSnapshot::Implement { execution } => {
@@ -2134,19 +2174,19 @@ mod tests {
     async fn resolve_revision_after_resume_reuses_the_execution_tool_approval() -> Result<()> {
         let mut execution_fixture = resolving_execution(&[]).await?;
         {
-            let broker = &mut execution_fixture.broker;
-            let running = broker.task_controller.current()?.unwrap();
-            let paused = broker
+            let session_state = &mut execution_fixture.session_state;
+            let running = session_state.task_controller.current()?.unwrap();
+            let paused = session_state
                 .task_controller
                 .change(
-                    &mut broker.store,
+                    &mut session_state.store,
                     Some(&running.revision),
                     crate::session::tasks::TaskChange::Pause,
                     3,
                 )?
                 .unwrap();
-            broker.task_controller.change(
-                &mut broker.store,
+            session_state.task_controller.change(
+                &mut session_state.store,
                 Some(&paused.revision),
                 crate::session::tasks::TaskChange::ResumeWithEntry(
                     crate::session::planning::task_step(
@@ -2155,19 +2195,22 @@ mod tests {
                 ),
                 4,
             )?;
-            let resumed = broker.task_controller.current()?.unwrap();
-            broker
-                .task_controller
-                .update(&mut broker.store, &resumed.permit(), 5, |task| {
+            let resumed = session_state.task_controller.current()?.unwrap();
+            session_state.task_controller.update(
+                &mut session_state.store,
+                &resumed.permit(),
+                5,
+                |task| {
                     task.entry.as_mut().unwrap().delivery =
                         crate::session::tasks::TaskInputDelivery::Accepted;
                     Ok(())
-                })?;
+                },
+            )?;
         }
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         close_indexed_review_source(&mut execution_fixture)?;
-        let ResolvingExecution { broker, .. } = &mut execution_fixture;
-        let current = broker.task_controller.current()?;
+        let ResolvingExecution { session_state, .. } = &mut execution_fixture;
+        let current = session_state.task_controller.current()?;
         let selection = crate::session::command::PlanExecutionSelection::capture(
             &submitted,
             current.as_ref(),
@@ -2177,8 +2220,10 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let preparation = broker.observer.prepare_plan_execution(&selection, 6)?;
-        let PlanExecutionPreparation::Ready(validated) = preparation else {
+        let decision = session_state
+            .observer
+            .resolve_plan_execution(&selection, 6)?;
+        let PlanExecutionDecision::Ready(validated) = decision else {
             panic!("accepting the Resolve revision asked the execution questions again");
         };
         assert_eq!(validated.request().approval_mode, Some(ApprovalMode::Ask));

@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::session::state::publication::{SessionUpdate, SessionUpdateSink};
+use crate::session::updates::stream::TimelineChange;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
@@ -12,10 +13,7 @@ pub(super) struct CheckNotification {
 
 #[derive(Default)]
 struct PendingNotice {
-    latest: Option<(
-        Option<SessionUpdateSink>,
-        crate::session::updates::stream::TimelinePatch,
-    )>,
+    latest: Option<(Option<SessionUpdateSink>, TimelineChange)>,
     error: Vec<(SessionUpdateSink, SessionUpdate)>,
 }
 
@@ -41,9 +39,9 @@ impl CheckNotification {
                             .into_iter()
                             .map(|(_, event)| event)
                             .collect::<Vec<_>>();
-                        if let Some((_, patch)) = latest {
+                        if let Some((_, change)) = latest {
                             updates.push(SessionUpdate::ChecksChanged);
-                            updates.push(SessionUpdate::DocumentChanged { patch });
+                            updates.push(SessionUpdate::DocumentChanged(change));
                         }
                         let events = updates
                             .iter()
@@ -57,9 +55,9 @@ impl CheckNotification {
                 for (sink, event) in errors {
                     let _ = sink.send_wait(event).await;
                 }
-                if let Some((Some(sink), patch)) = latest {
+                if let Some((Some(sink), change)) = latest {
                     let _ = sink.send_wait(SessionUpdate::ChecksChanged).await;
-                    let event = SessionUpdate::DocumentChanged { patch };
+                    let event = SessionUpdate::DocumentChanged(change);
                     // Finish an admitted multipart transfer before replacing pending progress.
                     let _ = sink.send_wait(event).await;
                 }
@@ -73,15 +71,11 @@ impl CheckNotification {
     }
 
     /// Retains the latest complete view invalidation without waiting for transport capacity.
-    pub(super) fn publish(
-        &self,
-        sink: Option<&SessionUpdateSink>,
-        patch: crate::session::updates::stream::TimelinePatch,
-    ) {
+    pub(super) fn publish(&self, sink: Option<&SessionUpdateSink>, change: TimelineChange) {
         self.pending
             .lock()
             .expect("check notification lock poisoned")
-            .latest = Some((sink.cloned(), patch));
+            .latest = Some((sink.cloned(), change));
         self.signal();
     }
 
@@ -107,18 +101,15 @@ mod tests {
     /// Build the ordinary serialized history contract without starting a check process.
     #[tokio::test]
     async fn standalone_notifications_preserve_errors_and_coalesce_progress() -> Result<()> {
-        use crate::session::updates::stream::TimelinePatch;
-
         let observer = CheckNotification::new("session".into(), None);
         let (sink, mut stream) = crate::session::state::publication::channel();
         for revision in 1..=2 {
             observer.publish(
                 Some(&sink),
-                TimelinePatch {
+                TimelineChange {
                     session_id: "session".into(),
                     base_revision: revision - 1,
                     revision,
-                    operation: Vec::new(),
                     status: None,
                 },
             );
@@ -141,7 +132,7 @@ mod tests {
         ));
         assert!(matches!(
             stream.recv().await?,
-            Some(SessionUpdate::DocumentChanged { patch }) if patch.revision == 2
+            Some(SessionUpdate::DocumentChanged(change)) if change.revision == 2
         ));
         Ok(())
     }

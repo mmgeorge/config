@@ -1021,11 +1021,6 @@ mod tests {
         replacement.lock_session(&session.id, "replacement")?;
         let admission = replacement.session_admission(&session.id)?;
         assert!(!admission.has_open_exchange(None)?);
-        assert!(
-            replacement
-                .exchange_id_in_state(&session.id, ExchangeState::Running)?
-                .is_none()
-        );
         assert_eq!(
             replacement
                 .load_exchange(&exchange.id)?

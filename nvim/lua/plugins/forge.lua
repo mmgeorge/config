@@ -191,7 +191,7 @@ return {
         require("forge.views.harness.editor_prompt").open("ask", command)
       end, { nargs = "?", range = true, desc = "Ask Harness about the current code" })
       vim.api.nvim_create_user_command("ForgeConfig", function()
-        require("forge.views.harness.controller").open_config()
+        require("forge.views.harness.session_actions").open_config()
       end, { desc = "Open the Harness configuration picker" })
       vim.api.nvim_create_user_command("ForgeHistoryClear", clear_history, { desc = "Stop Forge and delete local Harness, prompt, and Background history" })
       vim.api.nvim_create_user_command("ForgePrune", function()

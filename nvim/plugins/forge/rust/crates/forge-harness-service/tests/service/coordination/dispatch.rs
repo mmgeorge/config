@@ -8,8 +8,8 @@ use forge_test::provider::{HeldTurn, held_provider, recording_provider};
 async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -127,8 +127,8 @@ async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Res
     let gate = preparation.clone();
     let (native, _) = recording_provider(descriptor());
     native.with_pre_dispatch(move |_| gate.clone().hold());
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let prompt = "Visible before provider preparation";
     let input = test.submit(prompt).await?;
     preparation.entered.notified().await;
@@ -147,8 +147,8 @@ async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Res
 async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (native, _) = recording_provider(descriptor());
-    providers.session(crate::with_models(native.clone())?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native.clone()));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let opening = test.chat("First prompt").await?;
     use forge_harness::protocol::session::RenameSession;
     test.client

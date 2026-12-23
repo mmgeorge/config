@@ -577,25 +577,16 @@ function M.supports_command(editor, label)
 end
 
 ---@param editor ForgePrompt
----@param parsed? ForgeHarnessSlashCommand
 ---@return boolean
-function M.dispatch_command(editor, parsed)
+function M.dispatch_command(editor)
   if not M.current(editor) or editor.target.composer then return false end
-  local composer = parsed ~= nil
-  parsed = parsed or require("forge.shared.prompt.slash_command").parse(vim.api.nvim_get_current_line())
+  local parsed = require("forge.shared.prompt.slash_command").parse(vim.api.nvim_get_current_line())
   if parsed.kind ~= "command" then return false end
   local line = parsed.label
   local prefix, argument = parsed.name, parsed.argument or ""
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local function clear()
-    if not composer then
-      vim.api.nvim_buf_set_lines(editor.buffer, row - 1, row, true, { "" })
-      return
-    end
-    if vim.api.nvim_get_current_buf() == editor.buffer then vim.cmd.stopinsert() end
-    local attachments = attachment.capture(editor.buffer).attachments
-    vim.api.nvim_buf_set_lines(editor.buffer, 0, -1, true, { "" })
-    attachment.restore(editor.buffer, attachments)
+    vim.api.nvim_buf_set_lines(editor.buffer, row - 1, row, true, { "" })
   end
   if (prefix == "/model" or prefix == "/effort") and argument ~= "" and M.supports_command(editor, prefix) then
     local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)

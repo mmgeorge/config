@@ -7,10 +7,9 @@ use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
 use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
-use super::input_delivery::{PromptOffer, SteeringOffer};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 use super::queue::{CommandQueue, CommandReply, QueueAvailability};
-use crate::session::input::{InputOfferError, InputReadiness};
+use crate::session::input::{ScheduleError, ScheduleResult};
 
 /// Maximum number of events waiting for the owner.
 pub(super) const OWNER_QUEUE_CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
@@ -32,7 +31,7 @@ pub(crate) enum ProviderObservationError {
     /// Work remains owned even though this forwarder lost its result notification.
     #[error("exchange owner dropped the provider intake reply")]
     IntakeReplyDropped(#[source] tokio::sync::oneshot::error::RecvError),
-    /// An existing broker reducer could not commit the accepted observation prefix.
+    /// An existing session state reducer could not commit the accepted observation prefix.
     #[error("provider observations could not be committed")]
     Commit(#[source] crate::error::HarnessError),
 }
@@ -50,25 +49,13 @@ impl ProviderObservationError {
     }
 }
 
-/// Identify one internal readiness request independently of caller commands and selected input.
-pub(super) struct InputReadinessId(pub(super) uuid::Uuid);
-
-/// Keep fixture capability injection off the production readiness path.
-pub(super) enum InputOfferReply {
-    Ready {
-        id: InputReadinessId,
-        reply: oneshot::Sender<Result<InputReadiness, InputOfferError>>,
-    },
-    #[cfg(test)]
-    Offered(oneshot::Sender<Result<bool, InputOfferError>>),
-}
-
 /// Create bounded owner intake before the session begins admitting work.
 pub(super) fn open(
     root: &std::path::Path,
     session: &str,
+    publications: Arc<super::publication::SessionPublications>,
 ) -> Result<(SessionSender, OwnerInbox), CommandJournalError> {
-    let commands = CommandQueue::open(root, session)?;
+    let commands = CommandQueue::open(root, session, publications)?;
     let (sender, receiver) = mpsc::channel(OWNER_QUEUE_CAPACITY);
     let intake = Arc::new(CommandIntake {
         journal: std::sync::Mutex::new(Some(CommandJournal::open(root, session)?)),
@@ -465,45 +452,18 @@ impl SessionSender {
             .map_err(|_| ExecuteCommandError::ObservationLost)?
     }
 
-    /// Offer steering without claiming it or owning its subsequent transport lifetime.
-    #[cfg(test)]
-    pub(crate) async fn offer_steering(
-        &self,
-        offer: SteeringOffer,
-        messages: MessageSender,
-    ) -> Result<bool, InputOfferError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(OwnerEvent::SteeringOffer {
-                offer,
-                messages,
-                reply: InputOfferReply::Offered(reply),
-            })
-            .await
-            .map_err(|_| InputOfferError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputOfferError::ObservationLost)?
-    }
-
     /// Wake input scheduling without selecting an input, route, or execution capability.
     /// The owner reads current queue state and retains every admitted effect independently.
-    pub(crate) async fn input_ready(
+    pub(crate) async fn schedule_next_message(
         &self,
         messages: MessageSender,
-    ) -> Result<InputReadiness, InputOfferError> {
+    ) -> Result<ScheduleResult, ScheduleError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(OwnerEvent::InputReady {
-                id: InputReadinessId(uuid::Uuid::new_v4()),
-                messages,
-                reply,
-            })
+            .send(OwnerEvent::ScheduleNextMessage { messages, reply })
             .await
-            .map_err(|_| InputOfferError::OwnerClosed)?;
-        response
-            .await
-            .map_err(|_| InputOfferError::ObservationLost)?
+            .map_err(|_| ScheduleError::OwnerClosed)?;
+        response.await.map_err(|_| ScheduleError::ObservationLost)?
     }
 
     /// Recover only the selected observation generation through owner-retained stages.
@@ -629,20 +589,9 @@ pub(super) enum OwnerEvent {
         messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<super::QuestionInputProgress, super::QuestionInputError>>,
     },
-    InputReady {
-        id: InputReadinessId,
+    ScheduleNextMessage {
         messages: MessageSender,
-        reply: oneshot::Sender<Result<InputReadiness, InputOfferError>>,
-    },
-    SteeringOffer {
-        offer: SteeringOffer,
-        messages: MessageSender,
-        reply: InputOfferReply,
-    },
-    InputOffer {
-        offer: PromptOffer,
-        messages: MessageSender,
-        reply: InputOfferReply,
+        reply: oneshot::Sender<Result<ScheduleResult, ScheduleError>>,
     },
     CommandStorageFailed(String),
     Command {

@@ -1,6 +1,6 @@
 mod collect;
 pub(crate) use collect::ProviderTestSession;
-pub(crate) use forge_test::provider::{
+pub(crate) use forge_provider_fixtures::{
     EventFixtureProvider, activity, address, message, native_result, wait_gate,
 };
 
@@ -15,7 +15,7 @@ pub(crate) fn host_fixture_provider(
     native: Arc<EventFixtureProvider>,
 ) -> Arc<super::Provider> {
     Arc::new(super::Provider::new(
-        forge_test::provider::catalog(),
+        forge_provider_fixtures::catalog(),
         native.registration(),
         permissions,
         root.to_owned(),
@@ -41,10 +41,10 @@ pub(crate) fn input_text(input: &forge_provider_api::forge::TurnInput) -> String
 
 /// Use registry-advertised capabilities for normalized lifecycle fixtures.
 pub(crate) fn fixture_capability() -> super::ProviderCapability {
-    let id = forge_test::provider::catalog()
+    let id = forge_provider_fixtures::catalog()
         .nonselectable_id()
         .expect("registry has a test provider");
-    forge_test::provider::catalog()
+    forge_provider_fixtures::catalog()
         .resolve(&id)
         .expect("test provider is registered")
         .capability

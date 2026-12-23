@@ -7,6 +7,8 @@ mod receipt;
 mod resolution;
 mod resources;
 mod store;
+mod text_generation;
+pub use text_generation::TextGenerationConfig;
 /// Scoped utility generation preferences.
 pub mod utility;
 pub use ask_model::AskModel;

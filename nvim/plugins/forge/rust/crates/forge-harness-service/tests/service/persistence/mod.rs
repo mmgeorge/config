@@ -19,7 +19,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let edge = forge_harness::session::presentation::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
@@ -195,7 +195,7 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
         }
         Ok(rows)
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let _ = host.initialize_services(1, options).await?;
@@ -379,7 +379,7 @@ async fn resource_session(
         let _ = sent.send(request.configuration.resources);
         async { Ok(()) }
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(crate::with_models(native));
     let host = crate::service_with(&providers);
     let client = Client::new(&host);
     let (session, _) = client.open_with(options).await?;
@@ -388,7 +388,7 @@ async fn resource_session(
 
 #[tokio::test]
 async fn session_catalog_filters_background_work_and_reports_visible_activity() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.seed_session_catalog()?;
     let listed = test
         .client
@@ -418,7 +418,7 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
 #[tokio::test]
 async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result<()> {
     use forge_harness::session::ExchangeState;
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     test.provider().turn(streamed_history()?).await?;
     let exchange = test.chat("Read the source").await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
@@ -497,7 +497,7 @@ fn streamed_history() -> Result<[forge_provider_api::testing::TestPromptStep; 6]
 /// Read an existing managed tree without starting a child provider for each archived turn.
 #[tokio::test]
 async fn session_token_spend_matches_editor_recording() -> Result<()> {
-    let original = forge_test::Test::new().await?;
+    let original = forge_test::SessionFixture::builder().open().await?;
     let root = original.state.clone();
     let session = original.session.clone();
     original.shutdown().await?;

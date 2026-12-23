@@ -1,12 +1,7 @@
 //! Commit accepted user steering under its original prompt and invocation.
 
-#[cfg(test)]
-use crate::error::Context;
-use crate::error::{Result, ensure};
-#[cfg(test)]
-use crate::session::provider::session_execution::AcceptedInputDelivery;
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::InvocationScope;
-#[cfg(test)]
 use forge_provider_api::SubmissionId;
 use rusqlite::Connection;
 
@@ -23,6 +18,8 @@ use crate::{
 };
 
 use forge_history::{steering, turn::TurnOwner};
+
+use super::DeferredSteerRow;
 
 /// Retain a positively accepted user steer or a rejected steer sent by its successor turn.
 ///
@@ -47,7 +44,7 @@ pub(in crate::history) fn retain_accepted(
                 .as_deref()
                 .is_none_or(|id| id == input_id)
             && record
-                .steering_target()
+                .current_steering_attempt()
                 .is_some_and(|(target, _)| target == scope),
         "input receipt crosses original ownership"
     );
@@ -73,150 +70,20 @@ pub(in crate::history) fn retain_accepted(
     )
 }
 
-/// Commit the direct steering effects known from an accepted successor start.
-///
-/// Carried steers were already accepted under their original invocation. The
-/// successor confirms their consumption in memory. A deferred steer that is the
-/// successor's own prompt gets its first steering row in this transaction.
-#[cfg(test)]
-pub(in crate::history) fn confirm_resumed_steering_at_start(
-    connection: &Connection,
-    exchange: &Exchange,
-    scope: &InvocationScope,
-    record: &SubmissionRecord,
-    pending: Option<&PendingInbox>,
-    now_ms: i64,
-) -> Result<(Option<SubmissionId>, Option<PreparedInput>, Vec<String>)> {
-    let owner = scope.owner();
-    ensure!(
-        scope.exchange_id.as_str() == exchange.id
-            && owner.session_id().as_str() == exchange.session_id
-            && record.request.owner()? == owner,
-        "replacement start crosses original ownership"
-    );
-    let receipt = SubmissionId::try_from(record.id.as_str())?;
-    let carried = exchange
-        .restarted_steering_inputs(&receipt)
-        .map(|prompt| prompt.id.as_str())
-        .collect::<Vec<_>>();
-    let accepted = retain_carried_steering(
-        connection, exchange, scope, &receipt, pending, &carried, now_ms,
-    )?;
-    let prepared = if let Some(prompt) = record.authored_prompt()
-        && record.steering_target() == Some((scope, AcceptedInputDelivery::TurnPrompt))
-        && let Some(input_id) = &record.input_message_id
-    {
-        let prepared = exchange.prepare_recovered_dispatch(
-            scope,
-            input_id.clone(),
-            receipt.clone(),
-            record.request.input.text(),
-            now_ms,
-        )?;
-        retain_row(
-            connection,
-            scope,
-            prompt,
-            input_id,
-            Some(&record.id),
-            true,
-            now_ms,
-        )?;
-        Some(prepared)
-    } else {
-        None
-    };
-    Ok(((!carried.is_empty()).then_some(receipt), prepared, accepted))
-}
-
-/// Keep adopted drafts accepted by this successor without duplicating earlier steers.
-#[cfg(test)]
-pub(in crate::history) fn retain_carried_steering(
-    connection: &Connection,
-    exchange: &Exchange,
-    scope: &InvocationScope,
-    receipt: &SubmissionId,
-    pending: Option<&PendingInbox>,
-    input_ids: &[&str],
-    now_ms: i64,
-) -> Result<Vec<String>> {
-    let mut accepted = Vec::new();
-    for id in input_ids {
-        let row = exchange
-            .input_node(id)
-            .context("replacement lost its carried steer")?;
-        if row.submission_id.is_some() {
-            continue;
-        }
-        let queued = pending
-            .and_then(|inbox| inbox.get(id))
-            .context("replacement lost its adopted pending steer")?;
-        let (input, source) = queued.decode()?.into_input_and_source()?;
-        ensure!(
-            matches!(source, PendingSource::Steering { exchange_id } if exchange_id == exchange.id),
-            "replacement carries a pending steer from another exchange"
-        );
-        let prompt = input
-            .authored_prompt_id()
-            .context("adopted steer has no authored prompt")?;
-        retain_row(
-            connection,
-            scope,
-            prompt,
-            id,
-            Some(receipt.as_str()),
-            true,
-            now_ms,
-        )?;
-        accepted.push((*id).to_owned());
-    }
-    Ok(accepted)
-}
-
-/// Place positively accepted steering from a pending prelude in its new exchange.
-pub(crate) fn prepare_pending_steering(
+/// Prepare visible inputs and durable rows for steering accepted by this invocation.
+pub(in crate::history) fn prepare_pending_steering(
     exchange: &Exchange,
     scope: &InvocationScope,
     pending: Option<&PendingInbox>,
     accepted_ids: &[String],
+    submission: Option<&SubmissionId>,
     at_ms: i64,
-) -> Result<Vec<PreparedInput>> {
+) -> Result<(Vec<PreparedInput>, Vec<DeferredSteerRow>)> {
     let Some(pending) = pending else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let mut prepared = Vec::new();
-    for id in accepted_ids {
-        if exchange.has_input_node(id) {
-            continue;
-        }
-        let Some(message) = pending.get(id) else {
-            continue;
-        };
-        let payload = message.decode()?;
-        let PendingPayload::Provider(_) = &payload else {
-            continue;
-        };
-        let (input, source) = payload.into_input_and_source()?;
-        if matches!(source, PendingSource::Steering { .. }) {
-            prepared.push(exchange.prepare_pending_steer(scope, id.clone(), &input, at_ms)?);
-        }
-    }
-    Ok(prepared)
-}
-
-/// Write positively accepted pending steering under the invocation that received it.
-#[cfg(test)]
-pub(in crate::history) fn retain_pending_steering(
-    connection: &Connection,
-    scope: &InvocationScope,
-    submission: Option<&SubmissionId>,
-    pending: Option<&PendingInbox>,
-    accepted_ids: &[String],
-    at_ms: i64,
-) -> Result<()> {
-    let Some(pending) = pending else {
-        return Ok(());
-    };
+    let mut rows = Vec::new();
     for id in accepted_ids {
         let Some(message) = pending.get(id) else {
             continue;
@@ -227,21 +94,23 @@ pub(in crate::history) fn retain_pending_steering(
         };
         let (input, source) = payload.into_input_and_source()?;
         if matches!(source, PendingSource::Steering { .. }) {
-            let prompt = input
+            let prompt_id = input
                 .authored_prompt_id()
                 .context("pending steer has no authored prompt")?;
-            retain_row(
-                connection,
-                scope,
-                prompt,
-                id,
-                submission.map(SubmissionId::as_str),
-                true,
-                at_ms,
-            )?;
+            if !exchange.has_input_node(id) {
+                prepared.push(exchange.prepare_pending_steer(scope, id.clone(), &input, at_ms)?);
+            }
+            rows.push(DeferredSteerRow {
+                turn_id: scope.turn_id.as_str().to_owned(),
+                prompt_id,
+                input_id: id.clone(),
+                submission_id: submission.map(|id| id.as_str().to_owned()),
+                consumption_observed: true,
+                display_at_ms: at_ms,
+            });
         }
     }
-    Ok(())
+    Ok((prepared, rows))
 }
 
 fn retain_row(

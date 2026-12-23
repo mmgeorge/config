@@ -795,7 +795,7 @@ Select `operation = "background_terminals"`. The native declaration is in [Prese
 | --- | --- | --- |
 | `operation` | `"background_terminals"` | Required discriminator |
 
-Producer: [nvim/plugins/forge/lua/forge/views/harness/controller.lua:1462](../../lua/forge/views/harness/controller.lua).
+Producer: [Session actions](../../lua/forge/views/harness/session_actions.lua).
 
 ## session.active.document / PresentationRequest / recap
 
@@ -829,7 +829,7 @@ Select `operation = "terminate_terminal"`. The native declaration is in [Present
 | `operation` | `"terminate_terminal"` | Required discriminator |
 | `id` | `String` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/views/harness/controller.lua:1475](../../lua/forge/views/harness/controller.lua).
+Producer: [Session actions](../../lua/forge/views/harness/session_actions.lua).
 
 ## session.active.document / PresentationRequest / highlight
 

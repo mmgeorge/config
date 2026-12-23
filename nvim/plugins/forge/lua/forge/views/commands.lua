@@ -1,26 +1,13 @@
---- Public entry points for forge: the open* commands that create or reuse a view buffer
---- and route to the status, PR, review, branch-diff, file-revision, and walkthrough views.
---- Re-exported by the plugin entry point, reaching shared state and render through the init seam.
+--- Open repository Status, branch comparisons, and historical source.
 local M = {}
 
 local config = require("forge.infra.config")
 local notifications = require("forge.infra.notifications")
-local gh = require("forge.integrations.gh")
 local git_provider = require("forge.git.git_provider")
 local paths = require("forge.infra.paths")
 
 local file_revision = require("forge.views.file_revision")
-local session = require("forge.session")
 local native_main_status
-
-local function review_document() return require("forge.views.review.document") end
-
---- Emits an error notification with title through the notifications system.
----@param message string Error description message string.
----@param title? string Optional notification title string.
-local function notify_error(message, title)
-  return notifications.error(message, title)
-end
 
 local repo_relative = paths.repo_relative
 
@@ -31,17 +18,17 @@ function M.open_file_revision(file, rev)
   file = vim.trim(tostring(file or ""))
   rev = vim.trim(tostring(rev or ""))
   if file == "" or rev == "" then
-    notify_error("ForgeFileRevision requires a file and a revision", "Forge")
+    notifications.error("ForgeFileRevision requires a file and a revision", "Forge")
     return
   end
   git_provider.git_root_async(function(root, root_err)
     if not root then
-      notify_error(root_err or "Not a git repository", "Forge")
+      notifications.error(root_err or "Not a git repository", "Forge")
       return
     end
     local relpath, rel_err = repo_relative(file, root)
     if not relpath then
-      notify_error(rel_err or ("Path is outside the git root: " .. file), "Forge")
+      notifications.error(rel_err or ("Path is outside the git root: " .. file), "Forge")
       return
     end
     file_revision.open({
@@ -49,93 +36,10 @@ function M.open_file_revision(file, rev)
       path = relpath,
       cwd = root,
       on_error = function(message)
-        notify_error(message ~= "" and message or ("Git show failed for %s:%s"):format(rev, relpath), "Forge")
+        notifications.error(message ~= "" and message or ("Git show failed for %s:%s"):format(rev, relpath), "Forge")
       end,
     })
   end)
-end
-
----@class ForgeOpenPROptions
----@field started_at? integer
----@field cwd? string
----@field repo? string
----@field window? integer
-
---- Resolves the repository name string on a pull request descriptor.
----@param pr ForgeGhPR Pull request descriptor.
----@param opts? ForgeOpenPROptions Open PR options table.
----@return ForgeGhPR pr Updated pull request descriptor.
-local function pr_with_resolved_repo(pr, opts)
-  if pr.repo and pr.repo ~= "" then return pr end
-  opts = opts or {}
-  local repo = opts.repo and opts.repo ~= "" and opts.repo or gh.repo_from_pr_url(pr.url)
-  if not repo then return pr end
-  pr.repo = repo
-  return pr
-end
-
---- Converts a GitHub repository slug to the native review repository identity.
----@param pr ForgeGhPR Pull request descriptor.
----@param opts? ForgeOpenPROptions Open PR options table.
----@return table? repository
-local function native_pr_repository(pr, opts)
-  pr = pr_with_resolved_repo(pr, opts)
-  local owner, name = tostring(pr.repo or ""):match("^([^/]+)/([^/]+)$")
-  if not owner or not name then return nil end
-  return { hostname = require("github.repo_cache").hostname(), owner = owner, name = name }
-end
-
---- Opens the public pull-request overview through the native document owner.
----@param pr ForgeGhPR Pull request descriptor.
----@param opts? ForgeOpenPROptions Open PR options table.
----@return table? state Native review document state.
-function M.open_pr(pr, opts)
-  opts = opts or {}
-  if not pr or not tonumber(pr.number) then return nil end
-  local repository = native_pr_repository(pr, opts)
-  if not repository then
-    notify_error("Forge PR open requires an owner/repository identity", "Forge")
-    return nil
-  end
-  local cwd = opts.cwd or (session.status and session.status.cwd) or vim.fn.getcwd()
-  return review_document().open({ directory = cwd, repository = repository, number = tonumber(pr.number), initial = pr.snapshot, window = opts.window,
-    started_at = opts.started_at, overview = true })
-end
-
---- Fetches pull request metadata by number and opens the PR overview buffer.
----@param number integer|string Pull request number or identifier.
----@param opts? ForgeOpenPROptions Open PR options table.
-function M.open_pr_number(number, opts)
-  opts = opts or {}
-  local cwd = opts.cwd or vim.fn.getcwd()
-  gh.pr_async(cwd, number, opts.repo, function(result)
-    if not result.ok or not result.pr then
-      notify_error(result.message or "Unable to load GitHub pull request", "Forge")
-      return
-    end
-    M.open_pr(result.pr, { cwd = cwd, repo = opts.repo })
-  end)
-end
-
---- Opens a native batched pull-request review document.
----@param pr ForgeGhPR Pull request descriptor.
----@param opts? ForgeOpenPROptions Open PR options table.
----@return table? state Native review document state.
-function M.open_review(pr, opts)
-  opts = opts or {}
-  if not pr or not tonumber(pr.number) then return nil end
-  local repository = native_pr_repository(pr, opts)
-  if not repository then
-    notify_error("Forge review open requires an owner/repository identity", "Forge")
-    return nil
-  end
-  local cwd = opts.cwd or (session.status and session.status.cwd) or vim.fn.getcwd()
-  local state
-  state = review_document().open({ directory = cwd, repository = repository, number = tonumber(pr.number), initial = pr.snapshot, window = opts.window, started_at = opts.started_at,
-    on_open = function(opened)
-      if opened == state and opened.active then review_document().begin_batched(opened) end
-    end })
-  return state
 end
 
 ---@class ForgeBranchDiffOptions
@@ -151,13 +55,13 @@ function M.open_branch_diff(branch, opts)
   local file = opts.file and vim.trim(opts.file) or nil
   if file == "" then file = nil end
   if branch == "" then
-    notify_error("ForgeBranchDiff requires a branch or revision", "ForgeBranchDiff")
+    notifications.error("ForgeBranchDiff requires a branch or revision", "ForgeBranchDiff")
     return
   end
 
   local function open_for_root(root, root_err)
     if not root then
-      notify_error(root_err or "Not a git repository", "ForgeBranchDiff")
+      notifications.error(root_err or "Not a git repository", "ForgeBranchDiff")
       return
     end
 
@@ -165,7 +69,7 @@ function M.open_branch_diff(branch, opts)
     if path and (path:match("^[/\\]") or path:match("^%a:[/\\]")) then
       local failure
       path, failure = repo_relative(path, root)
-      if not path then notify_error(failure or "Path is outside the repository", "ForgeBranchDiff") return end
+      if not path then notifications.error(failure or "Path is outside the repository", "ForgeBranchDiff") return end
     end
     require("forge.views.status").open_comparison({ workspace = root, reference = branch, worktree = true,
       path = path, name = path and "BranchDiffFile" or "BranchDiff", filetype = "ForgeStatus" })
@@ -215,7 +119,7 @@ function M.open(started_at)
     if not mounted and created_tab and vim.api.nvim_tabpage_is_valid(created_tab) then
       vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(created_tab))
     end
-    if not mounted then notify_error(failure or "Status window could not be opened", "Forge") return end
+    if not mounted then notifications.error(failure or "Status window could not be opened", "Forge") return end
     require("forge.startup_log").write("status.buffer.reused", {
       elapsed_ms = math.floor((vim.uv.hrtime() - command_started) / 1e6),
     })

@@ -231,7 +231,7 @@ local function editor_arguments(receipt, background)
   local confirm = ("lua local f=io.open(%q,'r+') if f then f:write(vim.env.WEZTERM_PANE,' ',vim.fn.getpid(),'\\n') f:close() end"):format(receipt)
   if background then
     restore = restore .. (" vim.g.forge_worktree_receipt=%q"):format(receipt)
-    confirm = "lua require('lazy').load({plugins={'forge-local'}}) require('forge.views.harness.worktree').receive(vim.g.forge_worktree_receipt)"
+    confirm = "lua require('lazy').load({plugins={'forge-local'}}) require('forge.infra.pane_editor').receive_worktree_prompt(vim.g.forge_worktree_receipt)"
   end
   local arguments = { "--cmd", restore, "-c", confirm }
   local shell = vim.fn.exepath("nu")

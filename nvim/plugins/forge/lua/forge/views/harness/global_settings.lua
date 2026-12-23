@@ -176,7 +176,7 @@ function M.open(host, source, resume_state)
         if not save_failure and state.source and state.source.presentation then
           for _, key in ipairs({ "auto_scroll_timeline", "access", "subagent_tools", "lsp_tools", "session_tools" }) do
             if not vim.deep_equal(previous[key], desired[key]) then
-              require("forge.views.harness.controller").synchronize_state(function() target.refresh(finish) end, state.source)
+              require("forge.views.harness.session_sync").synchronize_state(function() target.refresh(finish) end, state.source)
               return
             end
           end

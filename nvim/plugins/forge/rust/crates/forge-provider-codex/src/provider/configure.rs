@@ -112,15 +112,16 @@ impl CodexProvider {
                 return Err(invalidate_configuration(
                     session,
                     connection_failure(ProviderOperation::ThreadConfigure, error),
-                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::ProviderPhase::TransportSetup,
                 ));
             }
         };
         let next_rpc = Arc::new(NativeRpc::new(connection, runtime.clone()));
         session.retired_rpcs.lock().await.push(next_rpc.clone());
         let resumed = async {
-            let validated = initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
-                .await?;
+            let validated =
+                initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
+                    .await?;
             let mut config = next_resources
                 .configure(&next_rpc, &session.workspace, &retired_aliases, false)
                 .await?;
@@ -196,21 +197,20 @@ impl CodexProvider {
             ))
         }
         .await;
-        let (next_history, native_confirmation, model_provider, native_agents) =
-            match resumed {
-                Ok(settings) => settings,
-                Err(error) => {
-                    let primary = invalidate_configuration(
-                        session,
-                        error,
-                        forge_provider_api::ProviderPhase::Preparation,
-                    );
-                    return Err(match next_rpc.close().await {
-                        Ok(()) => primary,
-                        Err(cleanup) => combine_primary(primary, cleanup),
-                    });
-                }
-            };
+        let (next_history, native_confirmation, model_provider, native_agents) = match resumed {
+            Ok(settings) => settings,
+            Err(error) => {
+                let primary = invalidate_configuration(
+                    session,
+                    error,
+                    forge_provider_api::ProviderPhase::TransportSetup,
+                );
+                return Err(match next_rpc.close().await {
+                    Ok(()) => primary,
+                    Err(cleanup) => combine_primary(primary, cleanup),
+                });
+            }
+        };
 
         let old_rpc = session.rpc.replace_shared(next_rpc.clone()).await;
         session
@@ -225,7 +225,9 @@ impl CodexProvider {
         }
         *session.resources.lock().await = next_resources;
         *session.child_threads.lock().await = Default::default();
-        session.native_agents.store(native_agents, Ordering::Release);
+        session
+            .native_agents
+            .store(native_agents, Ordering::Release);
         *session.native_confirmation.lock().await = native_confirmation;
         *session.native_model_provider.lock().await = model_provider;
         if matches!(&history, NativeHistory::Virgin(_)) {
@@ -486,10 +488,10 @@ fn configuration_failure(
         ),
         ProviderError::Combined { primary, .. }
         | ProviderError::WithSource { error: primary, .. }
-        | ProviderError::PreparationFailed(primary) => {
+        | ProviderError::InputNotConsumed(Some(primary)) => {
             return configuration_failure(primary, fallback_phase);
         }
-        ProviderError::PreparationCleanup { cause, .. } => {
+        ProviderError::OperationAndCleanupFailed { cause, .. } => {
             return configuration_failure(cause, fallback_phase);
         }
         ProviderError::Cleanup(report) => {
@@ -517,15 +519,12 @@ fn configuration_failure(
                     RuntimeProbeFailure::TimedOut { .. } => ProviderFailureKind::Timeout,
                 },
             },
-            Phase::Preparation,
+            Phase::TransportSetup,
         ),
         ProviderError::RuntimeLaunch { .. } => {
-            (ProviderFailureKind::Initialization, Phase::Preparation)
+            (ProviderFailureKind::Initialization, Phase::TransportSetup)
         }
-        ProviderError::Execution(observation) => (
-            observation.provider_kind(),
-            Phase::Observation,
-        ),
+        ProviderError::Execution(observation) => (observation.provider_kind(), Phase::Observation),
         ProviderError::Delivery(delivery) => (
             match delivery {
                 events::EventDeliveryError::Execution(observation) => {
@@ -549,7 +548,7 @@ fn configuration_failure(
         ),
         ProviderError::Contract(_) => (ProviderFailureKind::Protocol, fallback_phase),
         ProviderError::Unsupported(_) => (ProviderFailureKind::Policy, fallback_phase),
-        ProviderError::NotConsumed => (ProviderFailureKind::Rejected, fallback_phase),
+        ProviderError::InputNotConsumed(None) => (ProviderFailureKind::Rejected, fallback_phase),
         ProviderError::MutationUnconfirmed => (ProviderFailureKind::Unknown, Phase::Dispatch),
         ProviderError::Cancelled | ProviderError::Interrupted => {
             (ProviderFailureKind::Cancelled, fallback_phase)

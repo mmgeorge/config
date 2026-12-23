@@ -83,7 +83,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
 
 #[tokio::test]
 async fn malformed_recall_cursor_is_rejected() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::SessionFixture::builder().open().await?;
     let malformed = test
         .client
         .rpc(

@@ -179,6 +179,42 @@ impl MockControl {
         self.arrive_hold(hold, owner, ExecutionMode::Default, String::new())
             .await
     }
+    /// Hold this prompt when a matching barrier is armed.
+    pub(super) async fn arrive(
+        &self,
+        owner: &ThreadId,
+        mode: ExecutionMode,
+        prompt: String,
+    ) -> Result<(), ProviderError> {
+        let hold = {
+            let holds = self.holds.lock().unwrap();
+            holds
+                .iter()
+                .find(|hold| {
+                    !hold.scripted
+                        && hold.operation == HeldOperation::Prompt
+                        && (hold.any_owner || hold.owner == *owner)
+                        && hold.mode.is_none_or(|expected| expected == mode)
+                        && matches!(*hold.state.borrow(), HoldState::Armed)
+                })
+                .cloned()
+        };
+        let Some(hold) = hold else {
+            return Ok(());
+        };
+        self.arrive_hold(hold, owner, mode, prompt).await
+    }
+
+    /// Get the next queued script for this owner.
+    pub(super) fn take_script(&self, owner: &ThreadId) -> Option<testing::TestPromptScript> {
+        let mut scripts = self.scripts.lock().unwrap();
+        let queue = scripts.get_mut(owner)?;
+        let script = queue.pop_front();
+        if queue.is_empty() {
+            scripts.remove(owner);
+        }
+        script
+    }
 }
 
 #[async_trait]
@@ -253,10 +289,6 @@ impl ProviderTestControl for MockControl {
                 self.remove(&id);
                 Ok(TestControlResult::Cancelled { id })
             }
-            TestControlCommand::CancelOwner => {
-                self.cancel_thread(Some(owner));
-                Ok(TestControlResult::OwnerCancelled)
-            }
             TestControlCommand::Script { script } => {
                 for step in &script.steps {
                     if let TestPromptStep::Barrier { id }
@@ -320,31 +352,6 @@ impl ProviderTestControl for MockControl {
         }
     }
 
-    async fn arrive(
-        &self,
-        owner: &ThreadId,
-        mode: ExecutionMode,
-        prompt: String,
-    ) -> Result<(), ProviderError> {
-        let hold = {
-            let holds = self.holds.lock().unwrap();
-            holds
-                .iter()
-                .find(|hold| {
-                    !hold.scripted
-                        && hold.operation == HeldOperation::Prompt
-                        && (hold.any_owner || hold.owner == *owner)
-                        && hold.mode.is_none_or(|expected| expected == mode)
-                        && matches!(*hold.state.borrow(), HoldState::Armed)
-                })
-                .cloned()
-        };
-        let Some(hold) = hold else {
-            return Ok(());
-        };
-        self.arrive_hold(hold, owner, mode, prompt).await
-    }
-
     fn cancel_thread(&self, owner: Option<&ThreadId>) {
         self.holds.lock().unwrap().retain(|hold| {
             let matched_owner = owner.is_none_or(|owner| hold.owner == *owner
@@ -359,15 +366,5 @@ impl ProviderTestControl for MockControl {
         if owner.is_none() {
             self.scripts.lock().unwrap().clear();
         }
-    }
-
-    fn take_script(&self, owner: &ThreadId) -> Option<testing::TestPromptScript> {
-        let mut scripts = self.scripts.lock().unwrap();
-        let queue = scripts.get_mut(owner)?;
-        let script = queue.pop_front();
-        if queue.is_empty() {
-            scripts.remove(owner);
-        }
-        script
     }
 }

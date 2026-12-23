@@ -2,6 +2,7 @@
 use forge_harness::protocol::question::QuestionRecord;
 use forge_protocol::checks::{Invocation, Operation, Selector};
 use forge_provider_api::testing::{TestHoldId, TestMessageContent, TestPromptStep};
+pub use forge_provider_fixtures::step::{barrier, response};
 use forge_tools::{plan, questions};
 use serde::Serialize;
 use std::path::Path;
@@ -33,6 +34,7 @@ pub fn ask(draft: questions::Draft, wait: bool) -> TestPromptStep {
     )
 }
 
+/// Reply to the current revision of a live question.
 pub fn reply(question: &QuestionRecord, message_id: &str, text: &str) -> TestPromptStep {
     tool(
         questions::REPLY,
@@ -45,6 +47,7 @@ pub fn reply(question: &QuestionRecord, message_id: &str, text: &str) -> TestPro
     )
 }
 
+/// Revise the current revision of a live question.
 pub fn revise(question: &QuestionRecord, draft: questions::Draft) -> TestPromptStep {
     tool(
         questions::REVISE,
@@ -56,23 +59,10 @@ pub fn revise(question: &QuestionRecord, draft: questions::Draft) -> TestPromptS
     )
 }
 
-pub fn response(text: impl Into<String>) -> TestPromptStep {
-    TestPromptStep::Message {
-        content: TestMessageContent::Response,
-        text: text.into(),
-    }
-}
-
 pub fn commentary(text: impl Into<String>) -> TestPromptStep {
     TestPromptStep::Message {
         content: TestMessageContent::Commentary,
         text: text.into(),
-    }
-}
-
-pub fn barrier(id: impl Into<String>) -> TestPromptStep {
-    TestPromptStep::Barrier {
-        id: TestHoldId::new(id).expect("a turn barrier needs a name"),
     }
 }
 

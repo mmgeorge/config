@@ -13,7 +13,7 @@ impl Session {
         step: u64,
         wake: Option<Result<CollectedCancellation, tokio::task::JoinError>>,
     ) -> WakeEnd {
-        let RunnerContext { broker, .. } = env;
+        let RunnerContext { session_state, .. } = env;
         let RunnerState {
             foreground,
             command_messages,
@@ -36,7 +36,8 @@ impl Session {
                 let mut recovery = Recovery::Keep;
                 match phase {
                     CancellationCleanupPhase::Native(outcome) => {
-                        let facts = retained.apply_compaction_facts(&mut *broker.lock().await);
+                        let facts =
+                            retained.apply_compaction_facts(&mut *session_state.lock().await);
                         let facts_error = match facts {
                             Ok(updates) => {
                                 publish_updates(
@@ -64,7 +65,7 @@ impl Session {
                             );
                         }
                         let outcome = match collection_result(outcome, facts_error) {
-                            Ok(()) => retained.apply_collected(&mut *broker.lock().await),
+                            Ok(()) => retained.apply_collected(&mut *session_state.lock().await),
                             Err(error) => Err(error),
                         };
                         let collection = outcome.map(|events| {
@@ -80,7 +81,8 @@ impl Session {
                         });
                     }
                     CancellationCleanupPhase::HostDrained { collection, host } => {
-                        let abandonment = retained.abandon_settlement(&mut *broker.lock().await);
+                        let abandonment =
+                            retained.abandon_settlement(&mut *session_state.lock().await);
                         recovery = cleanup_recovery(
                             collection,
                             host,
@@ -124,7 +126,7 @@ impl Session {
         wake: Option<Result<(CommandId, RollbackRecovery), tokio::task::JoinError>>,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -141,14 +143,14 @@ impl Session {
         match wake {
             Some(Ok((id, mut recovery))) => {
                 let (result, catalog) = {
-                    let mut broker = broker.lock().await;
+                    let mut session_state = session_state.lock().await;
                     let result = if self.inbox.commands.storage_unavailable() {
                         Err(crate::session::rollback::RollbackFailure::RecoveryRequired)
                     } else {
-                        recovery.apply(&mut broker)
+                        recovery.apply(&mut session_state)
                     };
-                    services.provider.replace(broker.provider_handle());
-                    (result, broker.provider_session_settings())
+                    services.provider.replace(session_state.provider_handle());
+                    (result, session_state.provider_session_settings())
                 };
                 if let Ok(catalog) = catalog {
                     services.provider.publish(catalog).await;
@@ -187,7 +189,7 @@ impl Session {
         wake: Option<Result<CollectedInput, tokio::task::JoinError>>,
     ) -> WakeEnd {
         let RunnerContext {
-            broker,
+            session_state,
             session_id,
             services,
             ..
@@ -211,7 +213,7 @@ impl Session {
                         let facts = collected
                             .work
                             .retained
-                            .apply_compaction_facts(&mut *broker.lock().await);
+                            .apply_compaction_facts(&mut *session_state.lock().await);
                         let facts_error = match facts {
                             Ok(updates) => {
                                 publish_updates(
@@ -241,7 +243,7 @@ impl Session {
                             Ok(()) => collected
                                 .work
                                 .retained
-                                .apply_collected(&mut *broker.lock().await),
+                                .apply_collected(&mut *session_state.lock().await),
                             Err(error) => Err(error),
                         };
                         let collection = committed.map(|events| {
@@ -266,7 +268,7 @@ impl Session {
                         let abandonment = collected
                             .work
                             .retained
-                            .abandon_settlement(&mut *broker.lock().await);
+                            .abandon_settlement(&mut *session_state.lock().await);
                         let recovery =
                             input_cleanup_recovery(&collected.work, collection, host, abandonment);
                         collected.work.retained.release_legacy_control();

@@ -8,9 +8,9 @@ use super::services::ExecutionServices;
 pub(super) fn apply_configuration(
     command: &QueuedCommand,
     services: &ExecutionServices,
-    broker: &mut crate::session::state::HarnessBroker,
+    session_state: &mut crate::session::state::SessionState,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-    let outcome = commit_configuration(command, services, broker)?;
+    let outcome = commit_configuration(command, services, session_state)?;
     let snapshot = services
         .observer
         .snapshot()
@@ -36,7 +36,7 @@ pub(super) fn apply_configuration(
 fn commit_configuration(
     command: &QueuedCommand,
     services: &ExecutionServices,
-    broker: &mut crate::session::state::HarnessBroker,
+    session_state: &mut crate::session::state::SessionState,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
     let change = match &command.record.request.command {
         Command::ConfigureSession(change) => change,
@@ -51,7 +51,7 @@ fn commit_configuration(
     };
     match change {
         ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled }) => {
-            broker
+            session_state
                 .set_check_editing(*enabled)
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::CheckEditing {

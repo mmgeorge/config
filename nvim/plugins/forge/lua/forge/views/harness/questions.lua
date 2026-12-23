@@ -2,6 +2,7 @@ local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = {}
 
+
 local picker = require("forge.views.picker")
 local config = require("forge.infra.config")
 local client = require("forge.client")
@@ -251,7 +252,7 @@ local function page(state, question)
   return { id = question.id, title = content.header .. requirement,
     header_title = "Question · " .. content.header, header_title_suffix = requirement,
     confirm_description = pending and "Save draft and advance; submit all when every question is answered or ignored" or nil,
-    content_list = details, option_list = require("forge.views.harness.question_presentation").ordered_options(options),
+    content_list = details, option_list = require("forge.views.harness.question_options").ordered_options(options),
     wrap_column = 1, allow_input = true, question_input = pending and { allow_ask = true } or nil,
     input_height = config.options.picker.input_height, prompt_target = prompt_target,
     action_list = pending and not required and {
@@ -300,8 +301,7 @@ build_spec = function(state, host)
       if result.option.id == "correct" then action = { kind = "correct", text = result.text }
       elseif result.input_kind == "ask" then
         local label = result.option.value and result.option.label or nil
-        local question_presentation = require("forge.views.harness.question_presentation")
-        action = { kind = "clarify", text = question_presentation.clarification_text(result.text, label) }
+        action = { kind = "clarify", text = require("forge.views.harness.question_options").clarification_text(result.text, label) }
       elseif result.option.id == "other" then action = { kind = "answer", answer = { kind = "other", text = result.text } }
       else action = { kind = "answer", answer = { kind = "selected", option_id = result.option.value, feedback = result.text ~= "" and result.text or nil } } end
       local attachments = result.draft and #result.draft.attachments > 0 and result.draft.attachments or nil

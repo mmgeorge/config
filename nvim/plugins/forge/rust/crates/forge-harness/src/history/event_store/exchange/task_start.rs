@@ -33,7 +33,7 @@ impl SqliteStore {
             "accepted task start lost its live exchange"
         );
 
-        // Commit the notice and its visibility before the broker releases its resident wait.
+        // Commit the notice and its visibility before the session state releases its resident wait.
         let turn_id = row_id(scope.turn_id.as_str())?;
         let transaction = self
             .connection

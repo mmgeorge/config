@@ -14,7 +14,9 @@ impl Session {
         wake: crate::session::observation_recovery::RecoveryEvent,
     ) -> WakeEnd {
         let RunnerContext {
-            broker, services, ..
+            session_state,
+            services,
+            ..
         } = env;
         if self.inbox.commands.storage_unavailable() {
             self.restart
@@ -22,12 +24,12 @@ impl Session {
             self.execution_fail(services);
         }
         let result = {
-            let mut broker = broker.lock().await;
-            self.restart.apply(wake, &mut broker, services)
+            let mut session_state = session_state.lock().await;
+            self.restart.apply(wake, &mut session_state, services)
         };
         match result {
             Ok(true) => {
-                let catalog = { broker.lock().await.provider_session_settings() };
+                let catalog = { session_state.lock().await.provider_session_settings() };
                 match catalog {
                     Ok(catalog) => {
                         services.provider.publish(catalog).await;
@@ -110,8 +112,8 @@ impl Session {
             return;
         };
         if state.retain_failed_work(failed) && !services.binding_lost() {
-            queued_turns_reject(
-                &mut state.pending,
+            staged_turn_reject(
+                &mut state.staged_turn,
                 "the provider is restarting after a failure",
                 env.context(step),
             );
@@ -205,8 +207,8 @@ impl Session {
             error,
             crate::session::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed
         ) {
-            queued_turns_reject(
-                &mut state.pending,
+            staged_turn_reject(
+                &mut state.staged_turn,
                 "the session controller closed",
                 env.context(step),
             );
@@ -225,8 +227,8 @@ impl Session {
         let reason = format!(
             "The provider stopped and could not be restarted ({error}). Select the session in /sessions and press Enter to reopen it."
         );
-        queued_turns_reject(
-            &mut state.pending,
+        staged_turn_reject(
+            &mut state.staged_turn,
             "the provider could not be restarted",
             env.context(step),
         );

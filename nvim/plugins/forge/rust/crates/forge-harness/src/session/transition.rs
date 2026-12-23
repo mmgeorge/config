@@ -6,7 +6,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::command::{CancelledInputPolicy, CommandFailure, CommandId, InputRevision};
 use super::services::{ExecutionServices, GenerationGuard, StopResources};
 use crate::session::provider::{ExchangeId, ProviderError};
-use crate::session::state::{HarnessBroker, PriorFinalization, PriorFinalizationAction};
+use crate::session::state::{PriorFinalization, PriorFinalizationAction, SessionState};
 
 /// Bound retained stop collection after its command already answered at the stop deadline.
 ///
@@ -179,10 +179,10 @@ impl ExchangeStop {
     /// Preserve cleanup uncertainty when either the command or its collection deadline expires.
     pub(super) fn report_collection_timeout(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
     ) -> Result<(), TransitionFailure> {
         if let Some(invocation) = &self.invocation {
-            broker
+            session_state
                 .record_collection_timeout(&invocation.scope.exchange_id)
                 .map_err(transition_failure)?;
             self.foreground_signals
@@ -376,7 +376,7 @@ impl ExchangeStop {
         &mut self,
         event: TransitionEvent,
         foreground: TurnStatus,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         services: &ExecutionServices,
     ) -> Result<TransitionProgress, TransitionFailure> {
         match event {
@@ -403,8 +403,9 @@ impl ExchangeStop {
             }
             TransitionEvent::Acquired(Acquisition::Ready(ownership)) => {
                 self.stage = TransitionStage::Preparing { ownership };
-                let view: crate::session::state::ExchangeControlView =
-                    broker.owner_control_view().map_err(transition_failure)?;
+                let view: crate::session::state::ExchangeControlView = session_state
+                    .owner_control_view()
+                    .map_err(transition_failure)?;
                 let target = view.selection.filter(|_| {
                     !(view.waiting_for_deliverables
                         && matches!(self.id, TransitionIdentity::Shutdown(_)))
@@ -418,7 +419,7 @@ impl ExchangeStop {
                                 "internal input collection never creates explicit cancellation"
                             ),
                         };
-                        let notice_owners = broker
+                        let notice_owners = session_state
                             .cancel_question_delivery()
                             .map_err(transition_failure)?;
                         services.publish_settled_task_notices(notice_owners);
@@ -452,7 +453,7 @@ impl ExchangeStop {
                 };
                 self.invocation = scope
                     .map(|scope| {
-                        let engine = broker
+                        let engine = session_state
                             .execution_registry()
                             .existing_owner(&scope.owner())
                             .map_err(|error| TransitionFailure::Domain(error.into()))?
@@ -531,7 +532,7 @@ impl ExchangeStop {
                     target: target.clone(),
                     ownership,
                 };
-                let events = broker
+                let events = session_state
                     .owner_collection_completed(
                         target
                             .as_ref()
@@ -587,7 +588,7 @@ impl ExchangeStop {
                 })
             }
             TransitionEvent::CollectionDeadline => {
-                self.report_collection_timeout(broker)?;
+                self.report_collection_timeout(session_state)?;
                 Err(TransitionFailure::Overdue)
             }
             TransitionEvent::ForegroundUnavailable => Err(TransitionFailure::Uncertain),
@@ -600,7 +601,9 @@ impl ExchangeStop {
                 };
                 services.cancellation.arm();
                 if !matches!(self.intent, StopIntent::Cancel(_)) {
-                    let view = broker.owner_control_view().map_err(transition_failure)?;
+                    let view = session_state
+                        .owner_control_view()
+                        .map_err(transition_failure)?;
                     if target.is_some()
                         && view.selection.is_some()
                         && target
@@ -636,7 +639,7 @@ impl ExchangeStop {
                         events: view.events,
                     });
                 }
-                let (prior, events) = broker
+                let (prior, events) = session_state
                     .owner_cancel_local(
                         target
                             .as_ref()
@@ -644,7 +647,7 @@ impl ExchangeStop {
                     )
                     .map_err(transition_failure)?;
                 if prior.is_none() {
-                    broker
+                    session_state
                         .owner_cancellation_outcome(
                             target
                                 .as_ref()
@@ -694,17 +697,21 @@ impl ExchangeStop {
                 *job = SettlementJob::Advance;
                 let mut events = Vec::new();
                 let action = match event {
-                    TransitionEvent::Initial(result) => broker
+                    TransitionEvent::Initial(result) => session_state
                         .apply_prior_initial(prior, result.map(|checkpoint| *checkpoint))
-                        .and_then(|()| broker.advance_prior_finalization(prior, &mut events)),
-                    TransitionEvent::Final(result) => {
-                        broker.apply_prior_final(prior, result.map(|result| *result), &mut events)
-                    }
-                    TransitionEvent::Observed(result) => {
-                        result.and_then(|()| broker.advance_prior_finalization(prior, &mut events))
-                    }
+                        .and_then(|()| {
+                            session_state.advance_prior_finalization(prior, &mut events)
+                        }),
+                    TransitionEvent::Final(result) => session_state.apply_prior_final(
+                        prior,
+                        result.map(|result| *result),
+                        &mut events,
+                    ),
+                    TransitionEvent::Observed(result) => result.and_then(|()| {
+                        session_state.advance_prior_finalization(prior, &mut events)
+                    }),
                     TransitionEvent::AdvanceSettlement => {
-                        broker.advance_prior_finalization(prior, &mut events)
+                        session_state.advance_prior_finalization(prior, &mut events)
                     }
                     TransitionEvent::Acquired(_)
                     | TransitionEvent::Collected(_)
@@ -717,11 +724,11 @@ impl ExchangeStop {
                 };
                 let action = match action {
                     Ok(action) => action,
-                    Err(error) => return Err(self.abandon_settlement(broker, error)),
+                    Err(error) => return Err(self.abandon_settlement(session_state, error)),
                 };
                 match action {
                     PriorFinalizationAction::Ready => {
-                        broker
+                        session_state
                             .owner_cancellation_outcome(
                                 target
                                     .as_ref()
@@ -776,10 +783,10 @@ impl ExchangeStop {
     /// no owner would advance again.
     fn abandon_settlement(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         error: crate::error::HarnessError,
     ) -> TransitionFailure {
-        match self.stage.abandon_settlement(broker, &error) {
+        match self.stage.abandon_settlement(session_state, &error) {
             Ok(()) => transition_failure(error),
             Err(release) => TransitionFailure::Domain(error.context(release)),
         }
@@ -869,6 +876,16 @@ impl RetainedTransition {
         self.jobs.push(job);
     }
 
+    /// Wait for a worker whose result the retired owner can discard.
+    pub(super) fn retain_worker<T: Send + 'static>(&mut self, worker: tokio::task::JoinHandle<T>) {
+        self.retain_job(tokio::spawn(async move {
+            worker
+                .await
+                .map(drop)
+                .map_err(|_| ProviderError::MutationUnconfirmed)
+        }));
+    }
+
     /// Retain the actual compaction worker and the attempt whose history it must settle.
     pub(super) fn retain_compaction(
         &mut self,
@@ -894,18 +911,18 @@ impl RetainedTransition {
     /// Commit late historical facts in the owner while preserving the command's already-recorded failure.
     pub(super) fn apply_compaction_facts(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
     ) -> Result<Vec<crate::session::state::publication::SessionUpdate>, TransitionFailure> {
         let mut updates = Vec::new();
         while let Some(result) = self.compactions.last() {
-            let (delivery, _historical_failure, _provenance) = broker
+            let (delivery, _historical_failure, _provenance) = session_state
                 .commit_owned_compaction(result.clone())
                 .map_err(transition_failure)?;
             self.compactions.pop();
             updates.extend(delivery.into_updates());
         }
         while let Some(id) = self.lost_compactions.last() {
-            let delivery = broker
+            let delivery = session_state
                 .owner_compaction_observation_lost(id)
                 .map_err(transition_failure)?;
             self.lost_compactions.pop();
@@ -1231,10 +1248,10 @@ impl RetainedTransition {
     /// finalizing with the recorded error, for the next admission to retry.
     pub(super) fn abandon_settlement(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
     ) -> crate::error::Result<()> {
         self.stage.abandon_settlement(
-            broker,
+            session_state,
             &crate::error::HarnessError::Rejected(
                 "cancellation settlement ended before it finalized the exchange".to_owned(),
             ),
@@ -1263,7 +1280,7 @@ impl RetainedTransition {
     /// Apply late collection evidence without rewriting the historical failed command result.
     pub(super) fn apply_collected(
         &self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
     ) -> Result<Vec<forge_protocol::message::SessionEvent>, TransitionFailure> {
         let target = match &self.stage {
             TransitionStage::Collecting { target, .. }
@@ -1275,7 +1292,7 @@ impl RetainedTransition {
             | TransitionStage::Ready { .. }
             | TransitionStage::Consumed => None,
         };
-        let events = broker
+        let events = session_state
             .owner_collection_completed(
                 target.map(crate::session::state::ExchangeControlSelection::id),
                 self.intent.collected_status(false),
@@ -1330,9 +1347,9 @@ pub(super) enum TransitionEvent {
     AdvanceSettlement,
     /// An identified observation wait ended while checkpoint ownership stayed retained.
     Observed(crate::error::Result<()>),
-    /// Initial checkpoint work ended without mutating broker state in its worker.
+    /// Initial checkpoint work ended without mutating session state in its worker.
     Initial(crate::error::Result<Box<crate::session::checkpoints::CheckpointRecord>>),
-    /// Final checkpoint work ended without mutating broker state in its worker.
+    /// Final checkpoint work ended without mutating session state in its worker.
     Final(crate::error::Result<Box<crate::session::state::FinalCheckpointResult>>),
 }
 
@@ -1435,7 +1452,7 @@ impl TransitionStage {
     /// Any other stage holds no finalization fence and is left unchanged.
     fn abandon_settlement(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         error: &crate::error::HarnessError,
     ) -> crate::error::Result<()> {
         if !matches!(self, Self::Settling { .. }) {
@@ -1452,7 +1469,7 @@ impl TransitionStage {
         *self = Self::Uncertain {
             _ownership: ownership,
         };
-        broker.abort_prior_finalization(&mut prior, error)
+        session_state.abort_prior_finalization(&mut prior, error)
     }
 }
 
@@ -1534,7 +1551,7 @@ fn publish_retained_interrupt_failure(services: &StopResources, error: &Provider
     );
 }
 
-/// Collect native callbacks and the selected check without mutable broker access.
+/// Collect native callbacks and the selected check without mutable session state access.
 async fn collect_resources(
     services: &StopResources,
     check_ids: Vec<String>,

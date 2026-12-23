@@ -12,6 +12,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
 use super::super::activity;
 use super::{
+    DisplayView, HistorySource,
     display::body_page,
     saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget},
 };
@@ -30,9 +31,7 @@ const SHOWN: HeadingDisplay = HeadingDisplay {
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
     let (_history, store) = saved_history()?;
     let width = WidthProfile::default();
-    let page = store
-        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
-        .context("missing saved transcript")?;
+    let page = store.indexed_transcript_summaries_with_usage("session", &width, SHOWN)?;
     let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
     assert_eq!(page.entries.len(), preview.entries.len());
     assert_eq!(
@@ -103,7 +102,16 @@ fn collapsed_root_history_skips_detail_tables() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
-    let page = store.collapsed_document("session", &WidthProfile::default(), SHOWN, true)?;
+    let page = store.history_window(
+        DisplayView {
+            session_id: "session",
+            width: &WidthProfile::default(),
+            heading_display: SHOWN,
+        },
+        HistorySource::Root,
+        None,
+        None,
+    )?;
     let entries = page
         .entries
         .iter()
@@ -152,8 +160,16 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
     let mut before = None;
     let mut entries = Vec::new();
     loop {
-        let page =
-            store.collapsed_document_window("session", &width, SHOWN, true, before, Some(1))?;
+        let page = store.history_window(
+            DisplayView {
+                session_id: "session",
+                width: &width,
+                heading_display: SHOWN,
+            },
+            HistorySource::Root,
+            before,
+            Some(1),
+        )?;
         assert_eq!(page.entries.len(), 1);
         entries.splice(0..0, page.entries);
         before = page.before;
@@ -168,7 +184,16 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
             .collect::<Vec<_>>(),
         ["2", "compaction:4", "notice:20", "notice:21", "1"]
     );
-    let full = store.collapsed_document("session", &width, SHOWN, true)?;
+    let full = store.history_window(
+        DisplayView {
+            session_id: "session",
+            width: &width,
+            heading_display: SHOWN,
+        },
+        HistorySource::Root,
+        None,
+        None,
+    )?;
     for (page, complete) in entries.iter().zip(full.entries) {
         assert_eq!(
             page.entry
@@ -353,9 +378,7 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let store = crate::history::HistoryReader::current(history.path())?;
     deny_event_replay(&store)?;
     let width = WidthProfile::default();
-    let saved = store
-        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
-        .context("missing saved transcript")?;
+    let saved = store.indexed_transcript_summaries_with_usage("session", &width, SHOWN)?;
     let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
     let (snapshot, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert_eq!(
@@ -1113,9 +1136,11 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
             _ => Authorization::Allow,
         }))?;
     // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
-    let saved = store
-        .indexed_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?
-        .context("missing saved transcript")?;
+    let saved = store.indexed_transcript_summaries_with_usage(
+        "session",
+        &WidthProfile::default(),
+        SHOWN,
+    )?;
     let blocks = saved.entries.iter().flat_map(|entry| &entry.entry.block);
     let heading = blocks
         .clone()
@@ -1340,8 +1365,16 @@ fn fork_notice_survives_single_entry_pages() -> Result<()> {
     let width = WidthProfile::default();
     let mut before = None;
     for expected in ["13", "fork-notice:fork-full", "1", "2"] {
-        let page =
-            store.collapsed_document_window("fork-full", &width, SHOWN, false, before, Some(1))?;
+        let page = store.history_window(
+            DisplayView {
+                session_id: "fork-full",
+                width: &width,
+                heading_display: SHOWN,
+            },
+            HistorySource::Recorded,
+            before,
+            Some(1),
+        )?;
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].entry.id, expected);
         before = page.before;

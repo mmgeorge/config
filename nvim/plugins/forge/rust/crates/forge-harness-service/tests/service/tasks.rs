@@ -17,7 +17,7 @@ use forge_provider_api::{
     CompactionState, ReasoningKind, TestMessageContent,
     testing::{TestPromptStep, TestPromptTerminal},
 };
-use forge_test::Test;
+use forge_test::SessionFixture;
 use forge_test::provider::step::{
     barrier, collection_barrier, commentary, read_file, response, tool,
 };
@@ -26,7 +26,7 @@ use serde::Serialize;
 /// Keep pending steering in status while the provider continues producing output.
 #[tokio::test]
 async fn pending_steers_stay_in_status() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     test.provider().hold_steer().await?;
     test.provider()
@@ -96,7 +96,7 @@ async fn pending_steers_stay_in_status() -> Result<()> {
 
 #[tokio::test]
 async fn latest_commentary_gives_way_to_the_streaming_answer() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -216,7 +216,7 @@ async fn latest_commentary_gives_way_to_the_streaming_answer() -> Result<()> {
 async fn edits_without_a_git_baseline_remain_incomplete_after_reopen() -> Result<()> {
     use forge_test::provider::step::write_file;
 
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let state = test.state.clone();
     let session = test.session.clone();
     let path = state.path().join("notes.txt");
@@ -240,7 +240,11 @@ async fn edits_without_a_git_baseline_remain_incomplete_after_reopen() -> Result
     };
     verify(&transcript.snapshot().await?);
     test.shutdown().await?;
-    let resumed = Test::new().state(state).resume(session).await?;
+    let resumed = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     verify(&transcript.snapshot().await?);
     resumed.shutdown().await
@@ -270,7 +274,10 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
     std::fs::write(&path, "Shelf label: Cedar\n")?;
     forge_git::test_support::stage_and_commit(root.path(), &["notes.txt"], "Original");
     let state = TestState::from(root);
-    let mut test = Test::new().state(state.clone()).await?;
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .open()
+        .await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -331,7 +338,11 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
     let session = test.session.clone();
     test.shutdown().await?;
     std::fs::write(&path, "later\n")?;
-    let resumed = Test::new().state(state).resume(session).await?;
+    let resumed = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     let saved = text(&frame);
@@ -389,8 +400,8 @@ async fn retired_delta_cannot_change_a_successor_turn() -> Result<()> {
 
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(crate::descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let complete = TurnOutcome::Completed {
         stop_reason: TurnCompletionReason::Normal,
@@ -462,8 +473,8 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
 
     let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(crate::descriptor());
-    providers.session(crate::with_models(native)?);
-    let mut test = Test::new().provider(providers).await?;
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let submission = test.submit("Survey the trail").await?;
     let turn = turns.recv().await.context("missing survey turn")?;
@@ -515,7 +526,7 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
 async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> Result<()> {
     use forge_harness::session::agents::{ObservedAgentAvailability, ObservedAgentState};
 
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     test.provider()
         .turn([TestPromptStep::NativeSubagent {
             name: "indexer".into(),
@@ -553,7 +564,7 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
 #[tokio::test]
 async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_distinct() -> Result<()>
 {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let survey = |answer: &str| TestPromptStep::NativeSubagent {
         name: "/root/scout-7".into(),
@@ -600,7 +611,10 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
 #[tokio::test]
 async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> Result<()> {
     let state = forge_test::TestState::new()?;
-    let mut test = Test::new().state(state.clone()).await?;
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .open()
+        .await?;
     test.provider()
         .turn([
             TestPromptStep::NativeSubagent {
@@ -615,7 +629,11 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
     assert_eq!(exchange.state(), ExchangeState::Complete);
     let session = test.session.clone();
     test.shutdown().await?;
-    let resumed = Test::new().state(state).resume(session).await?;
+    let resumed = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains("Catalog review complete."));
@@ -678,7 +696,10 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
     }
 
     let state = forge_test::TestState::new()?;
-    let mut test = Test::new().state(state.clone()).await?;
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .open()
+        .await?;
     let survey = |name: &str| {
         [
             TestPromptStep::NativeSubagent {
@@ -716,7 +737,11 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
     test.chat("Survey the lake").await?;
     test.shutdown().await?;
 
-    let mut resumed = Test::new().state(state).resume(fork).await?;
+    let mut resumed = SessionFixture::builder()
+        .state(state)
+        .resume(fork)
+        .open()
+        .await?;
     let snapshot = resumed
         .client
         .rpc_response(Some(&resumed.session), AgentHistory {})
@@ -750,7 +775,7 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
 
 #[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     test.provider().turn(thought_steps()).await?;
     let submission = test.submit("Review the result").await?;
@@ -917,7 +942,7 @@ async fn assert_saved_thought(transcript: &Transcript, sequence: u64) -> Result<
 
 #[tokio::test]
 async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let session = &test.session;
     let store = &test.store;
@@ -1000,13 +1025,13 @@ enum GoalReport {
 async fn collect_goal(
     report: GoalReport,
     terminal: TestPromptTerminal,
-) -> Result<(Test, forge_harness::protocol::input::ActiveState)> {
+) -> Result<(SessionFixture, forge_harness::protocol::input::ActiveState)> {
     let method = match report {
         GoalReport::Complete { .. } => "goal_complete",
         GoalReport::Blocked { .. } => "goal_blocked",
     };
     let request = tool(method, report);
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let expected = if terminal == TestPromptTerminal::Cancelled {
         ExchangeState::Interrupted
     } else {
@@ -1044,7 +1069,7 @@ async fn collect_goal(
 
 #[tokio::test]
 async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let client = &mut test.client;
     let session = &test.session;
     let store = &test.store;

@@ -62,12 +62,15 @@ mod tests {
             },
         )?
         .context("missing usage owner start")?;
-        assert!(store.save_native_turn_start(exchange, &start, &[])?);
+        assert!(
+            store
+                .stage_root_native_turn_start(exchange, &start, &[], None, None)?
+                .0
+        );
         Ok(())
     }
 
     fn finish_indexed_usage_turn(
-        store: &mut SqliteStore,
         exchange: &mut Exchange,
         address: &TurnAddress,
         outcome: forge_exchange::turn::TurnOutcome,
@@ -80,7 +83,6 @@ mod tests {
         let terminal = exchange
             .prepare_terminal_turn(address, &receipt, at)?
             .context("missing usage owner finish")?;
-        store.save_terminal_turn(exchange, &terminal, &[])?;
         exchange.apply_terminal_turn(&terminal);
         Ok(())
     }
@@ -124,12 +126,12 @@ mod tests {
         let first = crate::history::test::indexed_turn_address(&exchange, "1");
         start_usage_turn(&mut store, &mut exchange, &first, 30)?;
         {
-            finish_indexed_usage_turn(&mut store, &mut exchange, &first, outcome, 35)?;
+            finish_indexed_usage_turn(&mut exchange, &first, outcome, 35)?;
         }
         let target = crate::history::test::indexed_turn_address(&exchange, "2");
         start_usage_turn(&mut store, &mut exchange, &target, 36)?;
         {
-            finish_indexed_usage_turn(&mut store, &mut exchange, &target, outcome, 42)?;
+            finish_indexed_usage_turn(&mut exchange, &target, outcome, 42)?;
         }
         close_usage_exchange(&mut store, &mut exchange)?;
 

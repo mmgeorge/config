@@ -37,7 +37,7 @@ function M.open(target, question, save, harness, options)
   local quoted_lines = options.discussion_quote
   if vim.api.nvim_get_mode().mode:match("^[vV\22]") then
     if not quoted_lines and not options.source_caption then
-      quoted_lines = require("forge.document_commands").selection_lines(options.replica)
+      quoted_lines = require("forge.document_selection").selection_lines(options.replica)
     end
     vim.cmd("normal! " .. vim.keycode("<Esc>"))
   end
@@ -202,7 +202,7 @@ function M.open(target, question, save, harness, options)
   vim.keymap.set("n", control_keys.escape, cancel, { buffer = buf, desc = "Cancel draft" })
   vim.keymap.set({ "n", "i" }, control_keys.cancel, cancel, { buffer = buf, desc = "Cancel draft" })
   local lines = options.initial_text and vim.split(options.initial_text, "\n", { plain = true })
-    or quoted_lines and require("forge.document_commands").quote_lines(quoted_lines)
+    or quoted_lines and require("forge.document_selection").quote_lines(quoted_lines)
   if lines then
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.api.nvim_win_set_cursor(win, { #lines, 0 })

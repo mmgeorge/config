@@ -148,7 +148,7 @@ pub(super) async fn route(
                     reply::ProviderEvent::Error {
                         text: format!(
                             "Provider initialization failed: {}",
-                            forge_harness::history::error_message(&error)
+                            error.display_message()
                         ),
                     },
                 )?)

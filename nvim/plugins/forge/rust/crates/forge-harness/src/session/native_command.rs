@@ -16,7 +16,7 @@ use super::transition::{
 use crate::session::provider::ExchangeId;
 use crate::session::receipts::ExecutionPermit;
 use crate::session::state::{
-    HarnessBroker, TurnTransaction,
+    SessionState, TurnTransaction,
     publication::{SessionUpdate, SessionUpdateStream},
 };
 use forge_protocol::message::SessionEvent;
@@ -308,7 +308,7 @@ impl NativeCommandRun {
         event: NativeCommandEvent,
         foreground: TurnStatus,
         running: Option<(uuid::Uuid, &super::Exchange)>,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         services: &ExecutionServices,
         can_commit: bool,
     ) -> Result<NativeCommandProgress, OperationFailure> {
@@ -323,7 +323,7 @@ impl NativeCommandRun {
         match event {
             NativeCommandEvent::Deadline => {
                 if let Some(transition) = self.transition.as_mut() {
-                    transition.report_collection_timeout(broker)?;
+                    transition.report_collection_timeout(session_state)?;
                 }
                 Err(OperationFailure::JobDeadline)
             }
@@ -375,10 +375,10 @@ impl NativeCommandRun {
                             "only permission intent requires execution-time settings resolution"
                         )
                     };
-                    let patch = broker
+                    let patch = session_state
                         .owner_permission_patch(*change)
                         .map_err(OperationFailure::Validation)?;
-                    self.policy_baseline = Some(broker.owner_policy_baseline());
+                    self.policy_baseline = Some(session_state.owner_policy_baseline());
                     self.work = NativeWork::Settings(Box::new(SettingsRun::new(
                         self.command.record.request.id.clone(),
                         patch,
@@ -395,7 +395,7 @@ impl NativeCommandRun {
                 let NativeWork::Settings(settings) = &mut self.work else {
                     unreachable!("settings facts belong to the active settings work")
                 };
-                match settings.update(event, broker, can_commit)? {
+                match settings.update(event, session_state, can_commit)? {
                     SettingsProgress::Waiting => Ok(NativeCommandProgress::Waiting {
                         events: Vec::new(),
                         updates: Vec::new(),
@@ -412,11 +412,11 @@ impl NativeCommandRun {
                     SettingsProgress::WriteScope => {
                         self.write_scope_change = true;
                         self.policy_baseline
-                            .get_or_insert_with(|| broker.owner_policy_baseline());
+                            .get_or_insert_with(|| session_state.owner_policy_baseline());
                         self.begin_write_scope(foreground, services)
                     }
                     SettingsProgress::Committed { updates } => {
-                        self.prepare_completion(broker, updates)
+                        self.prepare_completion(session_state, updates)
                     }
                 }
             }
@@ -428,7 +428,7 @@ impl NativeCommandRun {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
                     unreachable!("compaction facts belong to the active compaction work")
                 };
-                match compaction.update(event, broker, can_commit, self.selected.as_ref())? {
+                match compaction.update(event, session_state, can_commit, self.selected.as_ref())? {
                     CompactionProgress::Collect(checks) => self.begin_collection(
                         StopIntent::Reconfigure { checks },
                         foreground,
@@ -440,7 +440,7 @@ impl NativeCommandRun {
                     }),
                     CompactionProgress::Committed { updates }
                     | CompactionProgress::Unsuccessful { updates } => {
-                        self.prepare_completion(broker, updates)
+                        self.prepare_completion(session_state, updates)
                     }
                 }
             }
@@ -459,7 +459,7 @@ impl NativeCommandRun {
                     };
                     // This acquisition task has already yielded. Retain its result on any
                     // fallible preparation so cleanup never tries to await that task twice.
-                    let (pending, events) = match broker.pending_restart_steering(
+                    let (pending, events) = match session_state.pending_restart_steering(
                         scope,
                         exchange,
                         &services.input,
@@ -479,7 +479,7 @@ impl NativeCommandRun {
                             updates: Vec::new(),
                         });
                     }
-                    self.command.stop_target = Some(super::queue::StopTarget {
+                    self.command.stop_target = Some(super::queue::CapturedTurn {
                         foreground: foreground_id,
                         invocation: Some(scope.clone()),
                     });
@@ -488,7 +488,7 @@ impl NativeCommandRun {
                     .transition
                     .as_mut()
                     .expect("collection facts belong to the active transition")
-                    .update(event, foreground, broker, services)?
+                    .update(event, foreground, session_state, services)?
                 {
                     TransitionProgress::Waiting { events, input } => {
                         observed.extend(events);
@@ -571,10 +571,10 @@ impl NativeCommandRun {
                         if !can_commit {
                             return Err(OperationFailure::StorageUncommitted);
                         }
-                        broker
+                        session_state
                             .set_check_editing(*enabled)
                             .map_err(OperationFailure::Domain)?;
-                        return self.prepare_completion(broker, Vec::new());
+                        return self.prepare_completion(session_state, Vec::new());
                     }
                     NativeWork::Compaction(run) => run.collected(),
                     NativeWork::Permission => {
@@ -668,7 +668,7 @@ impl NativeCommandRun {
                             self.selected.as_ref()
                         };
                         let eligible = match selected
-                            .map(|selected| broker.owner_resume_selected(selected))
+                            .map(|selected| session_state.owner_resume_selected(selected))
                         {
                             Some(Ok(eligible)) => eligible,
                             Some(Err(error))
@@ -707,7 +707,7 @@ impl NativeCommandRun {
                                         )?);
                                     }
                                 }
-                                events = match broker.adopt_restart_steering(
+                                events = match session_state.adopt_restart_steering(
                                     scope,
                                     &services.input,
                                     &self.command.record.request.id,
@@ -724,7 +724,7 @@ impl NativeCommandRun {
                                 None
                             };
                         let (publication, updates) = crate::session::state::publication::channel();
-                        let transaction = broker.begin_selected_continuation_dispatch(
+                        let transaction = session_state.begin_selected_continuation_dispatch(
                             selected.expect("eligible continuation retains its selected exchange"),
                             prompt,
                             steering,
@@ -979,10 +979,10 @@ impl NativeCommandRun {
     /// Publish committed operation state and let the owner select any surviving exchange continuation.
     fn prepare_completion(
         &mut self,
-        broker: &mut HarnessBroker,
+        session_state: &mut SessionState,
         mut updates: Vec<SessionUpdate>,
     ) -> Result<NativeCommandProgress, OperationFailure> {
-        let completed = broker
+        let completed = session_state
             .owner_finish_configuration(
                 Some(&self.command.record.request.id),
                 self.selected.as_ref(),
@@ -1022,27 +1022,9 @@ impl NativeCommandRun {
             .unwrap_or_else(|| RetainedTransition::configuration(self.control));
         transition.retain_generation(self.generation);
         match self.stage {
-            NativeCommandStage::AcquiringControl(task) => {
-                transition.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }))
-            }
-            NativeCommandStage::AcquiringObservation(task) => {
-                transition.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }))
-            }
-            NativeCommandStage::AcquiringExecution(task) => {
-                transition.retain_job(tokio::spawn(async move {
-                    task.await
-                        .map(drop)
-                        .map_err(|_| crate::session::provider::ProviderError::MutationUnconfirmed)
-                }))
-            }
+            NativeCommandStage::AcquiringControl(task) => transition.retain_worker(task),
+            NativeCommandStage::AcquiringObservation(task) => transition.retain_worker(task),
+            NativeCommandStage::AcquiringExecution(task) => transition.retain_worker(task),
             NativeCommandStage::AuthorizingReplacement { task, .. } => {
                 transition.retain_job(task);
             }

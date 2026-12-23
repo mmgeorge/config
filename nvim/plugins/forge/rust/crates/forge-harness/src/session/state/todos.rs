@@ -1,6 +1,6 @@
 //! Keep a root turn's todo list live only while its foreground owns the binding.
 
-use super::{ForegroundTransaction, HarnessBroker, QueueItem, native_turn_address};
+use super::{ForegroundTransaction, QueueItem, SessionState, native_turn_address};
 use crate::error::Result;
 use crate::session::presentation::session::SessionPresentation;
 use crate::session::provider::{
@@ -91,7 +91,7 @@ impl Drop for TodoRefresh {
 
 /// Consume todo signals before ordinary observation delivery, including stale and child signals.
 pub(super) fn observe(
-    broker: &HarnessBroker,
+    session_state: &SessionState,
     transaction: &mut ForegroundTransaction,
     observation: &QueueItem,
 ) -> bool {
@@ -111,7 +111,12 @@ pub(super) fn observe(
         return true;
     };
     let binding = &source.binding_id;
-    if !current(transaction, &turn, binding, &broker.provider) {
+    if !current(
+        transaction,
+        &turn,
+        binding,
+        &session_state.provider_runtime.provider,
+    ) {
         return true;
     }
     if transaction
@@ -126,15 +131,19 @@ pub(super) fn observe(
         binding: binding.clone(),
         state: RefreshState::Idle,
         todos: Vec::new(),
-        presentation: broker.presentation.clone(),
+        presentation: session_state.presentation.clone(),
     });
-    refresh
-        .state
-        .signal(|| start(&broker.provider, &refresh.turn, binding));
+    refresh.state.signal(|| {
+        start(
+            &session_state.provider_runtime.provider,
+            &refresh.turn,
+            binding,
+        )
+    });
     true
 }
 
-/// Poll the retained future without a broker or presentation lock.
+/// Poll the retained future without a session state or presentation lock.
 pub(super) async fn read(refresh: &mut Option<TodoRefresh>) {
     match refresh {
         Some(refresh) => refresh.state.read().await,
@@ -144,30 +153,36 @@ pub(super) async fn read(refresh: &mut Option<TodoRefresh>) {
 
 /// Reject late replies and collapse changes during one read into one replacement read.
 pub(super) fn complete(
-    broker: &HarnessBroker,
+    session_state: &SessionState,
     transaction: &mut ForegroundTransaction,
 ) -> Result<bool> {
-    retain_current(broker, transaction);
+    retain_current(session_state, transaction);
     let Some(refresh) = transaction.todos.as_mut() else {
         return Ok(false);
     };
-    let Some(result) = refresh
-        .state
-        .complete(|| start(&broker.provider, &refresh.turn, &refresh.binding))
-    else {
+    let Some(result) = refresh.state.complete(|| {
+        start(
+            &session_state.provider_runtime.provider,
+            &refresh.turn,
+            &refresh.binding,
+        )
+    }) else {
         return Ok(false);
     };
     refresh.apply(result)
 }
 
 /// Cancel an obsolete read and remove its rows at the same foreground transition.
-pub(super) fn retain_current(broker: &HarnessBroker, transaction: &mut ForegroundTransaction) {
+pub(super) fn retain_current(
+    session_state: &SessionState,
+    transaction: &mut ForegroundTransaction,
+) {
     if transaction.todos.as_ref().is_some_and(|refresh| {
         !current(
             transaction,
             &refresh.turn,
             &refresh.binding,
-            &broker.provider,
+            &session_state.provider_runtime.provider,
         )
     }) {
         transaction.todos = None;

@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 forge-history = { workspace = true }
 rusqlite = { workspace = true }
-forge-test-support = { workspace = true }
 forge-harness = { workspace = true }
 forge-harness-service = { workspace = true }
 forge-buffer = { workspace = true }
@@ -18,19 +18,26 @@ forge-diff = { workspace = true }
 forge-syntax = { workspace = true }
 forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
-forge-provider-antigravity-definition = { workspace = true }
-forge-provider-claude-definition = { workspace = true }
-forge-provider-codex-definition = { workspace = true }
-forge-provider-copilot-definition = { workspace = true }
-forge-provider-mock = { workspace = true }
+forge-provider-fixtures = { workspace = true }
 async-trait = { workspace = true }
-forge-provider-runtime = { workspace = true }
-forge-thread-identity = { workspace = true }
 forge-tools = { workspace = true }
-futures-util = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+
+[dev-dependencies]
+forge-exchange = { workspace = true }
+forge-git = { workspace = true, features = ["test-fixtures"] }
+forge-plan = { workspace = true, features = ["test-fixtures"] }
+forge-shell = { workspace = true }
+forge-test-support = { workspace = true }
+forge-thread-identity = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+# Keep service tests beside the implementation and give them the application fixtures.
+[[test]]
+name = "service"
+path = "../forge-harness-service/tests/service/main.rs"

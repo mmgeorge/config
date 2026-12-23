@@ -8,7 +8,7 @@ use forge_test::provider::step;
 
 #[tokio::test]
 async fn provider_failure_is_shown_once_and_does_not_leak_into_the_next_answer() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let message = "The amber ledger declined revision Ω42.";
     test.provider()
         .outcome(
@@ -68,7 +68,10 @@ type TranscriptSync = forge_harness::session::presentation::session::Presentatio
     forge_buffer::patch::BufferPatch,
 >;
 
-async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<TranscriptSync> {
+async fn sync_transcript(
+    test: &SessionFixture,
+    snapshot: &BufferSnapshot,
+) -> Result<TranscriptSync> {
     let reply = Box::pin(test.client.service.document(
         Some(test.session.clone()),
         PresentationRequest::Sync {
@@ -89,7 +92,7 @@ fn code_block(snapshot: &BufferSnapshot) -> Option<&forge_buffer::block::BufferB
 
 #[tokio::test]
 async fn streaming_prose_preserves_completed_fence() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let document = open_transcript(&test).await?;
     test.provider().turn(fenced_response()).await?;
     test.submit("Show code").await?;
@@ -152,7 +155,11 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     test.shutdown().await
 }
 
-async fn matching(test: &Test, document: &DocumentId, text: &str) -> Result<BufferSnapshot> {
+async fn matching(
+    test: &SessionFixture,
+    document: &DocumentId,
+    text: &str,
+) -> Result<BufferSnapshot> {
     loop {
         let snapshot = transcript_snapshot(test, document).await?;
         if snapshot

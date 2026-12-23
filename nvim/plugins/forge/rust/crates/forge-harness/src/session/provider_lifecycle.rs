@@ -42,19 +42,19 @@ pub(crate) enum ProviderInitialization {
 }
 
 impl ProviderInitialization {
-    /// Accept the prepared generation only while it remains the broker's current provider.
+    /// Accept the prepared generation only while it remains the session state's current provider.
     pub(crate) fn commit(
         self,
-        broker: &mut crate::session::state::HarnessBroker,
+        session_state: &mut crate::session::state::SessionState,
     ) -> Result<(), ProviderLifecycleFailure> {
         let (provider, identity) = match &self {
             Self::NotRequired { provider } => (provider, None),
             Self::Ready { provider, identity } => (provider, identity.as_ref()),
         };
-        if !Arc::ptr_eq(provider, &broker.provider_handle()) {
+        if !Arc::ptr_eq(provider, &session_state.provider_handle()) {
             return Err(ProviderLifecycleFailure::GenerationChanged);
         }
-        broker
+        session_state
             .commit_creation(identity)
             .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))
     }

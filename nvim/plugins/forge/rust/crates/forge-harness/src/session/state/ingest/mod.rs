@@ -8,19 +8,11 @@ mod root;
 pub(super) mod thread;
 mod turn;
 
-/// The only persistence decision that needs to distinguish a foreground start.
-enum TurnStartInputs<'a> {
-    Root {
-        submission: Option<&'a crate::session::provider::submission::Submission>,
-        pending: &'a crate::history::pending_messages::PendingInbox,
-    },
-}
-
 struct IngestionContext<'a> {
     store: &'a mut SqliteStore,
-    writer: &'a crate::history::writer::HistoryWriter,
     terminal_policy: crate::session::TerminalCompactionPolicy,
-    start: TurnStartInputs<'a>,
+    submission: Option<&'a crate::session::provider::submission::Submission>,
+    pending: &'a crate::history::pending_messages::PendingInbox,
     pending_message_ids: &'a [String],
     access_label: Option<&'a str>,
     dependencies: forge_exchange::ResponseDependencies,
@@ -37,7 +29,7 @@ fn ingest(
     let now = context.observed_at_ms;
     let activity = context.activity_at;
     let Some(address) =
-        native_turn_address(observation).or_else(|| HarnessBroker::read_row_turn(observation))
+        native_turn_address(observation).or_else(|| SessionState::read_row_turn(observation))
     else {
         return Ok(ExchangeChange::Unchanged);
     };
@@ -58,10 +50,6 @@ fn ingest(
     };
     let change = match event {
         ProviderEvent::Item { event, item_id, .. } => {
-            let store = context.store;
-            let inbox = match context.start {
-                TurnStartInputs::Root { pending, .. } => Some(pending),
-            };
             if crate::session::tool_event(event) {
                 target.apply_tool(
                     &forge_exchange::turn::ToolAddress {
@@ -70,7 +58,10 @@ fn ingest(
                     },
                     event,
                     now,
-                    |source, edit| store.stage_tool_in_memory(source, edit, inbox),
+                    |source, edit| {
+                        confirm_tool_inputs(context.pending, source, edit);
+                        Ok::<_, crate::HarnessError>(())
+                    },
                 )?
             } else {
                 target.apply_message(
@@ -78,7 +69,11 @@ fn ingest(
                     event,
                     now,
                     context.dependencies,
-                    |source, edit| store.stage_message_in_memory(source, edit, inbox),
+                    |source, edit| {
+                        context
+                            .store
+                            .stage_message_in_memory(source, edit, context.pending)
+                    },
                 )?
             }
         }
@@ -102,7 +97,28 @@ fn ingest(
     Ok(change)
 }
 
-impl HarnessBroker {
+fn confirm_tool_inputs(
+    inbox: &crate::history::pending_messages::PendingInbox,
+    exchange: &Exchange,
+    edit: &crate::session::ToolEdit,
+) {
+    let crate::session::ToolEdit::Lifecycle(update) = edit else {
+        return;
+    };
+    if let Some((_, _, execution)) = exchange.tool_history_record(&update.call)
+        && matches!(
+            execution.outcome.as_ref(),
+            Some(forge_provider_api::ToolOutcome::Succeeded)
+        )
+    {
+        inbox.confirm_tool(
+            update.call.turn.scope.turn_id.as_str(),
+            update.call.item_id.as_str(),
+        );
+    }
+}
+
+impl SessionState {
     fn terminal_policy(
         &self,
         observation: &HarnessEvent,

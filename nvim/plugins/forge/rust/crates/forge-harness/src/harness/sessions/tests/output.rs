@@ -1,7 +1,7 @@
 //! Record outbound service frames while the fixture drives requests.
 
-use crate::error::Result;
-use forge_protocol::message::{Message, SessionEvent};
+use crate::error::{Context, Result};
+use forge_protocol::message::{Message, Response, SessionEvent};
 use forge_protocol::outbound::MessageReceiver;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -57,5 +57,17 @@ pub(in crate::harness::sessions) fn diagnostic(event: &SessionEvent) -> Option<D
     match event.decode_payload::<Notice>().ok()? {
         Notice::Error(diagnostic) => Some(diagnostic),
         Notice::Other => None,
+    }
+}
+
+/// Read the matching response, skipping interleaved publication events.
+pub(super) async fn response_for(output: &mut MessageReceiver, id: u64) -> Result<Response> {
+    loop {
+        let frame = output.recv().await?.context("response stream closed")?;
+        if let Message::Response(response) = frame.decode()?
+            && response.id == id
+        {
+            return Ok(response);
+        }
     }
 }

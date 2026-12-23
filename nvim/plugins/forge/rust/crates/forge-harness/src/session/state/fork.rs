@@ -1,4 +1,4 @@
-use super::HarnessBroker;
+use super::SessionState;
 use crate::session::provider::{PromptMode, ProviderForkRequest, ProviderInput, ProviderRequest};
 use crate::session::{ForkCreation, HarnessSession, SessionPurpose};
 
@@ -24,11 +24,16 @@ pub(crate) enum ForkTarget {
 }
 
 /// Hold the validated target metadata while its native history is copied.
-pub(crate) struct ForkPreparation {
+pub(crate) struct PendingFork {
+    /// Session settings available to the child owner while copying.
     pub child: HarnessSession,
-    pub storage: crate::history::PreparedSessionFork,
+    /// Pinned source and child row for the eventual history commit.
+    pub record: crate::history::ForkRecord,
+    /// Child kind and any discussion reservation to commit with it.
     pub creation: ForkCreation,
+    /// Parent label for an ordinary conversation fork.
     pub notice: Option<ForkNotice>,
+    /// Native copy to run before committing the child, if one is required.
     pub provider_request: Option<ProviderForkRequest>,
 }
 
@@ -66,7 +71,7 @@ fn provider_fork_request(
     })
 }
 
-impl HarnessBroker {
+impl SessionState {
     /// Parse the optional exact historical boundary shared by preflight and admission.
     pub(crate) fn selected_fork_turn(params: &ForkSession) -> Result<Option<(&str, &str)>> {
         match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {
@@ -83,16 +88,16 @@ impl HarnessBroker {
         }
     }
 
-    /// Select the native fork source without creating the target session.
-    pub(crate) fn prepare_event_fork(
-        store: &mut crate::history::SqliteStore,
+    /// Select the source and configure the child without creating its session row.
+    pub(crate) fn select_fork(
+        store: &crate::history::SqliteStore,
         settings_cache: &crate::settings::SettingsCache,
         provider: &forge_provider_api::ProviderDescriptor,
         default_source: &str,
         params: &ForkSession,
         target: ForkTarget,
         resident: Option<(HarnessSession, Option<ResidentCheckpoint>)>,
-    ) -> Result<ForkPreparation> {
+    ) -> Result<PendingFork> {
         let configured_provider = provider.kind.as_str();
         let capability = &provider.capability;
         let source_id = params.session_id.as_deref().unwrap_or(default_source);
@@ -182,7 +187,7 @@ impl HarnessBroker {
         child.updated_at_ms = child.created_at_ms;
         child.lease_owner = None;
 
-        let storage = store.prepare_session_fork(
+        let record = store.select_session_fork(
             &source.id,
             &child,
             &creation,
@@ -207,8 +212,9 @@ impl HarnessBroker {
                     })
             }),
         )?;
-        let provider_request = storage
-            .native()
+        let provider_request = record
+            .native
+            .as_ref()
             .map(|point| provider_fork_request(&source.id, &child, point))
             .transpose()?;
         let notice = matches!(&creation, ForkCreation::Fork { .. }).then(|| ForkNotice {
@@ -216,9 +222,9 @@ impl HarnessBroker {
             parent_name: source.name,
             created_at_ms: child.created_at_ms,
         });
-        Ok(ForkPreparation {
+        Ok(PendingFork {
             child,
-            storage,
+            record,
             creation,
             notice,
             provider_request,

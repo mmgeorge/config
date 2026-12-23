@@ -4,7 +4,7 @@ use forge_harness::protocol::session::{
     ArchiveSession, ListSessions, NewSessionRequest, PinSession, ResumeSession, SessionListEntry,
     SessionPreviewRequest, SessionScope, SessionSnapshot,
 };
-use forge_test::Test;
+use forge_test::SessionFixture;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
 /// Validate exact creation settings without changing the source or workspace defaults.
 #[tokio::test]
 async fn invalid_model_selection_creates_no_session() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let count = test.store.list_session(None)?.len();
     for (model, effort, message) in [
         (Some("missing"), None, "does not offer model"),
@@ -63,7 +63,7 @@ async fn invalid_model_selection_creates_no_session() -> Result<()> {
 
 #[tokio::test]
 async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let source = &test.session;
     let configured = forge_harness::protocol::configuration::ConfigureSession::default()
         .model("mock-model")?
@@ -129,7 +129,7 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
 
 #[tokio::test]
 async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
-    let mut test = Test::new().await?;
+    let mut test = SessionFixture::builder().open().await?;
     let created = test
         .client
         .rpc(Some(&test.session), NewSessionRequest::default())

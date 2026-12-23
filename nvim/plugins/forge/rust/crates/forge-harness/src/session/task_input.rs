@@ -1,10 +1,10 @@
 //! Select pending task work from committed task state at the exchange boundary.
 
 use super::services::ExecutionServices;
-use crate::session::input::{InputOfferError, questions_block_task_work};
+use crate::session::input::{ScheduleError, questions_block_task_work};
 
-impl From<InputOfferError> for crate::error::HarnessError {
-    fn from(error: InputOfferError) -> Self {
+impl From<ScheduleError> for crate::error::HarnessError {
+    fn from(error: ScheduleError) -> Self {
         Self::External(Box::new(error))
     }
 }
@@ -16,7 +16,7 @@ pub(super) fn pending(
     services: &ExecutionServices,
     task: Option<&Task>,
     input: &InputSnapshot,
-) -> Result<Option<InputMessage>, InputOfferError> {
+) -> Result<Option<InputMessage>, ScheduleError> {
     let Some(task) = task.filter(|task| {
         matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
             && task.next_action() == TaskNextAction::Model
@@ -54,16 +54,13 @@ pub(super) fn pending(
             .observer
             .admission
             .task_source_complete(&turn.id)
-            .map_err(InputOfferError::Queue)?
+            .map_err(ScheduleError::Queue)?
         {
             return Ok(None);
         }
         (
             &continuation.id,
-            continuation
-                .work
-                .instruction()
-                .ok_or(InputOfferError::StateUnavailable)?,
+            continuation.work.instruction(),
             continuation.display.as_deref(),
             InputPurpose::TaskContinuation {
                 revision: task.revision.clone(),
@@ -97,11 +94,40 @@ pub(super) fn pending(
     ))
 }
 
+/// Prevent interrupted task startup from becoming an automatic readiness resend after recovery.
+pub(super) fn restore_delivery(
+    services: &ExecutionServices,
+) -> crate::error::Result<Option<InputUpdate>> {
+    let task = services.tasks.current()?;
+    let Some(entry) = task
+        .as_ref()
+        .and_then(|task| task.entry.as_ref())
+        .filter(|entry| entry.delivery == TaskInputDelivery::Pending)
+    else {
+        return Ok(None);
+    };
+    if services
+        .submissions
+        .latest_input(services.observer.session_id(), entry.id.as_str())?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let input = services.input.snapshot()?;
+    if input.suspended || services.input.resumed_recovery_hold(entry.id.as_str())? {
+        return Ok(None);
+    }
+    services
+        .input
+        .suspend(true, Some(entry.id.as_str()))
+        .map(Some)
+}
+
 /// Retire preexisting task copies after receipt recovery. Pending work lives on the task.
 pub(super) fn retire_queue_copies(
     services: &ExecutionServices,
-) -> Result<Option<InputUpdate>, InputOfferError> {
-    let input = services.input.snapshot().map_err(InputOfferError::Queue)?;
+) -> Result<Option<InputUpdate>, ScheduleError> {
+    let input = services.input.snapshot().map_err(ScheduleError::Queue)?;
     let copies = input
         .messages
         .iter()
@@ -119,5 +145,5 @@ pub(super) fn retire_queue_copies(
     services
         .input
         .retire_internal_input(&copies)
-        .map_err(InputOfferError::Queue)
+        .map_err(ScheduleError::Queue)
 }

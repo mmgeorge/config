@@ -137,7 +137,7 @@ pub(super) async fn apply(
                     #[derive(serde::Serialize)]
                     struct Accepted<T> {
                         #[serde(flatten)]
-                        snapshot: Option<crate::session::state::BrokerSnapshot>,
+                        snapshot: Option<crate::session::state::LiveSessionSnapshot>,
                         input_id: String,
                         accepted: bool,
                         command_result: T,

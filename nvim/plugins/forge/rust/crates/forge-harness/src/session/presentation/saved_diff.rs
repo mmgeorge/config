@@ -1,4 +1,3 @@
-use super::projection::SavedCheckpoint;
 use crate::error::{Context, Result, ensure};
 use crate::history::objects::ObjectStore;
 use crate::session::checkpoints::CheckpointRecord;
@@ -12,7 +11,67 @@ use std::{path::Path, sync::Arc};
 
 type CheckpointPair = (CheckpointRecord, CheckpointRecord, ObjectStore);
 
-pub(crate) fn capture(
+/// Immutable source of an expandable transcript comparison.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiffSource {
+    /// Inline patch and any saved workspace boundaries that can substantiate it.
+    Patch {
+        /// Captured patch text.
+        text: Arc<String>,
+        /// Original before and after records, when available.
+        checkpoint: Option<SavedCheckpoint>,
+    },
+    /// Comparison rebuilt from the two checkpoints of an indexed exchange.
+    Checkpoint(crate::history::IndexedCheckpointDiff),
+    /// File edits reported by a tool.
+    Reported(crate::history::IndexedFileChanges),
+    /// Patch in the saved plan revision.
+    PlanPatch(crate::history::IndexedPlanPatch),
+}
+
+impl DiffSource {
+    /// Load the comparison from its captured source outside the presentation lock.
+    pub(crate) async fn load(
+        self,
+        data_root: &Path,
+        reads: &forge_git::read_pool::BlockingReadPool,
+        diff: &Arc<forge_diff::engine::DiffEngine>,
+    ) -> Result<SavedDiffSource> {
+        match self {
+            Self::Patch { text, checkpoint } => {
+                let root = data_root.to_owned();
+                reads
+                    .submit_wait(text.len(), move |_| {
+                        Ok(capture(&root, checkpoint.as_ref(), text))
+                    })
+                    .await?
+                    .finish()
+                    .await
+                    .map_err(Into::into)
+            }
+            Self::Checkpoint(source) => capture_indexed(data_root, source, reads, diff).await,
+            Self::Reported(source) => {
+                capture_patch(data_root, reads, move |root| source.load(root)).await
+            }
+            Self::PlanPatch(source) => {
+                capture_patch(data_root, reads, move |root| source.load(root)).await
+            }
+        }
+    }
+}
+
+/// Saved workspace boundaries attached to an inline patch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedCheckpoint {
+    /// Session that owns both retained checkpoints.
+    pub session_id: String,
+    /// Initial checkpoint ID.
+    pub before: String,
+    /// Closing checkpoint ID.
+    pub after: String,
+}
+
+fn capture(
     data_root: &Path,
     checkpoint: Option<&SavedCheckpoint>,
     text: impl Into<Arc<String>>,
@@ -23,7 +82,7 @@ pub(crate) fn capture(
 }
 
 /// Rebuild an indexed comparison from the original retained workspace boundaries on demand.
-pub(crate) async fn capture_indexed(
+async fn capture_indexed(
     data_root: &Path,
     source: crate::history::IndexedCheckpointDiff,
     reads: &forge_git::read_pool::BlockingReadPool,
@@ -51,32 +110,15 @@ pub(crate) async fn capture_indexed(
         .map_err(Into::into)
 }
 
-/// Read the structured operations at the selected tool's saved history boundary.
-pub(crate) async fn capture_reported(
+async fn capture_patch(
     data_root: &Path,
-    source: crate::history::IndexedFileChanges,
     reads: &forge_git::read_pool::BlockingReadPool,
+    load: impl FnOnce(&Path) -> Result<String> + Send + 'static,
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
     reads
         .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            Ok(source.load(&root).map(|text| capture(&root, None, text)))
-        })
-        .await?
-        .finish()
-        .await?
-}
-
-/// Open the exact patch stream used by a saved plan result.
-pub(crate) async fn capture_plan_patch(
-    data_root: &Path,
-    source: crate::history::IndexedPlanPatch,
-    reads: &forge_git::read_pool::BlockingReadPool,
-) -> Result<SavedDiffSource> {
-    let root = data_root.to_owned();
-    reads
-        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            Ok(source.load(&root).map(|text| capture(&root, None, text)))
+            Ok(load(&root).map(|text| capture(&root, None, text)))
         })
         .await?
         .finish()

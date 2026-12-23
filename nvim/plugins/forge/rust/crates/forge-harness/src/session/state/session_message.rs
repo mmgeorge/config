@@ -1,8 +1,8 @@
 //! Route a message from one session into another session's input queue.
 //!
-//! A broker owns one session and cannot reach another session's controller. The service that owns
+//! A session state owns one session and cannot reach another session's controller. The service that owns
 //! every controller binds a route here when its registry exists, and a tool that addresses another
-//! session delivers through it. A host without a bound route, such as a standalone broker, rejects
+//! session delivers through it. A host without a bound route, such as a standalone session state, rejects
 //! delivery instead of dropping the message.
 
 use crate::error::{Context, Result};

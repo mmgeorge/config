@@ -8,8 +8,8 @@ use std::time::Duration;
 async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(root.path());
-    let failure = forge_test::provider::failed_restart();
-    let providers = forge_test::provider::MockProvider::default();
+    let failure = forge_provider_fixtures::failed_restart();
+    let providers = forge_provider_fixtures::MockProvider::default();
     providers.session(failure.provider.clone());
     let service = service_with(&providers);
     service.open_session(1, initialize(&root, "mock")).await?;
@@ -32,7 +32,7 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     .await?;
     failure.started.await?;
     let target = controller
-        .broker
+        .session_state
         .lock()
         .await
         .parent_input

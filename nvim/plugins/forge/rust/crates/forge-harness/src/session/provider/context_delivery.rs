@@ -96,7 +96,7 @@ impl ContextDelivery {
             task: sections
                 .task
                 .and_then(|task| task.pending(self.task.as_ref())),
-            // A handoff passes through unfiltered; the broker supplies it only while it is owed.
+            // A handoff passes through unfiltered; the session state supplies it only while it is owed.
             handoff: sections.handoff.cloned(),
         }
     }

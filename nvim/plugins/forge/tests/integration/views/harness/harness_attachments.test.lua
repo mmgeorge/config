@@ -5,7 +5,6 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["submit_leaves_insert_mode"] = function()
   local state = require("forge.session").harness
-  local controller = require("forge.views.harness.controller")
   state.session = { id = "composer-submit", provider = "mock" }
   state.capability = {}
   state.composer_win = vim.api.nvim_get_current_win()
@@ -13,14 +12,15 @@ T["submit_leaves_insert_mode"] = function()
   state.presentation = { capture_prompt = function()
     return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
   end }
-  controller.refresh_winbar = function() end
+  require("forge.views.harness.winbar").refresh = function() end
   require("forge.views.harness.prompt_history").record = function() end
   local host = dofile("nvim/plugins/forge/tests/support/mock_client.lua").new()
   local rpc = require("forge.rpc")
+  host:respond(rpc.harper_settings, {})
   host:respond(rpc.active.input_get, { revision = 0, messages = {}, suspended = false, execution_busy = false })
   host:defer(rpc.active.input_apply)
   require("forge.views.harness.input_state").attach(state, function() end)
-  require("forge.shared.keymap_setup").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
+  require("forge.views.harness.commands").bind(state)
 
   -- The ! flag prevents feedkeys from forcing Escape when its typeahead runs out.
   local stalled = false
