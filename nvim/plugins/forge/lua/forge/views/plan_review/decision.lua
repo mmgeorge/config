@@ -29,7 +29,7 @@ function M.open(options, callback)
     end })
   if options.draft then
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, vim.split(options.draft.text, "\n", { plain = true }))
-    require("forge.views.harness.attachment").restore(buffer, options.draft.attachments, options.draft.placement)
+    require("forge.shared.prompt.attachment").restore(buffer, options.draft.attachments, options.draft.placement)
   end
   vim.wo[window].winbar = "Enter / Ctrl-S submit · Esc cancel"
   local finished = false

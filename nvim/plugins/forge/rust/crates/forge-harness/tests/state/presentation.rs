@@ -3,11 +3,9 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    buffer::session::SessionPresentation,
-    exchange::ExchangeCollection,
-    session::state_machine::SessionPhase,
-};
+use forge_harness::session::ExchangeCollection;
+use forge_harness::session::presentation::session::SessionPresentation;
+use forge_harness::session::state_machine::SessionPhase;
 
 #[test]
 fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
@@ -81,20 +79,24 @@ fn submission_admission_rejects_stale_tokens_and_closed_lifetimes() -> Result<()
     owner.begin_submission(&document, 2, "next draft")?;
     assert_eq!(
         owner.complete_submission(&document, 2, true)?,
-        Some(forge_harness::broker::publication::SubmissionUpdate {
-            document: Some(document.0.clone()),
-            token: 2,
-            state: forge_harness::broker::publication::SendAttemptState::Accepted
-        })
+        Some(
+            forge_harness::session::state::publication::SubmissionUpdate {
+                document: Some(document.0.clone()),
+                token: 2,
+                state: forge_harness::session::state::publication::SendAttemptState::Accepted
+            }
+        )
     );
     assert!(owner.complete_submission(&document, 2, true)?.is_none());
     assert_eq!(
         owner.retract_submission(&document, 2)?,
-        Some(forge_harness::broker::publication::SubmissionUpdate {
-            document: Some(document.0.clone()),
-            token: 2,
-            state: forge_harness::broker::publication::SendAttemptState::Retracted
-        })
+        Some(
+            forge_harness::session::state::publication::SubmissionUpdate {
+                document: Some(document.0.clone()),
+                token: 2,
+                state: forge_harness::session::state::publication::SendAttemptState::Retracted
+            }
+        )
     );
     assert!(owner.retract_submission(&document, 2)?.is_none());
     owner.begin_submission(&document, 3, "pending at close")?;
@@ -159,7 +161,7 @@ fn phase_status(status: SessionPhase) -> Result<forge_buffer::block::BufferBlock
     let mut owner = SessionPresentation::new("session".into());
     owner.initialize_with_status(
         Vec::new(),
-        Some(forge_harness::timeline::StatusState {
+        Some(forge_harness::session::updates::StatusState {
             id: "session:status".into(),
             status,
             status_thoughts: false,

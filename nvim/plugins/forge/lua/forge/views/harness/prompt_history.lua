@@ -5,7 +5,7 @@ local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local keymap_setup = require("forge.shared.keymap_setup")
-local attachment = require("forge.views.harness.attachment")
+local attachment = require("forge.shared.prompt.attachment")
 
 ---@return ForgeHarnessPresentationState
 local function state() return session.harness end

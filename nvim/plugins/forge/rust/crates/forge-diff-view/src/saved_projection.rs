@@ -1,6 +1,5 @@
 //! Shared multi-file saved diffs retain canonical sources and demand each body independently.
 
-use forge_diff::source::DocumentPair;
 use crate::file_header::FileChange;
 use crate::navigation::FileNavigation;
 use crate::presentation::{
@@ -19,11 +18,12 @@ use forge_buffer::{
     text::BufferText,
     width::LayoutWidth,
 };
-use forge_diff::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
 use forge_diff::engine::{DiffEngine, EngineError};
 use forge_diff::patch::{PatchFile, PatchHunk, UnifiedPatch};
 use forge_diff::saved_source::SavedDiffSource;
-use forge_syntax::source::{SourceSide};
+use forge_diff::source::DocumentPair;
+use forge_diff::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
+use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
 use sha2::{Digest, Sha256};
@@ -159,80 +159,51 @@ pub struct SavedFileAnalysis {
     pub diagnostic: Option<String>,
 }
 
-impl crate::view::source::ComparisonSource for SavedDiffProjection {
-    type Key = str;
-    type Error = std::convert::Infallible;
-
-    fn content(&self, key: &str) -> Result<Option<crate::view::source::Comparison>, Self::Error> {
-        let Some(file) = self.file.iter().find(|file| file.key == key) else {
-            return Ok(None);
-        };
-        Ok(match file.content.as_ref() {
-            SavedFileContent::Source {
-                source,
-                projection: None,
-                ..
-            } => Some(crate::view::source::Comparison {
-                source: source.clone(),
-                line_offset: 0,
-                language: None,
-                matching: crate::view::source::Matching::Lines,
-            }),
-            _ => None,
-        })
-    }
-}
-
-impl crate::view::anchor::EvidenceLookup for SavedDiffProjection {
-    type Anchor = str;
-    type Target = str;
-
-    fn resolve(&self, path: &str) -> crate::view::anchor::UniqueMatch<&str> {
-        crate::view::anchor::UniqueMatch::unique(
-            self.file
-                .iter()
-                .filter(|file| file.path == path)
-                .map(|file| file.key.as_str()),
-        )
-    }
-}
-
 impl SavedDiffProjection {
     /// Display complete file pairs without first converting them to a unified patch.
     pub fn from_pairs(
-        pairs: Vec<(String, String, DocumentPair<forge_syntax::source::SourceVersion>)>,
+        pairs: Vec<(
+            String,
+            String,
+            DocumentPair<forge_syntax::source::SourceVersion>,
+        )>,
         hide_rename_references: bool,
     ) -> Self {
-        let file = pairs.into_iter().enumerate().map(|(index, (old, new, source))| {
-            let change = if source.old().text() == source.new_side().text() {
-                FileChange::Unchanged
-            } else {
-                FileChange::Modified
-            };
-            Arc::new(SavedFileProjection {
-                key: format!("{index}:{:x}", Sha256::digest(format!("{old}\0{new}"))),
-                display_path: format!("{old} → {new}"),
-                path: new.clone(),
-                navigation: Arc::new(FileNavigation::from_paths(old, new)),
-                metadata: Vec::new(),
-                change,
-                counts: None,
-                expanded: index == 0,
-                expansion: None,
-                restore_rows: 0,
-                formatted: Default::default(),
-                content: Arc::new(SavedFileContent::Source {
-                    source,
-                    projection: None,
-                    diagnostic: None,
-                }),
+        let file = pairs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (old, new, source))| {
+                let change = if source.old().text() == source.new_side().text() {
+                    FileChange::Unchanged
+                } else {
+                    FileChange::Modified
+                };
+                Arc::new(SavedFileProjection {
+                    key: format!("{index}:{:x}", Sha256::digest(format!("{old}\0{new}"))),
+                    display_path: format!("{old} → {new}"),
+                    path: new.clone(),
+                    navigation: Arc::new(FileNavigation::from_paths(old, new)),
+                    metadata: Vec::new(),
+                    change,
+                    counts: None,
+                    expanded: index == 0,
+                    expansion: None,
+                    restore_rows: 0,
+                    formatted: Default::default(),
+                    content: Arc::new(SavedFileContent::Source {
+                        source,
+                        projection: None,
+                        diagnostic: None,
+                    }),
+                })
             })
-        }).collect();
+            .collect();
         Self {
             text: Arc::new(String::new()),
             file,
             options: DiffViewOptions {
-                compact_context: true, hide_rename_references,
+                compact_context: true,
+                hide_rename_references,
                 ..Default::default()
             },
         }
@@ -330,8 +301,16 @@ impl SavedDiffProjection {
                 Err(diagnostic) => SavedFileContent::Raw {
                     diagnostic,
                     // Patch rows borrow the exact source bytes after the unified diff sign.
-                    coordinates: patch.hunk.iter().flat_map(|hunk| &hunk.row)
-                        .map(|row| (row.text.as_ptr() as usize - source.text.as_ptr() as usize, row.coordinates()))
+                    coordinates: patch
+                        .hunk
+                        .iter()
+                        .flat_map(|hunk| &hunk.row)
+                        .map(|row| {
+                            (
+                                row.text.as_ptr() as usize - source.text.as_ptr() as usize,
+                                row.coordinates(),
+                            )
+                        })
                         .collect(),
                     source: patch.source_range.clone(),
                     offset: patch.source_range.start,
@@ -462,10 +441,19 @@ impl SavedDiffProjection {
     }
 
     /// Return immutable source input only until its native analysis has been installed.
-    pub fn pending_source(&self, key: &str) -> Option<DocumentPair<forge_syntax::source::SourceVersion>> {
-        use crate::view::source::ComparisonSource;
-        let Ok(content) = self.content(key);
-        content.map(|comparison| comparison.source)
+    pub fn pending_source(
+        &self,
+        key: &str,
+    ) -> Option<DocumentPair<forge_syntax::source::SourceVersion>> {
+        let file = self.file.iter().find(|file| file.key == key)?;
+        match file.content.as_ref() {
+            SavedFileContent::Source {
+                source,
+                projection: None,
+                ..
+            } => Some(source.clone()),
+            _ => None,
+        }
     }
 
     pub fn path(&self, key: &str) -> Option<&str> {
@@ -477,11 +465,9 @@ impl SavedDiffProjection {
 
     /// Resolve an unambiguous captured file path when adopting an existing timeline heading.
     pub fn key_for_path(&self, path: &str) -> Option<&str> {
-        use crate::view::anchor::{EvidenceLookup, UniqueMatch};
-        match self.resolve(path) {
-            UniqueMatch::Attached(key) => Some(key),
-            _ => None,
-        }
+        let mut matches = self.file.iter().filter(|file| file.path == path);
+        let file = matches.next()?;
+        matches.next().is_none().then_some(file.key.as_str())
     }
 
     /// Acquire cached diff and syntax analysis for one immutable file outside document locks.
@@ -520,7 +506,9 @@ impl SavedDiffProjection {
             after = new;
             diagnostic = syntax_diagnostic;
         }
-        let analysis = source.prepare(&diff, [before.as_ref(), after.as_ref()]).analyze_one(priority)
+        let analysis = source
+            .prepare(&diff, [before.as_ref(), after.as_ref()])
+            .analyze_one(priority)
             .await?;
         let projection = SourceDiffProjection::new(analysis, before, after, Default::default())
             .with_inline_replacements();
@@ -685,7 +673,7 @@ impl SavedDiffProjection {
                 if projection.options() != self.options {
                     **projection = projection.reconfigure(self.options)?;
                 }
-                use crate::view::projection::PageCursor;
+
                 let mut page = projection.prepare(limits)?;
                 while file.restore_rows != 0
                     && page.more
@@ -915,8 +903,15 @@ impl SavedDiffProjection {
                     } => {
                         let before = source.old().newline().has_final_newline;
                         let after = source.new_side().newline().has_final_newline;
-                        if before != after && !source.old().bytes().is_empty() && !source.new_side().bytes().is_empty() {
-                            let note = if after { "Final newline added" } else { "Final newline removed" };
+                        if before != after
+                            && !source.old().bytes().is_empty()
+                            && !source.new_side().bytes().is_empty()
+                        {
+                            let note = if after {
+                                "Final newline added"
+                            } else {
+                                "Final newline removed"
+                            };
                             frame.block.push(BufferBlock {
                                 id: BlockId(format!("{prefix}:newline")),
                                 text: BufferText::from_rows([note])?,
@@ -942,7 +937,11 @@ impl SavedDiffProjection {
                                 .block
                                 .extend(projection.render(&prefix, |element, block| {
                                     if let SourceDiffElement::Row(row) = &element {
-                                        file.navigation.attach_source(block, row, projection.analysis());
+                                        file.navigation.attach_source(
+                                            block,
+                                            row,
+                                            projection.analysis(),
+                                        );
                                     }
                                     if let SourceDiffElement::Declaration(signature) = element {
                                         attach_target_map(
@@ -968,24 +967,28 @@ impl SavedDiffProjection {
                         body.render(&presenter, &prefix, &file.navigation, &mut frame.block)?;
                     }
                     SavedFileContent::Raw {
-                        diagnostic, row, coordinates, ..
+                        diagnostic,
+                        row,
+                        coordinates,
+                        ..
                     } => {
                         if self.options != DiffViewOptions::default() {
                             frame.block.push(unclassified_source(&prefix, diagnostic)?);
                         }
                         for (index, batch) in row.chunks(128).enumerate() {
-                            let mut block = BufferBlock {
-                                id: BlockId(format!("{prefix}:raw:{index}")),
-                                text: BufferText::from_rows(
-                                    batch.iter().map(|range| {
+                            let mut block =
+                                BufferBlock {
+                                    id: BlockId(format!("{prefix}:raw:{index}")),
+                                    text: BufferText::from_rows(batch.iter().map(|range| {
                                         self.text[range.clone()].trim_end_matches('\r')
-                                    }),
-                                )?,
-                                metadata: BlockMetadata::default(),
-                            };
+                                    }))?,
+                                    metadata: BlockMetadata::default(),
+                                };
                             for (physical, range) in batch.iter().enumerate() {
                                 let start = range.start + 1;
-                                let Ok(index) = coordinates.binary_search_by_key(&start, |&(offset, _)| offset) else {
+                                let Ok(index) =
+                                    coordinates.binary_search_by_key(&start, |&(offset, _)| offset)
+                                else {
                                     continue;
                                 };
                                 let coordinate = coordinates[index].1;
@@ -996,8 +999,13 @@ impl SavedDiffProjection {
                                 } else {
                                     continue;
                                 };
-                                file.navigation.bind(&mut block, physical, side, line,
-                                    self.text[start..range.end].trim_end_matches('\r'));
+                                file.navigation.bind(
+                                    &mut block,
+                                    physical,
+                                    side,
+                                    line,
+                                    self.text[start..range.end].trim_end_matches('\r'),
+                                );
                             }
                             frame.block.push(block);
                         }
@@ -1103,12 +1111,14 @@ impl SavedFileProjection {
             };
         }
         if cache.rows != rows || cache.blocks.is_empty() {
-            let (overlap, blocks) = projection.render_from(prefix, cache.rows, |element, block| {
-                if let SourceDiffElement::Row(row) = element {
-                    self.navigation.attach_source(block, row, projection.analysis());
-                }
-                Ok(())
-            })?;
+            let (overlap, blocks) =
+                projection.render_from(prefix, cache.rows, |element, block| {
+                    if let SourceDiffElement::Row(row) = element {
+                        self.navigation
+                            .attach_source(block, row, projection.analysis());
+                    }
+                    Ok(())
+                })?;
             let retained = cache
                 .blocks
                 .len()
@@ -1170,9 +1180,8 @@ impl SavedPatchBody {
             let hunk = self.hunk.last_mut().expect("pending hunk has display rows");
             let row = &hunk.display.rows[hunk.visible_rows];
             let length = row.text.len() + 1;
-            let row_decorations = 1
-                + row.comparison.spans.len()
-                + row.comparison.inline.as_ref().map_or(0, Vec::len);
+            let row_decorations =
+                1 + row.comparison.spans.len() + row.comparison.inline.as_ref().map_or(0, Vec::len);
             if rows > 0
                 && (bytes + length > limits.text_bytes
                     || decorations + row_decorations > limits.decorations)

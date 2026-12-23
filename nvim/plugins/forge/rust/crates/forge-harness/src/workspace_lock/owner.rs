@@ -118,7 +118,7 @@ impl RepositoryReservation {
         access: RepositoryAccess,
         source_lock: SourceLock,
     ) -> Result<Self, RepositoryAccessError> {
-        let state = crate::storage::state::StateLease::open(root)
+        let state = crate::history::state::StateLease::open(root)
             .map_err(|error| RepositoryAccessError::State(error.into()))?;
         let workspace = Arc::new(canonical_workspace(workspace)?);
         let identity = workspace
@@ -126,7 +126,7 @@ impl RepositoryReservation {
             .ok_or(RepositoryAccessError::Unavailable(
                 "repository identity is not valid UTF-8",
             ))?;
-        let key = crate::plan::digest(identity.as_bytes());
+        let key = crate::session::planning::digest(identity.as_bytes());
         std::fs::create_dir_all(directory).map_err(|source| RepositoryAccessError::Io {
             path: directory.to_owned(),
             source,
@@ -148,7 +148,7 @@ impl RepositoryReservation {
                 "incompatible repository operation storage; run :ForgeHistoryClear before starting Harness",
             ));
         }
-        let operations = crate::storage::state::directory(root).join("repository-operations");
+        let operations = crate::history::state::directory(root).join("repository-operations");
         RepositoryJournal::recover_at(&operations, directory, &key, &workspace)?;
         let file = lock_file(&directory.join(format!("{key}.lock")))?;
         lock(&file, &workspace, source_lock)?;
@@ -522,7 +522,7 @@ pub(crate) fn lock_check_config(config_directory: &Path) -> crate::error::Result
     };
     let directory = reservation_directory()?;
     std::fs::create_dir_all(&directory)?;
-    let key = crate::plan::digest(identity.as_bytes());
+    let key = crate::session::planning::digest(identity.as_bytes());
     let file = lock_file(&directory.join(format!("{key}.check-config.lock")))?;
     lock(&file, config_directory, SourceLock::Exclusive)?;
     Ok(file)
@@ -580,7 +580,7 @@ fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
             continue;
         }
         crate::error::ensure!(
-            !crate::storage::layout::is_link(&path)?,
+            !crate::history::layout::is_link(&path)?,
             "retired repository storage is a symlink or junction: {}",
             path.display()
         );
@@ -697,12 +697,12 @@ mod tests {
         let worker = execution.process_owner();
         drop(execution);
         drop(first);
-        assert!(!crate::storage::state::clear(first_root.path())?.current_cleared);
+        assert!(!crate::history::state::clear(first_root.path())?.current_cleared);
         drop(worker);
-        let cleared = crate::storage::state::clear(first_root.path())?;
+        let cleared = crate::history::state::clear(first_root.path())?;
         assert!(cleared.current_cleared, "{cleared:?}");
         let identity = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
+        let key = crate::session::planning::digest(identity.to_str().unwrap().as_bytes());
         let journal = directory.path().join(format!("{key}.operations"));
         std::fs::create_dir_all(&journal)?;
         std::fs::write(
@@ -723,7 +723,7 @@ mod tests {
             SourceLock::Shared,
         )?;
         assert!(
-            crate::storage::state::directory(second_root.path())
+            crate::history::state::directory(second_root.path())
                 .join("repository-operations")
                 .is_dir()
         );
@@ -869,12 +869,12 @@ mod tests {
             RepositoryAccess::Write,
         )?;
         let canonical = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(canonical.to_str().unwrap().as_bytes());
+        let key = crate::session::planning::digest(canonical.to_str().unwrap().as_bytes());
         let record = directory
             .path()
             .join("harness")
             .join("state")
-            .join(format!("v{}", crate::storage::state::VERSION))
+            .join(format!("v{}", crate::history::state::VERSION))
             .join("repository-operations")
             .join(format!("{key}.operations"))
             .join(format!("{}.json", root.id));

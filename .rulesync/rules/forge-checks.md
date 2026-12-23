@@ -3,7 +3,7 @@ targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
   - 'nvim/plugins/forge/rust/crates/forge-checks/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-check-adapters/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-harness/src/checks/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-harness/tests/**/checks.rs'
   - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/**/*checks.rs'
   - 'nvim/plugins/forge/rust/tests/explicit-checks.nu'

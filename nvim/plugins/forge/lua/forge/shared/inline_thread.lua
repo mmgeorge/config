@@ -121,7 +121,7 @@ end
 ---@param window integer
 ---@return boolean
 function M.jump(window)
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   if comments.suggestion_at_cursor(window) then return false end
   local message = comments.message_at_cursor(window)
   if not message then return false end

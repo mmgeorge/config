@@ -16,10 +16,11 @@ forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+forge-exchange = { workspace = true }
 async-trait = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-checks = { workspace = true }
-forge-harness-storage = { workspace = true }
+forge-history = { workspace = true }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
 forge-shell = { workspace = true }
 forge-test = { workspace = true }

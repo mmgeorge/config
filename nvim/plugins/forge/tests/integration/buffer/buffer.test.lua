@@ -266,7 +266,7 @@ T["document_host_generation"] = function()
     } }
     request:reply({ title = "HEAD", object = "HEAD", revision = "HEAD", snapshot = snapshot, more = false })
   end)
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local source = require("forge.source_document")
   local parent = status.open({ workspace = vim.fn.getcwd() })
   wait_until(function() return parent.replica.status == "Applied" and not parent.request_active end,

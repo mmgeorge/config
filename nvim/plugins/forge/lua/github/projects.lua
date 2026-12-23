@@ -1,6 +1,8 @@
 local InputPicker = require("forge.shared.input_picker")
 local rpc = require("forge.rpc")
 local M = {}
+local pending_changes
+local submit_changes
 
 ---@class GithubProjectRow
 ---@field id string
@@ -17,6 +19,11 @@ local M = {}
 ---@field loading? table
 ---@field picker? ForgeInputPicker
 ---@field failure? string
+---@field uncertain? GithubProjectEdit
+
+---@class GithubProjectEdit
+---@field change ForgeGithubProjectChange
+---@field baseline? string|string[]
 
 ---@class GithubProjectDocument : GithubFieldDocument
 ---@field projects? GithubProjectState
@@ -42,6 +49,9 @@ end
 -- GitHub may return selected IDs in a different order than the options.
 local function changed(field, value, previous)
   previous = previous or field.value
+  if field.kind == "number" and tonumber(value) and tonumber(previous) then
+    return tonumber(value) ~= tonumber(previous)
+  end
   if field.kind ~= "multi_select" then return value ~= (previous or "") end
   previous = previous or {}
   if #previous ~= #value then return true end
@@ -51,6 +61,69 @@ local function changed(field, value, previous)
     if not selected[id] then return true end
   end
   return false
+end
+
+local function same_value(field, left, right)
+  if left == nil or right == nil then return left == right end
+  return not changed(field, left, right)
+end
+
+local function project_change(document, edit, mode, finish)
+  rpc.github.issue_document({
+    operation = "project_change", repository = document.repository, number = document.number,
+    change = edit.change, baseline = edit.baseline, mode = mode,
+  }, finish)
+end
+
+local function confirm_edit(state, edit, item_id)
+  local change = edit.change
+  for _, project in ipairs(state.list) do
+    if project.id == change.project_id then
+      if change.field_id then
+        for _, field in ipairs(project.fields) do
+          if field.id == change.field_id then
+            local id = field_id(project, field)
+            field.value = change.value
+            local desired = change.value or (field.kind == "multi_select" and {} or "")
+            if same_value(field, state.values[id], desired) then state.values[id] = nil end
+            return
+          end
+        end
+      else
+        local added = change.action == "add"
+        if state.membership[project.id] == added then state.membership[project.id] = nil end
+        project.item_id = added and item_id or nil
+        if not added then
+          for _, field in ipairs(project.fields) do field.value = nil end
+        end
+        return
+      end
+    end
+  end
+end
+
+local function confirms_item(result, change)
+  return type(result) == "table" and type(result.item_id) == "string" and result.item_id ~= ""
+    and (change.item_id == nil or change.item_id == result.item_id)
+end
+
+local function reconcile_edit(document, state, current, finish)
+  local edit = state.uncertain
+  project_change(document, edit, "reconcile", function(result, failure, details)
+    if not current() then return end
+    local code = details and details.code
+    if code == "project_change_unchanged" then
+      state.uncertain = nil
+      return finish()
+    end
+    if code == "project_change_conflict" then state.uncertain = nil end
+    if failure or not confirms_item(result, edit.change) then
+      return finish(failure or "GitHub did not confirm the project item.")
+    end
+    state.uncertain = nil
+    confirm_edit(state, edit, result.item_id)
+    finish()
+  end)
 end
 
 local function project_choices(state)
@@ -83,9 +156,18 @@ local function merge(state, result)
       if state.values[id] and (type(state.values[id]) == "table") ~= (field.kind == "multi_select") then
         return false
       end
-      if state.values[id] and changed(field, state.values[id]) then
+      if state.values[id] then
         if old.item_id and old.item_id ~= project.item_id then return false end
-        values[id] = state.values[id]
+        if changed(field, state.values[id]) then
+          local baseline
+          for _, previous_field in ipairs(old.fields) do
+            if previous_field.id == field.id then baseline = previous_field break end
+          end
+          if not baseline or baseline.kind ~= field.kind or not same_value(field, field.value, baseline.value) then
+            return false
+          end
+          values[id] = state.values[id]
+        end
       end
     end
   end
@@ -103,8 +185,11 @@ function M.load(document, redraw)
   if not document.repository or not document.number or document.project_saving then return end
   local request = { operation = "projects", repository = document.repository, number = document.number }
   state.loading = request
-  rpc.github.issue_document(request, function(result, failure)
-    if not document.active or document.projects ~= state or state.loading ~= request then return end
+  local function current()
+    return document.active and document.projects == state and state.loading == request
+  end
+  local function receive(result, failure)
+    if not current() then return end
     state.loading = nil
     if failure or type(result) ~= "table" or not result.content_id or type(result.projects) ~= "table" then
       state.failure = failure or "Missing GitHub projects"
@@ -122,7 +207,15 @@ function M.load(document, redraw)
       picker:set_items(items, state.failure and "Could not load projects" or nil)
     end
     redraw()
-  end)
+  end
+  if state.uncertain then
+    reconcile_edit(document, state, current, function(failure)
+      if failure then return receive(nil, failure) end
+      rpc.github.issue_document(request, receive)
+    end)
+  else
+    rpc.github.issue_document(request, receive)
+  end
 end
 
 local function row(id, label, value, dirty)
@@ -274,7 +367,7 @@ end
 ---@return boolean
 function M.dirty(document)
   local state = document.projects
-  return state ~= nil and (next(state.membership) ~= nil or next(state.values) ~= nil)
+  return state ~= nil and (state.uncertain ~= nil or next(state.membership) ~= nil or next(state.values) ~= nil)
 end
 
 ---@param document GithubProjectDocument
@@ -296,11 +389,38 @@ function M.save(document, done, selection)
   local state = document.projects
   if not state or not M.dirty(document) then return done(true) end
   if document.project_saving or not document.active then return done(false) end
-  if state.failure then
+  if state.uncertain and selection then return done(false) end
+  if state.failure and not state.uncertain then
     document.notice(state.failure)
     return done(false)
   end
   document.project_saving, state.loading = true, nil
+  local function current()
+    return document.active and document.projects == state
+  end
+  local function finish(failure)
+    document.project_saving = nil
+    if failure and failure:find("INSUFFICIENT_SCOPES", 1, true) then
+      failure = "Project changes remain local. Grant project access with gh auth refresh -h "
+        .. document.repository.hostname .. " -s project"
+    end
+    if failure then document.notice(failure) end
+    state.redraw()
+    done(failure == nil)
+  end
+  local function save_pending()
+    local changes = pending_changes(state, selection)
+    submit_changes(document, state, changes, current, finish)
+  end
+  if not state.uncertain then return save_pending() end
+  reconcile_edit(document, state, current, function(failure)
+    state.failure = failure
+    if failure then return finish(failure) end
+    save_pending()
+  end)
+end
+
+pending_changes = function(state, selection)
   local changes = {}
   for _, project in ipairs(state.list) do
     local wanted = state.membership[project.id]
@@ -316,16 +436,10 @@ function M.save(document, done, selection)
       end
     end
   end
-  local function finish(failure)
-    document.project_saving = nil
-    if failure and failure:find("INSUFFICIENT_SCOPES", 1, true) then
-      failure = "Project changes remain local. Grant project access with gh auth refresh -h "
-        .. document.repository.hostname .. " -s project"
-    end
-    if failure then document.notice(failure) end
-    state.redraw()
-    done(failure == nil)
-  end
+  return changes
+end
+
+submit_changes = function(document, state, changes, current, finish)
   -- Each confirmed add supplies the item identity for its following field writes.
   -- Advance just that baseline so retries skip every confirmed step.
   local function submit(index)
@@ -338,25 +452,21 @@ function M.save(document, done, selection)
     ---@type ForgeGithubProjectChange
     local change = { action = step.action, content_id = state.content_id, project_id = project.id,
       item_id = project.item_id, field_id = field and field.id, kind = field and field.kind, value = step.value }
-    rpc.github.issue_document({ operation = "project_change", repository = document.repository, change = change },
-      function(result, failure)
-        if not document.active or document.projects ~= state then return end
-        if failure or type(result) ~= "table" or not result.item_id
-          or project.item_id and result.item_id ~= project.item_id then
-          return finish(failure or "GitHub did not confirm the project item.")
+    local edit = { change = change, baseline = field and field.value }
+    project_change(document, edit, "apply", function(result, failure, details)
+      if not current() then return end
+      if failure or not confirms_item(result, change) then
+        local code = details and details.code
+        if code == "project_change_conflict" then
+          state.failure = failure
+        elseif code ~= "project_change_not_started" then
+          state.uncertain = edit
         end
-        if field then
-          field.value = step.value
-          state.values[field_id(project, field)] = nil
-        else
-          state.membership[project.id] = nil
-          project.item_id = step.action == "add" and result.item_id or nil
-          if not project.item_id then
-            for _, entry in ipairs(project.fields) do entry.value = nil end
-          end
-        end
-        submit(index + 1)
-      end)
+        return finish(failure or "GitHub did not confirm the project item.")
+      end
+      confirm_edit(state, edit, result.item_id)
+      submit(index + 1)
+    end)
   end
   submit(1)
 end

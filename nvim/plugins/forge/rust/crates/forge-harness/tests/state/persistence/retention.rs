@@ -1,14 +1,11 @@
 //! Check that reclamation never discards live history, check evidence or recoverable drafts.
 use super::session;
 use forge_harness::error::Result;
-use forge_harness::{
-    checkpoint::{CheckpointFile, CheckpointRecord},
-    checks::{CheckRun, CheckState},
-    session::SessionStore,
-    storage::{SqliteStore, objects, prune_history as reclaim, state},
-    timeline::TimelineOwner,
-};
-use forge_harness_storage::artifact::record::{artifact_get, artifact_put, checkpoint_manifest};
+use forge_harness::history::{SqliteStore, objects, prune_history as reclaim, state};
+use forge_harness::session::checkpoints::{CheckpointFile, CheckpointRecord};
+use forge_harness::session::checks::{CheckRun, CheckState};
+use forge_harness::session::updates::TimelineOwner;
+use forge_history::artifact::record::{artifact_get, artifact_put, checkpoint_manifest};
 use serde::Serialize;
 use std::{
     fs,
@@ -17,7 +14,7 @@ use std::{
 
 #[test]
 fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
-    use forge_harness::task::Task;
+    use forge_harness::session::tasks::Task;
 
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
@@ -56,14 +53,15 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
         ..baseline
     })?;
     let mut snapshot = (*Task::goal("Finish".into(), Default::default(), 1)).clone();
-    let forge_harness::task::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow else {
+    let forge_harness::session::tasks::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow
+    else {
         unreachable!()
     };
     goal.observed_checkpoint = Some(goal_id.clone());
     let task = Task::try_from(snapshot)?;
     let mut connection = rusqlite::Connection::open(state::database(root.path()))?;
     let transaction = connection.transaction()?;
-    forge_harness_storage::session::row::set_task(&transaction, "goal", Some(&task), 2)?;
+    forge_history::session::row::set_task(&transaction, "goal", Some(&task), 2)?;
     transaction.commit()?;
     drop(connection);
     store.save_plan(&super::draft("live-plan", "live-task")?)?;
@@ -89,8 +87,8 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
 #[test]
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    use forge_harness_storage::retention::objects::{WorkflowObjects, reclaim_idle_objects};
-    use forge_harness_storage::{Result, ensure};
+    use forge_history::retention::objects::{WorkflowObjects, reclaim_idle_objects};
+    use forge_history::{Result, ensure};
     struct NoWorkflows;
     impl WorkflowObjects for NoWorkflows {
         fn task_report(_: &str) -> Result<Option<String>> {
@@ -229,7 +227,7 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     drop(objects);
     let error = reclaim(root.path()).unwrap_err();
     assert!(
-        forge_harness::storage::distinct_cause_message(&error).contains("object digest mismatch")
+        forge_harness::history::distinct_cause_message(&error).contains("object digest mismatch")
     );
     assert!(orphan.is_file());
     fs::write(&manifest_path, original)?;
@@ -249,7 +247,7 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
 
 #[test]
 fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result<()> {
-    use forge_harness_storage::notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite};
+    use forge_history::notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite};
 
     let root = tempfile::tempdir()?;
     let bytes = b"body retained by two sessions";
@@ -279,7 +277,10 @@ fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result
         )?;
     }
     transaction.commit()?;
-    let path = path(root.path(), &forge_harness::plan::digest(bytes))?;
+    let path = path(
+        root.path(),
+        &forge_harness::session::planning::digest(bytes),
+    )?;
     drop(database);
     store.delete_session("first")?;
     drop(store);
@@ -401,7 +402,7 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     });
     run.commands.push(command);
     assert!(
-        forge_harness_storage::check::runtime::event_check_write(
+        forge_history::check::runtime::event_check_write(
             &mut connection,
             &objects,
             |_, _| Ok(()),
@@ -448,7 +449,7 @@ fn check_run(id: &str, owner: TimelineOwner, checkpoint: &str) -> CheckRun {
     }
 }
 
-fn command(checkpoint: &str) -> forge_harness::checks::CommandCheck {
+fn command(checkpoint: &str) -> forge_harness::session::checks::CommandCheck {
     let mut command = forge_exchange::test_support::command_check("command");
     command.command = "fixture-command".into();
     command.evidence = Some(forge_exchange::checks::evidence::CheckEvidence {

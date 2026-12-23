@@ -6,12 +6,12 @@ use forge_buffer::{
     patch::{BufferPatch, BufferSnapshot},
     width::WidthProfile,
 };
-use forge_harness::buffer::{
+use forge_harness::error::{Context, Result};
+use forge_harness::session::presentation::{
     NodeAction, NodeRequest,
     projection::TranscriptAction,
     session::{PresentationOpen, PresentationReply, PresentationRequest, PresentationSync},
 };
-use forge_harness::error::{Context, Result};
 use forge_harness_service::{DocumentReply, HarnessService};
 use forge_test::Test;
 use std::sync::Arc;
@@ -80,7 +80,8 @@ impl Transcript {
             path: path.into(),
             source: Some(source.into()),
             applied: None,
-        }).await?;
+        })
+        .await?;
         self.highlight().await
     }
 
@@ -166,7 +167,12 @@ impl Transcript {
         Ok(())
     }
 
-    pub async fn activate(&self, frame: &BufferSnapshot, block: &str, sequence: u64) -> Result<TranscriptAction> {
+    pub async fn activate(
+        &self,
+        frame: &BufferSnapshot,
+        block: &str,
+        sequence: u64,
+    ) -> Result<TranscriptAction> {
         let leaf = frame
             .block
             .iter()
@@ -198,8 +204,16 @@ impl Transcript {
     }
 
     /// Follow the exact child action exposed by a historical or live timeline row.
-    pub async fn follow_child(&self, action: TranscriptAction, sequence: u64) -> Result<BufferSnapshot> {
-        let TranscriptAction::AgentExchange { session_id, exchange_id } = action else {
+    pub async fn follow_child(
+        &self,
+        action: TranscriptAction,
+        sequence: u64,
+    ) -> Result<BufferSnapshot> {
+        let TranscriptAction::AgentExchange {
+            session_id,
+            exchange_id,
+        } = action
+        else {
             forge_harness::bail!("expected a child transcript action")
         };
         self.call(PresentationRequest::SelectAgent {
@@ -207,7 +221,8 @@ impl Transcript {
             sequence,
             run_id: Some(session_id),
             exchange_id: Some(exchange_id),
-        }).await?;
+        })
+        .await?;
         self.snapshot().await
     }
 

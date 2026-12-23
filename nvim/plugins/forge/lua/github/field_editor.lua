@@ -79,7 +79,7 @@ function M.load_projects(document)
   projects.load(document, function()
     if not document.active or not vim.api.nvim_buf_is_valid(document.replica.buffer) then return end
     local view = document.thread and document.thread.view or document.local_comment_view
-    if view then require("forge.draft_comments").redraw(view) end
+    if view then require("forge.views.review.draft_comments").redraw(view) end
     if document.sidebar then
       sidebar.schedule(document)
       if document.thread then
@@ -618,7 +618,7 @@ function M.bind(document, actions)
   actions.next_field = function() move(1) end
   actions.previous_field = function() move(-1) end
   document.field_actions = vim.tbl_extend("keep", actions, {
-    sync = function() require("forge.review_document").save(document) end,
+    sync = function() require("forge.views.review.document").save(document) end,
   })
   local bindings = keymap_setup.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
   return bindings

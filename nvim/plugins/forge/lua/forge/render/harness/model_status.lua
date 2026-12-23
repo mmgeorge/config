@@ -1,5 +1,5 @@
 local M = {}
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 local speed_icon = { fast = "󱐌", ultrafast = "󱐋" }
 
 ---Use the same provider labels and thinking defaults in the timeline and prompt borders.

@@ -4,22 +4,24 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::projects::{FieldValue as ObservedValue, Projects};
 use super::review_mutation::invalid;
 use super::{
     ApiRequest, ApiResponse, GithubClient, GraphQuery, GraphResponse, MutationVariables,
     NodeVariables, remote_result,
 };
 use crate::model::GithubRepositoryId;
+use crate::queue::{RemoteOperation, RemoteScope};
 use crate::remote::RemoteFailure;
 
 const TARGET: &str = "query($id: ID!) {
   node(id: $id) {
-    ... on Issue { id repository { nameWithOwner } }
-    ... on PullRequest { id repository { nameWithOwner } }
+    ... on Issue { id number repository { nameWithOwner } }
+    ... on PullRequest { id number repository { nameWithOwner } }
     ... on ProjectV2Item {
       id project { id }
-      content { ... on Issue { id repository { nameWithOwner } }
-                ... on PullRequest { id repository { nameWithOwner } } }
+      content { ... on Issue { id number repository { nameWithOwner } }
+                ... on PullRequest { id number repository { nameWithOwner } } }
     }
   }
 }";
@@ -63,6 +65,25 @@ enum FieldValue {
 }
 
 impl FieldValue {
+    fn matches(&self, observed: Option<&ObservedValue>) -> bool {
+        match (self, observed) {
+            (Self::Number(wanted), Some(ObservedValue::Scalar(value))) => {
+                value.parse::<f64>().ok() == Some(*wanted)
+            }
+            (
+                Self::Text(wanted)
+                | Self::Date(wanted)
+                | Self::SingleSelectOptionId(wanted)
+                | Self::IterationId(wanted),
+                Some(ObservedValue::Scalar(value)),
+            ) => wanted == value,
+            (Self::MultiSelectOptionIds(wanted), Some(ObservedValue::Multiple(value))) => {
+                wanted.iter().collect::<HashSet<_>>() == value.iter().collect::<HashSet<_>>()
+            }
+            _ => false,
+        }
+    }
+
     fn parse(kind: Kind, value: SubmittedValue) -> Result<Self, &'static str> {
         use SubmittedValue::{Options, Scalar};
         match (kind, value) {
@@ -209,6 +230,20 @@ impl TryFrom<ChangeRequest> for ProjectChange {
     }
 }
 
+/// Result established by the remote receipt or by observing the target.
+#[derive(Debug, PartialEq)]
+pub enum ProjectEditOutcome {
+    /// The intended change already holds.
+    Applied {
+        /// Current item ID, or former ID when removing it.
+        item_id: String,
+    },
+    /// The previous state still holds.
+    Unchanged,
+    /// The item or field differs from both the intended and previous state.
+    Conflict,
+}
+
 /// The item GitHub confirmed for this change, including the former item on removal.
 #[derive(Debug, Serialize)]
 pub struct ProjectChangeResult {
@@ -258,6 +293,7 @@ struct Repository {
 #[derive(Deserialize)]
 struct Subject {
     id: String,
+    number: u64,
     repository: Repository,
 }
 
@@ -280,16 +316,12 @@ struct Receipt {
 }
 
 impl GithubClient {
-    /// Verify the content's repository and current membership before sending one project edit.
-    ///
-    /// A lost or mismatched response after dispatch leaves the write unconfirmed.
-    /// Refresh the project item before submitting another change.
-    pub async fn project_change(
+    /// Resolve the repository number for an older request without a number.
+    pub(crate) async fn project_target_number(
         &self,
         repository: &GithubRepositoryId,
-        change: ProjectChange,
-    ) -> Result<ProjectChangeResult, RemoteFailure> {
-        let hostname = repository.hostname();
+        change: &ProjectChange,
+    ) -> Result<u64, RemoteFailure> {
         let target = GraphQuery {
             query: TARGET,
             variables: NodeVariables {
@@ -297,12 +329,30 @@ impl GithubClient {
             },
         };
         remote_result(
-            self.send(ApiRequest::graphql(hostname, &target), |response| {
-                change.verify_target(repository, response)
-            })
+            self.send(
+                ApiRequest::graphql(repository.hostname(), &target),
+                |response| change.verify_target(repository, response),
+            )
             .await,
-        )?;
+        )
+    }
 
+    /// Verify the content's repository and current membership before sending one project edit.
+    ///
+    /// A lost or mismatched response after dispatch leaves the write unconfirmed.
+    /// Refresh the project item before submitting another change.
+    pub(crate) async fn project_change(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+        change: ProjectChange,
+        mut owner: RemoteOperation,
+    ) -> crate::error::Result<ProjectChangeResult> {
+        crate::error::ensure!(
+            self.project_target_number(repository, &change).await? == number,
+            "The project target does not match the selected issue or pull request number"
+        );
+        let hostname = repository.hostname();
         let mutation_id = uuid::Uuid::new_v4().to_string();
         let mutation = change.operation.mutation();
         let payload = GraphQuery {
@@ -315,22 +365,142 @@ impl GithubClient {
                 },
             },
         };
-        remote_result(
-            self.send(ApiRequest::graphql(hostname, &payload), |response| {
+        owner.begin_mutation()?;
+        match self
+            .send(ApiRequest::graphql(hostname, &payload), |response| {
                 let data: ChangeData = project_data(response)?;
                 change.confirm(&mutation_id, data.change)
             })
-            .await,
-        )
+            .await
+        {
+            Ok(Ok(result)) => {
+                owner.complete(crate::queue::RemoteCompletion::Confirmed)?;
+                Ok(result)
+            }
+            Ok(Err(failure)) => Err(failure.into()),
+            Err(failure) => {
+                if super::request_not_sent(&failure) {
+                    owner.mutation_not_sent();
+                }
+                Err(failure)
+            }
+        }
     }
 }
 
 impl ProjectChange {
+    pub(crate) fn scope(&self) -> RemoteScope {
+        let field = match &self.operation {
+            Operation::Set { field_id, .. } | Operation::Clear { field_id, .. } => {
+                Some(field_id.as_str().into())
+            }
+            Operation::Add { .. } | Operation::Remove { .. } => None,
+        };
+        RemoteScope::Project {
+            project: self.project_id.as_str().into(),
+            field,
+        }
+    }
+
+    pub(crate) fn retained_bytes(&self, baseline: Option<&ObservedValue>) -> usize {
+        let value_bytes = match &self.operation {
+            Operation::Set {
+                value: FieldValue::MultiSelectOptionIds(ids),
+                ..
+            } => ids.iter().map(|id| id.len()).sum(),
+            Operation::Set {
+                value:
+                    FieldValue::Text(value)
+                    | FieldValue::Date(value)
+                    | FieldValue::SingleSelectOptionId(value)
+                    | FieldValue::IterationId(value),
+                ..
+            } => value.len(),
+            Operation::Add { content_id } => content_id.len(),
+            _ => 0,
+        };
+        self.content_id.len()
+            + self.project_id.len()
+            + value_bytes
+            + self.operation.item_id().map_or(0, str::len)
+            + match baseline {
+                Some(ObservedValue::Scalar(value)) => value.len(),
+                Some(ObservedValue::Multiple(ids)) => ids.iter().map(|id| id.len()).sum(),
+                None => 0,
+            }
+    }
+
+    pub(crate) fn observe(
+        &self,
+        projects: &Projects,
+        baseline: Option<&ObservedValue>,
+    ) -> Result<ProjectEditOutcome, RemoteFailure> {
+        use ProjectEditOutcome::{Applied, Conflict, Unchanged};
+        if projects.content_id != self.content_id {
+            return Err(invalid(
+                "GitHub returned evidence for a different issue or pull request",
+            ));
+        }
+        let membership = projects.membership(&self.project_id);
+        match &self.operation {
+            Operation::Add { .. } => Ok(match membership {
+                Some((_, id)) => Applied {
+                    item_id: id.to_owned(),
+                },
+                None => Unchanged,
+            }),
+            Operation::Remove { item_id } => Ok(match membership {
+                None => Applied {
+                    item_id: item_id.clone(),
+                },
+                Some((_, id)) if id == item_id => Unchanged,
+                Some(_) => Conflict,
+            }),
+            Operation::Set {
+                item_id,
+                field_id,
+                value,
+            } => self.observe_field(projects, item_id, field_id, Some(value), baseline),
+            Operation::Clear { item_id, field_id } => {
+                self.observe_field(projects, item_id, field_id, None, baseline)
+            }
+        }
+    }
+
+    fn observe_field(
+        &self,
+        projects: &Projects,
+        item_id: &str,
+        field_id: &str,
+        desired: Option<&FieldValue>,
+        baseline: Option<&ObservedValue>,
+    ) -> Result<ProjectEditOutcome, RemoteFailure> {
+        use ProjectEditOutcome::{Applied, Conflict, Unchanged};
+        let Some((project, observed_item)) = projects.membership(&self.project_id) else {
+            return Ok(Conflict);
+        };
+        if item_id != observed_item {
+            return Ok(Conflict);
+        }
+        let field = project.field(field_id)?;
+        let observed = field.value.as_ref();
+        if desired.map_or(observed.is_none(), |value| value.matches(observed)) {
+            return Ok(Applied {
+                item_id: item_id.to_owned(),
+            });
+        }
+        Ok(if field.same_value(observed, baseline) {
+            Unchanged
+        } else {
+            Conflict
+        })
+    }
+
     fn verify_target(
         &self,
         repository: &GithubRepositoryId,
         response: ApiResponse,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<u64, RemoteFailure> {
         let subject = if let Some(item_id) = self.operation.item_id() {
             let item = project_data::<Target<Item<Subject>>>(response)?.node;
             if item.id != item_id || item.project.id != self.project_id {
@@ -352,7 +522,7 @@ impl ProjectChange {
                 "The project target does not match the issue or pull request in this repository",
             ));
         }
-        Ok(())
+        Ok(subject.number)
     }
 
     fn confirm(

@@ -33,7 +33,7 @@ const MULTI_FIELD: &str = "... on ProjectV2MultiSelectField { multiSelectOptions
 const MULTI_VALUE: &str = "... on ProjectV2ItemFieldMultiSelectValue { options { id } }";
 
 /// A scalar or a list of selected option IDs, encoded directly for the input picker.
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum FieldValue {
     /// Text, formatted number, date, or single choice ID.
@@ -51,6 +51,16 @@ pub struct Projects {
     pub projects: Vec<Project>,
 }
 
+impl Projects {
+    pub(crate) fn membership(&self, project_id: &str) -> Option<(&Project, &str)> {
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)?;
+        Some((project, project.item_id.as_deref()?))
+    }
+}
+
 /// One project and its writable field definitions.
 #[derive(Debug, Serialize)]
 pub struct Project {
@@ -63,6 +73,17 @@ pub struct Project {
     pub item_id: Option<String>,
     /// Field values are unset for projects awaiting assignment.
     pub fields: Vec<Field>,
+}
+
+impl Project {
+    pub(crate) fn field(&self, field_id: &str) -> Result<&Field, RemoteFailure> {
+        self.fields
+            .iter()
+            .find(|field| field.id == field_id)
+            .ok_or_else(|| {
+                invalid("GitHub did not supply the project field needed to verify the edit")
+            })
+    }
 }
 
 /// A field supported by updateProjectV2ItemFieldValue.
@@ -78,6 +99,34 @@ pub struct Field {
     /// Existing field content, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<FieldValue>,
+}
+
+impl Field {
+    pub(crate) fn same_value(
+        &self,
+        observed: Option<&FieldValue>,
+        baseline: Option<&FieldValue>,
+    ) -> bool {
+        match (&self.kind, observed, baseline) {
+            (Kind::Number, Some(FieldValue::Scalar(left)), Some(FieldValue::Scalar(right))) => left
+                .parse::<f64>()
+                .ok()
+                .zip(right.parse::<f64>().ok())
+                .is_some_and(|(a, b)| a == b),
+            (
+                Kind::MultiSelect { .. },
+                Some(FieldValue::Multiple(left)),
+                Some(FieldValue::Multiple(right)),
+            ) => left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>(),
+            _ => observed == baseline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProjectRead {
+    Picker,
+    WriteEvidence,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,6 +279,26 @@ impl GithubClient {
         repository: &GithubRepositoryId,
         number: u64,
     ) -> Result<Projects, RemoteFailure> {
+        self.read_projects(repository, number, ProjectRead::Picker)
+            .await
+    }
+
+    /// Load authoritative project memberships and field values after a write.
+    pub(crate) async fn projects_for_write(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+    ) -> Result<Projects, RemoteFailure> {
+        self.read_projects(repository, number, ProjectRead::WriteEvidence)
+            .await
+    }
+
+    async fn read_projects(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+        purpose: ProjectRead,
+    ) -> Result<Projects, RemoteFailure> {
         if number == 0 || i32::try_from(number).is_err() {
             return Err(invalid("Invalid GitHub issue or pull request number"));
         }
@@ -276,7 +345,16 @@ impl GithubClient {
                 values = VALUES.into();
                 continue;
             }
-            break (project, item, decode(response)?);
+            let decoded = if purpose == ProjectRead::WriteEvidence {
+                response
+                    .into_json::<GraphResponse<Data>>()?
+                    .data
+                    .map(Some)
+                    .ok_or_else(|| invalid("GitHub omitted project evidence"))?
+            } else {
+                decode(response)?
+            };
+            break (project, item, decoded);
         };
         let data = match data {
             Some(data) => data,
@@ -314,6 +392,9 @@ impl GithubClient {
             projects: Vec::new(),
         };
         let mut seen = HashSet::new();
+        if purpose == ProjectRead::WriteEvidence && content.items.is_none() {
+            return Err(invalid("GitHub omitted project memberships"));
+        }
         if let Some(items) = &mut content.items {
             self.complete_connection(
                 host,
@@ -324,8 +405,12 @@ impl GithubClient {
                 items,
             )
             .await?;
+            require_complete_nodes(purpose, &items.nodes)?;
             for mut membership in items.nodes.drain(..).flatten() {
                 if !seen.insert(membership.project.id.clone()) {
+                    if purpose == ProjectRead::WriteEvidence {
+                        return Err(invalid("GitHub returned ambiguous project membership"));
+                    }
                     continue;
                 }
                 self.complete_connection(
@@ -337,13 +422,21 @@ impl GithubClient {
                     &mut membership.values,
                 )
                 .await?;
-                let values = membership
-                    .values
-                    .nodes
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|mut value| Some((value.field.take()?.id, value)))
-                    .collect();
+                require_complete_nodes(purpose, &membership.values.nodes)?;
+                let mut values = HashMap::new();
+                for mut value in membership.values.nodes.into_iter().flatten() {
+                    let Some(reference) = value.field.take() else {
+                        if purpose == ProjectRead::WriteEvidence {
+                            return Err(invalid("GitHub omitted a project value's field identity"));
+                        }
+                        continue;
+                    };
+                    if values.insert(reference.id, value).is_some()
+                        && purpose == ProjectRead::WriteEvidence
+                    {
+                        return Err(invalid("GitHub returned ambiguous project field values"));
+                    }
+                }
                 result.projects.push(
                     self.read_project(
                         host,
@@ -351,6 +444,7 @@ impl GithubClient {
                         membership.project,
                         Some(membership.id),
                         values,
+                        purpose,
                     )
                     .await?,
                 );
@@ -387,7 +481,7 @@ impl GithubClient {
             .filter(|candidate| !candidate.closed && seen.insert(candidate.id.clone()))
         {
             result.projects.push(
-                self.read_project(host, &fields, candidate, None, HashMap::new())
+                self.read_project(host, &fields, candidate, None, HashMap::new(), purpose)
                     .await?,
             );
         }
@@ -402,6 +496,7 @@ impl GithubClient {
         mut project: Definition,
         item_id: Option<String>,
         mut values: HashMap<String, ValueNode>,
+        purpose: ProjectRead,
     ) -> Result<Project, RemoteFailure> {
         self.complete_connection(
             host,
@@ -412,16 +507,22 @@ impl GithubClient {
             &mut project.fields,
         )
         .await?;
-        let fields = project
-            .fields
-            .nodes
-            .into_iter()
-            .flatten()
-            .filter_map(|field| {
-                let value = values.remove(&field.id);
-                field.resolve(value)
-            })
-            .collect();
+        require_complete_nodes(purpose, &project.fields.nodes)?;
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        for field in project.fields.nodes.into_iter().flatten() {
+            if purpose == ProjectRead::WriteEvidence && !seen.insert(field.id.clone()) {
+                return Err(invalid("GitHub returned ambiguous project fields"));
+            }
+            let value = values.remove(&field.id);
+            let had_value = value.is_some();
+            if let Some(field) = field.resolve(value) {
+                if purpose == ProjectRead::WriteEvidence && had_value && field.value.is_none() {
+                    return Err(invalid("GitHub omitted the value of a project field"));
+                }
+                fields.push(field);
+            }
+        }
         Ok(Project {
             id: project.id,
             title: project.title,
@@ -468,6 +569,16 @@ impl FieldNode {
             value: value.map(FieldValue::Scalar),
         })
     }
+}
+
+fn require_complete_nodes<T>(
+    purpose: ProjectRead,
+    nodes: &[Option<T>],
+) -> Result<(), RemoteFailure> {
+    if purpose == ProjectRead::WriteEvidence && nodes.iter().any(Option::is_none) {
+        return Err(invalid("GitHub returned an incomplete project page"));
+    }
+    Ok(())
 }
 
 /// Request GitHub's maximum page size at each level with the same selection used for continuations.

@@ -7,10 +7,10 @@ use forge_buffer::{
     patch::BufferSnapshot,
     width::WidthProfile,
 };
-use forge_harness::buffer::session::PresentationRequest;
 use forge_harness::error::{Context, Result};
-use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
 use forge_harness::protocol::plan::RequestPlanChanges;
+use forge_harness::session::planning::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
+use forge_harness::session::presentation::session::PresentationRequest;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;
 pub(super) use transcript::{Transcript, text};
@@ -296,7 +296,7 @@ async fn reopened_cancellation_has_no_live_output() -> Result<()> {
     test.client.stop(&test.session, "cancel-draft").await?;
     assert_eq!(
         test.settled(&submission).await?.state(),
-        forge_harness::exchange::ExchangeState::Cancelled
+        forge_harness::session::ExchangeState::Cancelled
     );
     transcript.reopen().await?;
     let saved = text(&transcript.snapshot().await?);
@@ -423,11 +423,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
     let session = &test.session;
 
     let client = &mut test.client;
-    let call = |request| {
-        client
-            .service
-            .document(Some(session.clone()), request)
-    };
+    let call = |request| client.service.document(Some(session.clone()), request);
     let open = |name, revision| review(&plan, name, revision);
     let first = call(open("original", None))
         .await?
@@ -480,28 +476,61 @@ async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
     use forge_test::prelude::*;
     let root = transcript_repository()?;
     let file = root.path().join("orchard.rs");
-    std::fs::write(&file, "fn harvest() {\n    pick();\n    sort();\n    wash();\n    pack();\n    ship();\n}\n")?;
+    std::fs::write(
+        &file,
+        "fn harvest() {\n    pick();\n    sort();\n    wash();\n    pack();\n    ship();\n}\n",
+    )?;
     let mut test = Test::new().state(TestState::from(root)).await?;
     let transcript = Transcript::open(&test, WidthProfile::default()).await?;
-    test.provider().respond("```suggestion 6-6\n    store();\n```").await?;
-    test.chat("```rust orchard.rs#L6-L6\n    ship();\n```").await?;
+    test.provider()
+        .respond("```suggestion 6-6\n    store();\n```")
+        .await?;
+    test.chat("```rust orchard.rs#L6-L6\n    ship();\n```")
+        .await?;
     let frame = transcript.highlight().await?;
-    let preview = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
+    let preview = frame
+        .block
+        .iter()
+        .find(|block| !block.metadata.gutter.is_empty())
         .with_context(|| format!("missing suggestion in {:?}", text(&frame)))?;
-    assert!(preview.text.rows().any(|line| line.contains("fn harvest()")), "{:?}", preview.text.wire_rows());
+    assert!(
+        preview
+            .text
+            .rows()
+            .any(|line| line.contains("fn harvest()")),
+        "{:?}",
+        preview.text.wire_rows()
+    );
     for token in ["harvest", "store"] {
-        assert!(preview.metadata.visible_decoration.iter().any(|span| {
-            let start = span.range.start;
-            span.capture.ends_with(".rust")
-                && preview.text.row(start.row).and_then(|line| line.get(start.column..span.range.end.column)) == Some(token)
-        }), "missing Rust highlight for {token}");
+        assert!(
+            preview.metadata.visible_decoration.iter().any(|span| {
+                let start = span.range.start;
+                span.capture.ends_with(".rust")
+                    && preview
+                        .text
+                        .row(start.row)
+                        .and_then(|line| line.get(start.column..span.range.end.column))
+                        == Some(token)
+            }),
+            "missing Rust highlight for {token}"
+        );
     }
-    let applied = transcript.suggest_source("orchard.rs", "    store();\n").await?;
+    let applied = transcript
+        .suggest_source("orchard.rs", "    store();\n")
+        .await?;
     assert!(text(&applied).contains("Diff applied"));
-    let stale = transcript.suggest_source("orchard.rs", "    discard();\n").await?;
+    let stale = transcript
+        .suggest_source("orchard.rs", "    discard();\n")
+        .await?;
     assert!(text(&stale).contains("Suggestion outdated"));
-    let undo = transcript.suggest_source("orchard.rs", "    ship();\n").await?;
-    assert!(undo.block.iter().any(|block| !block.metadata.gutter.is_empty()));
+    let undo = transcript
+        .suggest_source("orchard.rs", "    ship();\n")
+        .await?;
+    assert!(
+        undo.block
+            .iter()
+            .any(|block| !block.metadata.gutter.is_empty())
+    );
     test.shutdown().await
 }
 
@@ -579,7 +608,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
 
 #[tokio::test]
 async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> Result<()> {
-    use forge_harness::buffer::projection::TranscriptAction;
+    use forge_harness::session::presentation::projection::TranscriptAction;
     use forge_plan::PlanReviewComment;
 
     let mut test = forge_test::Test::new().await?;
@@ -597,23 +626,45 @@ async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> 
     assert!(prompt.contains("Conversation context:") && prompt.contains("Requested change:"));
 
     let frame = transcript.snapshot().await?;
-    let heading = frame.block.iter()
-        .find(|block| block.text.rows().any(|row| row.contains("Plan revision requested")))
+    let heading = frame
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .rows()
+                .any(|row| row.contains("Plan revision requested"))
+        })
         .with_context(|| format!("missing revision request in {}", text(&frame)))?;
-    transcript.expand(&frame, 1, |node| node.id.0 == heading.id.0).await?;
+    transcript
+        .expand(&frame, 1, |node| node.id.0 == heading.id.0)
+        .await?;
     let frame = transcript.snapshot().await?;
-    let headings = frame.block.iter()
-        .filter(|block| block.text.row(0).is_some_and(|row| row.contains("Overview")))
+    let headings = frame
+        .block
+        .iter()
+        .filter(|block| {
+            block
+                .text
+                .row(0)
+                .is_some_and(|row| row.contains("Overview"))
+        })
         .map(|block| block.id.clone())
         .collect::<Vec<_>>();
     assert_eq!(headings.len(), 2, "{}", text(&frame));
     assert!(!text(&frame).contains("How hot is the syrup?"));
-    transcript.expand(&frame, 2, |node| node.id.0 == headings[0].0).await?;
+    transcript
+        .expand(&frame, 2, |node| node.id.0 == headings[0].0)
+        .await?;
     let frame = transcript.snapshot().await?;
     let summary = text(&frame);
     assert!(!summary.contains("Conversation context:") && !summary.contains("Requested change:"));
     assert!(!summary.contains("Grease the pan.") && !summary.contains("Avoid plastic."));
-    for body in ["Use a metal bowl.", "Cool the syrup.", "Add the oats later."] {
+    for body in [
+        "Use a metal bowl.",
+        "Cool the syrup.",
+        "Add the oats later.",
+    ] {
         let block = feedback_row(&frame, body)?;
         assert_eq!(block.text.row_count(), 1);
         assert!(block.metadata.fold.iter().any(|fold| fold.closed));
@@ -638,27 +689,37 @@ async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> 
         } if plan_id == plan.id && revision == plan.model_revision && thread == "ingredients"
     ));
     let prompt = feedback_row(&frame, "Use a metal bowl.")?;
-    transcript.expand(&frame, 4, |node| node.id.0 == prompt.id.0).await?;
+    transcript
+        .expand(&frame, 4, |node| node.id.0 == prompt.id.0)
+        .await?;
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains("Avoid plastic."));
     assert!(!text(&frame).contains("Wait until it firms."));
     let request = feedback_row(&frame, "Add the oats later.")?;
-    transcript.expand(&frame, 5, |node| node.id.0 == request.id.0).await?;
+    transcript
+        .expand(&frame, 5, |node| node.id.0 == request.id.0)
+        .await?;
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains("Wait until it firms."));
-    transcript.expand(&frame, 6, |node| node.id.0 == headings[1].0).await?;
+    transcript
+        .expand(&frame, 6, |node| node.id.0 == headings[1].0)
+        .await?;
     feedback_row(&transcript.snapshot().await?, "Grease the pan.")?;
     test.shutdown().await
 }
 
-fn feedback_row<'frame>(frame: &'frame BufferSnapshot, message: &str) -> Result<&'frame BufferBlock> {
+fn feedback_row<'frame>(
+    frame: &'frame BufferSnapshot,
+    message: &str,
+) -> Result<&'frame BufferBlock> {
     frame
         .block
         .iter()
         .find(|block| {
-            block.text.row(0).is_some_and(|row| {
-                row.trim().trim_start_matches(['●', '○', '▸']).trim() == message
-            })
+            block
+                .text
+                .row(0)
+                .is_some_and(|row| row.trim().trim_start_matches(['●', '○', '▸']).trim() == message)
         })
         .with_context(|| format!("missing feedback heading {message:?} in {}", text(frame)))
 }
@@ -689,8 +750,16 @@ fn recipe_feedback() -> ReviewAnnotation {
         messages: [
             (PlanReviewMessageKind::Prompt, "How hot is the syrup?", 0),
             (PlanReviewMessageKind::Response, "Warm.", 1),
-            (PlanReviewMessageKind::Prompt, "Use a metal bowl.\n\nAvoid plastic.", 2),
-            (PlanReviewMessageKind::Response, "Cool the syrup.\n\nCover it while waiting.", 3),
+            (
+                PlanReviewMessageKind::Prompt,
+                "Use a metal bowl.\n\nAvoid plastic.",
+                2,
+            ),
+            (
+                PlanReviewMessageKind::Response,
+                "Cool the syrup.\n\nCover it while waiting.",
+                3,
+            ),
         ]
         .into_iter()
         .map(|(kind, body, reply_index)| PlanReviewMessage {
@@ -715,10 +784,7 @@ async fn request_revision(
     let view = ViewId("review".into());
     let opened = client
         .service
-        .document(
-            Some(session.clone()),
-            review(plan, "thread", None),
-        )
+        .document(Some(session.clone()), review(plan, "thread", None))
         .await?;
     let opened = opened
         .into_review()?

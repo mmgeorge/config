@@ -8,14 +8,14 @@ use forge::rpc::{
     Shutdown, ShutdownResult,
 };
 use forge_harness::{
-    buffer::session::PresentationRequest,
     protocol::{
         SessionCommand,
         history::{TranscriptRequest, TranscriptResponse},
         input::{GetInput, SubmitPrompt},
         session::{NewSessionRequest, ResumeSession, SessionSnapshot},
     },
-    provider::{
+    session::presentation::session::PresentationRequest,
+    session::provider::{
         ProviderId, ProviderLaunch,
         mock_response::{MockReply, MockResponseCommand},
     },
@@ -275,7 +275,7 @@ fn verify_background_failure_logs(
     broker.request(routed(42, None, Shutdown {}));
     assert!(broker.read_response(42).error().is_none());
     assert!(broker.child.wait().unwrap().success());
-    let path = forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
+    let path = forge_harness::history::state::directory(data.path()).join("harness-trace.jsonl");
     let contents = read_optional_log(&path);
     assert!(!contents.contains("provider.startup.failed"), "{contents}");
     assert!(
@@ -285,7 +285,7 @@ fn verify_background_failure_logs(
     assert!(!contents.contains("Background fixture"));
     if let Some(interactive_data) = interactive_data {
         let path =
-            forge_harness::storage::state::directory(interactive_data).join("harness-trace.jsonl");
+            forge_harness::history::state::directory(interactive_data).join("harness-trace.jsonl");
         let contents = read_optional_log(&path);
         assert!(!contents.contains("provider.startup.failed"), "{contents}");
     }
@@ -340,17 +340,17 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     assert!(broker.child.wait().unwrap().success());
     // Both prompts were acknowledged at acceptance, so the durable exchange records carry the
     // cancellation that shutdown committed before its terminal response.
-    let store = forge_harness::storage::SqliteStore::open(data.path()).unwrap();
+    let store = forge_harness::history::SqliteStore::open(data.path()).unwrap();
     for session_id in [fixture_session_id.as_str(), child] {
         let exchanges = store.list_exchange(session_id).unwrap();
         assert_eq!(exchanges.len(), 1, "{session_id}");
         assert_eq!(
             exchanges[0].state(),
-            forge_harness::exchange::ExchangeState::Cancelled
+            forge_harness::session::ExchangeState::Cancelled
         );
     }
     let trace_path =
-        forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
+        forge_harness::history::state::directory(data.path()).join("harness-trace.jsonl");
     let trace_contents = read_optional_log(&trace_path);
     assert!(
         !trace_contents.contains("first active turn")

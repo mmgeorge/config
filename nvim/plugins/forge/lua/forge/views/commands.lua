@@ -13,7 +13,7 @@ local file_revision = require("forge.views.file_revision")
 local session = require("forge.session")
 local native_main_status
 
-local function review_document() return require("forge.review_document") end
+local function review_document() return require("forge.views.review.document") end
 
 --- Emits an error notification with title through the notifications system.
 ---@param message string Error description message string.
@@ -167,7 +167,7 @@ function M.open_branch_diff(branch, opts)
       path, failure = repo_relative(path, root)
       if not path then notify_error(failure or "Path is outside the repository", "ForgeBranchDiff") return end
     end
-    require("forge.status").open_comparison({ workspace = root, reference = branch, worktree = true,
+    require("forge.views.status").open_comparison({ workspace = root, reference = branch, worktree = true,
       path = path, name = path and "BranchDiffFile" or "BranchDiff", filetype = "ForgeStatus" })
   end
 
@@ -193,7 +193,7 @@ function M.open(started_at)
   end
   require("forge.startup_log").write("status.command.enter")
   require("forge.client").host_start()
-  local native = require("forge.status")
+  local native = require("forge.views.status")
   local workspace = vim.fn.getcwd()
   if native_main_status and native_main_status.workspace == workspace and native_main_status.state.active
     and vim.api.nvim_buf_is_valid(native_main_status.state.replica.buffer)

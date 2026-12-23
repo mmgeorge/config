@@ -1,6 +1,6 @@
 local rpc = require("forge.rpc")
 local session = require("forge.session")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 
 local M = {}
 

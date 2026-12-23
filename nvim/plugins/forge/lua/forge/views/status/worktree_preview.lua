@@ -3,7 +3,7 @@ local input = require("forge.input")
 local winbar = require("forge.shared.winbar")
 local layout = require("forge.views.picker.layout")
 local notifications = require("forge.infra.notifications")
-local render = require("forge.status_render")
+local render = require("forge.views.status.render")
 local rpc = require("forge.rpc")
 
 local M = {}

@@ -1,6 +1,6 @@
 local M = {}
 local markdown = require("github.markdown_text")
-local comments = require("forge.draft_comments")
+local comments = require("forge.views.review.draft_comments")
 local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
 local field_editor = require("github.field_editor")
@@ -572,7 +572,7 @@ function M.attach(state, delivery, recovery)
     before_render = before_render, after_render = after_render,
     readonly = not replica.editable.native,
     sync_editability = replica.editable.native and function()
-      local document = require("forge.review_document")
+      local document = require("forge.views.review.document")
       document.sync_editing(state)
       document.sync_dirty(state)
     end or nil,
@@ -920,7 +920,7 @@ function M.edit_published(state, comment)
         editable.record(edit, region, rows)
         comments.redraw(view)
       end
-      local document = require("forge.review_document")
+      local document = require("forge.views.review.document")
       document.sync_dirty(state)
       pending = edit.region[region].pending
       local command = { operation = "save", action = "save", comment = comment.comment }

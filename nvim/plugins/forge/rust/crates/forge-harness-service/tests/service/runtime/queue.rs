@@ -174,7 +174,7 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
             .store
             .list_exchange(&test.session)?
             .into_iter()
-            .filter(|exchange| exchange.state() == forge_harness::exchange::ExchangeState::Complete)
+            .filter(|exchange| exchange.state() == forge_harness::session::ExchangeState::Complete)
             .filter_map(|exchange| exchange.input_message_id)
             .collect();
         if completed.iter().any(|id| id == "later") {

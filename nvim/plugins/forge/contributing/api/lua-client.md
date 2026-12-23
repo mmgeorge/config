@@ -20,7 +20,7 @@ Send one asynchronous operation. Requests without session-command recovery retur
 
 | Argument | Contract |
 | --- | --- |
-| `spec.method` | Required exact method name from `lua/forge/protocol_contract.json`. |
+| `spec.method` | Required exact method name from `forge/protocol_contract.json`. |
 | `spec.params` | Optional object with string field names. Omission sends an empty object. Method handlers own field validation. |
 | `spec.session_id` | Nonempty string when supplied. The method policy requires, permits, or forbids this field. |
 | `callback` | Optional `function(result, failure, detail)`. Omission discards the result. |
@@ -222,4 +222,4 @@ Resolve generation settings and send `repository.generation`. `params` retains t
 
 The returned idempotent function cancels only this request. Before dispatch, cancellation removes the queued request and calls `callback` with a cancellation error. After dispatch, it sends the original request ID to the generation cancellation operation. The original callback reports the eventual terminal outcome, and further progress is suppressed. Cancellation does not stop the shared host. Provider invocation and local writes depend on the selected generation operation.
 
-The client implements the source contract using the protocol's context policy. Editor integration cases cover publication replay, command reconciliation and multipart replies. [Client](../../lua/forge/client.lua) · [Protocol contract](../../lua/forge/protocol_contract.json) · [Client editor tests](../../tests/integration/client/client.test.lua)
+The client implements the source contract using the protocol's context policy. Editor integration cases cover publication replay, command reconciliation and multipart replies. [Client](../../lua/forge/client.lua) · [Protocol contract](../../forge/protocol_contract.json) · [Client editor tests](../../tests/integration/client/client.test.lua)

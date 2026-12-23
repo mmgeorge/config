@@ -471,7 +471,7 @@ local M = {}
 ---| { operation: 'conversation_head', repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'upload_image', repository: ForgeGithubRepositoryId, path: string, digest: string }
 ---| { operation: 'projects', repository: ForgeGithubRepositoryId, number: integer }
----| { operation: 'project_change', repository: ForgeGithubRepositoryId, change: ForgeGithubProjectChange }
+---| { operation: 'project_change', repository: ForgeGithubRepositoryId, number?: integer, baseline?: string|string[], mode?: 'apply'|'reconcile', change: ForgeGithubProjectChange }
 ---| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'assignees'|'reviewers'|'labels'|'milestone'|'base' }
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, summary?: ForgeGithubIssueDetail, width: ForgeGithubWidthProfile }

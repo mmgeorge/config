@@ -14,6 +14,9 @@ fn disabling_a_rule_preserves_unrelated_settings_and_comments() -> Result<()> {
     let linters = request.apply()?;
 
     assert_eq!(linters.get("GardenRule"), Some(&false));
-    assert_eq!(std::fs::read_to_string(path)?, source.replace("GardenRule = true", "GardenRule = false"));
+    assert_eq!(
+        std::fs::read_to_string(path)?,
+        source.replace("GardenRule = true", "GardenRule = false")
+    );
     Ok(())
 }

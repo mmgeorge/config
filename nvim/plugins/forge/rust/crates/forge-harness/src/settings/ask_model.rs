@@ -1,8 +1,8 @@
 use crate::error::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::provider::{ProviderModel, ServiceTier};
 use crate::session::HarnessSession;
+use crate::session::provider::{ProviderModel, ServiceTier};
 
 /// Overrides the planning model only for forked Plan Review answers.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -37,10 +37,13 @@ impl AskModel {
     }
 
     /// Validate a provider-local override without attaching a planning session.
-    pub(crate) fn resolve_override(&self, catalog: &[ProviderModel]) -> Result<Self, AskModelError> {
+    pub(crate) fn resolve_override(
+        &self,
+        catalog: &[ProviderModel],
+    ) -> Result<Self, AskModelError> {
         let model = self.model.as_deref().ok_or(AskModelError::ModelRequired)?;
-        let selected = ProviderModel::resolve_model(catalog, model)
-            .ok_or(AskModelError::ModelUnavailable)?;
+        let selected =
+            ProviderModel::resolve_model(catalog, model).ok_or(AskModelError::ModelUnavailable)?;
         let effort = self
             .effort
             .clone()

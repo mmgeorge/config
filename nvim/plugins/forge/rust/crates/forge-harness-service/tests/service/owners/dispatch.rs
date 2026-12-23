@@ -2,8 +2,8 @@
 use super::{
     Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
-use forge_harness::exchange::ExchangeState;
 use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
+use forge_harness::session::ExchangeState;
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
@@ -349,13 +349,17 @@ fn failing_provider(
                     )
                     .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
                     return Ok(forge_provider_api::TurnResult::new(
-                        TurnOutcome::Failed { error: failure, retry: RetryDecision::NotAllowed },
+                        TurnOutcome::Failed {
+                            error: failure,
+                            retry: RetryDecision::NotAllowed,
+                        },
                         2,
                         None,
                         request.input_coverage(),
                         Vec::new(),
                         Some(forge_provider_api::CheckpointId::new("weather-log").unwrap()),
-                    ).unwrap());
+                    )
+                    .unwrap());
                 }
                 (true, TurnFailure::Terminal) => TurnOutcome::Failed {
                     error: ProviderFailure::new(
@@ -398,7 +402,7 @@ async fn reopening_ignores_an_abandoned_pending_receipt() -> Result<()> {
     let mut replacement = Test::new().state(state).resume(session).await?;
     assert_eq!(
         replacement.chat("Start a new exchange").await?.state(),
-        forge_harness::exchange::ExchangeState::Complete
+        forge_harness::session::ExchangeState::Complete
     );
     replacement.shutdown().await
 }

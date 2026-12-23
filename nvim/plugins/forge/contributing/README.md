@@ -12,7 +12,7 @@ Forge runs a Neovim plugin and a Rust host. The plugin manages buffers and inter
 
 ### Buffer-local commands
 
-Declare Forge keys in [command_specs.lua](../lua/forge/shared/command_specs.lua).
+Declare Forge keys in [keymaps.lua](../lua/forge/shared/keymaps.lua).
 Use `defaults` for configurable commands and `controls` for fixed dialog and
 editor keys. A command spec gives the action its modes, short label and full
 description. Use its `keymap` field to reuse another group's defaults and

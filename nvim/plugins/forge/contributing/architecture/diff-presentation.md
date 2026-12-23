@@ -30,6 +30,8 @@ Source views highlight renamed references by default. When a reader enables **Hi
 
 `forge-diff-view` projects the same comparison into source order or a semantic hierarchy. Visibility controls which edits qualify. Presentation controls how the surviving edits appear. Context can explain an edit without bringing a filtered edit back into the result.
 
+Source and captured comparisons each page through their own cursor. The owning document checks node generation and input sequence before installing an expansion, so a completed read cannot reopen a fold after a newer close request. Review builds its viewed and unviewed sections from prepared file placements and keeps the ordering of the original listing. [Expansion state](../../rust/crates/forge-diff-view/src/view/controller.rs) · [Review sections](../../rust/crates/forge-diff-view/src/view/grouping.rs)
+
 Saved comparisons use captured sources when they agree with the recorded patch. If that evidence is incomplete or inconsistent, the view preserves the patch's original rows and coordinates. This keeps historical comparisons independent of later worktree changes.
 
 In structural context mode, an edit to a standalone comment, attribute or decorator can also show the following declaration or statement. Language queries mark these nodes with `@context.leading`. Forge follows adjacent siblings at the same indentation, stops at a blank line and includes the target's opening row. `@context.parameters` extends that row through multiline parameters. `@context.wrapper` identifies a modifier list that groups annotations inside a declaration.

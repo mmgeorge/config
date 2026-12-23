@@ -1,16 +1,14 @@
 //! Drive the service through its public protocol while retaining unrelated frames.
 use crate::initialize;
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    broker::InitializeRequest, buffer::session::PresentationRequest, storage::SqliteStore,
+use forge_harness::history::SqliteStore;
+use forge_harness::protocol::input::{
+    ApplyInput, CancelReceipt, CancelTurn, GetInput, GetState, InputIntent, InputSnapshot,
 };
-use forge_harness::{
-    buffer::{NodeAction, NodeRequest},
-    protocol::input::{
-        ApplyInput, CancelReceipt, CancelTurn, GetInput, GetState, InputIntent, InputSnapshot,
-    },
-    provider::mock_response::{MockReply, MockResponseCommand},
-};
+use forge_harness::session::presentation::session::PresentationRequest;
+use forge_harness::session::presentation::{NodeAction, NodeRequest};
+use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
+use forge_harness::session::state::InitializeRequest;
 use forge_harness_service::HarnessService;
 use forge_protocol::{
     RpcRequest,
@@ -84,7 +82,12 @@ impl Client {
         self.next_id += 1;
         let method = request.method.clone();
         self.service
-            .dispatch(session.map(str::to_owned), request, &self.sink)
+            .dispatch(
+                session.map(str::to_owned),
+                forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
+                request,
+                &self.sink,
+            )
             .await
             .with_context(|| format!("dispatch {method}"))?;
         Ok(id)
@@ -105,7 +108,7 @@ impl Client {
 
     /// Observe the next idle publication after a held turn has been released.
     pub async fn wait_for_idle_event(&mut self) -> Result<()> {
-        use forge_harness::exchange::{ActivityPhase, ActivitySnapshot};
+        use forge_harness::session::{ActivityPhase, ActivitySnapshot};
         #[derive(serde::Deserialize)]
         struct ActivityChanged {
             activity: ActivitySnapshot,
@@ -325,10 +328,7 @@ impl Client {
         let document = DocumentId("owner-transcript".into());
         let view = ViewId("owner-view".into());
         let width = WidthProfile::default();
-        let call = |request| {
-            self.service
-                .document(Some(session.to_owned()), request)
-        };
+        let call = |request| self.service.document(Some(session.to_owned()), request);
         call(PresentationRequest::Open {
             document: document.clone(),
             view: view.clone(),

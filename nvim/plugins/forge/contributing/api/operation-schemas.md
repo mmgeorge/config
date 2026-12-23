@@ -10,7 +10,7 @@ The tables describe input structure. Each method's namespace entry describes its
 
 ## repository.write / WriteRequest / trace
 
-Select `operation = "trace"`. The native declaration is in [WriteRequest](../../rust/src/runtime/repository_write.rs).
+Select `operation = "trace"`. The native declaration is in [WriteRequest](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Producer: [nvim/plugins/forge/lua/forge/git/write.lua:25](../../lua/forge/git/wr
 
 ## repository.write / WriteRequest / prepare
 
-Select `operation = "prepare"`. The native declaration is in [WriteRequest](../../rust/src/runtime/repository_write.rs).
+Select `operation = "prepare"`. The native declaration is in [WriteRequest](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ Producer: [nvim/plugins/forge/lua/forge/git/write.lua:150](../../lua/forge/git/w
 
 ## repository.write / WriteRequest / submit
 
-Select `operation = "submit"`. The native declaration is in [WriteRequest](../../rust/src/runtime/repository_write.rs).
+Select `operation = "submit"`. The native declaration is in [WriteRequest](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Producer: [nvim/plugins/forge/lua/forge/git/write.lua:165](../../lua/forge/git/w
 
 ## repository.write / WriteRequest / acknowledge
 
-Select `operation = "acknowledge"`. The native declaration is in [WriteRequest](../../rust/src/runtime/repository_write.rs).
+Select `operation = "acknowledge"`. The native declaration is in [WriteRequest](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Producer: [nvim/plugins/forge/lua/forge/git/write.lua:142](../../lua/forge/git/w
 
 ## repository.write / WriteRequest / cancel
 
-Select `operation = "cancel"`. The native declaration is in [WriteRequest](../../rust/src/runtime/repository_write.rs).
+Select `operation = "cancel"`. The native declaration is in [WriteRequest](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Producer: [nvim/plugins/forge/lua/forge/git/write.lua:101](../../lua/forge/git/w
 
 ## repository.status.document / StatusRequest / local
 
-Select `operation = "local"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "local"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -75,11 +75,11 @@ Select `operation = "local"`. The native declaration is in [StatusRequest](../..
 | `document` | `DocumentId` | Required |
 | `filename` | `PathBuf` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:819](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:819](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / comparison
 
-Select `operation = "comparison"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "comparison"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -90,11 +90,11 @@ Select `operation = "comparison"`. The native declaration is in [StatusRequest](
 | `worktree` | `bool` | Required |
 | `path` | `Option<String>` | Optional, null or omitted |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:308](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:308](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / body_snapshot
 
-Select `operation = "body_snapshot"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "body_snapshot"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -103,13 +103,13 @@ Select `operation = "body_snapshot"`. The native declaration is in [StatusReques
 | `file` | `u64` | Required |
 | `generation` | `u64` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:670](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:670](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / capture_discussion
 
 Supply `source` with the absolute Harness `data_root`, Status `document`,
 base commit `base`, numeric `file` and `generation`, and `side` (`old` or `new`).
-The [host](../../rust/src/router/status_anchor.rs) verifies the
+The [host](../../rust/crates/forge-host/src/router/status_anchor.rs) verifies the
 loaded comparison and returns the private Git `blob` ID and actual `side`.
 An empty side falls back to its counterpart.
 
@@ -124,7 +124,7 @@ Both operations reject stale file generations and base commits.
 
 ## repository.status.document / StatusRequest / open
 
-Select `operation = "open"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "open"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -132,40 +132,40 @@ Select `operation = "open"`. The native declaration is in [StatusRequest](../../
 | `document` | `DocumentId` | Required |
 | `workspace` | `PathBuf` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:813](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:813](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / snapshot
 
-Select `operation = "snapshot"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "snapshot"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"snapshot"` | Required discriminator |
 | `document` | `DocumentId` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:141](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:141](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / refresh
 
-Select `operation = "refresh"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "refresh"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"refresh"` | Required discriminator |
 | `document` | `DocumentId` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:442](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:442](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / demand
 
-Select `operation = "demand"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "demand"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"demand"` | Required discriminator |
 | `input` | `forge_git_status::StatusInput` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:321](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:321](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / reveal_line
 
@@ -193,18 +193,18 @@ must still belong to the addressed file generation and body revision.
 
 ## repository.status.document / StatusRequest / open_target
 
-Select `operation = "open_target"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "open_target"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"open_target"` | Required discriminator |
 | `input` | `forge_git_status::StatusInput` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:545](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:545](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / input
 
-Select `operation = "input"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "input"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -212,11 +212,11 @@ Select `operation = "input"`. The native declaration is in [StatusRequest](../..
 | `input` | `forge_git_status::StatusInput` | Required |
 | `selection` | `Option<forge_git_status::StatusSelection>` | Optional, null or omitted |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:560](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:560](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / close_view
 
-Select `operation = "close_view"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "close_view"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -224,22 +224,22 @@ Select `operation = "close_view"`. The native declaration is in [StatusRequest](
 | `document` | `DocumentId` | Required |
 | `view` | `forge_buffer::identity::ViewId` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:174](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:174](../../lua/forge/views/status/init.lua).
 
 ## repository.status.document / StatusRequest / close
 
-Select `operation = "close"`. The native declaration is in [StatusRequest](../../rust/src/router.rs).
+Select `operation = "close"`. The native declaration is in [StatusRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"close"` | Required discriminator |
 | `document` | `DocumentId` | Required |
 
-Producer: [nvim/plugins/forge/lua/forge/status.lua:105](../../lua/forge/status.lua).
+Producer: [nvim/plugins/forge/lua/forge/views/status/init.lua:105](../../lua/forge/views/status/init.lua).
 
 ## repository.source.document / SourceRequest / open
 
-Select `operation = "open"`. The native declaration is in [SourceRequest](../../rust/src/router.rs).
+Select `operation = "open"`. The native declaration is in [SourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -253,7 +253,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:188](../../lua/forge
 
 ## repository.source.document / SourceRequest / demand
 
-Select `operation = "demand"`. The native declaration is in [SourceRequest](../../rust/src/router.rs).
+Select `operation = "demand"`. The native declaration is in [SourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -264,7 +264,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:137](../../lua/forge
 
 ## repository.source.document / SourceRequest / snapshot
 
-Select `operation = "snapshot"`. The native declaration is in [SourceRequest](../../rust/src/router.rs).
+Select `operation = "snapshot"`. The native declaration is in [SourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -275,7 +275,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:161](../../lua/forge
 
 ## repository.source.document / SourceRequest / close_view
 
-Select `operation = "close_view"`. The native declaration is in [SourceRequest](../../rust/src/router.rs).
+Select `operation = "close_view"`. The native declaration is in [SourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -287,7 +287,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:50](../../lua/forge/
 
 ## repository.source.document / SourceRequest / close
 
-Select `operation = "close"`. The native declaration is in [SourceRequest](../../rust/src/router.rs).
+Select `operation = "close"`. The native declaration is in [SourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -379,7 +379,7 @@ Send the selected checkout from the list or creation response.
 
 ## repository.status.context / StatusContextRequest / action
 
-Select `operation = "action"`. The native declaration is in [StatusContextRequest](../../rust/src/router.rs).
+Select `operation = "action"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -390,7 +390,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/status/status_context.lua:381](../
 
 ## repository.status.context / StatusContextRequest / issues
 
-Select `operation = "issues"`. The native declaration is in [StatusContextRequest](../../rust/src/router.rs).
+Select `operation = "issues"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -402,7 +402,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/status/status_context.lua:399](../
 
 ## repository.status.context / StatusContextRequest / commit_message
 
-Select `operation = "commit_message"`. The native declaration is in [StatusContextRequest](../../rust/src/router.rs).
+Select `operation = "commit_message"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -415,7 +415,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:186](../../lua/forge
 
 ## repository.status.context / StatusContextRequest / about_message
 
-Select `operation = "about_message"`. The native declaration is in [StatusContextRequest](../../rust/src/router.rs).
+Select `operation = "about_message"`. The native declaration is in [StatusContextRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -427,7 +427,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:187](../../lua/forge
 
 ## session.active.document / SessionSourceRequest / open_diff
 
-Select `operation = "open_diff"`. The native declaration is in [SessionSourceRequest](../../rust/src/router.rs).
+Select `operation = "open_diff"`. The native declaration is in [SessionSourceRequest](../../rust/crates/forge-host/src/router.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -464,7 +464,7 @@ updated or removed item by `item_id`. Apply one change at a time.
 
 ## github.issue.document / IssueRequest / choices
 
-Issue and PR editors request repository suggestions through [IssueRequest](../../rust/src/router/issue_routes.rs). The result is a JSON array of strings. Labels, open milestones and base branches use their raw names or titles.
+Issue and PR editors request repository suggestions through [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs). The result is a JSON array of strings. Labels, open milestones and base branches use their raw names or titles.
 
 `assignees` returns assignable user logins. `reviewers` returns collaborator logins followed by visible repository teams as `owner/slug`. Neither field includes a leading `@`. If GitHub denies team discovery, collaborator suggestions remain available. The request has no PR identity, so callers must exclude the PR author.
 
@@ -476,7 +476,7 @@ Issue and PR editors request repository suggestions through [IssueRequest](../..
 
 ## github.issue.document / IssueRequest / open
 
-Select `operation = "open"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "open"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -490,7 +490,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:510](../../lua/githu
 
 ## github.issue.document / IssueRequest / preview
 
-The [issue picker](../../lua/github/issue_document.lua) requests an independent snapshot at the preview window's width through [IssueRequest](../../rust/src/router/issue_routes.rs).
+The [issue picker](../../lua/github/issue_document.lua) requests an independent snapshot at the preview window's width through [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -504,7 +504,7 @@ The [issue picker](../../lua/github/issue_document.lua) requests an independent 
 
 ## github.issue.document / IssueRequest / snapshot
 
-Select `operation = "snapshot"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "snapshot"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -515,7 +515,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:260](../../lua/githu
 
 ## github.issue.document / IssueRequest / save
 
-Select `operation = "save"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "save"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -527,7 +527,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:247](../../lua/githu
 
 ## github.issue.document / IssueRequest / reply
 
-The [issue editor](../../lua/github/issue_document.lua) sends [Reply](../../rust/src/router/issue_routes.rs) once per staged comment on explicit save, after field changes succeed. Send one comment at a time and stop on the first unconfirmed response.
+The [issue editor](../../lua/github/issue_document.lua) sends [Reply](../../rust/crates/forge-host/src/router/issues.rs) once per staged comment on explicit save, after field changes succeed. Send one comment at a time and stop on the first unconfirmed response.
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -541,7 +541,7 @@ The result contains `outcome` (`confirmed`, `rejected`, or `uncertain`), optiona
 
 ## github.issue.document / IssueRequest / refresh
 
-Select `operation = "refresh"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "refresh"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -552,7 +552,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:284](../../lua/githu
 
 ## github.issue.document / IssueRequest / view
 
-Select `operation = "view"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "view"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -565,7 +565,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:131](../../lua/githu
 
 ## github.issue.document / IssueRequest / close_view
 
-Select `operation = "close_view"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "close_view"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -577,7 +577,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:169](../../lua/githu
 
 ## github.issue.document / IssueRequest / act
 
-Select `operation = "act"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "act"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -588,7 +588,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:407](../../lua/githu
 
 ## github.issue.document / IssueRequest / resolve
 
-Select `operation = "resolve"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "resolve"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -601,7 +601,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:312](../../lua/githu
 
 ## github.issue.document / IssueRequest / close
 
-Select `operation = "close"`. The native declaration is in [IssueRequest](../../rust/src/router/issue_routes.rs).
+Select `operation = "close"`. The native declaration is in [IssueRequest](../../rust/crates/forge-host/src/router/issues.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -612,7 +612,7 @@ Producer: [nvim/plugins/forge/lua/github/issue_document.lua:190](../../lua/githu
 
 ## repository.walkthrough.document / WalkthroughRequest / open
 
-Select `operation = "open"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "open"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -625,7 +625,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:247](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / snapshot
 
-Select `operation = "snapshot"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "snapshot"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -636,7 +636,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:224](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / view
 
-Select `operation = "view"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "view"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -649,7 +649,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:49](../../lua/forge/walk
 
 ## repository.walkthrough.document / WalkthroughRequest / close_view
 
-Select `operation = "close_view"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "close_view"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -661,7 +661,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:38](../../lua/forge/walk
 
 ## repository.walkthrough.document / WalkthroughRequest / change
 
-Select `operation = "change"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "change"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -675,7 +675,7 @@ Producer: [nvim/plugins/forge/lua/forge/source_document.lua:184](../../lua/forge
 
 ## repository.walkthrough.document / WalkthroughRequest / annotation_source
 
-Select `operation = "annotation_source"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "annotation_source"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -687,7 +687,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:166](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / annotation_snapshot
 
-Select `operation = "annotation_snapshot"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "annotation_snapshot"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -699,7 +699,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:197](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / annotation_view
 
-Select `operation = "annotation_view"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "annotation_view"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -713,7 +713,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:144](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / annotation_close_view
 
-Select `operation = "annotation_close_view"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "annotation_close_view"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -726,7 +726,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:130](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / annotation_close
 
-Select `operation = "annotation_close"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "annotation_close"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -738,7 +738,7 @@ Producer: [nvim/plugins/forge/lua/forge/walkthrough.lua:112](../../lua/forge/wal
 
 ## repository.walkthrough.document / WalkthroughRequest / close
 
-Select `operation = "close"`. The native declaration is in [WalkthroughRequest](../../rust/src/router/walkthrough_routes.rs).
+Select `operation = "close"`. The native declaration is in [WalkthroughRequest](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -758,11 +758,11 @@ options. Actions are `toggle_visibility` and `toggle_presentation`.
 | `operation` | `"diff_input"` | Required discriminator |
 | `input` | `DocumentInput` | Required |
 
-Decoder: [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Decoder: [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 ## session.active.document / PresentationRequest / status_action
 
-Select `operation = "status_action"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "status_action"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -778,7 +778,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:838](../.
 
 ## session.active.document / PresentationRequest / node
 
-Select `operation = "node"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "node"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -789,7 +789,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:625](../.
 
 ## session.active.document / PresentationRequest / background_terminals
 
-Select `operation = "background_terminals"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "background_terminals"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -799,7 +799,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/controller.lua:1462](../..
 
 ## session.active.document / PresentationRequest / recap
 
-Select `operation = "recap"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "recap"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -810,7 +810,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/recap.lua:28](../../lua/fo
 
 ## session.active.document / PresentationRequest / session_name
 
-Select `operation = "session_name"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "session_name"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -822,7 +822,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/session_name.lua:50](../..
 
 ## session.active.document / PresentationRequest / terminate_terminal
 
-Select `operation = "terminate_terminal"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "terminate_terminal"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -833,7 +833,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/controller.lua:1475](../..
 
 ## session.active.document / PresentationRequest / highlight
 
-Select `operation = "highlight"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "highlight"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -844,7 +844,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:755](../.
 
 ## session.active.document / PresentationRequest / plan_open
 
-Select `operation = "plan_open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -874,7 +874,7 @@ A file unfold requests the complete body from the review's saved revision.
 
 ## session.active.document / PresentationRequest / plan_action
 
-Select `operation = "plan_action"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_action"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -885,7 +885,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/plan_review/document.lua:604](../.
 
 ## session.active.document / PresentationRequest / plan_definition
 
-Select `operation = "plan_definition"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_definition"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -898,7 +898,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/plan_review/document.lua:569](../.
 
 ## session.active.document / PresentationRequest / plan_save_annotations
 
-Select `operation = "plan_save_annotations"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_save_annotations"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -911,7 +911,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/plan_review/document.lua:210](../.
 
 ## session.active.document / PresentationRequest / plan_view
 
-Select `operation = "plan_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -924,7 +924,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/plan_review/document.lua:475](../.
 
 ## session.active.document / PresentationRequest / plan_close
 
-Select `operation = "plan_close"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "plan_close"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -935,7 +935,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/plan_review/document.lua:112](../.
 
 ## session.active.document / PresentationRequest / open
 
-Select `operation = "open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -948,7 +948,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:338](../.
 
 ## session.active.document / PresentationRequest / sync
 
-Select `operation = "sync"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "sync"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -960,7 +960,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:540](../.
 
 ## session.active.document / PresentationRequest / snapshot
 
-Select `operation = "snapshot"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "snapshot"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -971,7 +971,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:227](../.
 
 ## session.active.document / PresentationRequest / input
 
-Select `operation = "input"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "input"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -982,7 +982,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:771](../.
 
 ## session.active.document / PresentationRequest / navigate_prompt
 
-Select `operation = "navigate_prompt"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "navigate_prompt"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -994,7 +994,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:874](../.
 
 ## session.active.document / PresentationRequest / select_agent
 
-Select `operation = "select_agent"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "select_agent"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1007,7 +1007,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:902](../.
 
 ## session.active.document / PresentationRequest / close
 
-Select `operation = "close"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "close"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1018,7 +1018,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:181](../.
 
 ## session.active.document / PresentationRequest / resize
 
-Select `operation = "resize"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "resize"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1031,7 +1031,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:813](../.
 
 ## session.active.document / PresentationRequest / close_view
 
-Select `operation = "close_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "close_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1043,7 +1043,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:791](../.
 
 ## session.active.document / PresentationRequest / open_view
 
-Select `operation = "open_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "open_view"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1056,7 +1056,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/presentation.lua:201](../.
 
 ## session.active.document / PresentationRequest / tool_open
 
-Select `operation = "tool_open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "tool_open"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1068,7 +1068,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/tool_output.lua:126](../..
 
 ## session.active.document / PresentationRequest / tool_demand
 
-Select `operation = "tool_demand"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "tool_demand"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1080,7 +1080,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/tool_output.lua:75](../../
 
 ## session.active.document / PresentationRequest / tool_export
 
-Select `operation = "tool_export"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/buffer/session.rs).
+Select `operation = "tool_export"`. The native declaration is in [PresentationRequest](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1091,7 +1091,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/harness/tool_output.lua:109](../..
 
 ## repository.write / WriteAction / create_branch
 
-Select `kind = "create_branch"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/src/runtime/repository_write.rs).
+Select `kind = "create_branch"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1102,7 +1102,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/status/status_context.lua:157](../
 
 ## repository.write / WriteAction / commit_editor
 
-Select `kind = "commit_editor"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/src/runtime/repository_write.rs).
+Select `kind = "commit_editor"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1115,7 +1115,7 @@ Producer: [nvim/plugins/forge/lua/forge/integrations/commit.lua:400](../../lua/f
 
 ## repository.write / WriteAction / push
 
-Select `kind = "push"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/src/runtime/repository_write.rs).
+Select `kind = "push"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1125,7 +1125,7 @@ Producer: [nvim/plugins/forge/lua/forge/views/status/status_context.lua:145](../
 
 ## repository.write / WriteAction / publish_branch
 
-Select `kind = "publish_branch"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/src/runtime/repository_write.rs).
+Select `kind = "publish_branch"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1137,7 +1137,7 @@ Producer: [nvim/plugins/forge/lua/github/open_pr.lua:596](../../lua/github/open_
 
 ## repository.write / WriteAction / pull
 
-Select `kind = "pull"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/src/runtime/repository_write.rs).
+Select `kind = "pull"`. These fields belong to `action` inside the writer prepare request. The native declaration is in [WriteAction](../../rust/crates/forge-host/src/rpc/git.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |

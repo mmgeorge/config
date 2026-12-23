@@ -1,6 +1,6 @@
 use super::super::descriptor;
 use forge_harness::error::Result;
-use forge_harness::exchange::ExchangeState;
+use forge_harness::session::ExchangeState;
 use forge_provider_api::{
     ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
     forge::{TaskStep, TurnInput, TurnKind},

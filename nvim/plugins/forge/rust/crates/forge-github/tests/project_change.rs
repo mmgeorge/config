@@ -1,3 +1,7 @@
+use forge_github::model::GithubRepositoryId;
+use forge_github::queue::{
+    RemoteCompletion, RemoteIntent, RemoteQueue, RemoteResource, RemoteScope,
+};
 use forge_github::remote::ProjectChange;
 use serde::Serialize;
 
@@ -66,4 +70,101 @@ fn multi_select_requires_distinct_option_ids_without_scalar_coercion() {
     assert!(field_change("set", "multi_select", ["urgent", "urgent"]).is_err());
     assert!(field_change("set", "multi_select", ["urgent", " "]).is_err());
     assert!(field_change("set", "multi_select", Vec::<&str>::new()).is_err());
+}
+#[tokio::test]
+async fn project_uncertainty_clears_only_after_matching_scope_reconciliation()
+-> forge_github::error::Result<()> {
+    let queue = RemoteQueue::default();
+    let issue = catalog_issue()?;
+    let weight = catalog_field("weight");
+    let color = catalog_field("color");
+    let mut writer = queue
+        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation, 0)?
+        .ready()
+        .await?;
+    writer.begin_mutation()?;
+    drop(writer);
+
+    queue
+        .enqueue_scoped(issue.clone(), color, RemoteIntent::Reconcile, 0)?
+        .ready()
+        .await?
+        .complete(RemoteCompletion::Reconciled)?;
+    assert!(
+        queue
+            .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation, 0)
+            .is_err()
+    );
+
+    queue
+        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Reconcile, 0)?
+        .ready()
+        .await?
+        .complete(RemoteCompletion::Reconciled)?;
+    queue
+        .enqueue_scoped(issue, weight, RemoteIntent::Mutation, 0)?
+        .ready()
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_refresh_recovers_an_uncertain_write_after_the_document_closes()
+-> forge_github::error::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let queue = RemoteQueue::default();
+    let issue = catalog_issue()?;
+    let field = catalog_field("notes");
+    let mut writer = queue
+        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation, 0)?
+        .ready()
+        .await?;
+    let refresh = queue.enqueue_scoped(
+        issue.clone(),
+        RemoteScope::ProjectRefresh,
+        RemoteIntent::Reconcile,
+        0,
+    )?;
+    let mut refresh = std::pin::pin!(refresh.ready());
+    assert!(matches!(
+        refresh
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Pending
+    ));
+    writer.begin_mutation()?;
+    drop(writer);
+    drop(refresh.await?);
+    assert!(
+        queue
+            .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation, 0)
+            .is_err()
+    );
+
+    queue
+        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Reconcile, 0)?
+        .ready()
+        .await?
+        .complete(RemoteCompletion::Reconciled)?;
+    queue
+        .enqueue_scoped(issue, field, RemoteIntent::Mutation, 0)?
+        .ready()
+        .await?;
+    Ok(())
+}
+
+fn catalog_issue() -> forge_github::error::Result<RemoteResource> {
+    RemoteResource::new(
+        GithubRepositoryId::new("github.com", "garden", "seed-catalog")?,
+        17,
+    )
+}
+
+fn catalog_field(field: &str) -> RemoteScope {
+    RemoteScope::Project {
+        project: "seed-catalog".into(),
+        field: Some(field.into()),
+    }
 }

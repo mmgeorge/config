@@ -1,8 +1,8 @@
 mod plan_flow_image;
 
-pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, WriteResponse, rpc};
-use forge_host::Result;
 use clap::Subcommand;
+use forge_host::Result;
+pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, WriteResponse, rpc};
 use std::num::NonZeroU32;
 
 #[derive(Subcommand)]
@@ -70,7 +70,7 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
         match command {
             Command::RenderPlanFlow { .. } => unreachable!("rendering does not start a Forge host"),
             Command::HistoryClear { data_root } => {
-                let report = forge_harness::storage::state::clear(&data_root)?;
+                let report = forge_harness::history::state::clear(&data_root)?;
                 println!("{}", serde_json::to_string(&report)?);
                 if !report.retained.is_empty() {
                     return Err(HostError::Rejected(
@@ -80,15 +80,16 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 Ok(())
             }
             Command::Prune { data_root } => {
-                let Some(removed) = forge_harness::storage::prune_history(&data_root)? else {
+                let Some(removed) = forge_harness::history::prune_history(&data_root)? else {
                     return Err(HostError::Rejected(
-                        "Forge state is in use. Close editors using Harness and run prune again.".into(),
+                        "Forge state is in use. Close editors using Harness and run prune again."
+                            .into(),
                     ));
                 };
                 println!("{}", serde_json::json!({ "removed_objects": removed }));
                 Ok(())
             }
-            Command::Mcp => Ok(forge_harness::tools::run_stdio().await?),
+            Command::Mcp => Ok(forge_harness::session::tools::run_stdio().await?),
             Command::Editor => forge_host::serve(diagnostic_skip_line_stats).await,
         }
     })

@@ -61,7 +61,10 @@ pub enum LaunchSetting {
     /// Fixed switch controlled by the adapter.
     Managed(bool),
     /// Editable switch and its default state.
-    Switch { enabled: bool, configure: fn(&mut Vec<String>, &str, bool) },
+    Switch {
+        enabled: bool,
+        configure: fn(&mut Vec<String>, &str, bool),
+    },
     /// Append a token limit only when the user overrides the native default.
     ContextWindow(fn(&mut Vec<String>, i64)),
 }
@@ -134,7 +137,9 @@ pub struct SharedModels<T = crate::ProviderModel> {
 
 impl<T> Default for SharedModels<T> {
     fn default() -> Self {
-        Self { current: Mutex::default() }
+        Self {
+            current: Mutex::default(),
+        }
     }
 }
 
@@ -171,7 +176,11 @@ impl<T: Clone> SharedModels<T> {
         *self.current.lock().unwrap() = Arc::default();
     }
 
-    async fn load(&self, current: &CatalogSlot<T>, load: impl Future<Output = ModelList<T>>) -> ModelList<T> {
+    async fn load(
+        &self,
+        current: &CatalogSlot<T>,
+        load: impl Future<Output = ModelList<T>>,
+    ) -> ModelList<T> {
         let result = current.get_or_init(|| load).await;
         if result.is_err() {
             let mut slot = self.current.lock().unwrap();

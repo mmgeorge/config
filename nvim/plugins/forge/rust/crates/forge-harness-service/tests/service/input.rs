@@ -68,6 +68,7 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
         .service
         .dispatch(
             Some(session.clone()),
+            forge_harness::protocol::RuntimeMethod::SessionInputApply,
             submit("first-send").into_request(1)?,
             &sink,
         )
@@ -267,7 +268,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
     let queue = test.client.rpc(Some(&test.session), GetInput {}).await?;
     assert_eq!(
         next.state(),
-        forge_harness::exchange::ExchangeState::Complete,
+        forge_harness::session::ExchangeState::Complete,
         "{queue:?}"
     );
     assert!(failed_entry(&queue), "{queue:?}");

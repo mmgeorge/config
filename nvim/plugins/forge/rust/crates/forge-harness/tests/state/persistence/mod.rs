@@ -7,18 +7,16 @@
 mod retention;
 
 use forge_harness::error::Result;
-use forge_harness::{
-    plan::PlanRecord,
-    session::{HarnessSession, SessionStore},
-    settings::{PortableSettings, SettingScope, SettingsStore},
-    storage::SqliteStore,
-};
+use forge_harness::history::SqliteStore;
+use forge_harness::session::HarnessSession;
+use forge_harness::session::planning::PlanRecord;
+use forge_harness::settings::{PortableSettings, SettingScope, SettingsStore};
 
 #[test]
 fn clear_versions_excludes_live_owners() -> Result<()> {
     let root = tempfile::tempdir()?;
-    use forge_harness::storage::state::{clear, directory};
-    use forge_harness_storage::{layout, state::StateLease};
+    use forge_harness::history::state::{clear, directory};
+    use forge_history::{layout, state::StateLease};
     use std::fs;
     layout::prepare(root.path())?;
     let old = root.path().join("state/v1");
@@ -65,15 +63,11 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
     use std::fs;
     let root = tempfile::tempdir()?;
     let store = SqliteStore::open(root.path())?;
-    let mut pins = forge_harness_storage::model_pin::ModelPinStore::open(root.path())?;
+    let mut pins = forge_history::model_pin::ModelPinStore::open(root.path())?;
     pins.set("mock", "chosen-model", true)?;
-    forge_harness_storage::preferences::host_set(root.path(), "provider", &"mock")?;
-    forge_harness_storage::preferences::host_set(
-        root.path(),
-        "logging",
-        &forge_trace::LogLevel::Warn,
-    )?;
-    use forge_harness::permissions::document::{
+    forge_history::preferences::host_set(root.path(), "provider", &"mock")?;
+    forge_history::preferences::host_set(root.path(), "logging", &forge_trace::LogLevel::Warn)?;
+    use forge_harness::session::approvals::document::{
         PermissionDecision, default_permission_document, parse_permission_document,
         serialize_permission_document, set_permission_rule,
     };
@@ -95,16 +89,13 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
         serialize_permission_document(&permissions)?,
     )?;
     drop(store);
-    assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
+    assert!(forge_harness::history::state::clear(root.path())?.current_cleared);
     assert_eq!(
-        forge_harness_storage::preferences::host_get::<String>(root.path(), "provider")?.as_deref(),
+        forge_history::preferences::host_get::<String>(root.path(), "provider")?.as_deref(),
         Some("mock")
     );
     assert_eq!(
-        forge_harness_storage::preferences::host_get::<forge_trace::LogLevel>(
-            root.path(),
-            "logging"
-        )?,
+        forge_history::preferences::host_get::<forge_trace::LogLevel>(root.path(), "logging")?,
         Some(forge_trace::LogLevel::Warn)
     );
     assert_eq!(
@@ -126,7 +117,7 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
         model: "chosen-model".into(),
         effort: "high".into(),
         model_setting: Default::default(),
-        service_tier: forge_harness::provider::ServiceTier::Fast,
+        service_tier: forge_harness::session::provider::ServiceTier::Fast,
         plan_executor: Default::default(),
         plan_compact: true,
         approval_timeout: Default::default(),
@@ -150,23 +141,20 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
     let captured = settings.get(workspace, "session", "mock")?;
     drop(settings);
     drop(store);
-    assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
+    assert!(forge_harness::history::state::clear(root.path())?.current_cleared);
     let fresh = SqliteStore::open(root.path())?;
     let reopened = forge_harness::settings::SettingsStore::open(root.path())?;
     let after = reopened.get(workspace, "session", "mock")?;
     assert_eq!(after.desired, captured.desired);
     assert_eq!(after.provider, captured.provider);
     assert_eq!(after.revision, captured.revision);
-    assert_eq!(
-        fresh.load_preference("workspace", "mock")?,
-        None
-    );
+    assert_eq!(fresh.load_preference("workspace", "mock")?, None);
     Ok(())
 }
 
 #[test]
 fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<()> {
-    use forge_harness::plan::PlanExecutionState;
+    use forge_harness::session::planning::PlanExecutionState;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let root = tempfile::tempdir()?;
@@ -175,7 +163,7 @@ fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<
     history.save_plan(&draft("plan", "session")?)?;
     drop(history);
     let mut connection =
-        rusqlite::Connection::open(forge_harness::storage::state::database(root.path()))?;
+        rusqlite::Connection::open(forge_harness::history::state::database(root.path()))?;
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Select => Authorization::Deny,
@@ -190,17 +178,12 @@ fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<
         .findings
         .push("Verified the accepted workflow".into());
     let transaction = connection.transaction()?;
-    forge_harness_storage::plan::execution_record::commit(&transaction, &original, None)?;
-    forge_harness_storage::plan::execution_record::commit(
-        &transaction,
-        &completed,
-        Some(&original),
-    )?;
+    forge_history::plan::execution_record::commit(&transaction, &original, None)?;
+    forge_history::plan::execution_record::commit(&transaction, &completed, Some(&original))?;
     transaction.commit()?;
 
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    let saved =
-        forge_harness_storage::plan::execution_record::get(&connection, &original.id)?.unwrap();
+    let saved = forge_history::plan::execution_record::get(&connection, &original.id)?.unwrap();
     assert_eq!(saved.state, PlanExecutionState::Complete);
     assert_eq!(saved.completed_at_ms, Some(4));
     assert_eq!(saved.findings, completed.findings);
@@ -209,8 +192,8 @@ fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<
 
 #[test]
 fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
-    use forge_harness::storage::state;
-    use forge_harness_storage::session::SessionParent;
+    use forge_harness::history::state;
+    use forge_history::session::SessionParent;
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
     let database = rusqlite::Connection::open(state::database(root.path()))?;
@@ -361,7 +344,9 @@ fn incompatible_settings_report_their_cause_without_reset() -> Result<()> {
 
 #[test]
 fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> Result<()> {
-    use forge_harness::plan::{PlanDeviation, PlanDeviationDisposition, PlanResolutionKind};
+    use forge_harness::session::planning::{
+        PlanDeviation, PlanDeviationDisposition, PlanResolutionKind,
+    };
     let directory = tempfile::tempdir()?;
     let mut store = plan_execution_store(directory.path())?;
     let mut deviation = pending_deviation();
@@ -431,8 +416,10 @@ fn plan_execution_store(directory: &std::path::Path) -> Result<SqliteStore> {
     Ok(store)
 }
 
-fn pending_deviation() -> forge_harness::plan::PlanDeviation {
-    use forge_harness::plan::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
+fn pending_deviation() -> forge_harness::session::planning::PlanDeviation {
+    use forge_harness::session::planning::{
+        PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
+    };
     PlanDeviation {
         id: "first".into(),
         plan_id: "plan".into(),
@@ -451,7 +438,7 @@ fn pending_deviation() -> forge_harness::plan::PlanDeviation {
 }
 
 fn complete_audit(store: &mut SqliteStore, deviation_id: String) -> Result<()> {
-    use forge_harness::plan::{
+    use forge_harness::session::planning::{
         PlanAudit, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
     };
     let audit = PlanAudit {
@@ -504,7 +491,7 @@ pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
         session_id: session_id.into(),
         title: "Structured plan".into(),
         request: "Implement the plan".into(),
-        state: forge_harness::plan::PlanState::Generating,
+        state: forge_harness::session::planning::PlanState::Generating,
         working_path: "working.json".into(),
         document_version: 1,
         model_revision: 0,
@@ -525,12 +512,15 @@ pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
     })
 }
 
-fn execution(session_id: &str, plan_id: &str) -> Result<forge_harness::plan::PlanExecutionRecord> {
-    Ok(forge_harness::plan::PlanExecutionRecord {
+fn execution(
+    session_id: &str,
+    plan_id: &str,
+) -> Result<forge_harness::session::planning::PlanExecutionRecord> {
+    Ok(forge_harness::session::planning::PlanExecutionRecord {
         id: "execution".into(),
         session_id: session_id.into(),
         plan_id: plan_id.into(),
-        state: forge_harness::plan::PlanExecutionState::Active,
+        state: forge_harness::session::planning::PlanExecutionState::Active,
         original_revision: 1,
         revision: 1,
         generation: 0,

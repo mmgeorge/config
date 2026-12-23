@@ -156,7 +156,7 @@ T["a cold host can open a pull request as its first document"] = function()
   stub(require("forge.text.service"), "initialize", function() end)
   stub(require("forge.description_markdown"), "attach", function() return nil end)
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
-  require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
+  require("forge.views.review.document").open({ directory = vim.fn.getcwd(), number = 7,
     repository = { hostname = "github.example", owner = "owner", name = "project" } })
   wait_until(function()
     return vim.fn.expand("%:t") == "pr-7"
@@ -420,6 +420,88 @@ T["multipart_reply_waits_for_completion_without_blocking_other_requests"] = func
   wait_until(function() return #replies >= 2 end, "completed transfer did not reach the callback")
   isolation.drain_scheduled_work()
   eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
+end
+
+T["a replaced session ignores the previous owner reply"] = function()
+  local client, session = require("forge.client"), require("forge.session")
+  local requests = {}
+  local host = mock_host(function(request) requests[#requests + 1] = request end)
+  local function snapshot(epoch, revision)
+    return { session = { id = "garden" }, runtime_epoch = epoch, snapshot_revision = revision }
+  end
+  local function request()
+    local completed = false
+    client.request({ session_id = "garden", method = "session.active.state.get" }, function(_, failure)
+      assert(not failure, failure)
+      completed = true
+    end)
+    return function() return completed end
+  end
+
+  local cached = request()
+  wait_until(function() return #requests == 1 end, "initial snapshot request never arrived")
+  host.emit({ id = requests[1].id, result = snapshot("cached", 1) })
+  wait_until(cached, "initial snapshot never arrived")
+  session.harness_by_id.garden = snapshot("active", 2)
+  local delayed = request()
+  wait_until(function() return #requests == 2 end, "second snapshot request never arrived")
+  eq(client._client.pending[requests[2].id].runtime_epoch, "active")
+  session.harness_by_id.garden = snapshot("replacement", 1)
+  host.emit({ id = requests[2].id, result = snapshot("active", 3) })
+  wait_until(delayed, "previous owner reply never arrived")
+  eq(client._client.snapshot_by_id.garden.runtime_epoch, "cached")
+  eq(session.harness_by_id.garden.runtime_epoch, "replacement")
+end
+
+T["partial history clearing retires only cleared views"] = function()
+  local client, session = require("forge.client"), require("forge.session")
+  local navigation = require("forge.views.harness.session_navigation")
+  local executable = "garden-history-fixture"
+  local notices = notify.capture()
+  stub(require("forge.builder"), "binary_path", function() return executable end)
+  stub(vim.fn, "executable", function(path) return path == executable and 1 or 0 end)
+  local view = session.new_harness_state()
+  view.session = { id = "garden" }
+  session.harness_by_id.garden = view
+  stub(vim, "system", function(_, _, complete)
+    complete({ code = 1, stdout = vim.json.encode({
+      current_cleared = true, retained = { { path = "older", message = "still open" } },
+    }), stderr = "" })
+    return {}
+  end)
+  local failure
+  client.history_clear(function(error_message) failure = error_message end, navigation.history_clear)
+  wait_until(function() return failure ~= nil end, "partial history clear did not finish")
+  eq(failure, "older: still open")
+  eq(notices:messages(), { "History clear failed: older: still open" })
+  eq(session.harness_by_id.garden, nil)
+  eq(view.session, nil)
+end
+
+T["command aliases retain their request and recovery identity"] = function()
+  local client = require("forge.client")
+  local requests = {}
+  local host = mock_host(function(request) requests[#requests + 1] = request end)
+  local method = "session.active.command.apply"
+  local params = { action = "plan", operation_id = "garden-plan", prompt = "Map the beds" }
+  local failure, detail
+  client.request({ session_id = "garden", method = method, params = params }, function(_, err, info)
+    failure, detail = err, info
+  end)
+  wait_until(function() return #requests == 1 end, "plan alias was never dispatched")
+  eq(requests[1].method, method)
+  eq(requests[1].params.action, params.action)
+  eq(requests[1].params.prompt, params.prompt)
+  eq(requests[1].params.operation_id, params.operation_id)
+  local id = requests[1].params._command.id
+  host.emit({ id = requests[1].id, error = { code = "command_observation_lost", message = "Unconfirmed" } })
+  wait_until(function() return #requests == 2 end, "command status request did not arrive")
+  eq(requests[2].method, "session.active.command.status.get")
+  eq(requests[2].params.id, id)
+  host.emit({ id = requests[2].id, result = { state = "outcome_unknown" } })
+  wait_until(function() return failure ~= nil end, "uncertain alias outcome did not arrive")
+  eq(detail.operation_id, id)
+  eq(#requests, 2)
 end
 
 T["host_exit_mid_frame_releases_pending_requests_and_allows_restart"] = function()

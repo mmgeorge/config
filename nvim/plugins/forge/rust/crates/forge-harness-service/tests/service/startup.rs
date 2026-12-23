@@ -1,7 +1,6 @@
 //! Verify startup errors and shutdown at the native operation boundary.
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
-use forge_harness::session::SessionStore;
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     provider::Provider,
@@ -345,7 +344,7 @@ struct Attachment {
 async fn attach_interactive(
     client: &mut Client,
     root: &tempfile::TempDir,
-) -> Result<(String, forge_harness::storage::SqliteStore)> {
+) -> Result<(String, forge_harness::history::SqliteStore)> {
     let options = initialize(root)?;
     let data_root = std::path::PathBuf::from(&options.data_root);
     let opened = client.service.open_interactive_session(1, options).await?;
@@ -374,7 +373,7 @@ async fn attach_interactive(
         clippy::disallowed_methods,
         reason = "observe the provisional session through an independent history reader"
     )]
-    let store = forge_harness::storage::SqliteStore::read_only(&data_root)?;
+    let store = forge_harness::history::SqliteStore::read_only(&data_root)?;
     Ok((session, store))
 }
 

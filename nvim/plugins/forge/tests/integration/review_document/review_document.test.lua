@@ -66,7 +66,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
     if batched and hold_review then publish_review = publish else publish() end
   end)
   local commands = require("forge.views.commands")
-  local review = require("forge.review_document")
+  local review = require("forge.views.review.document")
   local pr = { number = 9, repo = "owner/project" }
   local state = commands.open_pr(pr)
   local function ready()
@@ -148,7 +148,7 @@ local function open_review(presentation, configure, repository, directory)
   host:respond(rpc.review_thread_list, {})
   configure(host, github.review_document_input_apply)
   local errors = {}
-  state = require("forge.review_document").open({
+  state = require("forge.views.review.document").open({
     directory = directory or vim.fn.getcwd(), repository = repository,
     target = not repository and { number = 7 } or nil, number = 7,
     on_error = function(message) errors[#errors + 1] = message end,
@@ -250,10 +250,13 @@ local function open_project_review()
   return host, projects, errors
 end
 
-local function expect_no_project_change(host, except)
+local function expect_no_project_change(host, ...)
   isolation.drain_scheduled_work()
+  local allowed = { ... }
   for _, request in ipairs(host.requests) do
-    if request ~= except then MiniTest.expect.no_equality((request.spec.params or {}).operation, "project_change") end
+    if not vim.tbl_contains(allowed, request) then
+      MiniTest.expect.no_equality((request.spec.params or {}).operation, "project_change")
+    end
   end
 end
 
@@ -279,6 +282,8 @@ T["PR project multi-select preserves filtered choices and saves their IDs togeth
   eq(vim.bo.modified, true)
   local request = host:take(require("forge.rpc").github.issue_document)
   eq(request.spec.params.operation, "project_change")
+  eq(request.spec.params.number, 7)
+  eq(request.spec.params.baseline, { "client" })
   local change = request.spec.params.change
   eq({ change.action, change.kind, change.field_id, change.value },
     { "set", "multi_select", "areas", { "client", "server" } })
@@ -346,21 +351,67 @@ end
 
 T["a replaced PR project item cannot receive edits made to its predecessor"] = function()
   local host, projects, errors = open_project_review()
+  local issue_document = require("forge.rpc").github.issue_document
   open_field("Initial note")
   keymap.feed("ccLocal note<Esc><CR>")
-  local request = host:take(require("forge.rpc").github.issue_document)
+  local request = host:take(issue_document)
   eq(request.spec.params.change.item_id, "card")
   request:fail("Project write failed")
   wait_until(function() return #errors > 0 end, "missing project write diagnostic")
   local failures = #errors
   projects[1].item_id = "replacement"
   keymap.invoke("R")
+  local readback = host:take(issue_document)
+  eq(readback.spec.params.mode, "reconcile")
+  eq(readback.spec.params.change, request.spec.params.change)
+  readback:fail("Project item changed", { code = "project_change_conflict" })
   wait_until(function() return #errors > failures end, "missing project conflict diagnostic")
   assert(errors[#errors]:find("Project", 1, true))
   isolation.drain_scheduled_work()
   assert(buffer.find_row(0, "Local note"))
-  expect_no_project_change(host, request)
+  expect_no_project_change(host, request, readback)
   eq(vim.bo.modified, true)
+end
+
+local function refresh_uncertain_project_edit()
+  local host, projects, errors = open_project_review()
+  local issue_document = require("forge.rpc").github.issue_document
+  open_field("Initial note")
+  keymap.feed("ccLocal note<Esc><CR>")
+  local write = host:take(issue_document)
+  write:fail("Project write confirmation was lost")
+  wait_until(function() return #errors > 0 end, "missing lost project confirmation")
+  keymap.invoke("R")
+  local readback = host:take(issue_document)
+  eq(readback.spec.params.mode, "reconcile")
+  eq(readback.spec.params.change, write.spec.params.change)
+  eq(readback.spec.params.baseline, "Initial note")
+  return host, projects, write, readback
+end
+
+T["PR project refresh confirms a pending edit without another mutation"] = function()
+  local host, projects, write, readback = refresh_uncertain_project_edit()
+  projects[1].fields[1].value = "Local note"
+  readback:reply({ item_id = "card" })
+  wait_until(function() return buffer.find_row(0, "Local note") and not vim.bo.modified end,
+    "confirmed project edit remained staged")
+  expect_no_project_change(host, write, readback)
+end
+
+T["PR project refresh keeps an unchanged local edit staged"] = function()
+  local host, _, write, unavailable = refresh_uncertain_project_edit()
+  unavailable:fail("GitHub omitted project data")
+  isolation.drain_scheduled_work()
+  assert(buffer.find_row(0, "Local note"))
+  eq(vim.bo.modified, true)
+  keymap.invoke("R")
+  local readback = host:take(require("forge.rpc").github.issue_document)
+  eq(readback.spec.params, unavailable.spec.params)
+  readback:fail("Original project state still present", { code = "project_change_unchanged" })
+  isolation.drain_scheduled_work()
+  assert(buffer.find_row(0, "Local note"))
+  eq(vim.bo.modified, true)
+  expect_no_project_change(host, write, unavailable, readback)
 end
 
 local function open_comment_review(kind, authored)
@@ -605,7 +656,7 @@ T["a confirmed PR conversation deletion removes the posted message and refreshes
   vim.cmd.stopinsert()
   keymap.invoke("<Esc>")
   isolation.drain_scheduled_work()
-  require("forge.review_document").sync_comment_focus(state)
+  require("forge.views.review.document").sync_comment_focus(state)
   keymap.invoke("J")
   local deletion = host:take(github.review_document_comment)
   eq(deletion.spec.params.command.action, "delete")
@@ -973,7 +1024,7 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
   local repository = { hostname = cache.hostname(), owner = "owner", name = "project" }
   local fixture = mock_client.recording("review-semantic.json")
   local state, errors = open_review(function() return fixture.initial end, function() end, repository)
-  local review = require("forge.review_document")
+  local review = require("forge.views.review.document")
   local function expect_open()
     eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
     eq(vim.api.nvim_win_get_buf(window), origin)
@@ -1008,7 +1059,7 @@ T["a replaced host cannot publish a pending PR open"] = function()
   host:defer(github.review_document_open)
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local origin = vim.api.nvim_get_current_buf()
-  require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
+  require("forge.views.review.document").open({ directory = vim.fn.getcwd(), number = 7,
     repository = { hostname = "github.example", owner = "owner", name = "project" } })
   host:take(github.review_document_open):reply({ document = "retired-review", field = {} })
   host:disconnect()
@@ -1256,7 +1307,7 @@ T["archiving a PR discussion only removes the agent card"] = function()
 end
 
 T["review_comments"] = function()
-  local review = require("forge.review_document")
+  local review = require("forge.views.review.document")
   local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
   local operation = require("forge.rpc").github.review_document_batch_draft_apply
   local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })

@@ -1560,8 +1560,8 @@ end
 
 T["popup_parity"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
-  local renderer = require("forge.status_render")
+  local status = require("forge.views.status")
+  local renderer = require("forge.views.status.render")
   local dialogs = require("forge.views.status.dialogs")
   local confirm = require("forge.infra.confirm")
   local input_count, last_input = 0, nil
@@ -1688,7 +1688,7 @@ end
 T["prompt_picker_restores_active_draft"] = function()
   local picker = require("forge.views.picker")
   local prompt = require("forge.shared.prompt")
-  local attachment = require("forge.views.harness.attachment")
+  local attachment = require("forge.shared.prompt.attachment")
   local window = vim.api.nvim_get_current_win()
   local host = { control_win = window, window_list = { window } }
   MiniTest.finally(function()

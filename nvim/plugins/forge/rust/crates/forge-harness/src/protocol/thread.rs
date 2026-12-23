@@ -3,8 +3,8 @@
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
-pub use crate::buffer::session::InlineThreadStatus;
-pub use forge_harness_storage::thread::{
+pub use crate::session::presentation::session::InlineThreadStatus;
+pub use forge_history::thread::{
     Reservation, SourceAnchor, SourceScope, StatusChangeLink, ThreadExchange, ThreadLink,
 };
 

@@ -1,7 +1,5 @@
-use forge_harness::{
-    session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope},
-    task::PermissionChange,
-};
+use forge_harness::session::tasks::PermissionChange;
+use forge_harness::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 
 #[test]
 fn policy_transitions_preserve_independent_dimensions() {

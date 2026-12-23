@@ -128,11 +128,14 @@ fn apply(providers: ProviderCatalog, request: SettingsRequest) -> Result<Setting
             "utility settings require a configuration file scope"
         );
         let patch = crate::settings::ProviderPreferences::background(
-            selected.clone(), request.scope.map(|_| &settings),
+            selected.clone(),
+            request.scope.map(|_| &settings),
         );
         patch.clone().apply_background(&mut settings)?;
         store.save_scoped_provider(
-            request.expected_revision.context("Background settings require an expected revision")?,
+            request
+                .expected_revision
+                .context("Background settings require an expected revision")?,
             scope,
             &workspace,
             request.purpose.key(),
@@ -145,7 +148,10 @@ fn apply(providers: ProviderCatalog, request: SettingsRequest) -> Result<Setting
 }
 
 /// Read effective or save scoped utility model preferences.
-pub async fn dispatch(providers: ProviderCatalog, request: SettingsRequest) -> Result<SettingsSnapshot> {
+pub async fn dispatch(
+    providers: ProviderCatalog,
+    request: SettingsRequest,
+) -> Result<SettingsSnapshot> {
     tokio::task::spawn_blocking(move || apply(providers, request)).await?
 }
 
@@ -202,25 +208,37 @@ mod tests {
         apply(forge_test::provider::catalog(), edit).unwrap();
         let mut global = defaults();
         global.models.get_mut("codex").unwrap().model = "orchard".into();
-        apply(forge_test::provider::catalog(), request(directory.path(), defaults(), Some(global), Some(1))).unwrap();
+        apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(global), Some(1)),
+        )
+        .unwrap();
         let mut read = request(directory.path(), defaults(), None, None);
-        let user = apply(forge_test::provider::catalog(), request(directory.path(), defaults(), None, None)).unwrap();
+        let user = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), None, None),
+        )
+        .unwrap();
         assert_eq!(user.settings.models["codex"].model, "orchard");
         assert!(!user.settings.auto_compaction.enabled);
         read.scope = Some(SettingScope::Global);
-        assert!(apply(forge_test::provider::catalog(), read).unwrap().settings.auto_compaction.enabled);
+        assert!(
+            apply(forge_test::provider::catalog(), read)
+                .unwrap()
+                .settings
+                .auto_compaction
+                .enabled
+        );
     }
 
     /// Commit selections seed from earlier preferences and then save independently.
     #[test]
     fn commit_preferences_are_independent() {
         let directory = tempfile::tempdir().unwrap();
-        let original = apply(forge_test::provider::catalog(), request(
-            directory.path(),
-            defaults(),
-            Some(defaults()),
-            Some(0),
-        ))
+        let original = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(defaults()), Some(0)),
+        )
         .unwrap();
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
@@ -239,7 +257,11 @@ mod tests {
         );
         commit.purpose = Purpose::Commit;
         apply(forge_test::provider::catalog(), commit).unwrap();
-        let background = apply(forge_test::provider::catalog(), request(directory.path(), defaults(), None, None)).unwrap();
+        let background = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), None, None),
+        )
+        .unwrap();
         assert_eq!(
             background.settings.models["codex"].model,
             original.settings.models["codex"].model
@@ -247,7 +269,11 @@ mod tests {
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
         assert_eq!(
-            apply(forge_test::provider::catalog(), commit).unwrap().settings.models["codex"].model,
+            apply(forge_test::provider::catalog(), commit)
+                .unwrap()
+                .settings
+                .models["codex"]
+                .model,
             "another-model"
         );
     }
@@ -296,8 +322,16 @@ mod tests {
             models: BTreeMap::new(),
             provider: None,
         };
-        apply(forge_test::provider::catalog(), request(directory.path(), defaults(), Some(legacy), Some(0))).unwrap();
-        let result = apply(forge_test::provider::catalog(), request(directory.path(), defaults(), None, None)).unwrap();
+        apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(legacy), Some(0)),
+        )
+        .unwrap();
+        let result = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), None, None),
+        )
+        .unwrap();
         assert_eq!(result.settings.provider.as_deref(), Some("codex"));
         assert!(!result.settings.auto_compaction.enabled);
     }
@@ -308,17 +342,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut chosen = defaults();
         chosen.provider = Some("copilot".into());
-        let saved = apply(forge_test::provider::catalog(), request(directory.path(), defaults(), Some(chosen), Some(0))).unwrap();
+        let saved = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(chosen), Some(0)),
+        )
+        .unwrap();
         let mut changed = saved.settings.clone();
         changed.auto_compaction.enabled = false;
         changed.provider = None;
         let revision = Some(saved.revision);
-        let result = apply(forge_test::provider::catalog(), request(
-            directory.path(),
-            defaults(),
-            Some(changed),
-            revision,
-        ))
+        let result = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(changed), revision),
+        )
         .unwrap();
         assert_eq!(result.settings.provider.as_deref(), Some("copilot"));
     }
@@ -329,8 +365,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut chosen = defaults();
         chosen.provider = Some("antigravity".into());
-        let error = apply(forge_test::provider::catalog(), request(directory.path(), defaults(), Some(chosen), Some(0)))
-            .expect_err("antigravity cannot run Background sessions");
+        let error = apply(
+            forge_test::provider::catalog(),
+            request(directory.path(), defaults(), Some(chosen), Some(0)),
+        )
+        .expect_err("antigravity cannot run Background sessions");
         assert!(
             error
                 .to_string()

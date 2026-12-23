@@ -2,15 +2,15 @@
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
   - 'nvim/plugins/forge/rust/crates/forge-provider*/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-harness/src/provider/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-harness/src/exchange/input*.rs'
-  - 'nvim/plugins/forge/rust/crates/forge-harness/src/tools/runtime.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/provider/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/input*.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/tools/runtime.rs'
   - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/runtime/retry.rs'
   - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/**/steering.rs'
 ---
 # Forge providers
 
-Treat any shared Forge feature or cross-adapter defect as applying to **every selectable provider** unless the user restricts the scope. The provider running the current session, a sample trace, or the first working adapter does not narrow the scope. For a defect observed in one adapter, check sibling adapters under `nvim/plugins/forge/rust/crates/forge-provider-*` plus `forge-provider-runtime` and `forge-harness/src/provider/`, fix shared causes once, and keep native fixes local to affected adapters.
+Treat any shared Forge feature or cross-adapter defect as applying to **every selectable provider** unless the user restricts the scope. The provider running the current session, a sample trace, or the first working adapter does not narrow the scope. For a defect observed in one adapter, check sibling adapters under `nvim/plugins/forge/rust/crates/forge-provider-*` plus `forge-provider-runtime` and `forge-harness/src/session/provider/`, fix shared causes once, and keep native fixes local to affected adapters.
 
 ## Establish coverage
 

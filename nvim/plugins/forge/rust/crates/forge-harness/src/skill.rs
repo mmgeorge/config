@@ -1,8 +1,8 @@
 use crate::error::{Context, Result};
-use crate::permissions::command::{CommandInvocation, normalize_command_in};
-use crate::permissions::matcher::PermissionTarget;
-use crate::permissions::shell::CommandShell;
-use crate::provider::{ProviderEvent, ThreadOwner};
+use crate::session::approvals::command::{CommandInvocation, normalize_command_in};
+use crate::session::approvals::matcher::PermissionTarget;
+use crate::session::approvals::shell::CommandShell;
+use crate::session::provider::{ProviderEvent, ThreadOwner};
 use crate::settings::SkillResource;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -289,7 +289,10 @@ impl SkillObserver {
                 | ItemCompletion::ToolCall(completion),
             ) => {
                 let reads = self.pending.remove(&key).unwrap_or_default();
-                if matches!(completion.outcome, crate::provider::ToolOutcome::Succeeded) {
+                if matches!(
+                    completion.outcome,
+                    crate::session::provider::ToolOutcome::Succeeded
+                ) {
                     reads
                 } else {
                     Vec::new()
@@ -312,7 +315,7 @@ pub(crate) struct SkillExecution {
     pub(crate) observer: Arc<Mutex<SkillObserver>>,
     pub(crate) access: Arc<SkillAccess>,
     pub(crate) owner: ThreadOwner,
-    pub(crate) coordinator: Arc<crate::provider::approval::PermissionCoordinator>,
+    pub(crate) coordinator: Arc<crate::session::provider::approval::PermissionCoordinator>,
 }
 
 impl SkillExecution {
@@ -320,7 +323,9 @@ impl SkillExecution {
     ///
     /// The bridge relay calls this observer through `HostInvocation::observe`, which appends
     /// each derived skill read after its source event under the same invocation scope.
-    pub(crate) fn event_observer(&self) -> Arc<dyn crate::provider::events::EventObserver> {
+    pub(crate) fn event_observer(
+        &self,
+    ) -> Arc<dyn crate::session::provider::events::EventObserver> {
         Arc::new(SkillEventObserver(self.observer.clone()))
     }
 }
@@ -387,13 +392,15 @@ pub use forge_exchange::SkillRead;
 
 struct SkillEventObserver(Arc<Mutex<SkillObserver>>);
 
-impl crate::provider::events::EventObserver for SkillEventObserver {
+impl crate::session::provider::events::EventObserver for SkillEventObserver {
     fn additional_events(
         &self,
-        _scope: &crate::provider::EventScope,
+        _scope: &crate::session::provider::EventScope,
         event: &ProviderEvent,
-    ) -> Result<Vec<crate::provider::HostEvent>, forge_provider_api::events::EventDeliveryError>
-    {
+    ) -> Result<
+        Vec<crate::session::provider::HostEvent>,
+        forge_provider_api::events::EventDeliveryError,
+    > {
         let read = self
             .0
             .lock()
@@ -409,7 +416,7 @@ impl crate::provider::events::EventObserver for SkillEventObserver {
                 turn_id,
                 item_id,
                 ..
-            } if !read.is_empty() => Ok(vec![crate::provider::HostEvent::SkillRead {
+            } if !read.is_empty() => Ok(vec![crate::session::provider::HostEvent::SkillRead {
                 thread_id: thread_id.clone(),
                 turn_id: turn_id.clone(),
                 item_id: item_id.clone(),
@@ -433,7 +440,7 @@ pub(crate) fn expand_text_prompt(
     provider: &str,
     body: &str,
 ) -> crate::error::Result<String> {
-    let (name, arguments) = match crate::provider::parse_user_input(body) {
+    let (name, arguments) = match crate::session::provider::parse_user_input(body) {
         forge_provider_api::PromptInput::Text(text) => return Ok(text),
         forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),
     };

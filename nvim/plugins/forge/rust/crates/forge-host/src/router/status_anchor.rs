@@ -2,9 +2,9 @@
 use std::path::PathBuf;
 
 use forge_buffer::identity::DocumentId;
-use forge_git_status::{DiscussionPlacement, DiscussionSource};
-use forge_git_status::StatusService;
-use forge_harness::storage::objects;
+use forge_harness::history::objects;
+use forge_status::StatusService;
+use forge_status::{DiscussionPlacement, DiscussionSource};
 use forge_syntax::source::SourceSide as Side;
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,10 @@ impl Source {
             let blob = objects
                 .put_status_blob(&workspace, source.version.bytes())
                 .map_err(|error| HostError::Rejected(error.to_string()))?;
-            Ok(Snapshot { blob, side: source.side })
+            Ok(Snapshot {
+                blob,
+                side: source.side,
+            })
         })
         .await?
     }
@@ -85,14 +88,14 @@ mod tests {
     use forge_git::test_support::{
         init_repository, reset_index_to_head, set_identity, stage, stage_and_commit,
     };
-    use forge_git_status::{StatusInput, StatusLocation, StatusSection};
+    use forge_status::{StatusInput, StatusLocation, StatusSection};
 
     async fn loaded_file(
         status: &StatusService,
         root: &std::path::Path,
         document: &DocumentId,
         section: StatusSection,
-    ) -> (String, forge_git_status::protocol::StatusFile) {
+    ) -> (String, forge_status::protocol::StatusFile) {
         let view = status
             .open(document.clone(), root.to_owned())
             .await
@@ -128,7 +131,7 @@ mod tests {
         stage_and_commit(root, &["sample.txt"], "initial");
         let original = "one\ntwo\nthree\n";
         let edited = "above\none\ntwo\ninside\nthree\n";
-        let runtime = crate::runtime::ForgeRuntime::new().unwrap();
+        let runtime = crate::services::Services::new().unwrap();
         let status = &runtime.status;
         let mut opening = None;
         for (name, content, section, expected) in [
@@ -183,7 +186,7 @@ mod tests {
         std::fs::write(&path, "reviewed\n").unwrap();
         stage(root, &["sample.txt"]);
         std::fs::write(&path, "above\nreviewed\nbelow\n").unwrap();
-        let runtime = crate::runtime::ForgeRuntime::new().unwrap();
+        let runtime = crate::services::Services::new().unwrap();
         let status = &runtime.status;
         let mut blob = String::new();
         for (name, section) in [

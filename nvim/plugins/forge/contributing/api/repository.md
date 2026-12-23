@@ -12,7 +12,7 @@ Collect generation context, preview a prompt, or generate requested repository t
 - **Input:** operation, workspace, comparison, optional base/head/context allowance, ignored_paths, generation configuration, and prepared input where required.
 - **Result and effects:** Returns state, message, optional session_id, and optional prompt preview plus source/diff counts.
 - **Boundary:** preview/context do not invoke a provider; generation requires explicit provider configuration.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -40,7 +40,7 @@ List revision-completion candidates for a repository.
 - **Input:** workspace; initial offset 0; later pages repeat revision, repository, and reference_digest.
 - **Result and effects:** Returns a page of candidates from the captured revision snapshot.
 - **Boundary:** Reject pages whose repository, revision, or reference digest no longer matches.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -67,7 +67,7 @@ documents cannot expand missing context.
 - **Input:** operation selects open, demand, snapshot, close_view, or close; open requires document, workspace, revision, and path.
 - **Result and effects:** Returns a source snapshot/delivery or a close result.
 - **Boundary:** The source belongs to the requested revision rather than the live buffer's latest bytes.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -89,7 +89,7 @@ Resolve or act on context from a status document.
 - **Input** uses the captured Status input or workspace with operation-specific arguments.
 - **Result and effects:** Returns context choices, results, or the requested action outcome.
 - **Boundary** depends on the captured document and view revision for row actions or the repository and checkout identity for worktrees.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -145,7 +145,7 @@ to reveal context in a loaded file without issuing a repository write.
 - **Input:** Supply the fields for the selected operation, such as `open`, `demand`, or `reveal_line`.
 - **Result and effects:** Returns document snapshots, patches, accepted actions, or write outcomes.
 - **Boundary:** A status input action can mutate the repository; do not treat all operations as reads.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -171,7 +171,7 @@ Resolve the adjacent status navigation target.
 - **Input:** input and forward.
 - **Result and effects:** Returns the navigation result.
 - **Boundary:** Reject stale or invalid captured input instead of choosing from a different view.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -189,7 +189,7 @@ Open or operate on a walkthrough and its annotation/source documents.
 - **Input:** operation selects open, snapshot, view, close_view, change, annotation_source, annotation_snapshot, annotation_view, annotation_close_view, annotation_close, or close.
 - **Result and effects:** Returns walkthrough/source/annotation snapshots, source-row information, or close results.
 - **Boundary:** Captured source/review identities and view widths are operation-specific and must remain current.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router/walkthrough_routes.rs`](../../rust/src/router/walkthrough_routes.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/walkthrough.rs`](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 
@@ -211,7 +211,7 @@ Execute the repository-write lifecycle.
 - **Input:** operation selects prepare, submit, cancel, acknowledge, or trace; use workspace/action or the returned intent/operation identity as required.
 - **Result and effects:** Returns preparation, write outcome, acknowledgement, or trace data.
 - **Boundary:** A submitted write can require outcome reconciliation; do not replay blindly.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/router.rs`](../../rust/src/router.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
 

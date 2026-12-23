@@ -2,7 +2,7 @@ local BackgroundConfiguration = {}
 BackgroundConfiguration.__index = BackgroundConfiguration
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 local threshold = require("forge.views.harness.compaction_threshold")
 
 ---@class ForgeBackgroundConfigurationOptions

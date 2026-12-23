@@ -1,5 +1,8 @@
 use crate::error::{Context, Result, ensure};
-use forge_harness_storage::{config_file::{self, Paths}, preferences::{Editor, Records}};
+use forge_history::{
+    config_file::{self, Paths},
+    preferences::{Editor, Records},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -10,8 +13,8 @@ use super::receipt::SettingsRequest;
 use super::resolution::{
     FileDefaults, SessionOrigin, SessionOverrides, WriteRestriction, write_restricted,
 };
+use crate::history::configuration::event_settings;
 use crate::session::ShellCommand;
-use crate::storage::configuration::event_settings;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
 
@@ -28,7 +31,7 @@ pub struct BackgroundModel {
     pub model: String,
     pub thinking: Option<String>,
     #[serde(default)]
-    pub service_tier: crate::provider::ServiceTier,
+    pub service_tier: crate::session::provider::ServiceTier,
 }
 
 /// Preferences for background generation, stored under its purpose key.
@@ -60,7 +63,7 @@ pub struct ProviderPreferences {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    service_tier: Option<Option<crate::provider::ServiceTier>>,
+    service_tier: Option<Option<crate::session::provider::ServiceTier>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -114,22 +117,45 @@ impl From<&crate::protocol::settings::ProviderDefaults> for ProviderPreferences 
 
 impl ProviderPreferences {
     fn overlay(&mut self, layer: Self) {
-        if layer.model.is_some() { self.model = layer.model; }
-        if layer.effort.is_some() { self.effort = layer.effort; }
-        if layer.service_tier.is_some() { self.service_tier = layer.service_tier; }
-        if layer.context_window.is_some() { self.context_window = layer.context_window; }
-        if layer.model_context_window.is_some() { self.model_context_window = layer.model_context_window; }
-        if layer.ask_model.is_some() { self.ask_model = layer.ask_model; }
-        if layer.plan_executor.is_some() { self.plan_executor = layer.plan_executor; }
-        if layer.auto_compaction.is_some() { self.auto_compaction = layer.auto_compaction; }
-        if layer.provider.is_some() { self.provider = layer.provider; }
+        if layer.model.is_some() {
+            self.model = layer.model;
+        }
+        if layer.effort.is_some() {
+            self.effort = layer.effort;
+        }
+        if layer.service_tier.is_some() {
+            self.service_tier = layer.service_tier;
+        }
+        if layer.context_window.is_some() {
+            self.context_window = layer.context_window;
+        }
+        if layer.model_context_window.is_some() {
+            self.model_context_window = layer.model_context_window;
+        }
+        if layer.ask_model.is_some() {
+            self.ask_model = layer.ask_model;
+        }
+        if layer.plan_executor.is_some() {
+            self.plan_executor = layer.plan_executor;
+        }
+        if layer.auto_compaction.is_some() {
+            self.auto_compaction = layer.auto_compaction;
+        }
+        if layer.provider.is_some() {
+            self.provider = layer.provider;
+        }
         if let Some(models) = layer.models {
-            self.models.get_or_insert_with(Default::default).extend(models);
+            self.models
+                .get_or_insert_with(Default::default)
+                .extend(models);
         }
         if let Some(features) = layer.features {
             match features {
-                Some(map) => self.features.get_or_insert_with(Default::default)
-                    .get_or_insert_with(Default::default).extend(map),
+                Some(map) => self
+                    .features
+                    .get_or_insert_with(Default::default)
+                    .get_or_insert_with(Default::default)
+                    .extend(map),
                 None => self.features = Some(None),
             }
         }
@@ -153,14 +179,22 @@ impl ProviderPreferences {
     }
 
     /// Keep inherited utility choices out of the selected layer.
-    pub fn background(mut settings: BackgroundPreferences, previous: Option<&BackgroundPreferences>) -> Self {
+    pub fn background(
+        mut settings: BackgroundPreferences,
+        previous: Option<&BackgroundPreferences>,
+    ) -> Self {
         if let Some(previous) = previous {
-            settings.models.retain(|id, model| previous.models.get(id) != Some(model));
+            settings
+                .models
+                .retain(|id, model| previous.models.get(id) != Some(model));
         }
         Self {
-            auto_compaction: previous.is_none_or(|old| old.auto_compaction != settings.auto_compaction)
+            auto_compaction: previous
+                .is_none_or(|old| old.auto_compaction != settings.auto_compaction)
                 .then_some(settings.auto_compaction),
-            provider: settings.provider.filter(|id| previous.is_none_or(|old| old.provider.as_ref() != Some(id))),
+            provider: settings
+                .provider
+                .filter(|id| previous.is_none_or(|old| old.provider.as_ref() != Some(id))),
             models: (!settings.models.is_empty()).then_some(settings.models),
             ..Self::default()
         }
@@ -168,7 +202,10 @@ impl ProviderPreferences {
 
     /// Resolve partial utility preferences against the editor's generation defaults.
     pub fn apply_background(self, settings: &mut BackgroundPreferences) -> Result<()> {
-        ensure!(self.extensions.is_empty(), "unrecognized background preference");
+        ensure!(
+            self.extensions.is_empty(),
+            "unrecognized background preference"
+        );
         if let Some(policy) = self.auto_compaction {
             settings.auto_compaction = policy;
         }
@@ -219,7 +256,9 @@ impl ProviderPreferences {
             self.provider = patch.provider;
         }
         if let Some(models) = patch.models {
-            self.models.get_or_insert_with(Default::default).extend(models);
+            self.models
+                .get_or_insert_with(Default::default)
+                .extend(models);
         }
         for (name, value) in patch.extensions {
             if value.is_null() {
@@ -333,7 +372,7 @@ pub struct PortableSettings {
     /// Selects the check shell used by Harness execution.
     pub shell: Option<crate::session::CheckShell>,
     /// Automatic validation boundary for the editor's work queue.
-    pub check_timing: Option<crate::checks::CheckTiming>,
+    pub check_timing: Option<crate::session::checks::CheckTiming>,
     /// Enables automatic completion checks, defaulting to disabled when omitted.
     pub automatic_checks: Option<bool>,
     /// Allows the root agent to edit project checks in this conversation.
@@ -390,23 +429,49 @@ impl PortableSettings {
         for path in paths {
             settings.inherit(config_file::section(&path, "settings")?);
         }
-        let mut fields: BTreeMap<String, Value> = serde_json::from_value(serde_json::to_value(settings)?)?;
-        fields.retain(|key, _| matches!(key.as_str(),
-            "branch_prefix" | "tree_sitter_diff" | "diff_delimiters" |
-            "diff_extractions" | "hide_rename_references"));
+        let mut fields: BTreeMap<String, Value> =
+            serde_json::from_value(serde_json::to_value(settings)?)?;
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "branch_prefix"
+                    | "tree_sitter_diff"
+                    | "diff_delimiters"
+                    | "diff_extractions"
+                    | "hide_rename_references"
+            )
+        });
         Ok(fields)
     }
 
     /// Report only fields the replacement layer publishes, in declaration order.
     fn changed_fields(&self, previous: &Self) -> Vec<String> {
         [
-            ("branch_prefix", self.branch_prefix != previous.branch_prefix),
-            ("tree_sitter_diff", self.tree_sitter_diff != previous.tree_sitter_diff),
-            ("diff_delimiters", self.diff_delimiters != previous.diff_delimiters),
-            ("diff_extractions", self.diff_extractions != previous.diff_extractions),
-            ("hide_rename_references", self.hide_rename_references != previous.hide_rename_references),
+            (
+                "branch_prefix",
+                self.branch_prefix != previous.branch_prefix,
+            ),
+            (
+                "tree_sitter_diff",
+                self.tree_sitter_diff != previous.tree_sitter_diff,
+            ),
+            (
+                "diff_delimiters",
+                self.diff_delimiters != previous.diff_delimiters,
+            ),
+            (
+                "diff_extractions",
+                self.diff_extractions != previous.diff_extractions,
+            ),
+            (
+                "hide_rename_references",
+                self.hide_rename_references != previous.hide_rename_references,
+            ),
             ("logging", self.logging != previous.logging),
-            ("provider_settings", self.provider_settings != previous.provider_settings),
+            (
+                "provider_settings",
+                self.provider_settings != previous.provider_settings,
+            ),
             (
                 "approval_mode",
                 self.approval_mode != previous.approval_mode,
@@ -415,8 +480,14 @@ impl PortableSettings {
                 "auto_compaction",
                 self.auto_compaction != previous.auto_compaction,
             ),
-            ("access", self.access != previous.access || self.write_access != previous.write_access),
-            ("sandbox_override", self.sandbox_override != previous.sandbox_override),
+            (
+                "access",
+                self.access != previous.access || self.write_access != previous.write_access,
+            ),
+            (
+                "sandbox_override",
+                self.sandbox_override != previous.sandbox_override,
+            ),
             ("shell", self.shell != previous.shell),
             ("check_timing", self.check_timing != previous.check_timing),
             (
@@ -574,14 +645,29 @@ impl PortableSettings {
             self.tool_timeout = overriding.tool_timeout;
         }
         for (key, preferences) in overriding.provider_settings {
-            self.provider_settings.entry(key).or_default().overlay(preferences);
+            self.provider_settings
+                .entry(key)
+                .or_default()
+                .overlay(preferences);
         }
-        if overriding.branch_prefix.is_some() { self.branch_prefix = overriding.branch_prefix; }
-        if overriding.tree_sitter_diff.is_some() { self.tree_sitter_diff = overriding.tree_sitter_diff; }
-        if overriding.diff_delimiters.is_some() { self.diff_delimiters = overriding.diff_delimiters; }
-        if overriding.diff_extractions.is_some() { self.diff_extractions = overriding.diff_extractions; }
-        if overriding.hide_rename_references.is_some() { self.hide_rename_references = overriding.hide_rename_references; }
-        if overriding.logging.is_some() { self.logging = overriding.logging; }
+        if overriding.branch_prefix.is_some() {
+            self.branch_prefix = overriding.branch_prefix;
+        }
+        if overriding.tree_sitter_diff.is_some() {
+            self.tree_sitter_diff = overriding.tree_sitter_diff;
+        }
+        if overriding.diff_delimiters.is_some() {
+            self.diff_delimiters = overriding.diff_delimiters;
+        }
+        if overriding.diff_extractions.is_some() {
+            self.diff_extractions = overriding.diff_extractions;
+        }
+        if overriding.hide_rename_references.is_some() {
+            self.hide_rename_references = overriding.hide_rename_references;
+        }
+        if overriding.logging.is_some() {
+            self.logging = overriding.logging;
+        }
         self.skill.extend(overriding.skill);
         self.mcp.extend(overriding.mcp);
     }
@@ -632,7 +718,7 @@ impl PortableSettings {
     pub(crate) fn apply_session(
         &mut self,
         session: &mut crate::session::HarnessSession,
-        capability: &crate::provider::ProviderCapability,
+        capability: &crate::session::provider::ProviderCapability,
         overrides: Option<Self>,
         origin: SessionOrigin,
     ) -> Result<()> {
@@ -672,7 +758,7 @@ pub struct InitialModel {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,
     pub effort: String,
-    pub service_tier: crate::provider::ServiceTier,
+    pub service_tier: crate::session::provider::ServiceTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<String>,
 }
@@ -702,7 +788,6 @@ impl InitialModel {
             context_window: setting.and_then(|setting| setting.context_window.clone()),
         }
     }
-
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -733,7 +818,11 @@ impl SettingsSnapshot {
         session: &mut crate::session::HarnessSession,
         _preference: Option<&crate::session::HarnessPreference>,
     ) -> Result<()> {
-        if let Some(executor) = self.provider.as_ref().and_then(|value| value.plan_executor.clone()) {
+        if let Some(executor) = self
+            .provider
+            .as_ref()
+            .and_then(|value| value.plan_executor.clone())
+        {
             session.plan_executor = executor.context("saved plan executor cannot be null")?;
         }
         Ok(())
@@ -850,7 +939,7 @@ impl SettingsCache {
         reason = "initialize history once and retain the read-only preferences attachment"
     )]
     pub(crate) fn new(root: &Path) -> Result<Self> {
-        let connection = crate::storage::database::HistoryConnection::open(root)?;
+        let connection = crate::history::database::HistoryConnection::open(root)?;
         let cached = CachedSettings {
             store: SettingsStore { connection },
             version: -1,
@@ -934,11 +1023,17 @@ impl SettingsCache {
             self.current(workspace, provider, snapshot)? && snapshot.choice.is_none(),
             "startup settings changed before seeding the workspace preference"
         );
-        crate::storage::preferences::seed_preference(root, workspace, provider, choice)?;
+        crate::history::preferences::seed_preference(root, workspace, provider, choice)?;
         let refreshed = self.workspace(workspace, provider)?;
         ensure!(
             refreshed.seed_identity == snapshot.seed_identity
-                && refreshed.choice.as_ref().is_some_and(|saved| saved.model == choice.model && saved.effort == choice.effort && saved.service_tier == choice.service_tier && saved.model_setting == choice.model_setting),
+                && refreshed
+                    .choice
+                    .as_ref()
+                    .is_some_and(|saved| saved.model == choice.model
+                        && saved.effort == choice.effort
+                        && saved.service_tier == choice.service_tier
+                        && saved.model_setting == choice.model_setting),
             "startup settings changed while seeding the workspace preference"
         );
         Ok(refreshed)
@@ -952,10 +1047,17 @@ impl CachedSettings {
         let connection = &self.store.connection;
         let root = connection.data_root();
         let paths = Paths::load(root)?;
-        for path in [paths.global, paths.user, root.join("resources.json"), Paths::workspace(&root.join(workspace).to_string_lossy())] {
-            if path.try_exists()? { std::fs::read(path)?.hash(&mut hash); }
+        for path in [
+            paths.global,
+            paths.user,
+            root.join("resources.json"),
+            Paths::workspace(&root.join(workspace).to_string_lossy()),
+        ] {
+            if path.try_exists()? {
+                std::fs::read(path)?.hash(&mut hash);
+            }
         }
-        let history = forge_harness_storage::history_file::History::load(connection.data_root())?;
+        let history = forge_history::history_file::History::load(connection.data_root())?;
         serde_json::to_vec(&history.providers)?.hash(&mut hash);
         Ok(hash.finish() as i64)
     }
@@ -979,7 +1081,7 @@ mod startup_settings_tests {
             &cache.workspace(&workspace, "copilot")?
         ));
 
-        let exclusions = crate::storage::preferences::WorkspaceExclusion::CopilotInstruction;
+        let exclusions = crate::history::preferences::WorkspaceExclusion::CopilotInstruction;
         exclusions.set(root, root, "orchard/instructions.md", true)?;
         assert!(!cache.current(&workspace, "copilot", &first)?);
         let refreshed = cache.workspace(&workspace, "copilot")?;
@@ -1000,7 +1102,7 @@ mod startup_settings_tests {
 ///
 /// The history connection owns only session overrides and application state.
 pub struct SettingsStore {
-    connection: crate::storage::database::HistoryConnection,
+    connection: crate::history::database::HistoryConnection,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1014,7 +1116,7 @@ pub(crate) struct SettingsMutation {
 
 /// Carry a configuration's recovery intent and how long its settings half may retry contention.
 pub(crate) struct IntentCommit<'intent> {
-    pub(crate) intent: &'intent crate::storage::configuration::ConfigurationIntent,
+    pub(crate) intent: &'intent crate::history::configuration::ConfigurationIntent,
     pub(crate) retry_until: Option<std::time::Instant>,
 }
 
@@ -1024,7 +1126,11 @@ struct SettingsReceipt<Request> {
     mutation: SettingsMutation,
 }
 
-fn layer_key<'a>(scope: SettingScope, workspace: &'a str, session: &'a str) -> (&'static str, &'a str) {
+fn layer_key<'a>(
+    scope: SettingScope,
+    workspace: &'a str,
+    session: &'a str,
+) -> (&'static str, &'a str) {
     match scope {
         SettingScope::Global => ("global", ""),
         SettingScope::User => ("user", ""),
@@ -1062,14 +1168,28 @@ fn unapproved_controls(
     blocked.skill = unconfirmed_grants(&mut layer.skill, &approved.skill);
     blocked.mcp = unconfirmed_grants(&mut layer.mcp, &approved.mcp);
     for (name, provider) in &mut layer.provider_settings {
-        let approved_window = approved.provider_settings.get(name).and_then(|entry| entry.model_context_window);
+        let approved_window = approved
+            .provider_settings
+            .get(name)
+            .and_then(|entry| entry.model_context_window);
         if let Some(window) = unconfirmed(&mut provider.model_context_window, &approved_window) {
-            blocked.provider_settings.entry(name.clone()).or_default().model_context_window = Some(window);
+            blocked
+                .provider_settings
+                .entry(name.clone())
+                .or_default()
+                .model_context_window = Some(window);
         }
-        if provider.features.is_some() && approved.provider_settings.get(name)
-            .is_none_or(|entry| entry.features != provider.features)
+        if provider.features.is_some()
+            && approved
+                .provider_settings
+                .get(name)
+                .is_none_or(|entry| entry.features != provider.features)
         {
-            blocked.provider_settings.entry(name.clone()).or_default().features = provider.features.take();
+            blocked
+                .provider_settings
+                .entry(name.clone())
+                .or_default()
+                .features = provider.features.take();
         }
     }
     blocked
@@ -1087,7 +1207,11 @@ fn unconfirmed_grants(
     requested: &mut BTreeMap<String, bool>,
     approved: &BTreeMap<String, bool>,
 ) -> BTreeMap<String, bool> {
-    requested.extract_if(.., |id, enabled| *enabled && approved.get(id) != Some(&true)).collect()
+    requested
+        .extract_if(.., |id, enabled| {
+            *enabled && approved.get(id) != Some(&true)
+        })
+        .collect()
 }
 
 pub(super) fn read_layer(root: &Path, scope: &str, identity: &str) -> Result<PortableSettings> {
@@ -1097,7 +1221,9 @@ pub(super) fn read_layer(root: &Path, scope: &str, identity: &str) -> Result<Por
     let path = layer_path(root, scope, identity)?;
     let mut layer = FileDefaults::read(config_file::section(&path, "settings")?).into_settings();
     if scope == "workspace" {
-        let approved = Records::load(root)?.get(&format!("trusted:{identity}"))?.unwrap_or_default();
+        let approved = Records::load(root)?
+            .get(&format!("trusted:{identity}"))?
+            .unwrap_or_default();
         unapproved_controls(&mut layer, &FileDefaults::read(approved).into_settings());
     }
     validate_config(&layer)?;
@@ -1144,13 +1270,19 @@ fn prepare_file_edit(setting: &mut PortableSettings, previous: &PortableSettings
 
 fn validate_config(layer: &PortableSettings) -> Result<()> {
     for (id, selection) in &layer.provider_settings {
-        if let Some(crate::protocol::settings::ContextWindow::Tokens(tokens)) = selection.model_context_window {
+        if let Some(crate::protocol::settings::ContextWindow::Tokens(tokens)) =
+            selection.model_context_window
+        {
             ensure!(tokens > 0, "context window must be a positive token count");
         }
         if !matches!(id.as_str(), "background" | "commit") {
-            ensure!(selection.model.is_none() && selection.effort.is_none()
-                && selection.context_window.is_none() && selection.service_tier.is_none(),
-                "select the main model through /model");
+            ensure!(
+                selection.model.is_none()
+                    && selection.effort.is_none()
+                    && selection.context_window.is_none()
+                    && selection.service_tier.is_none(),
+                "select the main model through /model"
+            );
         }
     }
     layer.validate_layer()
@@ -1169,7 +1301,8 @@ fn write_file(
         ensure!(!identity.is_empty(), "workspace settings need a workspace");
         let key = format!("trusted:{identity}");
         let approved = FileDefaults::read(editor.get(&key)?.unwrap_or_default()).into_settings();
-        let mut document = FileDefaults::read(config_file::section(&path, "settings")?).into_settings();
+        let mut document =
+            FileDefaults::read(config_file::section(&path, "settings")?).into_settings();
         let mut pending = unapproved_controls(&mut document, &approved);
         pending.inherit(setting.clone());
         let confirmed = unapproved_controls(&mut setting.clone(), &PortableSettings::default());
@@ -1218,10 +1351,13 @@ fn resolve_settings(
 fn decode_resource(
     scope: &str,
     payload: &str,
-) -> Result<(crate::provider::ResourceScope, super::ImportedResource)> {
+) -> Result<(
+    crate::session::provider::ResourceScope,
+    super::ImportedResource,
+)> {
     let scope = match scope {
-        "global" | "user" => crate::provider::ResourceScope::Global,
-        "workspace" => crate::provider::ResourceScope::Workspace,
+        "global" | "user" => crate::session::provider::ResourceScope::Global,
+        "workspace" => crate::session::provider::ResourceScope::Workspace,
         _ => crate::error::bail!("unsupported resource scope {scope}"),
     };
     Ok((scope, serde_json::from_str(payload)?))
@@ -1245,9 +1381,9 @@ impl SettingsStore {
         reason = "the settings store must own its attachment and control its write mode"
     )]
     pub(crate) fn read_only(data_root: &Path) -> Result<Self> {
-        crate::storage::layout::prepare(data_root)?;
+        crate::history::layout::prepare(data_root)?;
         Ok(Self {
-            connection: crate::storage::database::HistoryConnection::read_only(data_root)?,
+            connection: crate::history::database::HistoryConnection::read_only(data_root)?,
         })
     }
 
@@ -1257,14 +1393,14 @@ impl SettingsStore {
         reason = "the settings store must own its attachment and control its write mode"
     )]
     pub fn open(data_root: &Path) -> Result<Self> {
-        Self::with_layer_view(
-            crate::storage::database::HistoryConnection::open(data_root)?,
-        )
+        Self::with_layer_view(crate::history::database::HistoryConnection::open(
+            data_root,
+        )?)
     }
 
     /// Initialize the settings connection for its validated history schema.
     pub(crate) fn with_layer_view(
-        connection: crate::storage::database::HistoryConnection,
+        connection: crate::history::database::HistoryConnection,
     ) -> Result<Self> {
         Ok(Self { connection })
     }
@@ -1302,18 +1438,22 @@ impl SettingsStore {
         provider: &str,
         session: Option<&str>,
     ) -> Result<WorkspaceSettings> {
-        let agent_key = crate::agent::preferences::key(workspace, provider);
+        let agent_key = crate::session::agents::preferences::key(workspace, provider);
         let exclusion_key = (provider == "copilot").then(|| {
-            crate::storage::preferences::WorkspaceExclusion::CopilotInstruction
+            crate::history::preferences::WorkspaceExclusion::CopilotInstruction
                 .key(Path::new(workspace))
         });
         let root = self.connection.data_root();
         let records = Records::load(root)?;
         let revision = records.revision;
         let layers = self.layers(workspace, session.unwrap_or_default())?;
-        let resources = records.resources.values().filter(|(scope, identity, _)| {
-            matches!(scope.as_str(), "global" | "user") || identity == workspace
-        }).collect::<Vec<_>>();
+        let resources = records
+            .resources
+            .values()
+            .filter(|(scope, identity, _)| {
+                matches!(scope.as_str(), "global" | "user") || identity == workspace
+            })
+            .collect::<Vec<_>>();
         let agents = records.host.get(&agent_key);
         let exclusions = exclusion_key.and_then(|key| records.host.get(&key));
         let config_root = records.catalog;
@@ -1353,7 +1493,11 @@ impl SettingsStore {
         Ok(WorkspaceSettings {
             catalog,
             layers,
-            choice: crate::storage::preferences::load_preference(self.connection.data_root(), workspace, provider)?,
+            choice: crate::history::preferences::load_preference(
+                self.connection.data_root(),
+                workspace,
+                provider,
+            )?,
             config_root,
             agent_overrides: decode_host_preference(agents)?,
             copilot_instruction_exclusions: decode_host_preference(exclusions)?,
@@ -1362,12 +1506,22 @@ impl SettingsStore {
     }
 
     /// Check a saved import in its effective scope without constructing launch settings.
-    pub(crate) fn contains_import(&self, workspace: &str, kind: &str, id: &str, name: &str) -> Result<bool> {
+    pub(crate) fn contains_import(
+        &self,
+        workspace: &str,
+        kind: &str,
+        id: &str,
+        name: &str,
+    ) -> Result<bool> {
         let records = Records::load(self.connection.data_root())?;
         let mut found = false;
-        for (scope, _, payload) in records.resources.into_values().filter(|(scope, identity, _)| {
-            matches!(scope.as_str(), "global" | "user") || identity == workspace
-        }) {
+        for (scope, _, payload) in records
+            .resources
+            .into_values()
+            .filter(|(scope, identity, _)| {
+                matches!(scope.as_str(), "global" | "user") || identity == workspace
+            })
+        {
             let (_, resource) = decode_resource(&scope, &payload)?;
             found |= resource.kind() == kind && resource.id() == id && resource.name() == name;
         }
@@ -1459,7 +1613,9 @@ impl SettingsStore {
             global: self.portable_layer("global", "")?,
             user: self.portable_layer("user", "")?,
             workspace: self.portable_layer("workspace", workspace)?,
-            session: if session.is_empty() { PortableSettings::default() } else {
+            session: if session.is_empty() {
+                PortableSettings::default()
+            } else {
                 self.portable_layer("session", session)?
             },
         })
@@ -1530,14 +1686,22 @@ impl SettingsStore {
         {
             // The host half has committed, and replaying an intent is idempotent, so contention
             // retries without risking a second application.
-            crate::storage::database::retry_while_busy(retry_until, || {
+            crate::history::database::retry_while_busy(retry_until, || {
                 self.recover_configuration(intent)
             })?;
         } else {
             let root = self.connection.data_root().to_owned();
             let editor = Records::edit(&root)?;
-            Self::write_configuration(&mut self.connection, &root, editor, target,
-                portable, provider, None, Some(event_settings::patch_overrides))?;
+            Self::write_configuration(
+                &mut self.connection,
+                &root,
+                editor,
+                target,
+                portable,
+                provider,
+                None,
+                Some(event_settings::patch_overrides),
+            )?;
         }
         Ok(value)
     }
@@ -1552,17 +1716,21 @@ impl SettingsStore {
     /// store already recorded is a no-op, checked inside the same write transaction.
     pub(crate) fn recover_configuration(
         &mut self,
-        intent: &crate::storage::configuration::ConfigurationIntent,
+        intent: &crate::history::configuration::ConfigurationIntent,
     ) -> Result<()> {
         let root = self.connection.data_root().to_owned();
         Self::recover_configuration_with_session_layer(
-            &mut self.connection, &root, intent, Some(event_settings::patch_overrides))
+            &mut self.connection,
+            &root,
+            intent,
+            Some(event_settings::patch_overrides),
+        )
     }
 
     pub(crate) fn recover_configuration_with_session_layer(
         connection: &mut rusqlite::Connection,
         root: &Path,
-        intent: &crate::storage::configuration::ConfigurationIntent,
+        intent: &crate::history::configuration::ConfigurationIntent,
         session_layer: Option<SessionLayerWriter>,
     ) -> Result<()> {
         let editor = Records::edit(root)?;
@@ -1572,7 +1740,7 @@ impl SettingsStore {
                 "settings operation belongs to another session"
             );
             let receipt = SettingsRecord::<
-                SettingsReceipt<crate::storage::configuration::ConfigurationIntent>,
+                SettingsReceipt<crate::history::configuration::ConfigurationIntent>,
             >::decode(&encoded_receipt)?
             .context("configuration operation has no saved receipt")?;
             ensure!(
@@ -1581,11 +1749,23 @@ impl SettingsStore {
             );
             return Ok(());
         }
-        Self::write_configuration(connection, root, editor,
-            SettingTarget { scope: intent.scope, workspace: &intent.workspace, session: &intent.session },
+        Self::write_configuration(
+            connection,
+            root,
+            editor,
+            SettingTarget {
+                scope: intent.scope,
+                workspace: &intent.workspace,
+                session: &intent.session,
+            },
             intent.portable.as_ref(),
-            intent.provider_setting.as_ref().map(|value| (intent.provider.as_str(), value)),
-            Some(intent), session_layer)
+            intent
+                .provider_setting
+                .as_ref()
+                .map(|value| (intent.provider.as_str(), value)),
+            Some(intent),
+            session_layer,
+        )
     }
 
     fn write_configuration(
@@ -1595,13 +1775,18 @@ impl SettingsStore {
         target: SettingTarget<'_>,
         portable: Option<&PortableSettings>,
         provider: Option<(&str, &ProviderPreferences)>,
-        intent: Option<&crate::storage::configuration::ConfigurationIntent>,
+        intent: Option<&crate::history::configuration::ConfigurationIntent>,
         session_layer: Option<SessionLayerWriter>,
     ) -> Result<()> {
         if let Some(patch) = portable {
             if matches!(target.scope, SettingScope::Session) {
-                let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                session_layer.context("missing session writer")?(&transaction, target.session, patch)?;
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                session_layer.context("missing session writer")?(
+                    &transaction,
+                    target.session,
+                    patch,
+                )?;
                 transaction.commit()?;
             } else {
                 let (scope, identity) = layer_key(target.scope, target.workspace, target.session);
@@ -1616,17 +1801,26 @@ impl SettingsStore {
         }
         if let Some((provider, patch)) = provider {
             let mut setting = read_layer(root, "global", "")?;
-            setting.provider_settings.entry(provider.into()).or_default().patch(patch.clone(), None)?;
+            setting
+                .provider_settings
+                .entry(provider.into())
+                .or_default()
+                .patch(patch.clone(), None)?;
             write_file(root, "global", "", &setting, &mut editor)?;
             editor.records.revision += 1;
         }
         if let Some(intent) = intent {
             let receipt = SettingsReceipt {
                 request: intent,
-                mutation: SettingsMutation { revision: editor.records.revision, field: Vec::new() },
+                mutation: SettingsMutation {
+                    revision: editor.records.revision,
+                    field: Vec::new(),
+                },
             };
-            editor.records.operations.insert(intent.id.clone(),
-                (intent.session.clone(), SettingsRecord::encode(&receipt)?));
+            editor.records.operations.insert(
+                intent.id.clone(),
+                (intent.session.clone(), SettingsRecord::encode(&receipt)?),
+            );
         }
         editor.commit()?;
         Ok(())
@@ -1635,9 +1829,9 @@ impl SettingsStore {
     /// Merge explicit directory grants into global settings without replacing concurrent preferences.
     pub(crate) fn grant_directories(
         &mut self,
-        grants: &[crate::permissions::directory::DirectoryGrant],
+        grants: &[crate::session::approvals::directory::DirectoryGrant],
     ) -> Result<()> {
-        use crate::permissions::directory::DirectoryOperation;
+        use crate::session::approvals::directory::DirectoryOperation;
         let root = self.connection.data_root();
         let mut editor = Records::edit(root)?;
         let mut settings = read_layer(root, "global", "")?;
@@ -1665,7 +1859,9 @@ impl SettingsStore {
         operation: &str,
         request: &SettingsRequest,
     ) -> Result<Option<SettingsMutation>> {
-        let saved = Records::load(self.connection.data_root())?.operations.remove(operation);
+        let saved = Records::load(self.connection.data_root())?
+            .operations
+            .remove(operation);
         let Some((owner, payload)) = saved else {
             return Ok(None);
         };
@@ -1803,8 +1999,14 @@ impl SettingsStore {
         setting.validate_layer()?;
         let mut field = setting.changed_fields(&previous);
         for resource in imported {
-            editor.records.resources.insert(resource.id().to_string(),
-                (scope.into(), identity.into(), serde_json::to_string(resource)?));
+            editor.records.resources.insert(
+                resource.id().to_string(),
+                (
+                    scope.into(),
+                    identity.into(),
+                    serde_json::to_string(resource)?,
+                ),
+            );
             let definition_field = format!("{}_definition", resource.kind());
             if !field.contains(&definition_field) {
                 field.push(definition_field);
@@ -1812,17 +2014,30 @@ impl SettingsStore {
         }
         if scope == "session" {
             let transaction = rusqlite::Transaction::new_unchecked(
-                &self.connection, rusqlite::TransactionBehavior::Immediate)?;
+                &self.connection,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             event_settings::set_settings_overrides(&transaction, identity, &setting)?;
             transaction.commit()?;
         } else {
             write_file(root, scope, identity, &setting, &mut editor)?;
         }
         editor.records.revision += 1;
-        let mutation = SettingsMutation { revision: editor.records.revision, field };
+        let mutation = SettingsMutation {
+            revision: editor.records.revision,
+            field,
+        };
         if let Some((operation, request)) = receipt {
-            editor.records.operations.insert(operation.into(), (session.into(),
-                SettingsRecord::encode(&SettingsReceipt { request, mutation: mutation.clone() })?));
+            editor.records.operations.insert(
+                operation.into(),
+                (
+                    session.into(),
+                    SettingsRecord::encode(&SettingsReceipt {
+                        request,
+                        mutation: mutation.clone(),
+                    })?,
+                ),
+            );
         }
         editor.commit()?;
         Ok(mutation)
@@ -1852,12 +2067,22 @@ impl SettingsStore {
         provider: &str,
         setting: &ProviderPreferences,
     ) -> Result<u64> {
-        self.save_scoped_provider(expected_revision, SettingScope::Global, "", provider, setting)
+        self.save_scoped_provider(
+            expected_revision,
+            SettingScope::Global,
+            "",
+            provider,
+            setting,
+        )
     }
 
     pub fn save_scoped_provider(
-        &mut self, expected_revision: u64, scope: SettingScope, workspace: &str,
-        provider: &str, setting: &ProviderPreferences,
+        &mut self,
+        expected_revision: u64,
+        scope: SettingScope,
+        workspace: &str,
+        provider: &str,
+        setting: &ProviderPreferences,
     ) -> Result<u64> {
         let mut layer = self.layer_settings(scope, workspace, "")?;
         let preference = layer.provider_settings.entry(provider.into()).or_default();

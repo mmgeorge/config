@@ -1,7 +1,7 @@
 local M = {}
-local attachment = require("forge.views.harness.attachment")
+local attachment = require("forge.shared.prompt.attachment")
 local input_state = require("forge.views.harness.input_state")
-local slash_command = require("forge.views.harness.slash_command")
+local slash_command = require("forge.shared.prompt.slash_command")
 
 ---@class ForgeQuestionReplyOption
 ---@field id string

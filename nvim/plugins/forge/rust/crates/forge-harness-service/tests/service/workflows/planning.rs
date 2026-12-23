@@ -1,11 +1,11 @@
 use super::super::plan_review::submit_plan;
 use super::*;
-use forge_harness::plan::{PlanFileStore, PlanRecord, PlanState};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
 use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
-use forge_harness::task::TaskStatus;
+use forge_harness::session::planning::{PlanFileStore, PlanRecord, PlanState};
+use forge_harness::session::tasks::TaskStatus;
 use forge_protocol::message::Response;
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
@@ -16,7 +16,7 @@ fn active_status(state: &forge_harness::protocol::input::ActiveState) -> Result<
 }
 
 fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::PathBuf {
-    forge_harness_storage::state::directory(&state.path().join("data"))
+    forge_history::state::directory(&state.path().join("data"))
         .join("plan-workspaces")
         .join(session)
 }
@@ -29,7 +29,9 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
     let plan = submit_plan(&mut test).await?;
     let session = test.session.clone();
     let state = test.state.clone();
-    let path = plan_workspace(&state, &session).join(&plan.id).join("docs/overview.md");
+    let path = plan_workspace(&state, &session)
+        .join(&plan.id)
+        .join("docs/overview.md");
     let live = Transcript::open(&test, Default::default()).await?;
     let heading = "Edits · plan files";
     let previous_fold_count = text(&live.snapshot().await?).matches(heading).count();
@@ -62,9 +64,14 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains(heading), "{}", text(&frame));
-    transcript.expand(&frame, 1, |node| node.id.0 == fold).await?;
+    transcript
+        .expand(&frame, 1, |node| node.id.0 == fold)
+        .await?;
     let expanded = text(&transcript.snapshot().await?);
-    assert!(expanded.contains("<session>/docs/overview.md"), "{expanded}");
+    assert!(
+        expanded.contains("<session>/docs/overview.md"),
+        "{expanded}"
+    );
     resumed.shutdown().await
 }
 
@@ -103,7 +110,7 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
                     operation_id: format!("answer-{}", question.id),
                     target: target.clone(),
                     question_id: question.id.clone(),
-                    response: forge_harness::plan::PlanQuestionResponse::Selected {
+                    response: forge_harness::session::planning::PlanQuestionResponse::Selected {
                         option: option.label.clone(),
                         feedback: None,
                     },
@@ -321,7 +328,9 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
 
 #[tokio::test]
 async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
-    use forge_harness::protocol::settings::{ApplyImport, PreviewImport, ResourceSelection, SetSkillEnabled};
+    use forge_harness::protocol::settings::{
+        ApplyImport, PreviewImport, ResourceSelection, SetSkillEnabled,
+    };
     use forge_harness::settings::{ImportKind, SettingScope};
 
     let root = forge_test::TestState::new()?;
@@ -342,17 +351,35 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
         scope: SettingScope::Workspace,
     };
     let report = test.client.rpc(None, preview.clone()).await?;
-    let id = report.candidate.first().context("missing review skill")?.id.clone();
-    test.client.rpc(None, ApplyImport {
-        preview,
-        fingerprint: report.fingerprint,
-        selected: vec![id.clone()],
-        expected_revision: report.revision,
-        operation_id: None,
-    }).await?;
-    test.client.rpc(None, SetSkillEnabled(ResourceSelection::new(
-        SettingScope::Workspace, "review-draft", Some(id), true,
-    ))).await?;
+    let id = report
+        .candidate
+        .first()
+        .context("missing review skill")?
+        .id
+        .clone();
+    test.client
+        .rpc(
+            None,
+            ApplyImport {
+                preview,
+                fingerprint: report.fingerprint,
+                selected: vec![id.clone()],
+                expected_revision: report.revision,
+                operation_id: None,
+            },
+        )
+        .await?;
+    test.client
+        .rpc(
+            None,
+            SetSkillEnabled(ResourceSelection::new(
+                SettingScope::Workspace,
+                "review-draft",
+                Some(id),
+                true,
+            )),
+        )
+        .await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
 
@@ -365,7 +392,7 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
     let hold = client.hold(session).await?;
     let review = PlanReviewRequest {
         attachments: vec!["replacement.txt".into()],
-        annotations: vec![forge_harness::plan::PlanAnnotationInput {
+        annotations: vec![forge_harness::session::planning::PlanAnnotationInput {
             start_line: 1,
             end_line: 1,
             body: "$review-draft Revise this change".into(),
@@ -522,7 +549,10 @@ async fn revised_plan(automatic: bool) -> Result<()> {
         while !store.list_exchange(session)?[1].is_finished() {
             tokio::task::yield_now().await;
         }
-        assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, Some(2));
+        assert_eq!(
+            store.load_plan(&plan.id)?.unwrap().accepted_revision,
+            Some(2)
+        );
     }
     client.wait(session, &hold).await?;
     let revised = store.load_plan(&plan.id)?.context("plan missing")?;
@@ -593,7 +623,7 @@ async fn amendment(decision: Decision) -> Result<()> {
             .rpc(owner, SessionCommand::automatic_acceptance("auto", true))
             .await?;
     }
-    let path = forge_harness_storage::state::directory(&test.state.path().join("data"))
+    let path = forge_history::state::directory(&test.state.path().join("data"))
         .join("plan-workspaces")
         .join(session)
         .join("amendments/1")
@@ -677,7 +707,10 @@ async fn amendment(decision: Decision) -> Result<()> {
         while !store.list_exchange(session)?[1].is_finished() {
             tokio::task::yield_now().await;
         }
-        assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, Some(2));
+        assert_eq!(
+            store.load_plan(&plan.id)?.unwrap().accepted_revision,
+            Some(2)
+        );
         client.wait(session, &hold).await?;
     }
     let expected = if matches!(decision, Decision::Rejected) {

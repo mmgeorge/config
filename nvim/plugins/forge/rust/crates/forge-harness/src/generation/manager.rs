@@ -27,7 +27,7 @@ pub struct BackgroundTimelineRequest {
     pub data_root: PathBuf,
     pub workspace: String,
     pub session_id: Option<String>,
-    pub presentation: Option<crate::buffer::session::PresentationRequest>,
+    pub presentation: Option<crate::session::presentation::session::PresentationRequest>,
     pub auto_compaction: Option<crate::session::AutoCompaction>,
     pub expected_revision: Option<u64>,
 }
@@ -42,11 +42,17 @@ impl<Session> BackgroundTimeline<Session> {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 pub enum BackgroundPresentation {
-    Open(Box<crate::buffer::session::PresentationOpen>),
-    Sync(Box<crate::buffer::session::PresentationSync<forge_buffer::patch::BufferPatch>>),
+    Open(Box<crate::session::presentation::session::PresentationOpen>),
+    Sync(
+        Box<
+            crate::session::presentation::session::PresentationSync<
+                forge_buffer::patch::BufferPatch,
+            >,
+        >,
+    ),
     Highlighted {},
-    Diff(crate::buffer::session::diff_view::DiffUpdate),
-    Dispatched(crate::buffer::session::PresentationReply),
+    Diff(crate::session::presentation::session::diff_view::DiffUpdate),
+    Dispatched(crate::session::presentation::session::PresentationReply),
 }
 
 #[derive(serde::Serialize)]
@@ -72,19 +78,16 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use super::BackgroundContext;
-use crate::{
-    broker::{BrokerRuntime, HarnessBroker, InitializeRequest},
-    generation::TextGenerationConfig,
-    session::SessionStore,
-    storage::SqliteStore,
-};
+use crate::generation::TextGenerationConfig;
+use crate::history::SqliteStore;
+use crate::session::state::{BrokerRuntime, HarnessBroker, InitializeRequest};
 
 /// Captures all immutable inputs for a single Background exchange.
 pub struct BackgroundRequest {
     /// Request cancellation retained through admission and provider cleanup.
     pub cancellation: super::CancellationToken,
     /// Current response contract, independent of the conversation's preceding task.
-    pub purpose: crate::provider::TextGeneration,
+    pub purpose: crate::session::provider::TextGeneration,
     /// Explicit provider settings, independent of the selected chat.
     pub config: TextGenerationConfig,
     /// Repository and history captured with the current diff.
@@ -110,7 +113,7 @@ struct RetainedBackground {
     ownership: Arc<fs::File>,
     trace: Arc<forge_trace::TraceStore>,
     session_id: String,
-    observer: Arc<crate::provider::session_execution::EventQueue>,
+    observer: Arc<crate::session::provider::session_execution::EventQueue>,
     leased: AtomicBool,
     last_used: std::sync::Mutex<std::time::Instant>,
 }
@@ -162,8 +165,12 @@ pub struct BackgroundManager {
     shutdown: super::CancellationToken,
     retained: Mutex<HashMap<String, Arc<RetainedBackground>>>,
     cleanup_pending: std::sync::Mutex<Vec<Arc<RetainedBackground>>>,
-    presentation:
-        Mutex<HashMap<String, Arc<std::sync::Mutex<crate::buffer::session::SessionPresentation>>>>,
+    presentation: Mutex<
+        HashMap<
+            String,
+            Arc<std::sync::Mutex<crate::session::presentation::session::SessionPresentation>>,
+        >,
+    >,
 }
 
 impl BackgroundManager {
@@ -283,7 +290,7 @@ impl BackgroundManager {
             .expect("prepared Background snapshot")
             .session
             .id;
-        let (sink, events) = crate::broker::publication::channel();
+        let (sink, events) = crate::session::state::publication::channel();
         let delivery = request.delivery.clone();
         let progress_session = session_id.clone();
         let forward = tokio::spawn(forward_progress(events, delivery, progress_session));
@@ -359,7 +366,7 @@ impl BackgroundManager {
             let inbox = &runtime.retained.observer;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             let mut pending: Option<String> = None;
-            let root_thread = crate::provider::ThreadOwner::root(&session_id).thread_id();
+            let root_thread = crate::session::provider::ThreadOwner::root(&session_id).thread_id();
             loop {
                 let observations = async {
                     inbox.notified().await?;
@@ -384,7 +391,7 @@ impl BackgroundManager {
                         let end = inbox.end();
                         match end {
                             Some(
-                                crate::provider::session_execution::ObservationEnd::Collected {
+                                crate::session::provider::session_execution::ObservationEnd::Collected {
                                     ..
                                 },
                             ) => {
@@ -393,9 +400,9 @@ impl BackgroundManager {
                                 }
                                 Ok(Ok(None))
                             }
-                            Some(crate::provider::session_execution::ObservationEnd::Lost {
+                            Some(crate::session::provider::session_execution::ObservationEnd::Lost {
                                 failure,
-                            }) => Ok(Err(crate::provider::ProviderError::Execution(failure))),
+                            }) => Ok(Err(crate::session::provider::ProviderError::Execution(failure))),
                             None => Ok(Ok(None)),
                         }
                     }
@@ -409,13 +416,13 @@ impl BackgroundManager {
                 match observed {
                     Ok(Ok(Some(events))) => {
                         for event in events {
-                            if let crate::provider::session_execution::QueueItem::Event(
-                                crate::provider::HarnessEvent::Native {
+                            if let crate::session::provider::session_execution::QueueItem::Event(
+                                crate::session::provider::HarnessEvent::Native {
                                     event: boxed_native_event,
                                     ..
                                 },
                             ) = &event
-                                && let crate::provider::ProviderEvent::Thread {
+                                && let crate::session::provider::ProviderEvent::Thread {
                                     thread_id,
                                     event:
                                         forge_provider_api::ThreadEvent::CompactionUpdated {
@@ -427,7 +434,7 @@ impl BackgroundManager {
                             {
                                 native_compaction_observed = true;
                                 pending = if compaction.state
-                                    == crate::provider::CompactionState::Running
+                                    == crate::session::provider::CompactionState::Running
                                 {
                                     Some(compaction.id.clone())
                                 } else {
@@ -633,7 +640,8 @@ impl BackgroundManager {
             )?;
             let recovery = async {
                 let registry = broker.execution_registry();
-                let owner = crate::provider::ThreadOwner::root(&retained.retained.session_id);
+                let owner =
+                    crate::session::provider::ThreadOwner::root(&retained.retained.session_id);
                 let engine = registry.owner(owner.clone()).await?;
                 let mut retained = retained;
                 let observer = registry.observer(owner.clone())?;
@@ -758,14 +766,14 @@ impl BackgroundManager {
             Arc::clone(&self.repositories),
             Arc::clone(&self.diff),
             Arc::clone(&self.syntax),
-            Arc::new(crate::checks::LocalCheckCommands),
+            Arc::new(crate::session::checks::LocalCheckCommands),
         )?;
         // Publish the presentation with the new session before a viewer can open it.
         let (mut broker, session_id, ownership) = {
             let mut presentations = self.presentation.lock().await;
             let broker = HarnessBroker::initialize_with_runtime(initialize, Arc::clone(&runtime))?;
             let session_id = broker.snapshot()?.session.id;
-            let directory = crate::storage::state::directory(&request.config.data_root)
+            let directory = crate::history::state::directory(&request.config.data_root)
                 .join("background-owner");
             fs::create_dir_all(&directory)?;
             let ownership = fs::OpenOptions::new()
@@ -775,7 +783,7 @@ impl BackgroundManager {
                 .write(true)
                 .open(directory.join(format!(
                     "{}.lock",
-                    crate::plan::digest(session_id.as_bytes())
+                    crate::session::planning::digest(session_id.as_bytes())
                 )))?;
             ownership
                 .try_lock()
@@ -784,7 +792,7 @@ impl BackgroundManager {
             (broker, session_id, Arc::new(ownership))
         };
         let registry = broker.execution_registry();
-        let owner = crate::provider::ThreadOwner::root(&session_id);
+        let owner = crate::session::provider::ThreadOwner::root(&session_id);
         let observation = async {
             registry.owner(owner.clone()).await?;
             Ok::<_, crate::error::HarnessError>(registry.observer(owner)?)
@@ -990,7 +998,7 @@ impl BackgroundManager {
             snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
         }
         let result = if let Some(request) = query.presentation {
-            use crate::buffer::session::PresentationRequest;
+            use crate::session::presentation::session::PresentationRequest;
 
             let presentation = {
                 let mut presentations = self.presentation.lock().await;
@@ -998,12 +1006,14 @@ impl BackgroundManager {
                     .entry(selected.id.clone())
                     .or_insert_with(|| {
                         Arc::new(std::sync::Mutex::new(
-                            crate::buffer::session::SessionPresentation::new(selected.id.clone()),
+                            crate::session::presentation::session::SessionPresentation::new(
+                                selected.id.clone(),
+                            ),
                         ))
                     })
                     .clone()
             };
-            if let Some(result) = crate::buffer::session::diff_view::update(
+            if let Some(result) = crate::session::presentation::session::diff_view::update(
                 presentation.clone(),
                 &request,
                 query.data_root.clone(),
@@ -1029,7 +1039,7 @@ impl BackgroundManager {
                             &self.syntax,
                             None,
                             self.markdown_math.get().map(Arc::as_ref),
-                            crate::buffer::linked_diff::Reader {
+                            crate::session::presentation::linked_diff::Reader {
                                 root: &query.data_root,
                                 workspace: worktree,
                                 repositories: &self.repositories,
@@ -1058,14 +1068,14 @@ impl BackgroundManager {
                         width,
                     } => {
                         presentation.set_heading_display(snapshot.desired.heading_display())?;
-                        let reader = crate::storage::HistoryReader::current(&query.data_root)?;
+                        let reader = crate::history::HistoryReader::current(&query.data_root)?;
                         BackgroundPresentation::Open(Box::new(
                             presentation.open_with_history(&reader, document, view, width)?,
                         ))
                     }
                     PresentationRequest::Sync { document, revision } => {
                         presentation.set_heading_display(snapshot.desired.heading_display())?;
-                        let reader = crate::storage::HistoryReader::current(&query.data_root)?;
+                        let reader = crate::history::HistoryReader::current(&query.data_root)?;
                         BackgroundPresentation::Sync(Box::new(
                             presentation
                                 .sync_with_history(&reader, &document, revision)?
@@ -1123,7 +1133,7 @@ async fn collect_retained_runtime(retained: &RetainedBackground) -> Result<()> {
 
 /// Forward ordered Background progress and surface errors before a flush can acknowledge it.
 async fn forward_progress(
-    mut events: crate::broker::publication::SessionUpdateStream,
+    mut events: crate::session::state::publication::SessionUpdateStream,
     delivery: Option<(MessageSender, u64)>,
     progress_session: String,
 ) -> Result<()> {
@@ -1131,15 +1141,17 @@ async fn forward_progress(
         if let Some((delivery, request_id)) = &delivery {
             let session_id = &progress_session;
             let progress = match &event {
-                crate::broker::publication::SessionUpdate::Runtime { .. } => RequestEvent::new(
-                    *request_id,
-                    forge_protocol::contract::RequestEventName::RepositoryGenerationProgress,
-                    GenerationProgress {
-                        session_id,
-                        event: &event,
-                    },
-                )?,
-                crate::broker::publication::SessionUpdate::DocumentChanged { patch } => {
+                crate::session::state::publication::SessionUpdate::Runtime { .. } => {
+                    RequestEvent::new(
+                        *request_id,
+                        forge_protocol::contract::RequestEventName::RepositoryGenerationProgress,
+                        GenerationProgress {
+                            session_id,
+                            event: &event,
+                        },
+                    )?
+                }
+                crate::session::state::publication::SessionUpdate::DocumentChanged { patch } => {
                     let Some(status) = patch.notification().status() else {
                         continue;
                     };

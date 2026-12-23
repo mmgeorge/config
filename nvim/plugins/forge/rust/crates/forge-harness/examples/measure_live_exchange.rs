@@ -23,15 +23,15 @@ use forge_buffer::{
     identity::{DocumentId, ViewId},
     width::WidthProfile,
 };
-use forge_harness::{
-    buffer::session::PresentationRequest,
-    error::{Context, Result, ensure},
-    exchange::{ActivityPhase, ActivitySnapshot},
-    plan::{PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState},
-    session::continuation::ContinuationBudget,
-    storage::{SqliteStore, state},
-    task::Task,
+use forge_harness::error::{Context, Result, ensure};
+use forge_harness::history::{SqliteStore, state};
+use forge_harness::session::continuation::ContinuationBudget;
+use forge_harness::session::planning::{
+    PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState,
 };
+use forge_harness::session::presentation::session::PresentationRequest;
+use forge_harness::session::tasks::Task;
+use forge_harness::session::{ActivityPhase, ActivitySnapshot};
 use forge_plan::SemanticProgress;
 use forge_protocol::message::Message;
 use forge_provider_api::{
@@ -312,10 +312,7 @@ impl Provider for BenchmarkProvider {
         self.shutdown(context).await
     }
 
-    async fn shutdown(
-        &self,
-        context: OperationContext,
-    ) -> std::result::Result<(), ProviderError> {
+    async fn shutdown(&self, context: OperationContext) -> std::result::Result<(), ProviderError> {
         context.check_admission(ProviderOperation::Shutdown)?;
         self.sessions.lock().await.clear();
         Ok(())
@@ -1016,7 +1013,9 @@ async fn main() -> Result<()> {
     let baseline_checkpoint = if config.large_comparison {
         setup
             .provider()
-            .turn([forge_test::provider::step::response("Baseline initialized.")])
+            .turn([forge_test::provider::step::response(
+                "Baseline initialized.",
+            )])
             .await?;
         let warmup = setup.chat("Initialize baseline").await?;
         warmup.checkpoint_before
@@ -1184,7 +1183,12 @@ async fn main() -> Result<()> {
         .turn_completed_at
         .lock()
         .unwrap()
-        .map(|completed| settled_at.saturating_duration_since(completed).as_secs_f64() * 1000.0)
+        .map(|completed| {
+            settled_at
+                .saturating_duration_since(completed)
+                .as_secs_f64()
+                * 1000.0
+        })
         .unwrap_or(0.0);
     let mut lags = provider_metrics.event_lags_ms.lock().unwrap().clone();
     let max_event_lag_ms = lags.iter().copied().fold(0.0_f64, f64::max);

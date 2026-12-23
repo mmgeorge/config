@@ -15,8 +15,11 @@ pub(crate) struct ProviderFeatures {
 
 impl ProviderFeatures {
     /// Resolve launch settings for the workspace before starting its provider.
-    pub(crate) fn read_workspace(root: &Path, workspace: &str) -> crate::error::Result<(u64, Self)> {
-        use forge_harness_storage::preferences::Records;
+    pub(crate) fn read_workspace(
+        root: &Path,
+        workspace: &str,
+    ) -> crate::error::Result<(u64, Self)> {
+        use forge_history::preferences::Records;
         let mut features = Self::default();
         for (scope, identity) in [("global", ""), ("user", ""), ("workspace", workspace)] {
             let layer = super::store::read_layer(root, scope, identity)?;
@@ -25,7 +28,11 @@ impl ProviderFeatures {
                     features.windows.insert(provider.clone(), window);
                 }
                 if let Some(switches) = settings.features.flatten() {
-                    features.switches.entry(provider).or_default().extend(switches);
+                    features
+                        .switches
+                        .entry(provider)
+                        .or_default()
+                        .extend(switches);
                 }
             }
         }
@@ -36,7 +43,7 @@ impl ProviderFeatures {
     pub(crate) fn apply(
         &self,
         providers: ProviderCatalog,
-        launch: &mut crate::provider::ProviderLaunch,
+        launch: &mut crate::session::provider::ProviderLaunch,
     ) {
         if launch.command.is_empty() {
             return;
@@ -46,7 +53,11 @@ impl ProviderFeatures {
             match feature.setting {
                 LaunchSetting::Managed(_) => {}
                 LaunchSetting::Switch { enabled, configure } => {
-                    configure(&mut launch.command, feature.id, self.enabled(id, feature.id, enabled));
+                    configure(
+                        &mut launch.command,
+                        feature.id,
+                        self.enabled(id, feature.id, enabled),
+                    );
                 }
                 LaunchSetting::ContextWindow(configure) => {
                     if let Some(&ContextWindow::Tokens(tokens)) = self.windows.get(id) {
@@ -92,9 +103,9 @@ impl ProviderFeatures {
             LaunchSetting::Switch { enabled, .. } => {
                 FeatureValue::Switch(self.enabled(provider, feature.id, enabled))
             }
-            LaunchSetting::ContextWindow(_) => FeatureValue::ContextWindow(
-                self.windows.get(provider).copied().unwrap_or_default(),
-            ),
+            LaunchSetting::ContextWindow(_) => {
+                FeatureValue::ContextWindow(self.windows.get(provider).copied().unwrap_or_default())
+            }
         }
     }
 

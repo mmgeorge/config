@@ -43,6 +43,15 @@ impl RemoteResource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RemoteScope {
     PullRequest,
+    /// Read the current project state under the resource lease.
+    ProjectRefresh,
+    /// A membership or field affected by a project write.
+    Project {
+        /// Project node ID.
+        project: Box<str>,
+        /// Field node ID, absent for membership changes.
+        field: Option<Box<str>>,
+    },
     Comment(Box<str>),
     Creation(Box<str>),
 }
@@ -50,16 +59,25 @@ pub enum RemoteScope {
 impl RemoteScope {
     fn retained_bytes(&self) -> Result<usize> {
         match self {
-            Self::PullRequest => Ok(0),
-            Self::Comment(identity) | Self::Creation(identity) => {
-                ensure!(
-                    !identity.is_empty() && identity.bytes().all(|byte| byte.is_ascii_graphic()),
-                    "invalid GitHub reconciliation scope"
-                );
-                Ok(identity.len())
+            Self::PullRequest | Self::ProjectRefresh => Ok(0),
+            Self::Project { project, field } => {
+                let project_bytes = scope_bytes(project)?;
+                let field_bytes = field.as_deref().map(scope_bytes).transpose()?.unwrap_or(0);
+                project_bytes
+                    .checked_add(field_bytes)
+                    .ok_or_else(|| GithubError::invalid("GitHub mutation input size overflow"))
             }
+            Self::Comment(identity) | Self::Creation(identity) => scope_bytes(identity),
         }
     }
+}
+
+fn scope_bytes(identity: &str) -> Result<usize> {
+    ensure!(
+        !identity.is_empty() && identity.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid GitHub reconciliation scope"
+    );
+    Ok(identity.len())
 }
 
 /// Admission intent. Reconciliation reads remote truth and never resubmits a write.
@@ -308,6 +326,32 @@ impl QueuedRemoteOperation {
 }
 
 impl RemoteOperation {
+    /// Bind a project refresh to the exact scope held uncertain at admission.
+    pub(crate) fn project_uncertainty(&mut self) -> Option<(Box<str>, Option<Box<str>>)> {
+        let state = self
+            .lease
+            .queue
+            .state
+            .lock()
+            .expect("GitHub remote queue poisoned");
+        let scope = state
+            .resource
+            .get(&self.lease.resource)?
+            .uncertain
+            .as_ref()?;
+        let RemoteScope::Project { project, field } = scope else {
+            return None;
+        };
+        self.lease.scope = scope.clone();
+        Some((project.clone(), field.clone()))
+    }
+
+    /// Release a write reservation known to have sent no request.
+    pub(crate) fn mutation_not_sent(mut self) {
+        self.lease.mutation_started.store(false, Ordering::Release);
+        self.lease.completion = RemoteCompletion::Unchanged;
+    }
+
     /// Records possible remote effects before invoking a mutation implementation.
     pub fn begin_mutation(&mut self) -> Result<()> {
         ensure!(

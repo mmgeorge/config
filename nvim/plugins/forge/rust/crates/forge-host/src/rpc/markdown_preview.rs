@@ -1,5 +1,9 @@
 use forge_diff_view::view::suggestion::SuggestionPages;
-use std::time::{Duration, Instant};
+use forge_syntax::syntax::SourceAnalysis;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::error::{Result, ensure};
 use forge_buffer::block::BufferBlock;
@@ -14,8 +18,6 @@ use forge_protocol::contract::RequestEventName;
 use forge_protocol::message::{Message, RequestEvent};
 use forge_protocol::outbound::MessageSender;
 use serde::{Deserialize, Serialize};
-
-use crate::runtime::ForgeRuntime;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -111,7 +113,10 @@ fn apply_suggestion(
 
 /// Project editor-owned source without opening a session or persisting a document.
 pub(crate) async fn render(
-    host: &ForgeRuntime,
+    markdown_math: &forge_harness::markdown_math::MarkdownMath,
+    previews: &forge_diff_view::view::suggestion::SuggestionStore,
+    syntax: &Arc<SourceAnalysis>,
+    diff: &Arc<forge_diff::engine::DiffEngine>,
     sink: &MessageSender,
     request_id: u64,
     request: PreviewRequest,
@@ -128,7 +133,7 @@ pub(crate) async fn render(
         "Markdown preview generation exceeds the wire range"
     );
     let mut rendered = MarkdownRenderer::render(id.clone(), &source, &width)?;
-    if !host.markdown_math.is_settled(&rendered.math) {
+    if !markdown_math.is_settled(&rendered.math) {
         #[derive(Serialize)]
         struct PendingPreview<'render> {
             generation: u64,
@@ -152,12 +157,12 @@ pub(crate) async fn render(
         // The final response also supports multipart delivery when the interim frame cannot fit.
         sink.send_inline(&event, None).await?;
     }
-    let output = host.markdown_math.resolve(&rendered.math).await;
+    let output = markdown_math.resolve(&rendered.math).await;
     if !output.is_empty() {
         rendered = MarkdownRenderer::render_with_math(id, &source, &width, &output)?;
     }
     let previous = suggestion.as_ref().and_then(|context| context.base);
-    let retained = previous.and_then(|base| host.previews.snapshot(&rendered.block.id, base));
+    let retained = previous.and_then(|base| previews.snapshot(&rendered.block.id, base));
     let target = suggestion.as_ref().and_then(|context| {
         SuggestionTarget::resolve(&context.request, context.opening.as_deref())
     });
@@ -169,26 +174,34 @@ pub(crate) async fn render(
             forge_markdown::suggestion::interpret(&rendered.suggestion_fence, target)
     {
         let id = forge_markdown::suggestion::target_id(&rendered.block.id);
-        let preview = forge_harness::buffer::resolve_suggestion(
-            &edit, &id, Some(workspace), None, context.applied, &host.syntax, &host.diff,
-        ).await?;
-        preview.render(&mut rendered, target, 1)?
+        let preview = forge_harness::session::presentation::resolve_suggestion(
+            &edit,
+            &id,
+            Some(workspace),
+            None,
+            context.applied,
+            syntax,
+            diff,
+        )
+        .await?;
+        preview
+            .render(&mut rendered, target, 1)?
             .filter(|_| !rendered.block.metadata.section.is_empty())
     } else {
-        apply_suggestion(&mut rendered, suggestion.as_ref(), target.as_ref(), retained.as_ref())?
+        apply_suggestion(
+            &mut rendered,
+            suggestion.as_ref(),
+            target.as_ref(),
+            retained.as_ref(),
+        )?
     };
     let syntax_deadline = Instant::now() + Duration::from_secs(10);
-    if let Err(error) = analyze_code(
-        &mut rendered.block,
-        &rendered.code,
-        &host.syntax,
-        syntax_deadline,
-    )
-    .await
+    if let Err(error) =
+        analyze_code(&mut rendered.block, &rendered.code, syntax, syntax_deadline).await
     {
         tracing::warn!(error = %error, "Markdown preview code decoration failed");
     }
-    host.previews.publish(rendered.block.id.clone(), previous, generation, stream)?;
+    previews.publish(rendered.block.id.clone(), previous, generation, stream)?;
     let RenderedMarkdown {
         block,
         link,
@@ -233,11 +246,32 @@ mod tests {
             .unwrap();
         context.pages = 2;
         context.base = Some(1);
-        assert!(apply_suggestion(&mut render("new()\n"), Some(&context), target.as_ref(), None).is_err());
-        assert!(apply_suggestion(&mut render("other()\n"), Some(&context), target.as_ref(), Some(&stream)).is_err());
-        let next = apply_suggestion(&mut render("new()\n"), Some(&context), target.as_ref(), Some(&stream))
-            .unwrap()
-            .unwrap();
+        assert!(
+            apply_suggestion(
+                &mut render("new()\n"),
+                Some(&context),
+                target.as_ref(),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            apply_suggestion(
+                &mut render("other()\n"),
+                Some(&context),
+                target.as_ref(),
+                Some(&stream)
+            )
+            .is_err()
+        );
+        let next = apply_suggestion(
+            &mut render("new()\n"),
+            Some(&context),
+            target.as_ref(),
+            Some(&stream),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(next.pages(), 2);
 
         let store = forge_diff_view::view::suggestion::SuggestionStore::default();
@@ -253,7 +287,6 @@ mod tests {
     /// Use the captured Rust source language for the replacement in a Status card.
     #[tokio::test]
     async fn suggestion_highlights_the_replacement_in_the_selected_language() {
-
         let context = SuggestionContext {
             workspace: None,
             applied: false,
@@ -270,7 +303,12 @@ mod tests {
         .unwrap();
         let target = SuggestionTarget::resolve(&context.request, context.opening.as_deref());
         apply_suggestion(&mut rendered, Some(&context), target.as_ref(), None).unwrap();
-        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+            forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+                workers: 1,
+                jobs: 1,
+            }),
+        ));
         analyze_code(
             &mut rendered.block,
             &rendered.code,

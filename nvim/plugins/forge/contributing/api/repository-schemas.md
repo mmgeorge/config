@@ -6,7 +6,7 @@ Optional output fields are null unless a `skip_serializing_if` attribute omits t
 
 ## StatusSnapshot
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -26,7 +26,7 @@ pub struct StatusSnapshot {
 
 ## StatusView
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -46,7 +46,7 @@ pub enum StatusView {
 
 ## StatusHead
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,7 +59,7 @@ pub struct StatusHead {
 
 ## StatusSectionRecord
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,7 +71,7 @@ pub struct StatusSectionRecord {
 
 ## StatusFile
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -91,7 +91,7 @@ pub struct StatusFile {
 
 ## StatusStatistics
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -104,7 +104,7 @@ pub enum StatusStatistics {
 
 ## StatusDelta
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 `section_edit` splices use zero-based file offsets within the named section at
 `base`. Each splice removes `removed` members at `start` and inserts `file` in
@@ -144,7 +144,7 @@ pub struct StatusDelta {
 
 ## StatusInput
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 A caller subscribed to `status.update` can set `accepted_via_event: true` on
 the `input` request. For a published prediction the reply contains
@@ -168,7 +168,7 @@ pub struct StatusInput {
 
 ## StatusLocation
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,7 +200,7 @@ pub enum StatusLocation {
 
 ## StatusSelection
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/protocol.rs](../../rust/crates/forge-git-status/src/protocol.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/protocol.rs](../../rust/crates/forge-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize)]
@@ -281,7 +281,7 @@ pub enum BodyState {
 
 ## BodyDelivery
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/service.rs](../../rust/crates/forge-git-status/src/service.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/service.rs](../../rust/crates/forge-status/src/service.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -300,7 +300,7 @@ pub struct BodyDelivery {
 
 ## StatusOpenTarget
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/service.rs](../../rust/crates/forge-git-status/src/service.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/service.rs](../../rust/crates/forge-status/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -321,7 +321,7 @@ pub struct StatusOpenTarget {
 
 ## NavigationDelivery
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/service.rs](../../rust/crates/forge-git-status/src/service.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/service.rs](../../rust/crates/forge-status/src/service.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -334,7 +334,7 @@ pub struct NavigationDelivery {
 
 ## NavigationEffect
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/service.rs](../../rust/crates/forge-git-status/src/service.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/service.rs](../../rust/crates/forge-status/src/service.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -351,7 +351,7 @@ pub struct NavigationEffect {
 
 ## ContextAction
 
-Source: [nvim/plugins/forge/rust/crates/forge-git-status/src/context.rs](../../rust/crates/forge-git-status/src/context.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-status/src/context.rs](../../rust/crates/forge-status/src/context.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -418,7 +418,7 @@ pub struct DocumentInput {
 
 ## WriteRequest
 
-Source: [nvim/plugins/forge/rust/src/runtime/repository_write.rs](../../rust/src/runtime/repository_write.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-host/src/rpc/git.rs](../../rust/crates/forge-host/src/rpc/git.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -446,7 +446,7 @@ pub(crate) enum WriteRequest {
 
 ## WriteAction
 
-Source: [nvim/plugins/forge/rust/src/runtime/repository_write.rs](../../rust/src/runtime/repository_write.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-host/src/rpc/git.rs](../../rust/crates/forge-host/src/rpc/git.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -472,7 +472,7 @@ pub(crate) enum WriteAction {
 
 ## WalkthroughSource
 
-Source: [nvim/plugins/forge/rust/src/router/walkthrough_routes.rs](../../rust/src/router/walkthrough_routes.rs).
+Source: [nvim/plugins/forge/rust/crates/forge-host/src/router/walkthrough.rs](../../rust/crates/forge-host/src/router/walkthrough.rs).
 
 ```rust
 #[derive(Serialize)]

@@ -304,7 +304,7 @@ impl RuntimeMethod {
     }
 
     /// Select methods that must retain transport order within a session.
-    pub fn requires_ordered_preparation(self, method: &str) -> bool {
+    pub fn requires_ordered_admission(self, method: &str) -> bool {
         forge_protocol::contract::method_policy(method).is_some_and(|policy| {
             policy.recovery == forge_protocol::method_policy::Recovery::SessionCommand
         }) || self.requires_provider_fork()
@@ -320,5 +320,4 @@ impl RuntimeMethod {
                     | Self::SessionExchangeRecovery
             )
     }
-
 }

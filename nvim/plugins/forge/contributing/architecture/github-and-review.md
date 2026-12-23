@@ -2,6 +2,8 @@
 
 The host shares repository storage, network access and a mutation queue across issue and [pull request review](pull-request-review.md) documents. Neovim owns local editing and presentation. The boundary matters when a request reaches GitHub but its confirmation never reaches the editor.
 
+`forge-github` owns remote access, storage and the mutation queue. `forge-github-documents` owns issue and review documents and their separate publication lifetimes. Both documents save through the same draft revision checks for the issue or pull request. [GitHub service](../../rust/crates/forge-github/src/service.rs) · [GitHub documents](../../rust/crates/forge-github-documents/src/lib.rs)
+
 ## GitHub HTTP client
 
 The host pools REST and GraphQL requests across checkouts and limits concurrent work. It obtains credentials from `gh` for the selected host. An authentication rejection invalidates the cached token and allows one retry with fresh credentials. Rate limits, missing resources and transport failures remain distinct so callers can choose how to recover.
@@ -63,3 +65,5 @@ Notification rows use thread IDs independently of the issue or pull request they
 The queue orders writes to the same resource while unrelated resources can progress independently. A multi-step operation retains ownership across its steps. The host keeps admitted work alive if the editor stops waiting and records confirmed steps for recovery.
 
 A failure before dispatch can establish rejection. A lost response after dispatch can leave a write uncertain. A request ID correlates a response but cannot make replay safe. The queue blocks further writes to the resource until reconciliation addresses the unresolved operation. Reading a pull request title, for example, cannot settle a comment creation. The queue tracks uncertainty in memory, while the review service also saves submitted captures for recovery across restarts.
+
+If a project write loses confirmation, the service retains the affected resource, membership and field in the queue. It checks the remote state on refresh while holding the same resource’s queue lease. A match for the desired value confirms the edit. A match for the original value leaves the local edit staged for an explicit retry. A conflicting value, incomplete read or replaced item leaves the local edit available for review. The queue requires evidence for the same operation before releasing its uncertainty. [Project writes](../../rust/crates/forge-github/src/service.rs)

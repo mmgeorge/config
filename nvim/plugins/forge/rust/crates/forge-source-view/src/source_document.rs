@@ -393,7 +393,8 @@ impl SourceDocumentService {
                     | "source_collapse"
                     | "toggle_replacement"
                     | "toggle_extraction"
-            ) || input.action.starts_with("source_gap:") || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
+            ) || input.action.starts_with("source_gap:")
+                || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
             "unsupported source document input"
         );
         let owner = self.get(&input.document)?;
@@ -401,8 +402,10 @@ impl SourceDocumentService {
             return self.saved_input(owner, input).await;
         }
         ensure!(
-            !matches!(input.action.as_str(), "source_expand" | "source_collapse" | "toggle_replacement" | "toggle_extraction")
-                && !input.action.starts_with("source_gap:"),
+            !matches!(
+                input.action.as_str(),
+                "source_expand" | "source_collapse" | "toggle_replacement" | "toggle_extraction"
+            ) && !input.action.starts_with("source_gap:"),
             "plain source has no semantic sections"
         );
         ensure!(
@@ -434,8 +437,10 @@ impl SourceDocumentService {
             "source input sequence is stale"
         );
         if input.action != "demand" {
-            let result = document.change_diff_view(forge_diff_view::view::DiffViewAction::from_command(&input.action)
-                .context("unsupported diff control")?)?;
+            let result = document.change_diff_view(
+                forge_diff_view::view::DiffViewAction::from_command(&input.action)
+                    .context("unsupported diff control")?,
+            )?;
             document.input.insert(input.view, input.sequence);
             return Ok(result);
         }

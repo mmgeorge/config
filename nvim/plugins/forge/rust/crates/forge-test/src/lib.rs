@@ -17,7 +17,9 @@ pub mod prelude {
 use crate::provider::{EventFixtureProvider, MockProvider};
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
-use forge_harness::{broker::InitializeRequest, exchange::Exchange, storage::SqliteStore};
+use forge_harness::history::SqliteStore;
+use forge_harness::session::Exchange;
+use forge_harness::session::state::InitializeRequest;
 use forge_harness_service::HarnessService;
 use forge_protocol::message::{Message, Response};
 use std::sync::Arc;
@@ -32,8 +34,18 @@ pub fn service_with(providers: &MockProvider) -> Arc<HarnessService> {
 }
 
 fn build_service(providers: &MockProvider) -> HarnessService {
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    let diff = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax.clone(),
+        syntax.pool(),
+        1,
+    );
     HarnessService::new(
         providers.source(),
         Arc::new(RepositoryStore::default()),

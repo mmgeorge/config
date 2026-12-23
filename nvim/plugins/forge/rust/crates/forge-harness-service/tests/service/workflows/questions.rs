@@ -1,7 +1,7 @@
 use super::*;
-use forge_harness::plan::PlanState;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::input::SessionStatus;
+use forge_harness::session::planning::PlanState;
 use forge_test::provider::step;
 
 use forge_provider_api::testing::TestPromptStep;
@@ -10,7 +10,7 @@ use forge_harness::protocol::question::{
     Answer, AnswerBatch, DecisionAction, QuestionAnswer, QuestionDecision, QuestionRecord,
     QuestionResolution, QuestionSnapshot,
 };
-use forge_harness::task::TaskStatus;
+use forge_harness::session::tasks::TaskStatus;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -316,7 +316,7 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
     let timeline = test.store.list_session_event(&test.session)?;
     assert!(
         timeline.iter().any(|event| matches!(&event.detail,
-            forge_harness::timeline::SessionEventKind::TaskAdvancement{message}
+            forge_harness::session::updates::SessionEventKind::TaskAdvancement{message}
                 if message.contains("Question lost: Points") && message.contains("/task resume")
         )),
         "{timeline:?}"

@@ -235,7 +235,7 @@ local function open_editor(title, target, send)
     if prompt_editor.dispatch_command(editor) then return end
     prompt_editor.submit(editor, function(draft)
       if vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
-      local command = require("forge.views.harness.slash_command").parse(draft.text)
+      local command = require("forge.shared.prompt.slash_command").parse(draft.text)
       if command.name then
         notifications.warn(command.failure or ("Run " .. command.name .. " from the Harness composer."), "Forge prompt")
         return
@@ -296,7 +296,7 @@ function M.open(kind, command)
       context[#context + 1] = note
     end
     context[#context + 1] = table.concat(fence or code, "\n")
-    local placement = require("forge.views.harness.attachment").placement_for_text(draft, request)
+    local placement = require("forge.shared.prompt.attachment").placement_for_text(draft, request)
     if placement and not invokes_skill then
       placement = vim.tbl_map(function(point)
         return { offset = point.offset + #context[1] + 2, label = point.label }

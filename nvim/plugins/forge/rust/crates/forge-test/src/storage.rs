@@ -1,12 +1,10 @@
 //! Operate on disposable history through fixture-owned failure and seeding boundaries.
 use crate::Test;
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    checks::CheckRun,
-    plan::PlanState,
-    storage::{objects, state},
-};
-use forge_harness_storage::{
+use forge_harness::history::{objects, state};
+use forge_harness::session::checks::CheckRun;
+use forge_harness::session::planning::PlanState;
+use forge_history::{
     check::runtime::{admit_live_check, finish_live_check},
     database::HistoryConnection,
     state_code::StateCode,

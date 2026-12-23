@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
 };
 
-const VERSION: u32 = crate::storage::state::VERSION;
+const VERSION: u32 = crate::history::state::VERSION;
 static QUARANTINED: Mutex<Vec<QuarantinedOwner>> = Mutex::new(Vec::new());
 
 /// Refuse to remove retired storage while a live owner holds a lease.
@@ -76,7 +76,7 @@ pub(super) struct RepositoryJournal {
     record: Mutex<OperationRecord>,
     containment: std::sync::Arc<forge_process::containment::ProcessContainment>,
     admission: PathBuf,
-    _state: Option<crate::storage::state::StateLease>,
+    _state: Option<crate::history::state::StateLease>,
 }
 
 impl RepositoryJournal {
@@ -204,7 +204,7 @@ impl RepositoryJournal {
         workspace: &Path,
         operation: uuid::Uuid,
         access: RepositoryAccess,
-        state: crate::storage::state::StateLease,
+        state: crate::history::state::StateLease,
     ) -> Result<Self, JournalError> {
         Self::begin_owned(
             directory,
@@ -225,7 +225,7 @@ impl RepositoryJournal {
         workspace: &Path,
         operation: uuid::Uuid,
         access: RepositoryAccess,
-        state: Option<crate::storage::state::StateLease>,
+        state: Option<crate::history::state::StateLease>,
     ) -> Result<Self, JournalError> {
         let admission = shared.join(format!("{key}.admission.lock"));
         let directory = directory.join(format!("{key}.operations"));

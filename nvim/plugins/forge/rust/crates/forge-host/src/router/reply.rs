@@ -2,7 +2,7 @@
 
 use crate::rpc::git::WriteReceipt;
 use forge_buffer::identity::DocumentRevision;
-use forge_git_status::{StatusActionAccepted, StatusDelta};
+use forge_status::{StatusActionAccepted, StatusDelta};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -105,19 +105,19 @@ pub(super) struct Projection {
 }
 
 #[derive(Serialize)]
-pub(super) struct Resync {
+pub(crate) struct Resync {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostic: Vec<String>,
 }
 
 #[derive(Serialize)]
-pub(super) struct Complete {
+pub(crate) struct Complete {
     pub part_count: usize,
     pub total_bytes: usize,
 }
 
 #[derive(Serialize)]
-pub(super) struct DeliveryTiming {
+pub(crate) struct DeliveryTiming {
     pub operation_id: u64,
     pub phase: &'static str,
     pub revision: DocumentRevision,

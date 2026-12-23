@@ -8,19 +8,19 @@ mod review;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::turn::test_support::ObserveEvent;
 use forge_harness::error::Result;
-use forge_harness::{
-    buffer::projection::{ProjectedEntry, ProjectionSource, TranscriptAction, project},
-    exchange::Exchange,
-    timeline::TimelineEntry,
+use forge_harness::session::Exchange;
+use forge_harness::session::presentation::projection::{
+    ProjectedEntry, ProjectionSource, TranscriptAction, project,
 };
+use forge_harness::session::updates::TimelineEntry;
 use std::collections::HashMap;
 
 #[tokio::test]
 async fn verified_excerpt_expands_numbered_source_without_changing_the_quote() -> Result<()> {
     use forge_buffer::block::{GapDirection, GapExpansion};
-    use forge_session_view::source_excerpt::{ExcerptCache, declaration_context};
     use forge_syntax::syntax::SourceAnalysis;
     use forge_syntax::workers::{AnalysisPool, PoolLimits};
+    use forge_timeline::source_excerpt::{ExcerptCache, declaration_context};
     use forge_transcript::message::MarkdownRole;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -76,11 +76,13 @@ async fn verified_excerpt_expands_numbered_source_without_changing_the_quote() -
         .position(|line| line.ends_with("gather();"))
         .unwrap();
     assert!(expanded.block.metadata.gutter.iter().any(|gutter| {
-        gutter.position.row == row
-            && gutter.chunk.iter().any(|chunk| chunk.text.trim() == "3")
+        gutter.position.row == row && gutter.chunk.iter().any(|chunk| chunk.text.trim() == "3")
     }));
     assert!(
-        expanded.link.iter().any(|link| link.destination == "orchard.rs#L3")
+        expanded
+            .link
+            .iter()
+            .any(|link| link.destination == "orchard.rs#L3")
     );
     let remaining = &expanded.block.metadata.gaps[0];
     let upward = GapExpansion {
@@ -119,7 +121,7 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::er
     );
     assert!(exchange.observe_event(&event, 1)?);
     assert!(!exchange.observe_event(&event, 1)?);
-    let mut display = forge_harness::buffer::identity::DisplayRegistry::default();
+    let mut display = forge_harness::session::presentation::identity::DisplayRegistry::default();
     let projected = project(
         ProjectionSource::Exchange(&exchange),
         &WidthProfile::default(),
@@ -146,7 +148,7 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::er
             .iter()
             .filter(|node| matches!(
                 node,
-                forge_harness::exchange::ExchangeNode::InstructionRead { .. }
+                forge_harness::session::ExchangeNode::InstructionRead { .. }
             ))
             .count(),
         1
@@ -163,7 +165,7 @@ fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Resul
         false,
         &HashMap::new(),
         &HashMap::new(),
-        &mut forge_harness::buffer::identity::DisplayRegistry::default(),
+        &mut forge_harness::session::presentation::identity::DisplayRegistry::default(),
     )
 }
 
@@ -253,7 +255,7 @@ fn project_exchange_at(exchange: &Exchange, now_ms: i64) -> Result<ProjectedEntr
 #[test]
 fn answered_questions_keep_their_actions_and_stop_grouping_at_pending_or_user_input() -> Result<()>
 {
-    use forge_harness::exchange::{ExchangeInput, ExchangeNode, InputConsumption, InputIntent};
+    use forge_harness::session::{ExchangeInput, ExchangeNode, InputConsumption, InputIntent};
     for (pending, interrupt, expected_groups) in
         [(false, false, 1), (true, false, 3), (false, true, 2)]
     {

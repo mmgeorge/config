@@ -5,9 +5,8 @@ use forge_harness::error::{Context, Result};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
 use forge_harness::{
-    exchange::ExchangeState,
-    plan::{PlanRecord, PlanState},
-    session::SessionStore,
+    session::ExchangeState,
+    session::planning::{PlanRecord, PlanState},
 };
 
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
@@ -19,7 +18,7 @@ pub(super) async fn submit_plan(test: &mut forge_test::Test) -> Result<PlanRecor
 async fn submit_plan_for(
     client: &mut super::Client,
     session: &str,
-    store: &forge_harness::storage::SqliteStore,
+    store: &forge_harness::history::SqliteStore,
 ) -> Result<PlanRecord> {
     client
         .rpc(Some(session), SessionCommand::plan("plan-1", PLAN_REQUEST))
@@ -213,7 +212,7 @@ async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<(
 
 #[tokio::test]
 async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
-    use forge_harness::{exchange::ExchangeOpening, plan::PlanLifecycleKind};
+    use forge_harness::{session::ExchangeOpening, session::planning::PlanLifecycleKind};
     let mut test = forge_test::Test::new().goal_max_turns(1).await?;
     let plan = submit_plan(&mut test).await?;
     let rows = test
@@ -226,7 +225,9 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
     assert_eq!(rows[0].task_command, Some(format!("/plan {PLAN_REQUEST}")));
     use tokio::time::{Duration, timeout};
     let guard = Duration::from_secs(2);
-    test.provider().respond("The callable rounds the total.").await?;
+    test.provider()
+        .respond("The callable rounds the total.")
+        .await?;
     let previous = timeout(guard, test.chat("Explain the proposed callable."))
         .await
         .context("discussion did not settle")??;
@@ -273,7 +274,7 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferSnapshot,
 };
-use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::session::presentation::session::PresentationRequest;
 
 /// Save a real review comment against the currently displayed draft.
 pub(super) async fn save_comment(
@@ -281,7 +282,7 @@ pub(super) async fn save_comment(
     plan: &PlanRecord,
     body: &str,
 ) -> Result<()> {
-    use forge_harness::plan::{PlanAnnotationInput, ReviewAnnotation};
+    use forge_harness::session::planning::{PlanAnnotationInput, ReviewAnnotation};
     let opened = open_review(test, plan, "comments", None).await?;
     test.client
         .service
@@ -316,7 +317,7 @@ async fn open_review(
     plan: &PlanRecord,
     name: &str,
     revision: Option<u32>,
-) -> Result<forge_harness::service::OpenedReview> {
+) -> Result<forge_harness::harness::sessions::OpenedReview> {
     let open = PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
@@ -478,7 +479,7 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
     )?;
 
     let source = root.path().join("src/change.rs");
-    let amendment = forge_harness::storage::state::directory(storage.path())
+    let amendment = forge_harness::history::state::directory(storage.path())
         .join("plan-workspaces")
         .join(&session)
         .join("amendments/1")

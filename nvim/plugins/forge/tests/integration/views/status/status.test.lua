@@ -92,7 +92,7 @@ T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
   end)
 
   local forge = require("forge")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local origin = vim.api.nvim_get_current_tabpage()
   for _, case in ipairs({
     { sections = { "unstaged", "staged" }, heading = "Unstaged changes (1):" },
@@ -126,7 +126,7 @@ end
 
 T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local root = temp.directory("status-reveal")
   local lines = {}
   for index = 1, 120 do lines[index] = "line " .. index end
@@ -180,7 +180,7 @@ end
 
 T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
     local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-    local render = require("forge.status_render")
+    local render = require("forge.views.status.render")
     local replica = render.open("sparse-refresh", { notice = error })
     MiniTest.finally(function() pcall(render.close, replica) end)
     vim.api.nvim_set_current_buf(replica.buffer)
@@ -272,7 +272,7 @@ T["large_inventory_cursor_and_sidebar_updates"] = function()
   local path = temp.directory("status-timing") .. "/timing.jsonl"
   stub(log, "path", function() return path end)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local replica = render.open("large-status", {})
   MiniTest.finally(function() pcall(render.close, replica) end)
   vim.api.nvim_set_current_buf(replica.buffer)
@@ -320,7 +320,7 @@ end
 
 T["initial_status_prepares_folds_before_atomic_publication"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local decorations = require("forge.decorations")
   local replica = render.open("sliced-status", {})
   MiniTest.finally(function() pcall(render.close, replica) end)
@@ -346,7 +346,7 @@ end
 
 T["collapsed_inventory_opens_without_building_file_bodies"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local replica = render.open("collapsed-inventory", {})
   MiniTest.finally(function() pcall(render.close, replica) end)
   vim.api.nvim_set_current_buf(replica.buffer)
@@ -371,7 +371,7 @@ end
 
 local function measure_file_expansion_visits(size)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local buffer_api = require("forge.buffer")
   local replica = render.open("local-expansion-" .. size, {})
   MiniTest.finally(function() pcall(render.close, replica) end)
@@ -419,7 +419,7 @@ T["effort keys target the active editor session"] = function()
   local eq = MiniTest.expect.equality
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   status._set_runner_for_test(function(_, params, callback)
     if params.operation == "open" then callback(fixture.snapshot(params.document))
     else callback(nil) end
@@ -474,7 +474,7 @@ end
 
 T["cursor_gates_count_pages"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local requests, state = {}, nil
   status._set_runner_for_test(function(_, params, callback)
     if params.operation == "open" then
@@ -525,7 +525,7 @@ T["cursor_gates_count_pages"] = function()
 end
 
 T["branch review paints counts on a collapsed heading after opening"] = function()
-  local status, rpc = require("forge.status"), require("forge.rpc")
+  local status, rpc = require("forge.views.status"), require("forge.rpc")
   local host = mock_client.new()
   local recording = mock_client.recording("branch-review-counts.json")
   local snapshot, page = recording[1], recording[2]
@@ -562,7 +562,7 @@ T["visual_line_highlights_file_path_and_counts"] = function()
   vim.api.nvim__inspect_cell(1, 0, 0)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local replica = render.open("status-visual-heading")
   vim.api.nvim_set_current_buf(replica.buffer)
   vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
@@ -596,6 +596,7 @@ T["visual_line_highlights_file_path_and_counts"] = function()
 end
 
 local function standalone_discussion()
+  require("forge").setup()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:defer(rpc.settings_get)
@@ -691,7 +692,7 @@ end
 T["standalone config refreshes the draft without targeting a chat"] = function()
   local host, editor, request, title = standalone_discussion()
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
-  stub(require("forge.views.picker"), "present_from_prompt", function(_, show) show() end)
+  stub(require("forge.views.picker.origin"), "present_from_prompt", function(_, show) show() end)
   local source
   stub(require("forge.views.harness.global_settings"), "open", function(_, target) source = target end)
   request:reply({ selected_provider = "mock", model_catalog = { models = {}, initial_model = {
@@ -715,7 +716,7 @@ T["standalone provider choice owns the catalog and the first send"] = function()
   local picker = require("forge.views.picker")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").install()
-  stub(picker, "present_from_prompt", function(_, show) show() end)
+  stub(require("forge.views.picker.origin"), "present_from_prompt", function(_, show) show() end)
   local choices
   stub(picker, "open", function(spec) choices = spec end)
   vim.api.nvim_set_current_line("/provider")
@@ -766,7 +767,7 @@ local function discussion_status(host, path, comparison)
     model = "mock-model", effort = "low" }
   session.harness_by_id.origin = origin
   session.activate_session("origin", "Mock model")
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local replica = render.open("status-discussion", {})
   local questions = require("forge.views.status.diff_questions").attach(replica)
   MiniTest.finally(function()
@@ -801,7 +802,7 @@ local function replace_rows(replica, rows, revision, anchor)
   local block = delivery.snapshot.block[1]
   block.metadata.source_anchor = { owner = "version" .. revision, after = { start = 0, ["end"] = #rows } }
   block.metadata.diff_question_anchor = anchor
-  local result = require("forge.status_render").apply_body(replica, delivery)
+  local result = require("forge.views.status.render").apply_body(replica, delivery)
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
 end
 
@@ -838,7 +839,7 @@ T["a discussion follows its line when adjacent additions change the hunk"] = fun
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   local function visible()
     local answer = buffer.find_row(replica.buffer, "Still here")
     eq(answer ~= nil, true)
@@ -927,7 +928,7 @@ T["old and new sides at the same line stay separate when replies arrive in rever
   local added = fixture.metadata("added", 1)
   added.source_anchor = { owner = "new", after = { start = 0, ["end"] = 1 } }
   delivery.snapshot.block[2] = { id = "added", text = { "inserted" }, metadata = added }
-  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
   local old = { blob = string.rep("b", 40), side = "old", line_range = { 1, 1 } }
   local id = restored_pair(host, questions, workspace, old)
   local first, second = next_mapping(host), next_mapping(host)
@@ -946,7 +947,7 @@ T["an expanded Ask answer arriving inside a closed file waits for reopen"] = fun
   next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_cursor(window, { replica.status_cards.threads[id].header + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   local read = host:take(rpc.thread_exchange_list)
   local view = require("forge.buffer")
   assert(view.set_expansion(replica, "file:1", false))
@@ -982,7 +983,7 @@ T["an unchanged snapshot waits for its own line instead of moving to another vis
   local delivery = fixture.body(replica.document, { "different line" })
   delivery.snapshot.revision = 2
   delivery.snapshot.block[1].metadata.source_anchor = { owner = "later", after = { start = 5, ["end"] = 6 } }
-  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
   restored_pair(host, questions, workspace)
   local request = next_mapping(host)
   eq(replica.status_cards.threads, {})
@@ -1012,7 +1013,7 @@ T["a mapped range beyond a partial page waits for its source without a second co
   local delivery = fixture.body(replica.document, { "above" }, { more = true })
   delivery.snapshot.revision = 2
   delivery.snapshot.block[1].metadata.source_anchor = { owner = "partial", after = { start = 0, ["end"] = 1 } }
-  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
   restored_pair(host, questions, workspace)
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
   eq(replica.status_cards.threads, {})
@@ -1045,7 +1046,7 @@ T["two selections sharing a checkpoint translate independently and return to the
   eq({ attached_text(replica, id), attached_text(replica, "request") }, { "first", "last" })
   local reverted = discussion_update(replica, 2)
   reverted.body[1].snapshot.block[1].text = { "first", "middle", "last" }
-  eq(require("forge.status_render").apply_update(replica, reverted).kind, "Applied")
+  eq(require("forge.views.status.render").apply_update(replica, reverted).kind, "Applied")
   local retry = next_mapping(host)
   eq(retry.spec.params.ranges, { { 1, 1 }, { 2, 3 } })
   retry:reply({ side = "new", unchanged = true, ranges = { { 1, 1 }, { 2, 3 } } })
@@ -1061,7 +1062,7 @@ T["a replacement keeps the old cards until the new source and placement publish 
   local update = discussion_update(replica, 2)
   local state = { replica = replica, document = replica.document, diff_questions = questions }
   require("forge.views.status.replacement").prepare(state, update.delta, update.body, error, error, function()
-    local result = require("forge.status_render").apply_update(replica, update)
+    local result = require("forge.views.status.render").apply_update(replica, update)
     eq(result.kind, "Applied", { fail_reason = result.diagnostic })
   end)
   local placement = next_mapping(host)
@@ -1090,7 +1091,7 @@ T["a refresh keeps visible discussions until the replacement page reaches their 
     eq(params.operation, "demand")
     receive = callback
   end, function() return { sequence = 0, id = "view" } end, function()
-    local result = require("forge.status_render").apply_update(replica, update)
+    local result = require("forge.views.status.render").apply_update(replica, update)
     eq(result.kind, "Applied", { fail_reason = result.diagnostic })
   end)
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
@@ -1105,7 +1106,7 @@ T["a file leaving and returning to the diff under a new handle ignores the old m
   local replica, questions, workspace = discussion_status(host)
   local id = restored_pair(host, questions, workspace)
   local previous = next_mapping(host)
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local snapshot = vim.deepcopy(replica.inventory)
   snapshot.revision, snapshot.file, snapshot.section = 1, {}, {}
   eq(render.apply_snapshot(replica, snapshot).kind, "Applied")
@@ -1131,7 +1132,7 @@ T["an old placement arriving last cannot move cards in a replacement generation"
   local replica, questions, workspace = discussion_status(host)
   restored_pair(host, questions, workspace)
   local old = next_mapping(host)
-  local result = require("forge.status_render").apply_update(replica, discussion_update(replica, 2))
+  local result = require("forge.views.status.render").apply_update(replica, discussion_update(replica, 2))
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
   old:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
@@ -1162,7 +1163,7 @@ local function staged_pair()
   staged.file, staged.snapshot.document = 2, "body:2:1"
   staged.snapshot.block[1].metadata.source_anchor = { owner = "index", after = { start = 0, ["end"] = 1 } }
   replica.projection.choice["file:2"] = false
-  local applied = require("forge.status_render").apply_update(replica, {
+  local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "settled", body = { staged },
     delta = { document = replica.document, base = 0, next = 1, removed = {}, file = { file },
       section = { { kind = "unstaged", file = { 1 } }, { kind = "staged", file = { 2 } } } },
@@ -1194,7 +1195,7 @@ T["an unchanged staged anchor cannot jump to the worktree when its line is filte
   filtered.snapshot.revision = 2
   filtered.snapshot.block[1].text = { "later index line" }
   filtered.snapshot.block[1].metadata.source_anchor.after = { start = 5, ["end"] = 6 }
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   eq(render.apply_body(replica, filtered).kind, "Applied")
   eq(replica.status_cards.threads, {})
   staged.snapshot.revision = 3
@@ -1220,7 +1221,7 @@ T["closing a preceding hunk shifts the card with its source and closing its own 
     end
     delivery.snapshot.block[i] = { id = "test:" .. i, text = { text }, metadata = metadata }
   end
-  local result = require("forge.status_render").apply_body(replica, delivery)
+  local result = require("forge.views.status.render").apply_body(replica, delivery)
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
   local id = restored_pair(host, questions, workspace)
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
@@ -1260,7 +1261,7 @@ T["a new HEAD hides the previous discussion and resumes at the following line"] 
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "Answer text")), 2 })
   replica.inventory.head.object = "next-commit"
   replace_rows(replica, { "following", "tail", "end" }, 3)
@@ -1316,7 +1317,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   wait_until(function() return preview end, "missing suggestion preview")
   local params = preview.spec.params
   eq(params.suggestion, { request = change.prompt, opening = opening, workspace = workspace })
@@ -1391,7 +1392,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   end
   local path = vim.fs.joinpath(workspace, "arena.rs")
   vim.fn.writefile({ "fn old() {}" }, path)
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local commands = require("forge.document_commands").attach(replica, {
     view = "status", winbar = false,
     handler = { open = function(visual) status.action({ replica = replica }, "open", visual) end },
@@ -1414,7 +1415,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   for _, label in ipairs({ hunk, heading }) do
     local line = assert(buffer.find_row(replica.buffer, label))
     vim.api.nvim_win_set_cursor(window, { line, 0 })
-    local comments = require("forge.draft_comments")
+    local comments = require("forge.views.review.draft_comments")
     eq(comments.toggle_thread_fold(replica.buffer, window), true)
     eq(preview.spec.params.width, params.width)
     eq(buffer.find_row(replica.buffer, "fn new() {}"), nil)
@@ -1425,7 +1426,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   end
   local jumps = {}
   stub(require("forge.views.harness.session_navigation"), "resume", function(id)
-    local address = require("forge.draft_comments").message_at_cursor(window)
+    local address = require("forge.views.review.draft_comments").message_at_cursor(window)
     eq(id, address.session_id)
     jumps[#jumps + 1] = address.stream_id
   end)
@@ -1476,7 +1477,7 @@ T["an expanded review thread follows its active exchange through live and saved 
   questions.sync(window)
   next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
   local read = host:take(rpc.thread_exchange_list)
   eq(read.spec.session_id, "origin")
@@ -1504,7 +1505,7 @@ T["an expanded review thread follows its active exchange through live and saved 
   local stream = host:take(rpc.thread_status_get)
   local view = require("forge.buffer")
   assert(view.set_expansion(replica, "file:1", false))
-  eq(require("forge.status_render").apply_update(replica, discussion_update(replica, 2)).kind, "Applied")
+  eq(require("forge.views.status.render").apply_update(replica, discussion_update(replica, 2)).kind, "Applied")
   stream:reply({ exchange_id = "42", block = block, response = reply })
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
   eq(buffer.find_row(replica.buffer, reply.text), nil)
@@ -1637,7 +1638,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   end), "restored diff card omitted its saved line range")
   host:expect_no_request(rpc.thread_exchange_list)
   vim.api.nvim_win_set_cursor(0, { row, 0 })
-  eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, vim.api.nvim_get_current_win()), true)
+  eq(require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, vim.api.nvim_get_current_win()), true)
   local exchanges = host:take(rpc.thread_exchange_list)
   eq(exchanges.spec.session_id, "origin")
   eq(exchanges.spec.params, { input_id = "opening", exchange_id = "42" })
@@ -1649,7 +1650,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local address
   stub(require("forge.views.harness.session_navigation"), "resume", function(id)
     eq(id, "origin")
-    address = require("forge.draft_comments").message_at_cursor(vim.api.nvim_get_current_win())
+    address = require("forge.views.review.draft_comments").message_at_cursor(vim.api.nvim_get_current_win())
   end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
   eq(address, { session_id = "origin", exchange_id = "42", stream_id = "answer" })
@@ -1674,7 +1675,7 @@ T["cross_session_reply_survives_the_next_turn"] = function()
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
   eq(type(buffer.find_row(replica.buffer, "Fix it")), "number")
 
@@ -1717,7 +1718,7 @@ T["restored discussions keep a later answer below an intervening change request"
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   local reads = {}
   for _ = 1, 3 do
     local request = host:take(rpc.thread_exchange_list)
@@ -1752,7 +1753,7 @@ T["discussion progress and prompt rows address distinct parts of the same exchan
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
   wait_until(function() return buffer.find_row(replica.buffer, block.text[1]) ~= nil end, "missing working row")
   local function address(label)
@@ -1789,11 +1790,11 @@ T["archive from an answer targets its review thread and waits for confirmation"]
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   vim.api.nvim_win_set_cursor(window, { row, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   local answer = assert(buffer.find_row(replica.buffer, "Answer text"))
   vim.api.nvim_win_set_cursor(window, { answer, 0 })
   local function archive()
-    require("forge.status").stash_action({ diff_questions = questions }, "stash_drop", false)
+    require("forge.views.status").stash_action({ diff_questions = questions }, "stash_drop", false)
     return host:take(rpc.review_thread_update)
   end
   local request = archive()
@@ -1823,7 +1824,7 @@ T["archiving a review thread leaves the other thread from the same session"] = f
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content"))
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
   local id = comments.annotation_at_cursor(window).id
   eq(questions.archive_at_cursor(window), true)
@@ -1851,7 +1852,7 @@ T["replying from another active session adds to the same review thread"] = funct
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   vim.api.nvim_win_set_cursor(window, { row, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "First answer")), 0 })
   questions.open(false)
   local composer = vim.api.nvim_get_current_buf()
@@ -1867,7 +1868,7 @@ T["replying from another active session adds to the same review thread"] = funct
 end
 
 T["reference_rows_fit_the_window_and_expand_again"] = function()
-  local renderer = require("forge.status_render")
+  local renderer = require("forge.views.status.render")
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local replica = renderer.open("reference-width", {})
   MiniTest.finally(function() pcall(renderer.close, replica) end)
@@ -1922,7 +1923,7 @@ end
 T["merge_about_and_commit_editor_use_git_message"] = function()
   local ai = require("forge.integrations.ai_commit")
   local context = require("forge.views.status.status_context")
-  local renderer = require("forge.status_render")
+  local renderer = require("forge.views.status.render")
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local workspace = temp.directory("merge-message")
   local subject = "Merge branch 'main' into topic"
@@ -2116,7 +2117,7 @@ local function open_revision_status()
   vim.fn.writefile({ "first", "NEW a.txt" }, root .. "/a.txt")
   vim.fn.writefile({ "first", "NEW b.txt" }, root .. "/b.txt")
   local fixture = dofile(vim.fn.getcwd() .. "/nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   ---@param target_list {id: string, start_row: integer, end_row: integer}[]
   ---@return table
   local function metadata(target_list)
@@ -2196,7 +2197,7 @@ local function open_changed_line(status_buf, path, prefix)
 end
 
 T["local diff resolves a Windows path as a buffer URI"] = function()
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local view = status.open_local({ filename = "D:/project/a #1.txt", bind = false, before_open = function() end })
   MiniTest.finally(function() pcall(status.close, view) end)
   eq(vim.api.nvim_buf_get_name(view.replica.buffer):find("%231.txt", 1, true) ~= nil, true)
@@ -2412,8 +2413,8 @@ T["diff_controls"] = function()
   vim.o.columns = 160
   require("forge.infra.config").setup({ about_auto_generate = false })
   local root = vim.fn.getcwd()
-  local status = require("forge.status")
-  local render = require("forge.status_render")
+  local status = require("forge.views.status")
+  local render = require("forge.views.status.render")
   local nodes = require("forge.nodes")
   local artifact = root .. "/nvim/plugins/forge/tests/fixtures/protocol/status-semantic.json"
   local fixture = vim.json.decode(table.concat(vim.fn.readfile(artifact), "\n"))
@@ -2578,7 +2579,7 @@ end
 
 T["tab_retries_deferred_body"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local notices = notify.capture()
   local state, complete
   local demand_count = 0
@@ -2643,7 +2644,7 @@ T["opening_a_diff_recovers_a_missed_body_revision"] = function()
     end
   end)
 
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local state = status.open({ workspace = vim.fn.getcwd() })
   MiniTest.finally(function() pcall(status.close, state) end)
   local buf = state.replica.buffer
@@ -2661,8 +2662,8 @@ end
 
 T["recent_commits"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local status = require("forge.status")
-  local render = require("forge.status_render")
+  local status = require("forge.views.status")
+  local render = require("forge.views.status.render")
   local history = require("forge.status_history")
   local nodes = require("forge.nodes")
   package.loaded["forge.views.status.status_context"] = { attach = function()
@@ -2867,7 +2868,7 @@ local function review_status(section, lines, comparison)
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
   end)
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   if comparison then
     host:respond(rpc.review_thread_list, {})
   end
@@ -2876,7 +2877,7 @@ local function review_status(section, lines, comparison)
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready and not state.request_active end, "status did not open")
   if lines then
-    local result = require("forge.status_render").apply_body(state.replica, review_body(state.document, 1, lines), true)
+    local result = require("forge.views.status.render").apply_body(state.replica, review_body(state.document, 1, lines), true)
     eq(result.kind, "Applied", { fail_reason = result.diagnostic })
     state.done[1] = true
   end
@@ -2894,7 +2895,7 @@ end
 
 T["Tab displays a file body before an outstanding refresh returns"] = function()
   local state, take, go = review_status("unstaged")
-  require("forge.status").refresh(state)
+  require("forge.views.status").refresh(state)
   local refresh = take("refresh")
   go("A.txt")
   keymap.invoke("<Tab>")
@@ -2949,7 +2950,7 @@ local function deferred_helper()
   local first = review_body(state.document, 1, { "let value = prepare()", "consume(value)" })
   first.snapshot.block[1].metadata.extraction_target = { block = "row:1:3", position = { row = 0, column = 0 } }
   first.more, first.state = true, { state = "partial" }
-  eq(require("forge.status_render").apply_body(state.replica, first, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, first, true).kind, "Applied")
   state.done[1] = false
   go("let value")
   keymap.invoke("gd")
@@ -2981,7 +2982,7 @@ T["Enter opens the current call and gd visits the helper"] = function()
   local state, take, go = review_status("unstaged", nil, true)
   local delivery = review_body(state.document, 1, { "const handoffs = this.prepare()", "private prepare() {" })
   delivery.snapshot.block[1].metadata.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   go("const handoffs")
   keymap.invoke("gd")
   wait_until(function() return vim.api.nvim_get_current_line() == "private prepare() {" end, "helper jump")
@@ -3009,7 +3010,7 @@ T["Tab toggles an extraction from the call and each expanded deletion"] = functi
     end
     return delivery
   end
-  eq(require("forge.status_render").apply_body(state.replica, body(1, false), true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body(1, false), true).kind, "Applied")
   local revision = 1
   local function toggle(text, column, expand)
     go(text, column)
@@ -3039,7 +3040,7 @@ T["Tab splits a replacement and refolds from either side"] = function()
     end
     return delivery
   end
-  eq(require("forge.status_render").apply_body(state.replica, body(1, false), true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body(1, false), true).kind, "Applied")
   for i, text in ipairs({ "new()", "old()", "new()", "new()" }) do
     go(text)
     keymap.invoke("<Tab>")
@@ -3063,7 +3064,7 @@ T["hiding documentation keeps signature token colors and the original action row
   end
   block.metadata.visible_decoration = { token(0, 12, "@comment.typescript"), token(1, 8, "@keyword.typescript") }
   vim.api.nvim_set_hl(0, "@keyword.typescript", { fg = "#123456" })
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
   vim.api.nvim__inspect_cell(1, 0, 0)
   for _, hidden in ipairs({ false, true, false }) do
@@ -3101,7 +3102,7 @@ T["Full diff keeps imports hidden until toggled and remembers the choice on upda
     heading.metadata.fold = { { id = heading.id, start = { row = 0, column = 0 },
       ["end"] = { block = import.id, position = { row = 1, column = 0 } }, closed = false } }
     import.metadata.import_row = true
-    eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+    eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   end
   local function visible()
     local shown = buffer.find_row(state.replica.buffer, "import { foo }") ~= nil
@@ -3136,7 +3137,7 @@ T["modified row keeps the added type wrapper green"] = function()
     chunk = { { text = " 17   19  ~ ", capture = "ForgeModifyLineNr" } } } }
   metadata.visible_decoration = { span("@type.rust", 100, 12, 15), span("@type.rust", 100, 16, 22),
     span("ForgeInlineAddBg", 200, 12, 16), span("ForgeInlineAddBg", 200, 22, 23) }
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   go("score:")
   vim.cmd("redraw!")
   local pos = vim.fn.screenpos(0, vim.fn.line("."), 13)
@@ -3162,7 +3163,7 @@ T["extraction caption follows gap colors and cursor focus without covering its t
     { capture = "ForgeDiffGapArrow", priority = 100, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"↳ " } } },
     { capture = "ForgeDiffGapCount", priority = 100, range = { start = { row = 0, column = #"↳ " }, ["end"] = { row = 0, column = #caption } } },
   }
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   go("extracted L", #"↳ extracted ")
   vim.cmd("redraw!")
   local row = vim.fn.screenpos(0, vim.fn.line("."), 1).row - 1
@@ -3177,7 +3178,7 @@ end
 
 T["Enter and dot follow selectable extraction labels without staging them"] = function()
   local state, _, go = review_status("unstaged", nil, true)
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   local caption = "↳ extracted L144–153"
   local call = "const handoffs = this.prepare()"
   local original = "const handoffs = waiting.map(item => {"
@@ -3259,7 +3260,7 @@ T["neutral delimiter and whitespace rows retain their change filters"] = functio
       chunk = { { text = tostring(i), capture = capture }, { text = " ", capture = "ForgeContextLineNr" } } } }
   end
   local replica = state.replica
-  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
   local function rows()
     return vim.tbl_filter(function(line) return line:match("^  [})%] ]$") end,
       vim.api.nvim_buf_get_lines(replica.buffer, 0, -1, true))
@@ -3291,7 +3292,7 @@ T["structural filters separate inline punctuation, deletions and substitutions"]
     end
   end
   local replica = state.replica
-  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
   local function visible()
     local displayed = { "warehouse,", "send(4)", "quota4 = 8", "trackingNumber,", "unchanged" }
     return vim.tbl_filter(function(text) return buffer.find_row(replica.buffer, text) ~= nil end, displayed)
@@ -3314,7 +3315,7 @@ T["inline modifications are selectable and filter as one row"] = function()
     { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "4", capture = "ForgeInlineRemovedText" } } },
   }
   local replica = state.replica
-  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
   keymap.invoke("<leader>a")
   keymap.invoke("<leader>r")
   local row = assert(buffer.find_row(replica.buffer, "quota = 48"))
@@ -3337,7 +3338,7 @@ T["visual selections quote only selected deletion bytes and W keeps the gutter"]
     { position = { row = 0, column = 4 }, priority = 101, chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } },
     { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "α", capture = "ForgeInlineRemovedText" } } },
   }
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   go("a = ", 5)
   eq(vim.api.nvim_get_current_line(), "a = <inline>run(αβ)")
   keymap.feed("v5ly")
@@ -3350,7 +3351,7 @@ T["visual selections quote only selected deletion bytes and W keeps the gutter"]
   keymap.feed("yy")
   eq(vim.fn.getreg('"'), "a = run(β)\n")
   local row = vim.fn.line(".") - 1
-  local render = require("forge.status_render")
+  local render = require("forge.views.status.render")
   eq(render.locate(state.replica, row, #"a = <inline>run(α").position.column, #"a = run(")
 end
 
@@ -3362,7 +3363,7 @@ T["Enter and dot on the inline marker jump to the extracted helper"] = function(
   meta.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
   meta.gutter = { { position = { row = 0, column = 4 }, priority = 101,
     chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } } }
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   for _, key in ipairs({ "<CR>", "." }) do
     go("a = ", 6)
     keymap.invoke(key)
@@ -3386,7 +3387,7 @@ T["modification filters keep both halves together across source blocks"] = funct
       chunk = { { text = i == 2 and "+" or "~", capture = capture } } } }
   end
   local replica = state.replica
-  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
   keymap.invoke("<leader>a")
   keymap.invoke("<leader>r")
   eq(buffer.find_row(replica.buffer, "announce()"), nil)
@@ -3407,7 +3408,7 @@ T["filters hide the file heading when its last changed row disappears"] = functi
       chunk = { { text = "1", capture = capture } } } }
   end
   local replica = state.replica
-  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
   keymap.invoke("<leader>a")
   eq(buffer.find_row(replica.buffer, "A.txt") ~= nil, true)
   keymap.invoke("<leader>r")
@@ -4556,7 +4557,7 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   local original, directory = vim.api.nvim_get_current_buf(), vim.fn.getcwd()
   buffer.set(original, "unsaved edit")
   vim.cmd("tabnew")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local errors = notify.capture({ min_level = vim.log.levels.ERROR })
   local guard = { errors = errors, timeout_ms = 2500 }
   local state = status.open({ workspace = root .. "/main" })
@@ -4610,7 +4611,7 @@ T["external worktree and index writes reach the focused Status buffer"] = functi
   MiniTest.finally(function() pcall(vim.fn.chdir, original) end)
   vim.fn.chdir(repository.path)
   require("forge").setup({ harness = { config_dir = started.config } })
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local state = status.open({ workspace = repository.path })
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready and state.refresh_epoch and not state.refresh_active end,
@@ -4665,7 +4666,7 @@ T["Normal stage advances by displayed hunk once when the event precedes its repl
   keymap.invoke("S")
   local item = take("input")
   local update = accepted_edit(state, item, { "@@ two", "third" })
-  require("forge.status").apply_update(state, update)
+  require("forge.views.status").apply_update(state, update)
   eq(vim.api.nvim_get_current_line(), "@@ two")
   go("third", 2)
   item:reply({ operation_id = 17, accepted_revision = 1, native_us = 1 })
@@ -4703,7 +4704,7 @@ end
 T["refresh retains readable rows and respects movement before the new body arrives"] = function()
   local state, take, go = review_status("unstaged", { "@@ one", "alpha", "beta", "gamma" })
   go("beta", 2)
-  require("forge.status").refresh(state)
+  require("forge.views.status").refresh(state)
   local file = vim.deepcopy(state.replica.file[1].record)
   file.generation = 2
   take("refresh"):reply({ document = state.document, base = 0, next = 1, file = { file }, section = {}, removed = {} })
@@ -4834,7 +4835,7 @@ T["a replacement clamps its column and a blank successor stays outside its gutte
   delivery.snapshot.revision = 5
   delivery.snapshot.block[2].metadata.gutter = { { placement = "inline", priority = 100,
     position = { row = 0, column = 0 }, chunk = { { text = "  2  + ", capture = "ForgeAddLineNr" } } } }
-  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
   eq(vim.api.nvim_win_get_cursor(0), { row, 0 })
   eq(vim.fn.getcurpos()[4], 7)
   require("forge.gutter").release_blank(replica)
@@ -4846,7 +4847,7 @@ T["return to a hidden Status view resolves the source after its neighbors disapp
   vim.cmd("enew")
   local delivery = review_body(state.document, 1, { "@@ one", "above", "below", "tail" })
   delivery.snapshot.revision = 2
-  eq(require("forge.status_render").apply_body(state.replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery).kind, "Applied")
   vim.api.nvim_win_set_buf(0, state.replica.buffer)
   eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "below", 3 })
 end
@@ -4884,7 +4885,7 @@ T["archiving one of two folded discussions returns to their shared source"] = fu
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content"))
   vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   local removed = comments.annotation_at_cursor(window).id
   eq(questions.archive_at_cursor(window), true)
   local record = removed == "other" and second or first
@@ -4914,7 +4915,7 @@ T["a working row resolves to its answer even when an earlier reply grows"] = fun
   host:respond(rpc.thread_status_get, { exchange_id = "42", block = progress })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
   comments.toggle_thread_fold(replica.buffer, window)
   wait_until(function() return buffer.find_row(replica.buffer, progress.text[1]) end, "progress did not appear")
@@ -4940,7 +4941,7 @@ T["a passive window follows a uniquely attached answer into the other section"] 
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "Moving answer")), 2 })
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
@@ -4951,7 +4952,7 @@ T["a passive window follows a uniquely attached answer into the other section"] 
   body.snapshot.block[1].metadata.diff_question_anchor = "raw:new:0"
   body.snapshot.block[1].metadata.source_anchor = { owner = "moved", after = { start = 0, ["end"] = 1 } }
   replica.projection.choice["file:2"] = false
-  local applied = require("forge.status_render").apply_update(replica, {
+  local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "accepted", operation_id = 12, body = { body },
     delta = { document = replica.document, base = 0, next = 1, removed = { 1 },
       file = { file }, section = { { kind = "unstaged", file = {} }, { kind = "staged", file = { 2 } } } },
@@ -4978,7 +4979,7 @@ end
 local function rapid_index_moves(section, key)
   local state, take, go = review_status(section)
   go("B.txt", 9)
-  require("forge.status").refresh(state)
+  require("forge.views.status").refresh(state)
   local refresh = take("refresh")
   keymap.invoke(key)
   eq(vim.api.nvim_get_current_line(), "Modified B.txt")
@@ -4986,7 +4987,7 @@ local function rapid_index_moves(section, key)
   refresh:reply(vim.NIL)
   local first = take("input")
   eq(first.spec.params.input.location.id, 2)
-  eq(require("forge.status_render").locate(state.replica, vim.fn.line(".") - 1, 9).location.id, 2)
+  eq(require("forge.views.status.render").locate(state.replica, vim.fn.line(".") - 1, 9).location.id, 2)
   local update = move_file(state, first, section, 2, 0)
   first:reply({ operation_id = update.operation_id, update = update })
   local second = take("input")
@@ -5129,7 +5130,7 @@ T["a rejected prediction restores the file without dragging the reader back"] = 
   wait_until(function() return state.replica.revision == 1 end, "missing prediction")
   eq(vim.api.nvim_get_current_line(), "Modified C.txt")
   local row = vim.fn.winline()
-  require("forge.status").apply_update(state, { document = state.document, phase = "failed", operation_id = 21,
+  require("forge.views.status").apply_update(state, { document = state.document, phase = "failed", operation_id = 21,
     delta = { document = state.document, base = 1, next = 2, removed = { 12 }, file = { file },
       section = { { kind = "unstaged", file = { 1, 2, 3, 4 } }, { kind = "staged", file = {} } } }, body = {} })
   eq(state.replica.revision, 2)
@@ -5160,7 +5161,7 @@ T["a delayed body and its queued confirmation publish the accepted move once"] =
   item:reply({ operation_id = 17, update = update })
   local demand = take("demand")
   eq(vim.api.nvim_get_current_line(), "first")
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   status.apply_update(state, { document = state.document, phase = "settled", operation_id = 17,
     delta = { document = state.document, base = 1, next = 2, file = {}, section = {}, removed = {} }, body = {} })
   eq(state.replica.revision, 0)
@@ -5196,11 +5197,11 @@ T["a Visual range crossing an expanded discussion sends only source coordinates"
   questions.sync(window)
   local start = assert(buffer.find_row(replica.buffer, "new content"))
   vim.api.nvim_win_set_cursor(window, { start + 1, 0 })
-  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  require("forge.views.review.draft_comments").toggle_thread_fold(replica.buffer, window)
   local answer = assert(buffer.find_row(replica.buffer, "Answer text"))
   local last = assert(buffer.find_row(replica.buffer, "following"))
   eq(start < answer and answer < last, true)
-  local selection = require("forge.status_render").selection(replica, start - 1, last - 1, "stage")
+  local selection = require("forge.views.status.render").selection(replica, start - 1, last - 1, "stage")
   eq(vim.tbl_map(function(location) return location.position.row end, selection.target), { 0, 1 })
 end
 
@@ -5241,7 +5242,7 @@ end
 local function status_gap(direction)
   local state, take = review_status("unstaged")
   local delivery = gap_body(state.document, 1, 0, 0, direction)
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   state.done[1] = true
   local _, row = state.replica.sequence:position("source-gap")
   vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
@@ -5296,7 +5297,7 @@ T["one-way controls use either key and discard queued presses on failure"] = fun
       eq(notices:messages(), { "context unavailable" })
       notices:clear()
     end
-    require("forge.status").close(state)
+    require("forge.views.status").close(state)
   end
 end
 
@@ -5306,14 +5307,14 @@ T["a gap has no Git target and a range across it selects both source rows"] = fu
   keymap.feed("SU")
   eq(state.request_active, false)
   eq(state.replica.advance, {})
-  local selected = require("forge.status_render").selection(state.replica, row - 2, row, "stage")
+  local selected = require("forge.views.status.render").selection(state.replica, row - 2, row, "stage")
   eq(vim.tbl_map(function(entry) return entry.block end, selected.target), { "source:upper", "source:lower" })
 end
 
 T["a commit and stash with the same gap publish only to the addressed comparison"] = function()
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
   local history = require("forge.status_history")
-  local render, nodes = require("forge.status_render"), require("forge.nodes")
+  local render, nodes = require("forge.views.status.render"), require("forge.nodes")
   local state, take = review_status("unstaged")
   local replica = state.replica
   local commit = string.rep("a", 40)
@@ -5369,7 +5370,7 @@ T["omitted context advances as its hunk and cannot stage as a Visual line"] = fu
   eq(state.request_active, false)
   eq(state.replica.advance, {})
   keymap.feed("<Esc>")
-  local selected = require("forge.status_render").selection(state.replica, row - 2, row, "stage")
+  local selected = require("forge.views.status.render").selection(state.replica, row - 2, row, "stage")
   eq(vim.tbl_map(function(entry) return entry.block end, selected.target), { "row:1:2", "row:1:4" })
   keymap.invoke("S")
   local item = take("input")
@@ -5381,13 +5382,13 @@ T["omitted context advances as its hunk and cannot stage as a Visual line"] = fu
 end
 
 T["continuation demand waits until viewport approaches the end of loaded rows"] = function()
-  local status = require("forge.status")
+  local status = require("forge.views.status")
   local state, take = review_status("unstaged")
   local rows = { "@@ one" }
   for index = 1, 128 do rows[#rows + 1] = "line " .. index end
   local first = review_body(state.document, 1, rows)
   first.more, first.state = true, { state = "partial" }
-  eq(require("forge.status_render").apply_body(state.replica, first, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, first, true).kind, "Applied")
   state.done[1] = false
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.cmd("normal! zt")
@@ -5435,7 +5436,7 @@ end
 T["cached file toggle reuses region projection cache"] = function()
   local state, _, go = review_status("unstaged", nil, true)
   local delivery = review_body(state.document, 1, { "@@ one", "first line", "second line" })
-  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
   state.done[1] = true
   local model = state.replica.file[1]
   assert(model and model.region and model.region.cache, "first expand should populate region cache")

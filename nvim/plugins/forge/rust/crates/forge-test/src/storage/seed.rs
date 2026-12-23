@@ -1,9 +1,9 @@
 //! Arrange recovery states in disposable history without running external commands.
 use super::archive;
 use crate::Test;
-use forge_harness::exchange::Exchange;
+use forge_harness::session::Exchange;
 use forge_harness::{ensure, error::Result};
-use forge_harness_storage::{
+use forge_history::{
     check::{CheckOwner, record},
     exchange::ExchangeOwner,
 };
@@ -50,7 +50,7 @@ pub fn incomplete_history(root: &tempfile::TempDir) -> Result<()> {
         clippy::disallowed_methods,
         reason = "create a disposable incomplete schema before service initialization"
     )]
-    let database = forge_harness_storage::database::HistoryConnection::open(&data)?;
+    let database = forge_history::database::HistoryConnection::open(&data)?;
     database.execute_batch("DROP TABLE command_receipt")?;
     Ok(())
 }

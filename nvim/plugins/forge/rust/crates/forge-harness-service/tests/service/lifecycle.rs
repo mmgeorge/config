@@ -1,11 +1,8 @@
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    protocol::session::{
-        ArchiveSession, ListSessions, NewSessionRequest, PinSession, ResumeSession,
-        SessionListEntry, SessionPreviewRequest, SessionScope, SessionSnapshot,
-    },
-    session::SessionStore,
+use forge_harness::protocol::session::{
+    ArchiveSession, ListSessions, NewSessionRequest, PinSession, ResumeSession, SessionListEntry,
+    SessionPreviewRequest, SessionScope, SessionSnapshot,
 };
 use forge_test::Test;
 use serde::Deserialize;
@@ -265,7 +262,7 @@ fn notice_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Stri
 async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let data_root = fixture.path().join("data");
-    forge_harness_storage::layout::prepare(&data_root)?;
+    forge_history::layout::prepare(&data_root)?;
     let pending = data_root.join("reset-notice.txt");
     std::fs::write(&pending, "Forge reset the old Harness storage layout.")?;
 

@@ -6,12 +6,42 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function untracked_patch(relpath, content)
+  if content == "" or content:find("\0", 1, true) then return nil end
+
+  local line_list = {}
+  local line_start = 1
+  while line_start <= #content do
+    local newline_start = content:find("\n", line_start, true)
+    if not newline_start then
+      line_list[#line_list + 1] = content:sub(line_start)
+      break
+    end
+    line_list[#line_list + 1] = content:sub(line_start, newline_start - 1)
+    line_start = newline_start + 1
+  end
+
+  local diff_line_list = {
+    "diff --git a/" .. relpath .. " b/" .. relpath,
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/" .. relpath,
+    "@@ -0,0 +1," .. #line_list .. " @@",
+  }
+  for _, line in ipairs(line_list) do
+    diff_line_list[#diff_line_list + 1] = "+" .. line
+  end
+  if content:sub(-1) ~= "\n" then
+    diff_line_list[#diff_line_list + 1] = "\\ No newline at end of file"
+  end
+  return table.concat(diff_line_list, "\n")
+end
+
 -- Builds the baseline repository with CRLF and clean-filter attributes and returns the checks that
 -- stage and unstage through `forge.git.index_mutation` against it.
 local function index_mutation_fixture()
   local index_mutation = require("forge.git.index_mutation")
   local git_provider = require("forge.git.git_provider")
-  local status_snapshot = require("forge.git.status_snapshot")
 
   local repository = git_repository.create()
   local test_root = repository.path
@@ -221,7 +251,7 @@ local function index_mutation_fixture()
     write_bytes(path, raw_content)
     eq(run_git_text({ "status", "--porcelain", "--", relpath }), "?? " .. relpath .. "\n", { fail_reason = relpath .. " starts untracked" })
 
-    local synthetic_patch = status_snapshot._build_untracked_diff_from_bytes(relpath, raw_content)
+    local synthetic_patch = untracked_patch(relpath, raw_content)
     assert(type(synthetic_patch) == "string", "missing synthetic untracked patch for " .. relpath)
     ---@cast synthetic_patch string
     local synthetic_line_list = changed_body_line_list(synthetic_patch)

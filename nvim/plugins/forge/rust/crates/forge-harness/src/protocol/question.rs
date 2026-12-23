@@ -1,9 +1,9 @@
 //! Editor operations for durable decisions and workflow continuation.
-pub use crate::plan::question_answer::{
+pub use crate::session::planning::question_answer::{
     AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionOwner, PlanQuestionTarget,
 };
-pub use crate::question::batch::{AnswerBatch, DecisionAction, QuestionDecision};
-use crate::question::{QuestionAction, QuestionCommand};
+pub use crate::session::questions::batch::{AnswerBatch, DecisionAction, QuestionDecision};
+use crate::session::questions::{QuestionAction, QuestionCommand};
 pub use forge_exchange::question::{
     QuestionAnswer, QuestionRecord, QuestionResolution, QuestionSnapshot,
 };
@@ -71,7 +71,7 @@ pub struct ContinueQuestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_turn: Option<crate::task::TaskTurnId>,
+    pub completed_turn: Option<crate::session::tasks::TaskTurnId>,
 }
 
 impl RpcRequest for ContinueQuestion {

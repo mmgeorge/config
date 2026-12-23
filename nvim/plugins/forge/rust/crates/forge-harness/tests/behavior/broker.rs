@@ -1,19 +1,18 @@
 use std::{fs, path::Path};
 
+use forge_harness::clock::Clock;
 use forge_harness::error::{Context, Result};
+use forge_harness::history::{SqliteStore, state};
 use forge_harness::protocol::{
     configuration::ConfigureSession,
     input::SubmitPrompt,
     session::{DeleteSession, RenameSession, SessionPreviewRequest},
 };
-use forge_harness::task::{PermissionChange, PermissionSelection};
-use forge_harness::{
-    broker::{Clock, HarnessBroker, InitializeRequest},
-    provider::ProviderLaunch,
-    session::{AccessPolicy, ApprovalMode, SessionStore},
-    settings::{PortableSettings, SettingScope, SettingsStore},
-    storage::{SqliteStore, state},
-};
+use forge_harness::session::provider::ProviderLaunch;
+use forge_harness::session::state::{HarnessBroker, InitializeRequest};
+use forge_harness::session::tasks::{PermissionChange, PermissionSelection};
+use forge_harness::session::{AccessPolicy, ApprovalMode};
+use forge_harness::settings::{PortableSettings, SettingScope, SettingsStore};
 use forge_protocol::RpcRequest;
 use forge_protocol::message::Request;
 use forge_provider_api::access::{DirectoryScope, WriteScope};

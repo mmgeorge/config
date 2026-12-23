@@ -1,9 +1,10 @@
 local rpc = require("forge.rpc")
-local attachment = require("forge.views.harness.attachment")
+local picker_origin = require("forge.views.picker.origin")
+local attachment = require("forge.shared.prompt.attachment")
 local commands = require("forge.shared.view_command_set")
 local keymap_setup = require("forge.shared.keymap_setup")
 local notifications = require("forge.infra.notifications")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 
 local M = {}
 
@@ -60,6 +61,7 @@ local M = {}
 ---@field buffer integer
 ---@field target ForgePromptTarget
 ---@field commands ForgeViewCommandSet
+---@field controls? ForgePromptControls
 ---@field session_id? string
 ---@field provider? string
 ---@field pending integer
@@ -74,8 +76,36 @@ local M = {}
 ---@type table<integer, ForgePrompt>
 local owner_by_buffer = {}
 
-local function controller()
-  return require("forge.views.harness.controller")
+---@class ForgePromptSkillPickerOptions
+---@field host { window_list: integer[], control_win: integer }
+---@field load fun(completed: fun(skills?: table[], failure?: string))
+---@field is_current fun(): boolean
+---@field on_insert fun(text: string)
+
+---@class ForgePromptControls
+---@field ask_selection fun(state: ForgeHarnessPresentationState): ForgePromptModelSelection
+---@field session_selection fun(state: ForgeHarnessPresentationState): ForgePromptModelSelection Read the current session model.
+---@field configure_session fun(editor: ForgePrompt, selection: ForgePromptModelSelection, settled: fun(failed: boolean)) Apply a session model change.
+---@field change_effort fun(editor: ForgePrompt, direction: integer) Step through available reasoning values.
+---@field select_effort fun(editor: ForgePrompt) Open the reasoning effort picker.
+---@field select_provider fun(host: { window_list: integer[], control_win: integer }, current: string, choose: fun(provider: string)) Open provider choices for a discussion.
+---@field open_config fun(editor: ForgePrompt, changed: fun()) Open configuration for a discussion.
+---@field models fun(editor: ForgePrompt, callback: fun(models?: table[], failure?: string)) Read live model choices.
+---@field skills fun(editor: ForgePrompt, callback: fun(skills?: table[], failure?: string)) Read live skill choices.
+---@field open_skills fun(options: ForgePromptSkillPickerOptions) Open skills at the supplied window.
+---@field open_models fun(options: ForgeHarnessModelPickerOptions) Open models for the supplied provider.
+---@field step_discussion_effort fun(editor: ForgePrompt, direction: integer, models: table[], completed: fun(selection?: ForgePromptModelSelection, failure?: string)) Select the next discussion model or effort.
+---@field configure_ask fun(state: ForgeHarnessPresentationState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Save Ask settings.
+---@field configure_turn fun(state: ForgeHarnessPresentationState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Queue turn settings.
+---@field bind_session_actions fun(editor: ForgePrompt) Add feature actions under shared command IDs.
+
+---@type (fun(): ForgePromptControls)?
+local load_controls
+
+---Bind the feature controls used by shared prompt destinations.
+---@param factory fun(): ForgePromptControls
+function M.setup_controls(factory)
+  load_controls = factory
 end
 
 ---Whether adding a preamble would displace the draft's skill invocation.
@@ -150,10 +180,10 @@ function M.selection(editor)
   local state = target.session
   if not (state and state.session) then return {} end
   if target.kind == "ask" then
-    local selected = require("forge.views.harness.ask_model").selection(state, state.model_list)
+    local selected = editor.controls and editor.controls.ask_selection(state) or {}
     return { model = selected.model, effort = selected.effort, service_tier = selected.service_tier }
   end
-  return controller().prompt_selection(state)
+  return editor.controls and editor.controls.session_selection(state) or {}
 end
 
 ---@param editor ForgePrompt
@@ -174,10 +204,10 @@ end
 function M.skills(editor, callback)
   local target = editor.target
   local state = target.session
-  if state and state.session and (not target.provider or target.provider == state.session.provider) then
+  if editor.controls and state and state.session and (not target.provider or target.provider == state.session.provider) then
     local capability = state.capability or {}
     if not (capability.catalog and capability.catalog.skill) then callback(nil) return end
-    require("forge.views.harness.provider_catalog").skills(false, callback, state)
+    editor.controls.skills(editor, callback)
     return
   end
   if editor.skill_catalog then callback(editor.skill_catalog) return end
@@ -196,7 +226,7 @@ local function open_profile_skills(editor)
   local window = editor.target.window or vim.fn.bufwinid(editor.buffer)
   if not vim.api.nvim_win_is_valid(window) then return end
   M.open_picker(editor, function()
-    require("forge.views.harness.provider_picker").open_skills({
+    editor.controls.open_skills({
       host = { window_list = { editor.target.parent or window }, control_win = window },
       load = function(completed) M.skills(editor, completed) end,
       is_current = M.capture_owner(editor),
@@ -211,8 +241,8 @@ end
 ---@param callback fun(list?: table[], failure?: string)
 function M.models(editor, callback)
   local target = editor.target
-  if target.session then
-    require("forge.views.harness.provider_catalog").models(false, callback, target.session)
+  if target.session and editor.controls then
+    editor.controls.models(editor, callback)
     return
   end
   if editor.model_catalog then callback(editor.model_catalog.models) return end
@@ -305,7 +335,7 @@ function M.configure(editor, selection)
     return
   end
   local state = target.session
-  if not (state and state.session) then return end
+  if not (editor.controls and state and state.session) then return end
   editor.selection = selected
   if target.on_settings_changed then target.on_settings_changed() end
   if target.kind == "ask" then
@@ -314,7 +344,7 @@ function M.configure(editor, selection)
     editor.ask_configuring = true
     local current = M.capture_owner(editor)
     local function write(selected)
-      require("forge.views.harness.ask_model").configure(state, {
+      editor.controls.configure_ask(state, {
         model = selected.model, effort = selected.effort, service_tier = selected.service_tier,
       }, function(failure)
         if current() and editor.selection and editor.selection ~= selected then
@@ -331,13 +361,13 @@ function M.configure(editor, selection)
   end
   begin_configuration(editor)
   if target.kind == "turn" then
-    require("forge.views.harness.input_state").submit(state, "", {}, "queue", selection,
+    editor.controls.configure_turn(state, selection,
       function(failure)
         if failure and M.current(editor) then notifications.error(failure, "Prompt model") end
         settled(editor, failure ~= nil)
       end)
   else
-    controller().configure(selection, function(applied) settled(editor, not applied) end, state)
+    editor.controls.configure_session(editor, selection, function(failed) settled(editor, failed) end)
   end
 end
 
@@ -345,9 +375,7 @@ end
 ---@param present fun()
 function M.open_picker(editor, present)
   if not M.current(editor) then return end
-  local picker = require("forge.views.picker")
-  if picker.present_from_prompt then picker.present_from_prompt(editor.buffer, present)
-  else picker.present_from(require("forge.infra.popup_window").capture_origin(), present) end
+  picker_origin.present_from_prompt(editor.buffer, present)
 end
 
 local function with_models(editor, action)
@@ -376,7 +404,7 @@ local function select_model(editor)
     local state = target.session
     local selected = M.selection(editor)
     M.open_picker(editor, function()
-      require("forge.views.harness.model_picker").open({
+      editor.controls.open_models({
         host = { window_list = { target.parent or window }, control_win = window },
         model_list = models,
         provider = target.provider or (state and state.session and state.session.provider),
@@ -394,21 +422,18 @@ end
 local function change_effort(editor, direction)
   local target = editor.target
   if target.kind == "main" and target.composer then
-    controller().change_effort(direction, target.session)
+    editor.controls.change_effort(editor, direction)
     return
   end
   with_models(editor, function(models)
     if target.kind == "discussion" and target.provider then
-      local jumplist = require("forge.views.harness.model_jumplist")
       local current = M.capture_owner(editor)
       begin_configuration(editor)
-      jumplist.load(target.provider, function(entries, failure)
+      editor.controls.step_discussion_effort(editor, direction, models, function(selection, failure)
         if current() and failure then
           notifications.error(failure, "Harness effort")
-        elseif current() then
-          local destination, source = jumplist.step(models, entries, M.selection(editor), direction,
-            M.capability(editor))
-          if destination and source then M.configure(editor, jumplist.change(source, destination)) end
+        elseif current() and selection then
+          M.configure(editor, selection)
         end
         settled(editor, failure ~= nil or not current())
       end)
@@ -452,7 +477,7 @@ local function select_provider(editor)
   local window = target.window or vim.fn.bufwinid(editor.buffer)
   local current = M.capture_owner(editor)
   M.open_picker(editor, function()
-    controller().choose_provider({ window_list = { target.parent or window }, control_win = window },
+    editor.controls.select_provider({ window_list = { target.parent or window }, control_win = window },
       target.provider or require("forge.infra.config").options.harness.provider, function(provider)
         if not current() or provider == target.provider then return end
         target.selected_provider, target.provider = provider, provider
@@ -464,23 +489,22 @@ end
 
 local function register_controls(editor)
   local set, target = editor.commands, editor.target
+  commands.register(set, "delete_completed_path", M.delete_path_or_character)
+  if not editor.controls then return end
   if not commands.action(set, "model") then
     commands.register(set, "model", function() select_model(editor) end)
   end
-  commands.register(set, "effort", function() controller().select_effort(editor) end)
+  commands.register(set, "effort", function() editor.controls.select_effort(editor) end)
   commands.register(set, "effort_down", function() change_effort(editor, -1) end)
   commands.register(set, "effort_up", function() change_effort(editor, 1) end)
-  commands.register(set, "delete_completed_path", M.delete_path_or_character)
   if target.kind == "discussion" and target.standalone then
     commands.register(set, "provider", function() select_provider(editor) end)
     commands.register(set, "config", function()
       local current = M.capture_owner(editor)
       M.open_picker(editor, function()
-        require("forge.views.harness.global_settings").open({
-          window_list = { target.window }, control_win = target.window,
-        }, { workspace = M.workspace(editor), provider = target.provider, on_model_change = function()
+        editor.controls.open_config(editor, function()
           if current() then refresh_defaults(editor) end
-        end })
+        end)
       end)
     end)
   end
@@ -488,23 +512,7 @@ local function register_controls(editor)
     commands.register(set, "skills", function() open_profile_skills(editor) end)
   end
   if not (target.session and target.session.session) or target.composer then return end
-  for _, spec in ipairs(require("forge.shared.keymaps").prompt_specs) do
-    local method = spec.prompt_picker
-    if method and not commands.action(set, spec.id) then
-      commands.register(set, spec.id, function()
-        M.open_picker(editor, function()
-          if method == "open_config" or method == "open_permissions"
-            or method == "open_mcp_picker" or method == "open_skill_picker" then
-            controller()[method](editor)
-          elseif method == "reopen_question" then
-            controller().reopen_question(nil, target.session)
-          else
-            controller()[method](target.session)
-          end
-        end)
-      end)
-    end
-  end
+  editor.controls.bind_session_actions(editor)
 end
 
 ---@param buffer integer
@@ -516,6 +524,7 @@ function M.attach(buffer, target, command_set)
   local editor = {
     buffer = buffer, target = target, commands = command_set or commands.new(),
     session_id = active and active.id, provider = active and active.provider, pending = 0,
+    controls = load_controls and load_controls(),
   }
   owner_by_buffer[buffer] = editor
   M.prepare_buffer(buffer)
@@ -551,7 +560,7 @@ end
 ---@param publish fun(draft: ForgePromptDraft)
 function M.submit(editor, publish)
   local current = M.capture_owner(editor)
-  require("forge.views.harness.composer_draft").after_pending_paste(function() return editor.buffer end, function()
+  require("forge.shared.prompt.paste").after_pending_paste(function() return editor.buffer end, function()
     if current() then M.submit_current(editor, publish) end
   end)()
 end
@@ -573,7 +582,7 @@ end
 function M.dispatch_command(editor, parsed)
   if not M.current(editor) or editor.target.composer then return false end
   local composer = parsed ~= nil
-  parsed = parsed or require("forge.views.harness.slash_command").parse(vim.api.nvim_get_current_line())
+  parsed = parsed or require("forge.shared.prompt.slash_command").parse(vim.api.nvim_get_current_line())
   if parsed.kind ~= "command" then return false end
   local line = parsed.label
   local prefix, argument = parsed.name, parsed.argument or ""

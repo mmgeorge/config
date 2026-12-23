@@ -1,5 +1,5 @@
 //! Session settings and policy changes share one owner and completion contract.
-use crate::exchange::command::{
+use crate::session::command::{
     CommandId, CommandOutcome, CommandResult, ConfigurationOutcome, ExecuteCommandError,
 };
 use forge_protocol::{
@@ -8,8 +8,8 @@ use forge_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use crate::exchange::command::ConfigureSession;
-pub use crate::task::PermissionChange;
+pub use crate::session::command::ConfigureSession;
+pub use crate::session::tasks::PermissionChange;
 
 /// Set a session override or restore inheritance when the value is omitted.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

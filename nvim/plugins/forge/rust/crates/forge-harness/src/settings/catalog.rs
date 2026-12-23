@@ -1,6 +1,6 @@
 use super::import::{ImportedServer, ImportedTransport, NativeValues};
 use crate::error::{Context, Result, ensure};
-use crate::provider::ResourceScope;
+use crate::session::provider::ResourceScope;
 use forge_provider_api::session::{McpLaunch, McpTransport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -190,7 +190,9 @@ impl ServerResource {
     /// Only manually added servers require Harness to resolve a launch.
     pub(crate) fn launch(&self) -> Result<McpLaunch> {
         let server = &self.definition;
-        let tools = server.tools.clone()
+        let tools = server
+            .tools
+            .clone()
             .map(forge_provider_api::session::McpToolSelection::from_names)
             .transpose()?;
         Ok(McpLaunch {

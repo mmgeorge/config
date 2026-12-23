@@ -82,7 +82,7 @@ Native open and resource edits share an admission boundary. A pending open retai
 
 ## Agent preferences
 
-The [role preference store](../../rust/crates/forge-harness/src/agent/preferences.rs) scopes explicit choices in private storage to a provider and workspace. A definition's identity also includes its name and reported path. A save checks fresh discovery and rejects ambiguous names. Changing one preference leaves other fields intact. Resetting the last field restores inheritance. The editor offers only controls the adapter reports for that definition and filters thinking choices through the selected model's catalog.
+The [role preference store](../../rust/crates/forge-harness/src/session/agents/preferences.rs) scopes explicit choices in private storage to a provider and workspace. A definition's identity also includes its name and reported path. A save checks fresh discovery and rejects ambiguous names. Changing one preference leaves other fields intact. Resetting the last field restores inheritance. The editor offers only controls the adapter reports for that definition and filters thinking choices through the selected model's catalog.
 
 The native default, saved preference, confirmed setting and observed child execution are separate facts. A saved override can remain pending. Service tier, history and launch capacity stay with the provider.
 

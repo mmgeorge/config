@@ -78,9 +78,15 @@ impl SourceDocumentService {
 
     /// Open all matching before and after snapshots underneath the selected directory.
     pub async fn open_before_after(
-        &self, id: DocumentId, directory: PathBuf, hide_rename_references: bool,
+        &self,
+        id: DocumentId,
+        directory: PathBuf,
+        hide_rename_references: bool,
     ) -> Result<SourceOpen> {
-        ensure!(directory.is_absolute(), "comparison directory must be absolute");
+        ensure!(
+            directory.is_absolute(),
+            "comparison directory must be absolute"
+        );
         self.open_saved(
             id,
             "Before / After".into(),
@@ -114,22 +120,20 @@ impl SourceDocumentService {
                     SavedInput::Directory(..) => 0,
                 };
                 let (original, model) =
-                    saved_worker(syntax.pool(), input_bytes, move || {
-                        match input {
-                            SavedInput::Patch(source) => {
-                                let original = SourceVersion::from_shared(
-                                    source.text.clone(),
-                                    Representation::Raw,
-                                )?;
-                                Ok((
-                                    original,
-                                    SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
-                                ))
-                            }
-                            SavedInput::Directory(directory, hide_references) => {
-                                let model = pairs::load(&directory, hide_references)?;
-                                Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
-                            }
+                    saved_worker(syntax.pool(), input_bytes, move || match input {
+                        SavedInput::Patch(source) => {
+                            let original = SourceVersion::from_shared(
+                                source.text.clone(),
+                                Representation::Raw,
+                            )?;
+                            Ok((
+                                original,
+                                SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
+                            ))
+                        }
+                        SavedInput::Directory(directory, hide_references) => {
+                            let model = pairs::load(&directory, hide_references)?;
+                            Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
                         }
                     })
                     .await?;
@@ -142,10 +146,8 @@ impl SourceDocumentService {
                         });
                     }
                 };
-                let (object, model) = saved_worker(syntax.pool(), 0, move || {
-                    Ok((model.identity(), model))
-                })
-                .await?;
+                let (object, model) =
+                    saved_worker(syntax.pool(), 0, move || Ok((model.identity(), model))).await?;
                 let mut buffer = BufferDocument::new(document_id, Vec::new())?;
                 let prepared = prepare_saved(model, SavedChange::Open, diff, syntax)
                     .await
@@ -209,7 +211,10 @@ impl SourceDocumentService {
                 operation: Arc::new(tokio::sync::Mutex::new(())),
             }),
             saved_diagnostic: None,
-            diff_view: Some(DiffViewState::with_options(DiffCapabilities::Source, options)),
+            diff_view: Some(DiffViewState::with_options(
+                DiffCapabilities::Source,
+                options,
+            )),
             buffer,
             source: Some(original),
             syntax: None,
@@ -327,14 +332,24 @@ impl SourceDocumentService {
                 }
                 "toggle_replacement" | "toggle_extraction" => {
                     let file = target.context("saved row owner is missing")?.file;
-                    let line = block.metadata.source_anchor.as_ref()
+                    let line = block
+                        .metadata
+                        .source_anchor
+                        .as_ref()
                         .and_then(|anchor| anchor.after.as_ref())
-                        .context("missing revised source line")?.start;
+                        .context("missing revised source line")?
+                        .start;
                     let change = if input.action == "toggle_replacement" {
-                        ensure!(block.metadata.replacement_target.as_ref() == Some(&block.id), "expected replacement");
+                        ensure!(
+                            block.metadata.replacement_target.as_ref() == Some(&block.id),
+                            "expected replacement"
+                        );
                         SavedChange::Replacement(file, line)
                     } else {
-                        ensure!(block.metadata.extraction_target.is_some(), "expected extraction");
+                        ensure!(
+                            block.metadata.extraction_target.is_some(),
+                            "expected extraction"
+                        );
                         SavedChange::Extraction(file, line)
                     };
                     (None, change)
@@ -483,15 +498,19 @@ async fn prepare_saved(
 ) -> Result<PreparedSaved> {
     let key = match &change {
         SavedChange::Open => model.next_file().map(str::to_owned),
-        SavedChange::Options(_) | SavedChange::Section(_, false) | SavedChange::Gap(..)
-        | SavedChange::Replacement(..) | SavedChange::Extraction(..) => None,
+        SavedChange::Options(_)
+        | SavedChange::Section(_, false)
+        | SavedChange::Gap(..)
+        | SavedChange::Replacement(..)
+        | SavedChange::Extraction(..) => None,
         SavedChange::Demand(key) => key.clone().or_else(|| model.next_file().map(str::to_owned)),
         SavedChange::Section(target, true) => Some(target.file.clone()),
     };
     let file = match &change {
         SavedChange::Open | SavedChange::Options(_) => None,
         SavedChange::Section(target, _) => Some(target.file.clone()),
-        SavedChange::Gap(file, _) | SavedChange::Replacement(file, _)
+        SavedChange::Gap(file, _)
+        | SavedChange::Replacement(file, _)
         | SavedChange::Extraction(file, _) => Some(file.clone()),
         SavedChange::Demand(_) => key.clone(),
     };

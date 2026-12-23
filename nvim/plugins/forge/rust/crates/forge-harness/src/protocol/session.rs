@@ -112,7 +112,40 @@ pub struct SessionSnapshot {
     pub show_token_usage: Option<bool>,
 }
 
-pub use crate::broker::{SessionPreview, SessionPreviewRequest};
+/// Identify the saved session and the viewport that will display its preview.
+#[derive(Deserialize, Serialize)]
+pub struct SessionPreviewRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub width: forge_buffer::width::WidthProfile,
+    pub viewport_rows: usize,
+}
+
+/// Carry the same structured transcript snapshot as an opened timeline.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionPreview {
+    #[serde(flatten)]
+    pub transcript: forge_buffer::patch::BufferSnapshot,
+    pub show_transcript_guides: bool,
+    pub show_exchange_timestamps: bool,
+    pub show_sticky_prompt: bool,
+}
+
+impl forge_protocol::RpcRequest for SessionPreviewRequest {
+    const METHOD: &'static str = "session.preview";
+    type Response = SessionPreview;
+}
+
+impl SessionPreviewRequest {
+    /// Preview a saved session at the default editor width.
+    pub fn new(id: &str, viewport_rows: usize) -> Self {
+        Self {
+            session_id: id.to_owned(),
+            width: Default::default(),
+            viewport_rows,
+        }
+    }
+}
 
 /// Rename the addressed conversation, optionally checking the previously observed name.
 #[derive(Debug, Deserialize, Serialize)]
@@ -200,7 +233,7 @@ impl RpcRequest for ListSessions {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SessionListEntry {
     #[serde(flatten)]
-    pub listed: crate::storage::ListedSession,
+    pub listed: crate::history::ListedSession,
     pub active: bool,
 }
 
@@ -355,7 +388,7 @@ pub struct ForkSnapshot<T = SessionSnapshot> {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ForkPerformance {
     pub total_ms: f64,
-    pub timing: Vec<crate::provider::ProviderTimingRecord>,
+    pub timing: Vec<crate::session::provider::ProviderTimingRecord>,
     pub provider_pending: bool,
 }
 

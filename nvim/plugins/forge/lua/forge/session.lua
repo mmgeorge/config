@@ -69,6 +69,8 @@ M.empty_diff_rows = {}
 ---@field last_foreground_id? string Latest foreground, retained between turns.
 ---@field unavailable_reason? string Failure that prevents the owner from running.
 
+---@alias ForgeClarificationDraft {owner_id?:string, question_set_id:string, question_id:string, option_label?:string, text:string, authored?:ForgePromptDraft}
+
 ---@class ForgeHarnessPresentationState
 ---@field turn_status? string Provider status text for the current turn.
 ---@field runtime_epoch? string Host session owner that produced the current view.
@@ -144,7 +146,9 @@ M.empty_diff_rows = {}
 ---@field pending_steer table[]
 ---@field pending_handoff table[] Shown follow-ups the owner claimed for a turn the transcript does not hold yet.
 ---@field pending_submit table[] Unclaimed prompts that have not demonstrably waited, which no view stages.
----@field question_draft? {owner_id?:string, question_set_id:string, question_id:string, option_label?:string, text:string, authored?:ForgePromptDraft} Rejected clarification retained for retry.
+---@field dismissed_approval_id? string
+---@field question_clarification? ForgeClarificationDraft Pending submission for the active question.
+---@field question_draft? ForgeClarificationDraft Rejected clarification retained for retry.
 ---@field transcript_buf integer?
 ---@field transcript_win integer?
 ---@field composer_buf integer?

@@ -4,9 +4,9 @@ An adapter can authorize a retry only through a failed native turn result. [Harn
 
 ## Lifecycle
 
-The [execution boundary](../rust/crates/forge-harness/src/tools/runtime.rs) combines native evidence and host effects. Child admission, tool activity, workspace changes, plan mutations and completed control results can each preclude replay.
+The [execution boundary](../rust/crates/forge-harness/src/session/tools/runtime.rs) combines native evidence and host effects. Child admission, tool activity, workspace changes, plan mutations and completed control results can each preclude replay.
 
-After settlement, Harness sends a continuation with a fresh invocation and submission identity in the same exchange. The accepted [original input](provider-submissions.md) stays in history. The [retry schedule](../rust/crates/forge-harness/src/provider/retry.rs) allows five retries after the initial attempt, with minimum delays of 1, 5, 30, 60 and 300 seconds. A longer provider delay takes precedence.
+After settlement, Harness sends a continuation with a fresh invocation and submission identity in the same exchange. The accepted [original input](provider-submissions.md) stays in history. The [retry schedule](../rust/crates/forge-harness/src/session/provider/retry.rs) allows five retries after the initial attempt, with minimum delays of 1, 5, 30, 60 and 300 seconds. A longer provider delay takes precedence.
 
 ## Allowlist
 

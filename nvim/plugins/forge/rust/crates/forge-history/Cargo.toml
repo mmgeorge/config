@@ -1,0 +1,36 @@
+[package]
+name = "forge-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tempfile = { workspace = true }
+dunce = { workspace = true }
+forge-checks = { workspace = true }
+forge-plan = { workspace = true }
+forge-protocol = { workspace = true }
+forge-git = { workspace = true }
+forge-checkpoint = { workspace = true }
+forge-exchange = { workspace = true }
+forge-provider-api = { workspace = true }
+forge-thread-identity = { workspace = true }
+hex = { workspace = true }
+rusqlite = { workspace = true, features = ["blob", "bundled", "fallible_uint"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+toml_edit = { version = "0.23", features = ["serde"] }
+
+[dev-dependencies]
+forge-exchange = { workspace = true, features = ["test-fixtures"] }
+rusqlite = { workspace = true, features = ["hooks"] }
+forge-test-support = { workspace = true }
+
+
+[target.'cfg(windows)'.dev-dependencies]
+junction = { workspace = true }

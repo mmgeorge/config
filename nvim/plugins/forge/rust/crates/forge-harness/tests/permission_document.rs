@@ -1,10 +1,10 @@
-use forge_harness::broker::{HarnessBroker, InitializeRequest};
-use forge_harness::permissions::document::{
+use forge_harness::session::ApprovalMode;
+use forge_harness::session::approvals::document::{
     PermissionDecision, default_permission_document, serialize_permission_document,
     set_permission_rule,
 };
-use forge_harness::provider::ProviderLaunch;
-use forge_harness::session::ApprovalMode;
+use forge_harness::session::provider::ProviderLaunch;
+use forge_harness::session::state::{HarnessBroker, InitializeRequest};
 use forge_protocol::RpcRequest;
 
 #[derive(serde::Serialize)]
@@ -93,7 +93,7 @@ async fn opens_validates_and_atomically_replaces_the_permission_document()
     assert!(invalid.response.error().is_some());
     let persisted = std::fs::read_to_string(temporary.path().join("permissions.toml")).unwrap();
     assert_eq!(
-        forge_harness::permissions::document::parse_permission_document(&persisted)?,
+        forge_harness::session::approvals::document::parse_permission_document(&persisted)?,
         document
     );
     Ok(())
@@ -101,7 +101,7 @@ async fn opens_validates_and_atomically_replaces_the_permission_document()
 
 #[test]
 fn preserves_toml_comments_on_rule_edits() -> forge_harness::error::Result<()> {
-    use forge_harness::permissions::store::PermissionStore;
+    use forge_harness::session::approvals::store::PermissionStore;
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("permissions.toml");
@@ -121,7 +121,7 @@ fn preserves_toml_comments_on_rule_edits() -> forge_harness::error::Result<()> {
 
 #[test]
 fn ignores_the_legacy_json_policy() -> forge_harness::error::Result<()> {
-    use forge_harness::permissions::store::PermissionStore;
+    use forge_harness::session::approvals::store::PermissionStore;
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("permissions.toml");

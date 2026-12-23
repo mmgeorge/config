@@ -1,5 +1,10 @@
 local config_root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
 
+---Clear history and retire views if the current store was cleared.
+local function clear_history()
+  require("forge.client").history_clear(nil, require("forge.views.harness.session_navigation").history_clear)
+end
+
 return {
   {
     "forge-local",
@@ -188,9 +193,7 @@ return {
       vim.api.nvim_create_user_command("ForgeConfig", function()
         require("forge.views.harness.controller").open_config()
       end, { desc = "Open the Harness configuration picker" })
-      vim.api.nvim_create_user_command("ForgeHistoryClear", function()
-        require("forge.client").history_clear()
-      end, { desc = "Stop Forge and delete local Harness, prompt, and Background history" })
+      vim.api.nvim_create_user_command("ForgeHistoryClear", clear_history, { desc = "Stop Forge and delete local Harness, prompt, and Background history" })
       vim.api.nvim_create_user_command("ForgePrune", function()
         require("forge.client").prune_history()
       end, { desc = "Reclaim unreachable local Harness history while Forge is idle" })

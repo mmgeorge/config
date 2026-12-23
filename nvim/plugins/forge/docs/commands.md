@@ -833,6 +833,11 @@ show metadata on the right. Narrow previews keep it below the title. Move
 the selection to preview another document. Press `Enter` to open it or `q`
 to return to the original buffer.
 
+If saving a project edit loses confirmation, refresh the document. Forge checks
+whether GitHub applied the edit. If the remote value still matches the original,
+the edit stays staged for an explicit save. A conflict keeps your local edit
+available for review.
+
 | Keys | Command | Initial list |
 | --- | --- | --- |
 | `oni` | `:GithubIssue` | Synced open issues in this repository |

@@ -22,7 +22,7 @@ forge-plan = { workspace = true }
 forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-thread-identity = { workspace = true }
-forge-stream = { workspace = true }
+forge-output = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

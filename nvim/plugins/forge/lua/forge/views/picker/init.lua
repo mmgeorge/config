@@ -1,3 +1,4 @@
+local picker_origin = require("forge.views.picker.origin")
 local Picker = {}
 
 local command_set = require("forge.shared.view_command_set")
@@ -15,7 +16,7 @@ local picker_window = require("forge.views.picker.window")
 local page_navigation = require("forge.views.picker.page_navigation")
 local field_input = require("forge.views.picker.field_input")
 local prompt = require("forge.shared.prompt")
-local attachment = require("forge.views.harness.attachment")
+local attachment = require("forge.shared.prompt.attachment")
 
 local active = nil
 local install_action_keymaps
@@ -1150,25 +1151,6 @@ open_search = function(instance, focus)
   end
 end
 
----@type ForgePopupOrigin? Where a picker opened by `Picker.present_from` returns when it closes.
-local presentation_origin = nil
-local presentation_prompt
-
----Use the live picker editor when the prompt belongs to this picker.
----@param buffer integer
----@param present fun()
-function Picker.present_from_prompt(buffer, present)
-  local origin = {
-    win = vim.fn.bufwinid(buffer),
-    mode = vim.api.nvim_get_current_buf() == buffer and vim.fn.mode(1) or "n",
-  }
-  local previous = presentation_prompt
-  presentation_prompt = buffer
-  local presented, failure = pcall(Picker.present_from, origin, present)
-  presentation_prompt = previous
-  if not presented then error(failure, 0) end
-end
-
 local function hide_picker(instance, hidden)
   for _, window in pairs({ instance.win, instance.input_win, instance.search_win }) do
     if valid_window(window) then vim.api.nvim_win_set_config(window, { hide = hidden }) end
@@ -1176,6 +1158,7 @@ local function hide_picker(instance, hidden)
 end
 
 local function suspend_prompt_picker(instance)
+  local presentation_origin, presentation_prompt = picker_origin.current()
   if not (presentation_prompt and presentation_prompt == instance.input_buf and valid_window(instance.input_win)) then return end
   local editor = prompt.get(presentation_prompt)
   if not editor or not prompt.current(editor) then return end
@@ -1197,19 +1180,6 @@ local function suspend_prompt_picker(instance)
   return parent
 end
 
----Run `present`, and make a picker it opens return to `origin` when it closes, instead of to the
----window and mode at its open. A popup that waited while the user typed opens only after they
----left that mode, so the place it opens from is not the place it interrupted.
----@param origin ForgePopupOrigin
----@param present fun()
-function Picker.present_from(origin, present)
-  local previous = presentation_origin
-  presentation_origin = origin
-  local presented, failure = pcall(present)
-  presentation_origin = previous
-  if not presented then error(failure, 0) end
-end
-
 ---@param spec ForgePickerSpec
 function Picker.open(spec)
   -- A picker that replaces another, such as the next step of a chain opened from a confirm
@@ -1223,6 +1193,7 @@ function Picker.open(spec)
   spec.host = spec.host or {}
   spec.host.window_list = spec.host.window_list or { spec.host.control_win or vim.api.nvim_get_current_win() }
   local origin = popup_window.capture_origin()
+  local presentation_origin = picker_origin.current()
   if replaced_origin and vim.api.nvim_win_is_valid(replaced_origin.win) then origin = replaced_origin
   elseif presentation_origin and vim.api.nvim_win_is_valid(presentation_origin.win) then origin = presentation_origin end
   local control_win = spec.host.control_win or origin.win
@@ -1467,5 +1438,8 @@ end
 function Picker._state_for_test()
   return active
 end
+
+Picker.present_from = picker_origin.present_from
+Picker.present_from_prompt = picker_origin.present_from_prompt
 
 return Picker

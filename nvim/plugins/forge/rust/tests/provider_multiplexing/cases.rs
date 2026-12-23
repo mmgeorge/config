@@ -1,14 +1,12 @@
 //! Exercise process sharing through the real host and scripted native peers.
 use super::{BrokerProcess, initialize, initialize_repository, result, routed, serial_test};
 use forge::rpc::{SessionOpening, Shutdown, ShutdownResult};
-use forge_harness::{
-    protocol::{
-        history::{TranscriptRequest, TranscriptResponse},
-        input::{GetState, SubmitPrompt},
-        session::{NewSessionRequest, SessionSnapshot, StopSession, StoppedSession},
-    },
-    provider::{ProviderId, ProviderLaunch},
+use forge_harness::protocol::{
+    history::{TranscriptRequest, TranscriptResponse},
+    input::{GetState, SubmitPrompt},
+    session::{NewSessionRequest, SessionSnapshot, StopSession, StoppedSession},
 };
+use forge_harness::session::provider::{ProviderId, ProviderLaunch};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -274,7 +272,7 @@ impl SessionPair {
     }
 
     fn host_trace(&self) -> String {
-        let root = forge_harness::storage::state::directory(&self.state.path().join("data"));
+        let root = forge_harness::history::state::directory(&self.state.path().join("data"));
         let trace = super::read_optional_log(&root.join("harness-trace.jsonl"));
         let recent = trace.lines().rev().take(12).collect::<Vec<_>>();
         recent.into_iter().rev().collect::<Vec<_>>().join("\n")

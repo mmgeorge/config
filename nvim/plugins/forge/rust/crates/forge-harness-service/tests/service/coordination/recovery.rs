@@ -20,7 +20,7 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
     assert_eq!(failed.state(), ExchangeState::Failed);
     loop {
         let state = test.client.state(&test.session).await?;
-        if state.task_status() == Some(forge_harness::task::TaskStatus::Paused) {
+        if state.task_status() == Some(forge_harness::session::tasks::TaskStatus::Paused) {
             break;
         }
         tokio::task::yield_now().await;

@@ -1,4 +1,4 @@
-local comments = require("forge.draft_comments")
+local comments = require("forge.views.review.draft_comments")
 local document_buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local field_editor = require("github.field_editor")

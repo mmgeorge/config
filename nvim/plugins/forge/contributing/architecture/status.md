@@ -2,7 +2,7 @@
 
 Status displays changes across three versions of a checkout. Staged changes compare HEAD with the index. Unstaged changes compare the index with the worktree. A single file can appear in both sections, so its path alone cannot identify the edit a user selected.
 
-`forge-git-status` owns the document, selections and pending mutations. The [Git backend](git-repositories.md) owns repository access and writes. Neovim owns the reader's position and local input.
+`forge-status` owns the document, selections and pending mutations. The connection forwards status updates, and opening a Status document or worktree comparison starts its worktree watcher. [Status routing](../../rust/crates/forge-host/src/router/status.rs) The [Git backend](git-repositories.md) owns repository access and writes. Neovim owns the reader's position and local input.
 
 ## Status documents
 

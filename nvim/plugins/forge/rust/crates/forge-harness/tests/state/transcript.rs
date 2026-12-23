@@ -6,11 +6,9 @@ use forge_exchange::{
     turn::test_support::{self, ObserveEvent},
 };
 use forge_harness::error::Result;
-use forge_harness::{
-    buffer::projection::{ProjectedEntry, ProjectionSource, project},
-    exchange::Exchange,
-    timeline::TimelineEntry,
-};
+use forge_harness::session::Exchange;
+use forge_harness::session::presentation::projection::{ProjectedEntry, ProjectionSource, project};
+use forge_harness::session::updates::TimelineEntry;
 
 /// Keep live output behind each tool's expansion across updates and reflow.
 #[test]
@@ -18,7 +16,8 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
     use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
     for agent in ["primary", "child"] {
         let (mut exchange, address) = live_commands(agent)?;
-        let mut display = forge_harness::buffer::identity::DisplayRegistry::default();
+        let mut display =
+            forge_harness::session::presentation::identity::DisplayRegistry::default();
         let mut expansion = HashMap::new();
         for columns in [80, 24] {
             let width = WidthProfile {
@@ -122,7 +121,7 @@ fn collapsed_tools(collapsed: ProjectedEntry) -> Result<(String, String)> {
         .find(|node| node.kind == NodeKind::ToolGroup)
         .unwrap();
     assert_eq!(group_node.display, NodeDisplay::Heading);
-    let visible = forge_harness::buffer::sections::preview(collapsed.entry)?;
+    let visible = forge_harness::session::presentation::sections::preview(collapsed.entry)?;
     assert!(
         !visible
             .block
@@ -343,7 +342,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
         &address.scope,
         Some("confirmed".into()),
         Some(early),
-        forge_harness::exchange::InputIntent::user_text("Anchored before acknowledgement".into()),
+        forge_harness::session::InputIntent::user_text("Anchored before acknowledgement".into()),
         "Anchored before acknowledgement".into(),
         3,
     )?;
@@ -359,7 +358,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
         Some("ForgeHarnessReadOnlyPrompt")
     );
 
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Interrupted, 4)?;
+    exchange.finish(forge_harness::session::ExchangeOutcome::Interrupted, 4)?;
     let text = transcript_text(&project_exchange_at(&exchange, 4)?);
     assert_eq!(
         text.lines()
@@ -390,7 +389,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
         }
         let text = format!("Explain {item}");
         exchange.append_input(
-            forge_harness::exchange::InputIntent::user_text(text.clone()),
+            forge_harness::session::InputIntent::user_text(text.clone()),
             text,
             3,
         )?;
@@ -466,7 +465,7 @@ fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
         1,
     )?;
     exchange.append_input(
-        forge_harness::exchange::InputIntent::user_text("Check the notes too".into()),
+        forge_harness::session::InputIntent::user_text("Check the notes too".into()),
         "Check the notes too".into(),
         2,
     )?;
@@ -504,7 +503,7 @@ fn consumed_steering_uses_prompt_styling() -> Result<()> {
     use forge_harness::error::Context;
     let (mut exchange, _) = steering_turn()?;
     exchange.append_input(
-        forge_harness::exchange::InputIntent::user_text("Use a short title".into()),
+        forge_harness::session::InputIntent::user_text("Use a short title".into()),
         "Use a short title".into(),
         3,
     )?;
@@ -544,14 +543,14 @@ fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Resul
         Some(forge_provider_api::SubmissionId::try_from(
             "waiting".to_owned(),
         )?),
-        forge_harness::exchange::InputIntent::user_text("Prefer the short form".into()),
+        forge_harness::session::InputIntent::user_text("Prefer the short form".into()),
         "Prefer the short form".into(),
         2,
     )?;
     assert!(
         !transcript_text(&project_exchange_at(&exchange, 3)?).contains("Prefer the short form")
     );
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Interrupted, 4)?;
+    exchange.finish(forge_harness::session::ExchangeOutcome::Interrupted, 4)?;
     let settled = project_exchange_at(&exchange, 4)?;
     assert_eq!(
         transcript_text(&settled)
@@ -640,7 +639,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
         thought_display(&exchange)?,
         forge_buffer::node::NodeDisplay::Full
     );
-    exchange.collection = Some(forge_harness::exchange::ExchangeCollection::Pending);
+    exchange.collection = Some(forge_harness::session::ExchangeCollection::Pending);
     exchange.pause(3);
     assert_eq!(
         thought_display(&exchange)?,
@@ -772,9 +771,9 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
 #[test]
 fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
     let mut exchange = running_exchange("goal-start");
-    exchange.opening = forge_harness::exchange::ExchangeOpening::TaskStarted {
-        start: forge_harness::exchange::TaskStart {
-            kind: forge_harness::task::TaskKind::Goal,
+    exchange.opening = forge_harness::session::ExchangeOpening::TaskStarted {
+        start: forge_harness::session::TaskStart {
+            kind: forge_harness::session::tasks::TaskKind::Goal,
             title: "Create notes/d.txt".into(),
         },
     };
@@ -796,7 +795,7 @@ fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
         paused.iter().any(|row| row.contains("Paused 0s")),
         "{paused:#?}"
     );
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Complete, 2)?;
+    exchange.finish(forge_harness::session::ExchangeOutcome::Complete, 2)?;
     let closed = rows(&exchange)?;
     assert!(
         closed

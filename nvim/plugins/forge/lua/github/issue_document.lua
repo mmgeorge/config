@@ -307,7 +307,7 @@ end
 local function toggle_fold(state)
   local window = vim.api.nvim_get_current_win()
   if state.thread then
-    require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, window)
+    require("forge.views.review.draft_comments").toggle_thread_fold(state.replica.buffer, window)
     return
   end
   local cursor = vim.api.nvim_win_get_cursor(window)
@@ -358,7 +358,7 @@ local function finish_close(state)
       if retained[state.cache_key] == state then retained[state.cache_key] = nil end
       if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
       if state.replica then
-        if state.thread then require("forge.draft_comments").detach(state.replica.buffer, false) end
+        if state.thread then require("forge.views.review.draft_comments").detach(state.replica.buffer, false) end
         issue_gutter.clear(state.replica)
         document_window.unmount(state)
         buffer.close(state.replica)
@@ -409,7 +409,7 @@ local function publish_reply(state, reply, done)
       if failure or type(result) ~= "table" or result.outcome ~= "rejected" then
         reply.uncertain = true
         reply.heading = "You • Check delivery before retrying"
-        if state.thread then require("forge.draft_comments").redraw(state.thread.view) end
+        if state.thread then require("forge.views.review.draft_comments").redraw(state.thread.view) end
       else
         thread.remove(state, reply)
       end
@@ -906,7 +906,7 @@ end
 function M.open(options)
   local repository = vim.deepcopy(assert(options.repository, "Issue repository is required"))
   if options.kind == "pr" then
-    return require("forge.review_document").open({
+    return require("forge.views.review.document").open({
       directory = options.cwd or vim.fn.getcwd(), repository = repository, number = options.number,
       is_current = options.is_current, window = options.window,
       on_open = options.on_open, on_error = options.on_error,

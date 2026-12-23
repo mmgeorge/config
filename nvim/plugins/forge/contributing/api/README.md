@@ -2,7 +2,7 @@
 
 One Lua client owns one native connection. Each operation carries its own session, repository, or document identity. The host correlates replies by request ID and executes admitted requests independently.
 
-The [Lua client](lua-client.md) defines initialization, explicit context, callbacks, progress, and recovery. The shared [method policy](../../lua/forge/protocol_contract.json) determines session context, readiness, admission, and mutation recovery. Provider-native protocols are separate from this interface.
+The [Lua client](lua-client.md) defines initialization, explicit context, callbacks, progress, and recovery. The shared [method policy](../../forge/protocol_contract.json) determines session context, readiness, admission, and mutation recovery. Provider-native protocols are separate from this interface.
 
 The [native schemas](native-schemas.md) preserve accepted field types, defaults, and Serde encodings. The [session runtime schemas](runtime-schemas.md) define snapshots, input operations, models, and saved session state. The [operation schemas](operation-schemas.md) enumerate the typed multiplexed operations and their fields. [Session command configuration](session-command-configuration.md) specifies the configuration actions sharing the command carrier.
 

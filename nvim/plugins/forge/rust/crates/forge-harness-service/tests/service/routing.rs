@@ -12,11 +12,11 @@ use forge_harness::{
     },
 };
 use forge_harness::{
-    command::CommandIdentity,
     protocol::{
         session::SessionSnapshot,
         settings::{GetTask, OpenPermissions},
     },
+    session::receipts::CommandIdentity,
 };
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
@@ -105,9 +105,11 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
     host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
-/// Preserve the transport receipt identity on repeated normalization of an alias.
+/// Replaying a task alias after clearing its task preserves the original receipt.
 #[tokio::test]
 async fn task_alias_reuses_the_command_identity() -> Result<()> {
+    use forge_harness::protocol::{CommandCompletionState, SessionCommand, TaskReceipt};
+
     #[derive(Serialize)]
     struct PauseGoal {
         #[serde(rename = "_command")]
@@ -115,32 +117,44 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
     }
     impl RpcRequest for PauseGoal {
         const METHOD: &'static str = "session.active.goal.pause";
-        type Response = forge_harness::protocol::TaskReceipt;
+        type Response = TaskReceipt;
     }
-    #[derive(Deserialize)]
-    struct Normalized {
-        operation_id: String,
-        action: String,
-        #[serde(rename = "_command")]
-        command: CommandIdentity,
-    }
-    let mut request = PauseGoal {
+
+    let mut test = forge_test::Test::new().await?;
+    let session = Some(test.session.as_str());
+    let hold = test.client.hold(&test.session).await?;
+    test.client
+        .rpc(
+            session,
+            SessionCommand::goal("start", "Review an inventory"),
+        )
+        .await?;
+    test.client.wait(&test.session, &hold).await?;
+    let pause = || PauseGoal {
         command: CommandIdentity {
             id: "pause-task".into(),
             runtime_epoch: None,
         },
-    }
-    .into_request(7)?;
-    assert!(forge_harness_service::HarnessService::normalize_request(&mut request)?.is_none());
-    assert_eq!(request.method, "session.active.command.apply");
-    let normalized = request.params.clone();
-    forge_harness_service::HarnessService::normalize_request(&mut request)?;
-    assert_eq!(request.params, normalized);
-    let intent: Normalized = request.decode_params()?;
-    assert_eq!(intent.operation_id, "pause-task");
-    assert_eq!(intent.action, "pause");
-    assert_eq!(intent.command.id, "pause-task");
-    Ok(())
+    };
+    let receipt = test.client.rpc(session, pause()).await?;
+    assert_eq!(receipt.id, "pause-task");
+    assert!(matches!(receipt.state, CommandCompletionState::Completed));
+
+    test.client
+        .rpc(session, SessionCommand::clear("clear"))
+        .await?;
+    let replay = test.client.rpc(session, pause()).await?;
+    assert_eq!(replay.id, receipt.id);
+    assert!(matches!(replay.state, CommandCompletionState::Completed));
+    assert!(
+        test.client
+            .state(&test.session)
+            .await?
+            .session
+            .active_task
+            .is_none()
+    );
+    test.shutdown().await
 }
 
 /// Queries and edits to other sessions must still complete while the provider holds a turn.

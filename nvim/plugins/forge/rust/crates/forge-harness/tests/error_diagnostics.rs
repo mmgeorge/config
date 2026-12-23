@@ -1,5 +1,5 @@
 use forge_harness::HarnessError;
-use forge_harness::storage::error_message;
+use forge_harness::history::error_message;
 use forge_provider_api::error::{ProviderError, ProviderFailureKind, ProviderOperation};
 
 #[test]

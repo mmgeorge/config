@@ -1,11 +1,8 @@
-use forge_diff_view::cursor::{DisplayCursor};
-use forge_diff::source::DocumentPair;
 use super::*;
 use forge_buffer::block::BlockMetadata;
-use forge_diff::{
-    DisplayState,
-    engine::DiffEngine,
-};
+use forge_diff::source::DocumentPair;
+use forge_diff::{DisplayState, engine::DiffEngine};
+use forge_diff_view::cursor::DisplayCursor;
 use forge_diff_view::{
     source_projection::{SourceDiffElement, SourceDiffProjection, hunk_anchor, row_anchor},
     view::{DiffViewAction, DiffViewOptions},
@@ -269,7 +266,7 @@ impl WalkthroughService {
                     let prepared = (|| -> Result<_> {
                         if let Some(projection) = &excerpt.projection {
                             let mut projection = projection.reconfigure(options)?;
-                            use forge_diff_view::view::projection::PageCursor;
+
                             let limits = forge_diff_view::view::page_limits();
                             if let Some(gap) = gap {
                                 projection.expand_gap(&gap)?;
@@ -426,7 +423,7 @@ impl WalkthroughService {
                 } else {
                     change.source.clone()
                 };
-                Some(DocumentPair::Both( old, new ))
+                Some(DocumentPair::Both(old, new))
             } else {
                 None
             }
@@ -465,7 +462,9 @@ impl WalkthroughService {
                     push(&mut excerpt.block, "review:syntax", &diagnostic, &width)?;
                 }
             }
-            let analysis = pair.prepare(&diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Visible)
+            let analysis = pair
+                .prepare(&diff, [old_syntax.as_ref(), new_syntax.as_ref()])
+                .analyze_one(WorkPriority::Visible)
                 .await?;
             let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
             excerpt.projection = Some(SourceDiffProjection::new(

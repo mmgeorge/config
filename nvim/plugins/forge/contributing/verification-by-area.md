@@ -7,7 +7,7 @@ Choose the suite that owns the behavior. Rust covers host state, analysis and pe
 Run Rust examples from `nvim/plugins/forge/rust` and Lua examples from the repository root. See [Building and testing](building-and-testing.md) for setup and [Editor tests](editor-tests.md#run-a-fixture) for selectors.
 
 ```nu
-cargo nextest run --cargo-profile dev --locked -p forge-git-status --test status
+cargo nextest run --cargo-profile dev --locked -p forge-status --test status
 nu .forge/checks/lua-tests.nu --suite status --list
 ```
 
@@ -16,8 +16,8 @@ The table lists starting points. The editor column gives suite names or a specif
 | Behavior | Rust packages and targets | Editor coverage |
 | --- | --- | --- |
 | Diff alignment and display | `forge-diff`, `forge-diff-view`, `forge-source-view` | `buffer`, `status` |
-| Staging, discussions and refresh | `forge-git-status`, `forge` filter `status_snapshot` | `status` |
-| Worktrees and stashes | `forge-git`, `forge-git-status` | `status` worktree cases |
+| Staging, discussions and refresh | `forge-status`, `forge` filter `status_snapshot` | `status` |
+| Worktrees and stashes | `forge-git`, `forge-status` | `status` worktree cases |
 | Plans and annotations | `forge-plan`, `forge-plan-review` | `plan_review` |
 | Session routing, reports, Stop and queues | `forge-harness-service` target `service`, `forge` target `harness_broker_stdio` | `harness`, `client` |
 | Provider selection and dispatch | `forge-providers` target `catalog`, adapter packages | `provider_smoke` |
@@ -37,7 +37,7 @@ cargo nextest run --cargo-profile dev --locked -p forge-diff --test languages ty
 cargo nextest run --cargo-profile dev --locked -p forge-diff -p forge-diff-view
 ```
 
-Round trips prove byte preservation. To check identity, follow each changed declaration and its uses between the files. A correct patch can still show a moved method as an unrelated deletion and addition. Reviewed display cases use `expected.diff` for source correspondence and `expected.rows` for presentation. The comparison suite checks normal and one-row pages. Staging has separate coverage in `forge-git-status`.
+Round trips prove byte preservation. To check identity, follow each changed declaration and its uses between the files. A correct patch can still show a moved method as an unrelated deletion and addition. Reviewed display cases use `expected.diff` for source correspondence and `expected.rows` for presentation. The comparison suite checks normal and one-row pages. Staging has separate coverage in `forge-status`.
 
 For a visual check, open `:ForgeDiffBeforeAfter` from the fixture directory and expand the heading. Compare both gutters and the underlying revised text with the sources. Check that combined rows strike only removed fragments, leaving unchanged punctuation and complete graphemes intact. Split a replacement with Tab and recombine it from either side. A final newline change should leave the last token intact. An optional baseline revision compares tracked changes instead of pairs.
 
@@ -55,7 +55,7 @@ cargo nextest run --cargo-profile dev --locked -p forge-harness-service --test s
 The [project check suites](architecture/project-checks.md) cover input selection, adapters, reporter output and rollback. Harness tests cover tool receipts and callback permissions. A scripted completion exercises the supervisor lifecycle without running a repository command.
 
 ```nu
-cargo nextest run --cargo-profile dev --locked -p forge-checks -p forge-check-adapters -p forge-stream
+cargo nextest run --cargo-profile dev --locked -p forge-checks -p forge-check-adapters -p forge-output
 cargo nextest run --cargo-profile dev --locked -p forge-harness checks::
 ```
 

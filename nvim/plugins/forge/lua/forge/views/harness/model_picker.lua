@@ -3,7 +3,7 @@ local ModelPicker = {}
 
 local picker = require("forge.views.picker")
 local picker_field = require("forge.views.picker.field")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 local model_order = require("forge.views.harness.model_order")
 local model_pins = require("forge.views.harness.model_pins")
 local notifications = require("forge.infra.notifications")

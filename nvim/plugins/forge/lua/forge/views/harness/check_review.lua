@@ -1,7 +1,7 @@
 --- Adapt host-authored check review sections to the shared picker and diff presentation.
 local CheckReview = {}
 
-local diff_component = require("forge.render.diff_component")
+local check_diff = require("forge.views.harness.check_diff")
 
 ---@class ForgeCheckReviewSection
 ---@field id string Stable section identity within the reviewed proposal.
@@ -48,29 +48,7 @@ end
 ---@param source string Unified diff text.
 ---@return ForgePickerContent[] content
 function CheckReview.diff_content(source)
-  local result = {}
-  local rows = diff_component.build_rows(source, {}, nil, nil, nil, { compact_replacements = false })
-  for _, row in ipairs(rows) do
-    if not row.forge_hunk_header then
-      local parts, spans, offset = {}, {}, 0
-      local function append(text, group)
-        parts[#parts + 1] = text
-        if group then spans[#spans + 1] = { first = offset, last = offset + #text, group = group } end
-        offset = offset + #text
-      end
-      for _, chunk in ipairs(row) do
-        if type(chunk[1]) == "string" then
-          append(chunk[1], chunk[2])
-        elseif chunk.virt_text and chunk.virt_text_pos == "inline" then
-          for _, segment in ipairs(chunk.virt_text) do append(segment[1], segment[2]) end
-        end
-      end
-      result[#result + 1] = {
-        text = table.concat(parts), spans = spans, preformatted = true,
-        group = row.forge_bg_hl or "ForgePickerText",
-      }
-    end
-  end
+  local result = check_diff.rows(source)
   if #result == 0 then
     result[1] = { text = source == "\n" and "No changes." or source, preformatted = true }
   end

@@ -1,5 +1,5 @@
 local M = {}
-local render = require("forge.status_render")
+local render = require("forge.views.status.render")
 local buffer = require("forge.buffer")
 
 -- Changes to an expanded file can invalidate its body independently of its

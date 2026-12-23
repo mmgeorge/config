@@ -58,7 +58,7 @@ and grant no repository or comment action.
 
 ## HostInitialize
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -73,7 +73,7 @@ struct HostInitialize {
 
 ## RevisionRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -90,7 +90,7 @@ struct RevisionRequest {
 
 ## IssueRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -104,7 +104,7 @@ struct IssueRequest {
 
 ## IssueSyncRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -119,7 +119,7 @@ struct IssueSyncRequest {
 
 ## IssueDetailParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -132,7 +132,7 @@ struct IssueDetailParams {
 
 ## MetadataParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -145,7 +145,7 @@ struct MetadataParams {
 
 ## PullRequestParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -157,7 +157,7 @@ struct PullRequestParams {
 
 ## CommentParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -170,7 +170,7 @@ struct CommentParams {
 
 ## ReviewOpenParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -186,7 +186,7 @@ struct ReviewOpenParams {
 
 ## ReviewDocumentParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -200,7 +200,7 @@ struct ReviewDocumentParams {
 
 ## ReviewRenderParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -215,7 +215,7 @@ struct ReviewRenderParams {
 
 ## ReviewSectionParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -230,7 +230,7 @@ struct ReviewSectionParams {
 
 ## ReviewLoadParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -244,7 +244,7 @@ struct ReviewLoadParams {
 
 ## ReviewFileParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -258,7 +258,7 @@ struct ReviewFileParams {
 
 ## ReviewFilePageParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -271,7 +271,7 @@ struct ReviewFilePageParams {
 
 ## ReviewThreadParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -286,7 +286,7 @@ struct ReviewThreadParams {
 
 ## ReviewViewParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -300,7 +300,7 @@ struct ReviewViewParams {
 
 ## ReviewInputParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -313,7 +313,7 @@ struct ReviewInputParams {
 
 ## ReviewTransitionParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -326,7 +326,7 @@ struct ReviewTransitionParams {
 
 ## ReviewLifecycleResolveParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -340,7 +340,7 @@ struct ReviewLifecycleResolveParams {
 
 ## ReviewSetViewedParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -354,7 +354,7 @@ struct ReviewSetViewedParams {
 
 ## ReviewWalkthroughPromptParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -367,7 +367,7 @@ struct ReviewWalkthroughPromptParams {
 
 ## ReviewWalkthroughSetParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -382,7 +382,7 @@ struct ReviewWalkthroughSetParams {
 
 ## ReviewWalkthroughRevealParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -396,7 +396,7 @@ struct ReviewWalkthroughRevealParams {
 
 ## ReviewBatchSubmitParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -411,7 +411,7 @@ struct ReviewBatchSubmitParams {
 
 ## ReviewDraftApplyParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -427,7 +427,7 @@ struct ReviewDraftApplyParams {
 
 ## ReviewBatchRecoverParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -441,7 +441,7 @@ struct ReviewBatchRecoverParams {
 
 ## StatusNavigationParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -454,7 +454,7 @@ struct StatusNavigationParams {
 
 ## SessionSourceRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -469,7 +469,7 @@ enum SessionSourceRequest {
 
 ## ReviewCommentParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -484,7 +484,7 @@ struct ReviewCommentParams {
 
 ## StatusRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -555,7 +555,7 @@ enum StatusRequest {
 
 ## SourceRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -585,7 +585,7 @@ enum SourceRequest {
 
 ## StatusContextRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/router.rs](../../rust/src/router.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router.rs](../../rust/crates/forge-host/src/router.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -624,7 +624,7 @@ enum StatusContextRequest {
 
 ## CreationContextParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -636,7 +636,7 @@ struct CreationContextParams {
 
 ## ReviewSubmissionContextParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -651,7 +651,7 @@ struct ReviewSubmissionContextParams {
 
 ## NotificationPageParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -664,7 +664,7 @@ struct NotificationPageParams {
 
 ## ActorParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -676,7 +676,7 @@ struct ActorParams {
 
 ## ReviewMutateParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -688,7 +688,7 @@ struct ReviewMutateParams {
 
 ## RecoveryInspectParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -700,7 +700,7 @@ struct RecoveryInspectParams {
 
 ## RecoveryResolveParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -714,7 +714,7 @@ struct RecoveryResolveParams {
 
 ## RecoveryAcknowledgeParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -727,7 +727,7 @@ struct RecoveryAcknowledgeParams {
 
 ## RecoverySettleDraftParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -741,7 +741,7 @@ struct RecoverySettleDraftParams {
 
 ## ReviewDraftWriteParams
 
-Decoder source: [nvim/plugins/forge/rust/src/router/github_routes.rs](../../rust/src/router/github_routes.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs](../../rust/crates/forge-host/src/router/github.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -754,7 +754,7 @@ struct ReviewDraftWriteParams {
 
 ## InitializeRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Represents initialization state supplied by the Neovim client.
@@ -812,7 +812,7 @@ pub struct TextGenerationConfig {
 
 ## Comparison
 
-Decoder source: [nvim/plugins/forge/rust/src/runtime/commit_message/service.rs](../../rust/src/runtime/commit_message/service.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/commit_message.rs](../../rust/crates/forge-harness/src/harness/sessions/commit_message.rs).
 
 ```rust
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -828,7 +828,7 @@ pub enum Comparison {
 
 ## GenerationRequest
 
-Decoder source: [nvim/plugins/forge/rust/src/runtime/commit_message/service.rs](../../rust/src/runtime/commit_message/service.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/commit_message.rs](../../rust/crates/forge-harness/src/harness/sessions/commit_message.rs).
 
 ```rust
 #[derive(Deserialize)]
@@ -845,7 +845,7 @@ pub struct GenerationRequest {
 
 ## PromptPreview
 
-Decoder source: [nvim/plugins/forge/rust/src/runtime/commit_message/service.rs](../../rust/src/runtime/commit_message/service.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/commit_message.rs](../../rust/crates/forge-harness/src/harness/sessions/commit_message.rs).
 
 ```rust
 #[derive(Clone, Serialize)]
@@ -860,7 +860,7 @@ pub struct PromptPreview {
 
 ## GenerationResponse
 
-Decoder source: [nvim/plugins/forge/rust/src/runtime/commit_message/service.rs](../../rust/src/runtime/commit_message/service.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/commit_message.rs](../../rust/crates/forge-harness/src/harness/sessions/commit_message.rs).
 
 ```rust
 #[derive(Clone, Serialize)]
@@ -878,7 +878,7 @@ pub struct GenerationResponse {
 
 ## CommandResponse
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task/command.rs](../../rust/crates/forge-harness/src/task/command.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -892,7 +892,7 @@ pub(crate) enum CommandResponse {
 
 ## SessionAction
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task/command.rs](../../rust/crates/forge-harness/src/task/command.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -947,7 +947,7 @@ pub(crate) enum SessionAction {
 
 ## ExecuteSelection
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task/command.rs](../../rust/crates/forge-harness/src/task/command.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -976,7 +976,7 @@ pub(crate) struct ExecuteSelection {
 
 ## PlanReviewRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task/command.rs](../../rust/crates/forge-harness/src/task/command.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1000,7 +1000,7 @@ pub(crate) struct PlanReviewRequest {
 
 ## ResumeRequest
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task/command.rs](../../rust/crates/forge-harness/src/task/command.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1018,7 +1018,7 @@ pub(crate) struct ResumeRequest {
 
 ## PermissionChange
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task.rs](../../rust/crates/forge-harness/src/task.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks.rs](../../rust/crates/forge-harness/src/session/tasks.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1043,7 +1043,7 @@ pub enum PermissionChange {
 
 ## PermissionSelection
 
-Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/task.rs](../../rust/crates/forge-harness/src/task.rs).
+Decoder source: [nvim/plugins/forge/rust/crates/forge-harness/src/session/tasks.rs](../../rust/crates/forge-harness/src/session/tasks.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

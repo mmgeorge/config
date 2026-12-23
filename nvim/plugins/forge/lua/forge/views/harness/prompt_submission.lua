@@ -1,5 +1,5 @@
 local M = {}
-local attachment = require("forge.views.harness.attachment")
+local attachment = require("forge.shared.prompt.attachment")
 local input_state = require("forge.views.harness.input_state")
 
 ---@class ForgePromptContext

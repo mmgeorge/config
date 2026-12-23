@@ -8,15 +8,15 @@ All calls inherit the [request lifecycle and failure contract](lua-client.md#req
 
 All methods in this chapter use runtime readiness and emit no request-progress stream. None starts a model turn or performs a remote network mutation. Settings writes with explicit session context can reconfigure that session's provider and emit `task_operation` and session-configuration events. Without context, they persist shared settings without creating a conversation. Keep the captured session/view owner when adopting any asynchronous result.
 
-**Subagent profile snapshots** contain the active `mode`, per-source `sources`, the resolved `document` and an optional `error`. The [profile store](../../rust/crates/forge-harness/src/agent/profile.rs) combines built-ins and Rulesync Markdown definitions with overrides from the active scope. Global overrides apply across parent providers. Provider overrides belong to the parent provider. Each scope falls back to the source definition independently.
+**Subagent profile snapshots** expose discovery capabilities and a list of provider roles. The [role preferences](../../rust/crates/forge-harness/src/session/agents/preferences.rs) store overrides by provider and workspace. Each source reports its defaults, overrides, applied settings, pending state and supported controls.
 
 The document maps profile names to enablement and descriptions in `profiles`. An enabled workspace definition takes precedence over a user definition with the same name. The optional `default_profile` prefers an enabled Rulesync profile named `explore`, then the first enabled Rulesync name in alphabetical order. Built-ins require explicit selection.
 
 Markdown frontmatter supports `forge.write_access` (`read` by default, `inherit` or `write`) and `forge.history` (`fork` by default or `fresh`). Fork can send finished conversation text to another provider. See [child ownership](../architecture/child-agents.md#child-ownership) for checkpoint selection and handoff delivery.
 
-**Permission document results** contain `path` and `source`, both strings. `source` is canonical pretty JSON with a trailing LF. Its top-level `permission` object is required, and `$schema` is an optional string. `permission` maps categories to pattern/decision objects. Categories are `bash`, `edit`, `elevate`, `mcp`, `read`, `tool`, and `webfetch`. Patterns must be nonblank. Decisions are `allow`, `ask`, or `deny`. Unknown top-level fields and unsupported categories fail validation. Saving compiles and atomically writes the new policy before replacing the usable in-memory document. Invalid JSON, invalid rules, and I/O failures leave the prior usable policy. Saves have no expected-revision field, so callers must reread rather than assume concurrent edits are merged. The [permission store](../../rust/crates/forge-harness/src/permissions/store.rs) owns this lifecycle.
+**Permission document results** contain `path` and `source`, both strings. `source` is canonical pretty JSON with a trailing LF. Its top-level `permission` object is required, and `$schema` is an optional string. `permission` maps categories to pattern/decision objects. Categories are `bash`, `edit`, `elevate`, `mcp`, `read`, `tool`, and `webfetch`. Patterns must be nonblank. Decisions are `allow`, `ask`, or `deny`. Unknown top-level fields and unsupported categories fail validation. Saving compiles and atomically writes the new policy before replacing the usable in-memory document. Invalid JSON, invalid rules, and I/O failures leave the prior usable policy. Saves have no expected-revision field, so callers must reread rather than assume concurrent edits are merged. The [permission store](../../rust/crates/forge-harness/src/session/approvals/store.rs) owns this lifecycle.
 
-**Model-pin results** are arrays of model-identifier strings sorted by identifier. Backend and model parameters must be nonblank. A pin can reference a temporarily unavailable model and does not require querying a provider catalog. Membership writes are idempotent SQLite transactions that preserve other models and backends. A repeated unpin returns the unchanged list. Storage failures affect only the originating request. The [model-pin store](../../rust/crates/forge-harness-storage/src/model_pin.rs) owns concurrency and persistence.
+**Model-pin results** are arrays of model-identifier strings sorted by identifier. Backend and model parameters must be nonblank. A pin can reference a temporarily unavailable model and does not require querying a provider catalog. Membership writes are idempotent SQLite transactions that preserve other models and backends. A repeated unpin returns the unchanged list. Storage failures affect only the originating request. The [model-pin store](../../rust/crates/forge-history/src/model_pin.rs) owns concurrency and persistence.
 
 **Settings snapshots** contain `revision` (unsigned integer), `desired` ([PortableSettings](native-schemas.md#portablesettings)), `catalog` with `mcp` and `skill` arrays, `layers` with `global`, `user`, `workspace`, and `session` PortableSettings objects, `resolved` with inherited defaults through each file scope, and `application` status. Optional settings fields are absent when not selected. Each PortableSettings object retains `skill` and `mcp` maps even when empty. Omitted workspace uses the initialized workspace; explicit session context always selects the session's workspace. Workspace resolution and storage errors reject the read rather than retargeting it.
 
@@ -30,7 +30,7 @@ Examples below were captured from an isolated run that exercised every method wi
 
 ## `agent.profile.get`
 
-List native roles from the [active provider catalog](../../rust/crates/forge-harness/src/service/shared.rs). The optional session supplies the workspace and provider. Without it, discovery uses the initialized workspace and provider.
+List native roles from the [active provider catalog](../../rust/crates/forge-harness/src/harness/sessions/shared.rs). The optional session supplies the workspace and provider. Without it, discovery uses the initialized workspace and provider.
 
 Send `{ "reported": true }`. The response includes `capabilities.discovery` and `sources`. Each row carries an opaque ID, name, available source metadata, supported controls, defaults, saved overrides and any confirmed settings. A pending value awaits provider confirmation. An unavailable catalog is distinct from an empty one.
 
@@ -38,7 +38,7 @@ Send `{ "reported": true }`. The response includes `capabilities.discovery` and 
 
 ## `agent.profile.save`
 
-Save one [native role preference](../../rust/crates/forge-harness/src/agent/preferences.rs) for the current workspace and provider.
+Save one [native role preference](../../rust/crates/forge-harness/src/session/agents/preferences.rs) for the current workspace and provider.
 
 Supply `reported: true`, the row's `id`, a `field` of `enabled`, `model` or `effort`, and its `value`. Omit the value to reset that field. Forge checks the current source, supported controls and model choices before writing to `settings.db`. It rejects ambiguous or replaced sources and leaves provider files untouched. The response has the same shape as `agent.profile.get`.
 
@@ -52,7 +52,7 @@ Open the editable permission document.
 - **Input:** Empty object. The runtime owns the permission-store path. The caller does not supply another path.
 - **Result and effects:** Returns the permission document representation.
 - **Boundary:** Opening the document does not save edits.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -64,7 +64,7 @@ Validate and save the edited permission document.
 - **Input:** `source`: required UTF-8 string containing the complete edited permission document. Returns `{ path, source }` from the saved store.
 - **Result and effects:** Returns the save outcome/document state.
 - **Boundary:** Invalid permission content must not silently replace the prior usable rules.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -84,7 +84,7 @@ List pinned model identifiers for a provider.
 - **Input:** `backend`: required provider identifier string. Returns an array of pinned model identifier strings.
 - **Result and effects:** Returns the provider's pinned model IDs.
 - **Boundary:** This reads shared model-pin storage.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -96,7 +96,7 @@ Set whether a provider model is pinned.
 - **Input:** `backend`: required provider identifier string. `model`: required model identifier string. `pinned`: required boolean. Returns the resulting array of pinned model identifiers.
 - **Result and effects:** Returns the resulting pinned model IDs.
 - **Boundary:** The change is persisted independently of a conversation.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -109,7 +109,7 @@ Read resolved settings and the available catalogs/layers.
 - **Result and effects:** Returns effective settings, catalogs, layer settings, and application status.
 - **Defaults queries** use the optional `provider` to select provider-local defaults and return it as `selected_provider`. Without a session, `include_models: true` returns `model_catalog: { models, capability, initial_model }`. The preview uses the new session's model, thinking level, speed and optional label and context window for this workspace. Discovery creates no session. Use `layers.global` to edit global defaults without copying workspace overrides into them.
 - **Boundary:** Global, workspace, and session layers are distinct.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -121,7 +121,7 @@ Apply a reviewed settings import.
 - **Input:** All preview fields, plus `expected_revision`: required unsigned integer, `fingerprint`: required reviewed source fingerprint string, `selected`: required array of entry identifier strings, and optional `operation_id`. Re-reads the source and validates the fingerprint before persistence.
 - **Result and effects:** Returns the import and application outcome.
 - **Boundary:** Validate the captured source/revision before persistence.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
@@ -133,7 +133,7 @@ Preview importing native provider settings.
 - **Input:** `kind`: required native import kind. `source`: required local source-path string. `scope`: setting scope, default `workspace`. `workspace`: optional evaluation path without a session. Returns a reviewed source fingerprint and selectable import entries without persisting them.
 - **Result and effects:** Returns the import preview without applying it.
 - **Boundary:** A preview is not approval or proof that a later import has committed.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -145,7 +145,7 @@ Change an MCP server's enabled setting.
 - **Input:** `name`: required resource-name string. `enabled`: required boolean. `resource_id`: optional canonical identifier string, required to disambiguate duplicate names. `expected_revision`: optional unsigned integer, otherwise reads the current revision. `scope`: setting scope, default `global`. `workspace`: optional evaluation path without a session. `operation_id`: optional durable mutation identifier string. Exactly one canonical resource must match.
 - **Result and effects:** Returns the settings mutation/application result.
 - **Boundary:** This is settings persistence and is not equivalent to a tool invocation.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
@@ -157,7 +157,7 @@ Change a skill's enabled setting.
 - **Input:** `name`: required resource-name string. `enabled`: required boolean. `resource_id`: optional canonical identifier string, required to disambiguate duplicate names. `expected_revision`: optional unsigned integer, otherwise reads the current revision. `scope`: setting scope, default `global`. `workspace`: optional evaluation path without a session. `operation_id`: optional durable mutation identifier string. Exactly one canonical resource must match.
 - **Result and effects:** Returns the settings mutation/application result.
 - **Boundary:** This is settings persistence and can affect more than one session.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
@@ -171,7 +171,7 @@ Apply an explicit settings mutation.
 - **File settings:** Save `subagent_tools`, `lsp_tools`, `session_tools`, `approval_timeout` and `tool_timeout` at global, user or workspace scope. Harness ignores these fields when reading old session overrides.
 - **Provider defaults:** Without a session, `provider` plus `provider_settings` replaces the `desired` input with a partial provider-local patch. Accepted fields are `model`, `effort`, `context_window`, `service_tier`, and `ask_model`. `expected_revision` remains required. The response is `{ state: "saved", revision }`; reread settings after an uncertain response. This path does not apply changes to live sessions.
 - **Boundary:** Persisted intent and runtime application can have separate outcomes.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service/shared.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
 
@@ -181,4 +181,4 @@ Without a session, a settings mutation returns `{ id, state = "saved", revision 
 
 These methods use the runtime readiness policy and normal admission. They emit no request-progress stream. Settings application with a session can emit session configuration and task-operation events. Profile, permission-document, and pin writes use their own store semantics rather than the session command receipt protocol. A transport failure after such a write requires rereading its current document or list.
 
-The shared-service tests exercise these services before any session exists. The editor integration suite covers returning focus to the permission picker after editing directories. [Shared service](../../rust/crates/forge-harness/src/service/shared.rs) · [Picker editor tests](../../tests/integration/views/picker/picker.test.lua)
+The shared-service tests exercise these services before any session exists. The editor integration suite covers returning focus to the permission picker after editing directories. [Shared service](../../rust/crates/forge-harness/src/harness/sessions/shared.rs) · [Picker editor tests](../../tests/integration/views/picker/picker.test.lua)

@@ -1,6 +1,6 @@
 local rpc = require("forge.rpc")
 local M = {}
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 
 ---@class ForgeAskModelSelection
 ---@field model? string

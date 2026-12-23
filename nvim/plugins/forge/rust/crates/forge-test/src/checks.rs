@@ -1,10 +1,10 @@
 //! Intercept check commands before the supervisor can start a process.
 use forge_checks::{config::CHECK_CONFIG_PATH, explicit::Definition};
-use forge_harness::checks::{
+use forge_harness::error::{Context, Result};
+use forge_harness::session::checks::{
     CheckCommandExecutor,
     adapter::{AdapterError, AdapterProcesses, ProcessSpec, RunExit},
 };
-use forge_harness::error::{Context, Result};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 

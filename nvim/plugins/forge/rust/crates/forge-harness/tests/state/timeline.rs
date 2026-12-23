@@ -1,4 +1,4 @@
-use forge_harness::timeline::{
+use forge_harness::session::updates::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineOwner,
     stream::{TimelineOperation, TimelineStream},
 };
@@ -6,9 +6,9 @@ use forge_harness::timeline::{
 /// Keep same-run progress through handoff without lending it to another run.
 #[test]
 fn check_tree_survives_handoff_until_successor_starts() {
-    use forge_harness::checks::{CheckActivity, CheckCommandActivity, CheckState};
+    use forge_harness::session::checks::{CheckActivity, CheckCommandActivity, CheckState};
     let status = |run: &str, first: CheckState, second: CheckState| {
-        forge_harness::timeline::StatusState {
+        forge_harness::session::updates::StatusState {
             id: "session:status".into(),
             status: forge_harness::session::state_machine::SessionPhase::Idle,
             status_thoughts: false,
@@ -43,7 +43,11 @@ fn check_tree_survives_handoff_until_successor_starts() {
     stream
         .initialize_with_status(
             Vec::new(),
-            Some(status("first-run", CheckState::Running, CheckState::Pending)),
+            Some(status(
+                "first-run",
+                CheckState::Running,
+                CheckState::Pending,
+            )),
         )
         .unwrap();
     assert!(

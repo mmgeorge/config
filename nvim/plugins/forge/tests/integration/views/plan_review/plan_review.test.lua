@@ -180,7 +180,7 @@ T["recovery"] = function()
   owner.action("comment", function() end)
 
   finish_input({ "draft", "λ\r", "" })
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   assert(comments.focus(native_buffer, comments.capture(native_buffer)[1].id))
   local body_row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local plan = { id = "plan", review_digest = "canonical", working_path = vim.api.nvim_buf_get_name(native_buffer) }
@@ -438,7 +438,7 @@ T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
   assert(not optimistic:find("fourth", 1, true) and not optimistic:find("src/game.rs", 1, true)
     and optimistic:find("keep", 1, true), "test deletion waited for the provider")
   assert(review.owner.version == 1 and review.owner.source == original_source, "preview changed the canonical version")
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   comments.add(review.buf, { id = "rollback-feedback", source_line = 1, body = "Feedback typed while deleting" }, false)
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Feedback typed while deleting")), 0 })
   local comment_line = vim.api.nvim_get_current_line()
@@ -513,7 +513,7 @@ end
 T["deleting_last_test_after_rename_queues_feedback_against_latest_revision"] = function()
   local review, plan = test_plan(2)
   local owner, window = review.owner, review.win
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   rename_tests(review)
   plan.commit(3, "ReviewedTests")
   vim.api.nvim_win_set_cursor(window, { 3, 0 })
@@ -639,6 +639,7 @@ T["walkthrough head supports a local discussion and plan feedback"] = function()
 end
 
 T["card navigation and native visual selection exclude the frame"] = function()
+  require("forge.shared.prompt").setup_controls(require("forge.views.harness.controller").prompt_controls)
   vim.o.columns, vim.o.lines = 72, 28
   vim.api.nvim__inspect_cell(1, 0, 0)
   local host = mock_client.new()
@@ -654,7 +655,7 @@ T["card navigation and native visual selection exclude the frame"] = function()
   vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
   vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
   local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
-  local comments = require("forge.draft_comments")
+  local comments = require("forge.views.review.draft_comments")
   local comment_input = require("forge.shared.comment_input")
   comments.attach(buf, win, { "plan" }, {
     { id = "1", source_line = 1, body = "Why café?", replies = {
@@ -799,7 +800,7 @@ T["a plan diff comment captures the visible sides outside its body"] = function(
   local location = "source.ts · old line 324, new line 196"
   assert(vim.inspect(vim.api.nvim_win_get_config(0).title):find(location, 1, true))
   finish_input({ "Why count instead?" })
-  local captured = require("forge.draft_comments").capture(review.buf)[1].source
+  local captured = require("forge.views.review.draft_comments").capture(review.buf)[1].source
   MiniTest.expect.equality(captured.body, "Why count instead?")
   MiniTest.expect.equality(captured.diff.caption, location)
   MiniTest.expect.equality(captured.diff.excerpt, {
@@ -907,7 +908,7 @@ T["a submitted revision reanchors an unsaved comment without shifting focus"] = 
   local revision = fixture.revise({ "Overview", "", declaration })
   require("forge.views.plan_review.native_controller").observe(revision)
   local reopened = require("forge.session").harness.plan_review
-  local draft = require("forge.draft_comments").capture(reopened.buf)[1].source
+  local draft = require("forge.views.review.draft_comments").capture(reopened.buf)[1].source
   MiniTest.expect.equality(vim.api.nvim_get_current_win(), previous_window)
   MiniTest.expect.equality(vim.api.nvim_win_get_buf(review.win), reopened.buf)
   MiniTest.expect.equality({ draft.body, draft.start_line }, { "Keep this draft across the revision.", 3 })
@@ -1343,7 +1344,7 @@ T["a second body delivery preserves source coordinates"] = function()
   local selected = require("forge.document_commands").selection_lines(replica)
   keymap.feed("<Esc>", "nx")
   MiniTest.expect.equality(selected, replica.block[code].text)
-  local drafts = require("forge.draft_comments").capture(replica.buffer)
+  local drafts = require("forge.views.review.draft_comments").capture(replica.buffer)
   MiniTest.expect.equality({ drafts[1].source.start_line, drafts[1].source.body }, { 7, "Check this title" })
 end
 

@@ -9,7 +9,7 @@ use forge_harness::protocol::settings::{
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
     protocol::session::{ListSessions, NewSessionRequest, ResumeSession},
-    session::{AccessPolicy, ApprovalMode, DirectoryScope, SessionStore, WriteScope},
+    session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope},
 };
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
 use std::time::Duration;
@@ -113,22 +113,37 @@ async fn codex_context_window_tracks_saved_and_running_scopes() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let request = initialize(&fixture)?;
     let root = std::path::Path::new(&request.data_root);
-    forge_harness_storage::layout::prepare(root)?;
+    forge_history::layout::prepare(root)?;
     std::fs::create_dir_all(root.join("user"))?;
     let section = "[settings.provider_settings.codex]";
-    std::fs::write(root.join("config.toml"), format!("{section}\nmodel_context_window = 42000\n"))?;
-    std::fs::write(root.join("user/config.toml"), format!("{section}\nmodel_context_window = 'Auto'\n"))?;
+    std::fs::write(
+        root.join("config.toml"),
+        format!("{section}\nmodel_context_window = 42000\n"),
+    )?;
+    std::fs::write(
+        root.join("user/config.toml"),
+        format!("{section}\nmodel_context_window = 'Auto'\n"),
+    )?;
     let host = service();
     host.initialize_services(1, request).await?;
     let mut client = Client::new(&host);
     let before = client.rpc(None, mock_defaults()).await?.settings()?;
-    let update = UpdateSettings::portable(SettingScope::Workspace, before.revision, before.layers.global);
+    let update = UpdateSettings::portable(
+        SettingScope::Workspace,
+        before.revision,
+        before.layers.global,
+    );
     client.rpc(None, update).await?;
-    let query = GetSettings { provider_features_only: true, ..GetSettings::default() };
+    let query = GetSettings {
+        provider_features_only: true,
+        ..GetSettings::default()
+    };
     let SettingsReply::Features(report) = client.rpc(None, query).await? else {
         forge_harness::bail!("missing provider settings")
     };
-    let window = report.provider_features.iter()
+    let window = report
+        .provider_features
+        .iter()
         .find(|row| row.provider == "codex" && row.feature.id == "model_context_window")
         .context("missing Codex context window")?;
     assert_eq!(window.running, FeatureValue::ContextWindow(Auto));
@@ -155,12 +170,18 @@ async fn trace_uses_the_workspaces_logging_preference() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let request = initialize(&fixture)?;
     let root = std::path::Path::new(&request.data_root);
-    forge_harness_storage::layout::prepare(root)?;
+    forge_history::layout::prepare(root)?;
     std::fs::create_dir_all(root.join("user"))?;
     std::fs::create_dir(fixture.path().join(".forge"))?;
     std::fs::write(root.join("config.toml"), "[settings]\nlogging = 'error'\n")?;
-    std::fs::write(root.join("user/config.toml"), "[settings]\nlogging = 'none'\n")?;
-    std::fs::write(fixture.path().join(".forge/config.toml"), "[settings]\nlogging = 'warn'\n")?;
+    std::fs::write(
+        root.join("user/config.toml"),
+        "[settings]\nlogging = 'none'\n",
+    )?;
+    std::fs::write(
+        fixture.path().join(".forge/config.toml"),
+        "[settings]\nlogging = 'warn'\n",
+    )?;
     let host = service();
     host.initialize_services(1, request).await?;
     let status = Client::new(&host).rpc(None, TraceStatusQuery {}).await?;
@@ -208,34 +229,57 @@ async fn repeated_settings_reads_reuse_the_workspace_discovery_owner() -> Result
 async fn routing_only_catalog_reports_no_concrete_model() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (peer, _) = forge_test::provider::recording_provider(crate::descriptor());
-    providers.session(peer.with_models(vec![forge_test::model("auto"), forge_test::model("default")]));
+    providers.session(peer.with_models(vec![
+        forge_test::model("auto"),
+        forge_test::model("default"),
+    ]));
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
     host.initialize_services(1, initialize(&root)?).await?;
     let mut client = Client::new(&host);
-    let error = client.rpc(None, mock_models()).await.expect_err("accepted a routing-only catalog");
-    assert!(format!("{error:#}").contains("no concrete model"), "{error:#}");
+    let error = client
+        .rpc(None, mock_models())
+        .await
+        .expect_err("accepted a routing-only catalog");
+    assert!(
+        format!("{error:#}").contains("no concrete model"),
+        "{error:#}"
+    );
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
 #[tokio::test]
 async fn main_model_is_remembered_by_the_session_command() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let revision = test.client.rpc(None, mock_defaults()).await?.settings()?.revision;
+    let revision = test
+        .client
+        .rpc(None, mock_defaults())
+        .await?
+        .settings()?
+        .revision;
     let patch = ProviderDefaults {
         model: Some("default".into()),
         effort: Some("default".into()),
         ..ProviderDefaults::default()
     };
-    let failure = test.client
+    let failure = test
+        .client
         .rpc(None, UpdateSettings::provider("mock", revision, patch))
         .await
         .expect_err("accepted main model settings into config");
     assert!(format!("{failure:#}").contains("use /model"));
-    let change = ConfigureSession::default().model("default")?.effort("default")?;
+    let change = ConfigureSession::default()
+        .model("default")?
+        .effort("default")?;
     test.client.rpc(Some(&test.session), change).await?;
-    let session = test.store.load_session(&test.session)?.context("missing session")?;
-    let choice = test.store.load_preference(&session.workspace, "mock")?.context("missing workspace choice")?;
+    let session = test
+        .store
+        .load_session(&test.session)?
+        .context("missing session")?;
+    let choice = test
+        .store
+        .load_preference(&session.workspace, "mock")?
+        .context("missing workspace choice")?;
     assert_eq!(choice.model, "mock-model");
     assert_eq!(choice.effort, "medium");
     test.shutdown().await
@@ -249,7 +293,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     let mut launch = initialize(&fixture)?;
     launch.model = "mock-model".into();
     let root = std::path::Path::new(&launch.data_root);
-    forge_harness_storage::layout::prepare(root)?;
+    forge_history::layout::prepare(root)?;
     std::fs::write(
         root.join("config.toml"),
         "[settings]\napproval_mode = 'deny'\naccess = { sandbox = true, read_access = 'full', write_access = 'off', writable_directory = [] }\n",
@@ -257,16 +301,21 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     host.initialize_services(1, launch.clone()).await?;
     let mut client = Client::new(&host);
     let defaults = client.rpc(None, mock_defaults()).await?.settings()?;
-    client.rpc(None, UpdateSettings::portable(
-        SettingScope::Global,
-        defaults.revision,
-        PortableSettings {
-            show_token_usage: Some(false),
-            show_sticky_prompt: Some(false),
-            auto_scroll_timeline: Some(false),
-            ..defaults.layers.global
-        },
-    )).await?;
+    client
+        .rpc(
+            None,
+            UpdateSettings::portable(
+                SettingScope::Global,
+                defaults.revision,
+                PortableSettings {
+                    show_token_usage: Some(false),
+                    show_sticky_prompt: Some(false),
+                    auto_scroll_timeline: Some(false),
+                    ..defaults.layers.global
+                },
+            ),
+        )
+        .await?;
     assert!(!std::fs::read_to_string(root.join("config.toml"))?.contains("read_access"));
     let preview = client
         .rpc(None, mock_models())
@@ -379,24 +428,42 @@ async fn session_edits_cannot_pin_file_settings() -> Result<()> {
 #[tokio::test]
 async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let mut revision = test.client.rpc(None, mock_defaults()).await?.settings()?.revision;
+    let mut revision = test
+        .client
+        .rpc(None, mock_defaults())
+        .await?
+        .settings()?
+        .revision;
     for (scope, display) in [
-        (SettingScope::Global, PortableSettings {
-            show_token_usage: Some(true),
-            show_sticky_prompt: Some(true),
-            ..PortableSettings::default()
-        }),
-        (SettingScope::User, PortableSettings {
-            show_sticky_prompt: Some(false),
-            ..PortableSettings::default()
-        }),
-        (SettingScope::Workspace, PortableSettings {
-            show_token_usage: Some(false),
-            ..PortableSettings::default()
-        }),
+        (
+            SettingScope::Global,
+            PortableSettings {
+                show_token_usage: Some(true),
+                show_sticky_prompt: Some(true),
+                ..PortableSettings::default()
+            },
+        ),
+        (
+            SettingScope::User,
+            PortableSettings {
+                show_sticky_prompt: Some(false),
+                ..PortableSettings::default()
+            },
+        ),
+        (
+            SettingScope::Workspace,
+            PortableSettings {
+                show_token_usage: Some(false),
+                ..PortableSettings::default()
+            },
+        ),
     ] {
-        revision = test.client.rpc(None, UpdateSettings::portable(scope, revision, display))
-            .await?.revision.context("missing settings revision")?;
+        revision = test
+            .client
+            .rpc(None, UpdateSettings::portable(scope, revision, display))
+            .await?
+            .revision
+            .context("missing settings revision")?;
     }
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     assert_eq!(snapshot.desired.show_token_usage, Some(false));
@@ -409,23 +476,43 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
     assert_eq!(snapshot.resolved.workspace.show_token_usage, Some(false));
     assert_eq!(snapshot.resolved.workspace.show_sticky_prompt, Some(false));
 
-    test.client.rpc(None, UpdateSettings::portable(
-        SettingScope::Workspace, snapshot.revision, PortableSettings::default()
-    )).await?;
+    test.client
+        .rpc(
+            None,
+            UpdateSettings::portable(
+                SettingScope::Workspace,
+                snapshot.revision,
+                PortableSettings::default(),
+            ),
+        )
+        .await?;
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     assert_eq!(snapshot.desired.show_token_usage, Some(true));
     assert_eq!(snapshot.desired.show_sticky_prompt, Some(false));
-    let next = test.client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
+    let next = test
+        .client
+        .rpc(Some(&test.session), NewSessionRequest::default())
+        .await?;
     assert!(next.permission_state.lsp_tools.running);
 
-    test.client.rpc(None, UpdateSettings::portable(
-        SettingScope::User, snapshot.revision, PortableSettings {
-            lsp_tools: Some(false),
-            subagent_tools: Some(false),
-            ..snapshot.layers.user
-        },
-    )).await?;
-    let disabled = test.client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
+    test.client
+        .rpc(
+            None,
+            UpdateSettings::portable(
+                SettingScope::User,
+                snapshot.revision,
+                PortableSettings {
+                    lsp_tools: Some(false),
+                    subagent_tools: Some(false),
+                    ..snapshot.layers.user
+                },
+            ),
+        )
+        .await?;
+    let disabled = test
+        .client
+        .rpc(Some(&test.session), NewSessionRequest::default())
+        .await?;
     assert!(!disabled.permission_state.lsp_tools.running);
     let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
     assert_eq!(snapshot.desired.subagent_tools, Some(false));
@@ -456,7 +543,10 @@ async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Res
         .await?
         .settings()?;
     assert_eq!(settings.layers.session.auto_scroll_timeline, Some(false));
-    let sibling = test.client.rpc(session, NewSessionRequest::default()).await?;
+    let sibling = test
+        .client
+        .rpc(session, NewSessionRequest::default())
+        .await?;
     assert!(sibling.auto_scroll_timeline);
     test.shutdown().await
 }

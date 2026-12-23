@@ -2,7 +2,7 @@
 use super::step;
 use crate::client::Client;
 use forge_harness::error::Result;
-use forge_harness::provider::mock_response::{MockReply, MockResponseCommand};
+use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_provider_api::testing::{
     TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
 };

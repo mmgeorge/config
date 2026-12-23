@@ -44,14 +44,12 @@ end
 local function toggle_fold(review, on_projected)
   local view = review.owner.current_view()
   if not view then return end
-  if require("forge.draft_comments").toggle_thread_fold(review.buf, view.window) then return end
+  if require("forge.views.review.draft_comments").toggle_thread_fold(review.buf, view.window) then return end
   require("forge.nodes").toggle_heading(review.owner.replica, view.window, {
     on_projected = on_projected,
   })
 end
 
----@param review table
----@param focus_win? integer the window in the return tab to focus instead of the one the review left
 ---Show `review_buffer` in a new tab page whose window draws no number, sign, fold, or status
 ---column, and return that window. `tabnew` copies the window it runs in, usually a Harness transcript
 ---or composer whose columns belong to that view, and showing a buffer again restores the columns of
@@ -199,7 +197,7 @@ end
 local function action(review, name)
   if name == "open" or name == "jump_entity" then
     if require("forge.shared.inline_thread").jump(review.win) then return end
-    local destination = require("forge.draft_comments").link_at_cursor(review.win)
+    local destination = require("forge.views.review.draft_comments").link_at_cursor(review.win)
     if destination then
       require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), destination)
       return
@@ -538,7 +536,7 @@ function M.open(plan, options)
       previous.win = vim.api.nvim_get_current_win()
       previous.tab = vim.api.nvim_get_current_tabpage()
       previous.owner.refresh_views()
-      if not window then require("forge.draft_comments").fold_all_threads(previous.buf) end
+      if not window then require("forge.views.review.draft_comments").fold_all_threads(previous.buf) end
       refresh_winbar(previous)
       if options and options.target then previous.owner.reveal_feedback(options.target) end
       return
@@ -681,6 +679,24 @@ function M.report_pending_review(plan)
   if #lines == 0 then return end
   notifications.warn(("Plan revision %d did not receive these review items, which stay pending and go with your next"
     .. " message or decision:\n%s"):format(plan.model_revision, table.concat(lines, "\n")), "ForgePlanReview")
+end
+
+---Open one artifact's review, or explain why a plan still being drafted has none yet.
+---@param state table
+---@param artifact { id: string, state?: string }
+---@param revision? integer
+---@param target? ForgePlanReviewJump
+function M.open_artifact(state, artifact, revision, target)
+  if artifact.state == "generating" or artifact.state == "configuring_checks" then
+    notifications.info("This plan is still being drafted; it opens once a revision is submitted", "Harness artifact")
+    return
+  end
+  local session_id, generation = state.session.id, client.host_get_generation()
+  rpc.session.plan_get(session_id, { plan_id = artifact.id, revision = revision }, function(plan, failure)
+    if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
+    if failure then notifications.error(failure, "Harness artifact") return end
+    M.open(plan, target and { target = target } or nil)
+  end)
 end
 
 return M

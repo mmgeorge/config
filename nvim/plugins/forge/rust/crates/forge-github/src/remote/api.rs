@@ -14,7 +14,10 @@ use super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
 };
 use crate::error::RequestNotSent;
-use crate::model::{ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, ProjectValue, ProjectValueKind, SyncScope};
+use crate::model::{
+    ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, ProjectValue,
+    ProjectValueKind, SyncScope,
+};
 use crate::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
@@ -313,7 +316,9 @@ impl<T> GraphConnection<T> {
             return Ok(None);
         }
         match &self.page_info.end_cursor {
-            Some(cursor) if !cursor.is_empty() && !self.nodes.is_empty() => Ok(Some(cursor.clone())),
+            Some(cursor) if !cursor.is_empty() && !self.nodes.is_empty() => {
+                Ok(Some(cursor.clone()))
+            }
             _ => Err(RemoteFailure {
                 source: None,
                 kind: RemoteFailureKind::InvalidResponse,
@@ -401,12 +406,28 @@ struct IndexedField {
 #[derive(Deserialize)]
 #[serde(tag = "__typename")]
 enum IndexedValue {
-    ProjectV2ItemFieldTextValue { text: String },
-    ProjectV2ItemFieldNumberValue { number: f64 },
-    ProjectV2ItemFieldDateValue { date: String },
-    ProjectV2ItemFieldSingleSelectValue { #[serde(rename = "optionId")] id: String, name: String },
-    ProjectV2ItemFieldIterationValue { #[serde(rename = "iterationId")] id: String, title: String },
-    ProjectV2ItemFieldMultiSelectValue { options: Vec<FieldIdentity> },
+    ProjectV2ItemFieldTextValue {
+        text: String,
+    },
+    ProjectV2ItemFieldNumberValue {
+        number: f64,
+    },
+    ProjectV2ItemFieldDateValue {
+        date: String,
+    },
+    ProjectV2ItemFieldSingleSelectValue {
+        #[serde(rename = "optionId")]
+        id: String,
+        name: String,
+    },
+    ProjectV2ItemFieldIterationValue {
+        #[serde(rename = "iterationId")]
+        id: String,
+        title: String,
+    },
+    ProjectV2ItemFieldMultiSelectValue {
+        options: Vec<FieldIdentity>,
+    },
     #[serde(other)]
     Other,
 }
@@ -414,9 +435,13 @@ enum IndexedValue {
 impl IndexedField {
     fn append(&self, fields: &mut Vec<ProjectValue>) {
         let Some(field) = &self.field else { return };
-        let mut add = |kind| fields.push(ProjectValue {
-            name: field.name.clone(), id: field.id.clone(), kind,
-        });
+        let mut add = |kind| {
+            fields.push(ProjectValue {
+                name: field.name.clone(),
+                id: field.id.clone(),
+                kind,
+            })
+        };
         use IndexedValue::*;
         use ProjectValueKind::*;
         match &self.value {
@@ -424,14 +449,19 @@ impl IndexedField {
             ProjectV2ItemFieldNumberValue { number } => add(Number(*number)),
             ProjectV2ItemFieldDateValue { date } => add(Date(date.clone())),
             ProjectV2ItemFieldSingleSelectValue { id, name } => add(SingleSelect {
-                id: id.clone(), name: name.clone(),
+                id: id.clone(),
+                name: name.clone(),
             }),
             ProjectV2ItemFieldIterationValue { id, title } => add(Iteration {
-                id: id.clone(), name: title.clone(),
+                id: id.clone(),
+                name: title.clone(),
             }),
             ProjectV2ItemFieldMultiSelectValue { options } => {
                 for option in options {
-                    add(MultiSelect { id: option.id.clone(), name: option.name.clone() });
+                    add(MultiSelect {
+                        id: option.id.clone(),
+                        name: option.name.clone(),
+                    });
                 }
             }
             Other => {}
@@ -454,9 +484,21 @@ impl GraphIssue {
     fn metadata(&self) -> Option<IssueMetadata> {
         let mut metadata = IssueMetadata {
             node_id: self.id.clone()?,
-            author: self.author.as_ref().map(|a| a.login.clone()).unwrap_or_default(),
-            milestone: self.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
-            issue_type: self.issue_type.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+            author: self
+                .author
+                .as_ref()
+                .map(|a| a.login.clone())
+                .unwrap_or_default(),
+            milestone: self
+                .milestone
+                .as_ref()
+                .map(|m| m.title.clone())
+                .unwrap_or_default(),
+            issue_type: self
+                .issue_type
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_default(),
             body_edited: self.last_edited_at.is_some(),
             comments_count: self.comments.as_ref().map_or(0, |c| c.total_count),
             state_reason: self.state_reason.clone(),
@@ -471,14 +513,20 @@ impl GraphIssue {
             for item in &items.nodes {
                 let project = &item.project;
                 if let Some(owner) = &project.owner {
-                    metadata.projects.push(format!("{}/{}", owner.login, project.number));
+                    metadata
+                        .projects
+                        .push(format!("{}/{}", owner.login, project.number));
                     let mut fields = Vec::new();
                     for field in &item.field_values.nodes {
                         field.append(&mut fields);
                     }
                     metadata.memberships.push(crate::model::IssueProject {
-                        item_id: item.id.clone(), project_id: project.id.clone(), owner: owner.login.clone(),
-                        number: project.number, title: project.title.clone(), fields,
+                        item_id: item.id.clone(),
+                        project_id: project.id.clone(),
+                        owner: owner.login.clone(),
+                        number: project.number,
+                        title: project.title.clone(),
+                        fields,
                     });
                 }
                 metadata.project_titles.push(project.title.clone());
@@ -487,7 +535,6 @@ impl GraphIssue {
         Some(metadata)
     }
 }
-
 
 #[derive(Deserialize)]
 struct GraphFailure {
@@ -802,7 +849,10 @@ impl GithubClient {
                     include_closed: request.include_closed,
                 },
             };
-            let response = match self.send(ApiRequest::graphql(hostname, &payload), Ok).await? {
+            let response = match self
+                .send(ApiRequest::graphql(hostname, &payload), Ok)
+                .await?
+            {
                 Ok(response) => response,
                 Err(error) => return Ok(Err(error)),
             };
@@ -848,13 +898,11 @@ async fn decode_page(
         kind: RemoteFailureKind::InvalidResponse,
         message: "GitHub returned no GraphQL data".into(),
     })?;
-    let connection = data
-        .repository
-        .ok_or_else(|| RemoteFailure {
-            source: None,
-            kind: RemoteFailureKind::NotFound,
-            message: "GitHub returned no repository".into(),
-        })?;
+    let connection = data.repository.ok_or_else(|| RemoteFailure {
+        source: None,
+        kind: RemoteFailureKind::NotFound,
+        message: "GitHub returned no repository".into(),
+    })?;
     let mut open = connection.open_issues;
     let closed = connection.closed_issues;
     if open.is_some() != request.include_open || closed.is_some() != request.include_closed {
@@ -864,26 +912,57 @@ async fn decode_page(
             message: "GitHub returned incomplete issue connections".into(),
         });
     }
-    let next_cursor = open.as_ref().map(GraphConnection::next_cursor).transpose()?.flatten();
-    let next_closed_cursor = closed.as_ref().map(GraphConnection::next_cursor).transpose()?.flatten();
-    let total_count = open.as_ref().map(|page| {
-        page.total_count + closed.as_ref().map_or(0, |page| page.total_count)
-    });
+    let next_cursor = open
+        .as_ref()
+        .map(GraphConnection::next_cursor)
+        .transpose()?
+        .flatten();
+    let next_closed_cursor = closed
+        .as_ref()
+        .map(GraphConnection::next_cursor)
+        .transpose()?
+        .flatten();
+    let total_count = open
+        .as_ref()
+        .map(|page| page.total_count + closed.as_ref().map_or(0, |page| page.total_count));
     for issue in open.iter_mut().flat_map(|page| &mut page.nodes) {
         let Some(id) = issue.id.as_deref() else {
             return Err(RemoteFailure {
-                source: None, kind: RemoteFailureKind::InvalidResponse,
+                source: None,
+                kind: RemoteFailureKind::InvalidResponse,
                 message: "Missing issue node ID".into(),
             });
         };
-        client.complete_connection(hostname, id, "Issue", "labels", "name color description", &mut issue.labels).await?;
+        client
+            .complete_connection(
+                hostname,
+                id,
+                "Issue",
+                "labels",
+                "name color description",
+                &mut issue.labels,
+            )
+            .await?;
         if let Some(users) = &mut issue.assignees {
-            client.complete_connection(hostname, id, "Issue", "assignees", "login", users).await?;
+            client
+                .complete_connection(hostname, id, "Issue", "assignees", "login", users)
+                .await?;
         }
         if let Some(items) = &mut issue.project_items {
-            client.complete_connection(hostname, id, "Issue", "projectItems", project, items).await?;
+            client
+                .complete_connection(hostname, id, "Issue", "projectItems", project, items)
+                .await?;
             for item in &mut items.nodes {
-                client.complete_connection(hostname, &item.id, "ProjectV2Item", "fieldValues", fields, &mut item.field_values).await?;
+                client
+                    .complete_connection(
+                        hostname,
+                        &item.id,
+                        "ProjectV2Item",
+                        "fieldValues",
+                        fields,
+                        &mut item.field_values,
+                    )
+                    .await?;
             }
         }
     }

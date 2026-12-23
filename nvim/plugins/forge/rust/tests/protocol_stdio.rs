@@ -6,10 +6,8 @@ use forge::rpc::{
     VersionMismatch,
 };
 use forge_buffer::{identity::BlockId, width::WidthProfile};
-use forge_harness::{
-    protocol::input::GetState,
-    provider::mock_response::{MockReply, MockResponseCommand},
-};
+use forge_harness::protocol::input::GetState;
+use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_protocol::{
     RpcRequest,
     message::{Message, Response},

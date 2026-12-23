@@ -22,12 +22,10 @@ use forge_exchange::{
     test_support::{check_run, command_check},
     timeline::TimelineOwner,
 };
-use forge_harness::buffer::identity::DisplayRegistry;
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    buffer::projection::{TranscriptAction, project},
-    timeline::TimelineEntry,
-};
+use forge_harness::session::presentation::identity::DisplayRegistry;
+use forge_harness::session::presentation::projection::{TranscriptAction, project};
+use forge_harness::session::updates::TimelineEntry;
 use forge_transcript::checks::summary::check_summary;
 use std::collections::HashMap;
 
@@ -122,7 +120,7 @@ fn summaries_count_definitions_cases_and_runs_independently() -> Result<()> {
     );
     assert!(!text.contains("attempt"), "{text}");
     run.commands[5].state = CheckState::Failed;
-    if let Some(forge_harness::checks::adapter::AdapterResult::Tests(result)) =
+    if let Some(forge_harness::session::checks::adapter::AdapterResult::Tests(result)) =
         &mut run.commands[5].result
     {
         result.cases[0].status = Some(CaseStatus::Failed);
@@ -277,7 +275,7 @@ fn plan_completion_is_one_row_after_the_response() -> Result<()> {
         }
         .into(),
     );
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Complete, 5)?;
+    exchange.finish(forge_harness::session::ExchangeOutcome::Complete, 5)?;
     let rows = project_rows(&TimelineEntry::Exchange {
         id: exchange.id.clone(),
         created_at_ms: 0,
@@ -542,7 +540,7 @@ fn format_results_preserve_file_details_after_restore() -> Result<()> {
 /// Expand one capped log from the live capture.
 #[test]
 fn structured_stdout_renders_lazily_in_one_capped_log() -> Result<()> {
-    use forge_harness::checks::adapter::OutputFormat;
+    use forge_harness::session::checks::adapter::OutputFormat;
     let (entry, capture) = live_log()?;
     let mut registry = DisplayRegistry::default();
     let (_, legacy) = expand_log(&entry, &mut registry)?;
@@ -718,7 +716,7 @@ fn same_named_suites_retain_distinct_case_parents_after_history_reordering() -> 
     );
     let other = containing(&projected, "other failure · Failed")?;
     assert_ne!(parent(other)?, parent_id);
-    let Some(forge_harness::checks::adapter::AdapterResult::Tests(tests)) =
+    let Some(forge_harness::session::checks::adapter::AdapterResult::Tests(tests)) =
         &mut run.commands[0].result
     else {
         panic!("test results missing")
@@ -1173,7 +1171,7 @@ fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
 
 fn exchange_rows() -> Result<String> {
     let mut exchange = super::super::running_exchange("implement", "Implement")?;
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Complete, 2)?;
+    exchange.finish(forge_harness::session::ExchangeOutcome::Complete, 2)?;
     let command = |id: &str, category, selected: bool, error: &str| {
         let mut command = selected_command(id, id, id, category, CheckState::Skipped, 0..0);
         command.command = "fixture".into();
@@ -1213,7 +1211,7 @@ fn exchange_rows() -> Result<String> {
 }
 
 fn record_passing_check(
-    exchange: &mut forge_harness::exchange::Exchange,
+    exchange: &mut forge_harness::session::Exchange,
     started_at_ms: i64,
 ) -> Result<()> {
     let run = recorded_run(
@@ -1226,7 +1224,7 @@ fn record_passing_check(
     exchange.record_check(run).map(drop).map_err(Into::into)
 }
 
-fn rows_of(exchange: forge_harness::exchange::Exchange) -> Result<Vec<String>> {
+fn rows_of(exchange: forge_harness::session::Exchange) -> Result<Vec<String>> {
     project_rows_expanded(&TimelineEntry::Exchange {
         id: exchange.id.clone(),
         created_at_ms: 0,
@@ -1264,7 +1262,7 @@ fn project_rows_expanded(entry: &TimelineEntry) -> forge_harness::error::Result<
             false,
             &expansion,
             &HashMap::new(),
-            &mut forge_harness::buffer::identity::DisplayRegistry::default(),
+            &mut forge_harness::session::presentation::identity::DisplayRegistry::default(),
         )?;
         let opened = expansion.len();
         for node in projected

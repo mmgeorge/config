@@ -5,9 +5,9 @@
 use std::{hint::black_box, path::Path, time::Instant};
 
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    session::state_machine::SessionPhase, storage::SqliteStore, timeline::stream::TimelineStream,
-};
+use forge_harness::history::SqliteStore;
+use forge_harness::session::state_machine::SessionPhase;
+use forge_harness::session::updates::stream::TimelineStream;
 
 const SAMPLE_COUNT: usize = 5;
 
@@ -24,9 +24,9 @@ fn main() -> Result<()> {
         .nth(3)
         .context("expected a Forge history database path")?;
     forge_harness::error::ensure!(
-        forge_harness::storage::state::database(data_root) == database,
+        forge_harness::history::state::database(data_root) == database,
         "expected the current Forge history database at state/v{}/harness.sqlite3",
-        forge_harness::storage::state::VERSION,
+        forge_harness::history::state::VERSION,
     );
     let source = SqliteStore::read_only(data_root)?;
     let exchange = source
@@ -39,7 +39,7 @@ fn main() -> Result<()> {
     })?;
     measure("parse_exchange", || {
         Ok(black_box(serde_json::from_str::<
-            forge_harness::exchange::Exchange,
+            forge_harness::session::Exchange,
         >(&encoded)?))
     })?;
     measure("load_exchange", || {

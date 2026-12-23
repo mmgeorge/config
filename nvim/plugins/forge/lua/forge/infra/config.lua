@@ -296,7 +296,7 @@ M.defaults = {
     linters = { SpellCheck = true, SentenceCapitalization = false, SpelledNumbers = false, OkToOkay = false },
   } },
   text_correction = { enabled = true, language = "en-US", terminology = {}, project_terms = {},
-    wordlist = require("forge.text.wordlist").default_path },
+    wordlist = require("forge.infra.user_config").spell_wordlist },
   status_buffer_name = "Status",
   status_open_target = "buffer",
   pr_buffer_name = "ForgePR",

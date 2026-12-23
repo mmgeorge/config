@@ -1,6 +1,6 @@
 use super::{history::undo, settled};
 use forge_harness::error::{Context, Result};
-use forge_harness::{exchange::HistoryDisposition, session::SessionStore};
+use forge_harness::session::HistoryDisposition;
 use serde::Deserialize;
 
 /// Undo rewinds native history without replaying the retained exchange into the next prompt.
@@ -155,7 +155,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     assert_eq!(exchanges[0].id, running[0].id);
     assert_eq!(
         exchanges[0].state,
-        forge_harness::exchange::ExchangeState::Cancelled
+        forge_harness::session::ExchangeState::Cancelled
     );
     reopened.shutdown().await
 }

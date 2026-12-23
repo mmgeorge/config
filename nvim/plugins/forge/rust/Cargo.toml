@@ -16,13 +16,12 @@ members = [
   "crates/forge-diff-view",
   "crates/forge-exchange",
   "crates/forge-git",
-  "crates/forge-git-status",
+  "crates/forge-status",
   "crates/forge-github",
-  "crates/forge-github-issues",
-  "crates/forge-github-review",
+  "crates/forge-github-documents",
   "crates/forge-harness",
   "crates/forge-harness-service",
-  "crates/forge-harness-storage",
+  "crates/forge-history",
   "crates/forge-host",
   "crates/forge-markdown",
   "crates/forge-permissions",
@@ -33,7 +32,7 @@ members = [
   "crates/forge-provider-antigravity",
   "crates/forge-provider-antigravity/definition",
   "crates/forge-provider-api",
-  "crates/forge-provider-bridge",
+  "crates/forge-provider-bindings",
   "crates/forge-provider-claude",
   "crates/forge-provider-claude/definition",
   "crates/forge-provider-codex",
@@ -44,11 +43,11 @@ members = [
   "crates/forge-provider-runtime",
   "crates/forge-providers",
   "crates/forge-rpc-policy",
-  "crates/forge-session-view",
+  "crates/forge-timeline",
   "crates/forge-shell",
   "crates/forge-source-view",
   "crates/forge-spelling",
-  "crates/forge-stream",
+  "crates/forge-output",
   "crates/forge-syntax",
   "crates/forge-thread-identity",
   "crates/forge-test",
@@ -80,13 +79,12 @@ forge-diff = { path = "crates/forge-diff" }
 forge-diff-view = { path = "crates/forge-diff-view" }
 forge-exchange = { path = "crates/forge-exchange" }
 forge-git = { path = "crates/forge-git" }
-forge-git-status = { path = "crates/forge-git-status" }
+forge-status = { path = "crates/forge-status" }
 forge-github = { path = "crates/forge-github" }
-forge-github-issues = { path = "crates/forge-github-issues" }
-forge-github-review = { path = "crates/forge-github-review" }
+forge-github-documents = { path = "crates/forge-github-documents" }
 forge-harness = { path = "crates/forge-harness" }
 forge-harness-service = { path = "crates/forge-harness-service" }
-forge-harness-storage = { path = "crates/forge-harness-storage" }
+forge-history = { path = "crates/forge-history" }
 forge-host = { path = "crates/forge-host" }
 forge-markdown = { path = "crates/forge-markdown" }
 forge-permissions = { path = "crates/forge-permissions" }
@@ -97,7 +95,7 @@ forge-protocol = { path = "crates/forge-protocol" }
 forge-provider-antigravity = { path = "crates/forge-provider-antigravity" }
 forge-provider-antigravity-definition = { path = "crates/forge-provider-antigravity/definition" }
 forge-provider-api = { path = "crates/forge-provider-api" }
-forge-provider-bridge = { path = "crates/forge-provider-bridge" }
+forge-provider-bindings = { path = "crates/forge-provider-bindings" }
 forge-provider-claude = { path = "crates/forge-provider-claude" }
 forge-provider-claude-definition = { path = "crates/forge-provider-claude/definition" }
 forge-provider-codex = { path = "crates/forge-provider-codex" }
@@ -108,11 +106,11 @@ forge-provider-mock = { path = "crates/forge-provider-mock" }
 forge-provider-runtime = { path = "crates/forge-provider-runtime" }
 forge-providers = { path = "crates/forge-providers" }
 forge-rpc-policy = { path = "crates/forge-rpc-policy" }
-forge-session-view = { path = "crates/forge-session-view" }
+forge-timeline = { path = "crates/forge-timeline" }
 forge-shell = { path = "crates/forge-shell" }
 forge-source-view = { path = "crates/forge-source-view" }
 forge-spelling = { path = "crates/forge-spelling" }
-forge-stream = { path = "crates/forge-stream" }
+forge-output = { path = "crates/forge-output" }
 forge-syntax = { path = "crates/forge-syntax" }
 forge-thread-identity = { path = "crates/forge-thread-identity" }
 forge-test = { path = "crates/forge-test" }
@@ -260,10 +258,10 @@ opt-level = 2
 [profile.dev.package.forge-git]
 opt-level = 2
 
-[profile.dev.package.forge-git-status]
+[profile.dev.package.forge-status]
 opt-level = 2
 
-[profile.dev.package.forge-github-review]
+[profile.dev.package.forge-github-documents]
 opt-level = 2
 
 [profile.dev.package.forge-protocol]

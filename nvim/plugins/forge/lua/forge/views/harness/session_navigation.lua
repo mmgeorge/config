@@ -12,8 +12,6 @@ local saved_transcript = require("forge.views.harness.saved_transcript")
 local group = vim.api.nvim_create_augroup("ForgeHarnessSessionNavigation", { clear = false })
 local pending_sequence = 0
 
----@type table<string, ForgeHarnessPresentationState>
-local state_by_session_id = {}
 ---@type table<integer, ForgeHarnessPresentationState>
 local state_by_buffer = {}
 
@@ -128,11 +126,9 @@ end
 ---@param session_id string
 local function register(state, session_id)
   local previous_session_id = state.session and state.session.id
-  if previous_session_id and state_by_session_id[previous_session_id] == state then
-    state_by_session_id[previous_session_id] = nil
+  if previous_session_id and session.harness_by_id[previous_session_id] == state then
     session.harness_by_id[previous_session_id] = nil
   end
-  state_by_session_id[session_id] = state
   session.register_harness(session_id, state)
   layout.rename_session_buffers(state.transcript_buf, state.composer_buf, session_id)
 end
@@ -240,12 +236,10 @@ end
 function M.session_deleted(session_id)
   session.deactivate_session(session_id)
   local deleted_state_set = {}
-  if state_by_session_id[session_id] then deleted_state_set[state_by_session_id[session_id]] = true end
   if session.harness_by_id[session_id] then deleted_state_set[session.harness_by_id[session_id]] = true end
   for _, state in pairs(state_by_buffer) do
     if state.session and state.session.id == session_id then deleted_state_set[state] = true end
   end
-  state_by_session_id[session_id] = nil
   session.harness_by_id[session_id] = nil
   for state in pairs(deleted_state_set) do discard_view(state) end
   session_visits.forget(session_id)
@@ -255,7 +249,7 @@ end
 ---Forget deleted session identities while retaining unsent composer text.
 function M.history_clear()
   session.deactivate_session()
-  for _, state in pairs(state_by_session_id) do
+  for _, state in pairs(session.harness_by_id) do
     detach_session(state)
     state.session, state.client, state.input = nil, nil, nil
     state.ready, state.timeline, state.queue = false, {}, {}
@@ -268,7 +262,6 @@ function M.history_clear()
       vim.bo[buffer].modifiable = false
     end
   end
-  state_by_session_id = {}
   session.harness_by_id = {}
   session_visits.forget()
   require("forge.views.harness.tabline").refresh()
@@ -532,7 +525,7 @@ end
 ---@param runtime_epoch? string
 ---@param dismiss_picker fun(state: ForgeHarnessPresentationState)
 function M.session_stopped(session_id, runtime_epoch, dismiss_picker)
-  local state = state_by_session_id[session_id] or session.harness_by_id[session_id]
+  local state = session.harness_by_id[session_id]
   if not state or (runtime_epoch and state.runtime_epoch and state.runtime_epoch ~= runtime_epoch) then return end
   session.deactivate_session(session_id)
   state.host_error = "Session stopped"
@@ -544,7 +537,7 @@ function M.session_stopped(session_id, runtime_epoch, dismiss_picker)
   local rebuild = state.pending_rebuild
   local transcript_win = rebuild and rebuild.transcript_win or state.transcript_win
   if rebuild then abandon_rebuild(state, rebuild, true) end
-  for _, source in pairs(state_by_session_id) do
+  for _, source in pairs(session.harness_by_id) do
     local switch = source.pending_switch
     if switch and switch.target == state then
       tab = switch.previous_tab
@@ -581,7 +574,7 @@ function M.activate(result, options)
     notifications.error("Harness session activation returned no session", "ForgeHarness")
     return
   end
-  local existing = state_by_session_id[next_session.id]
+  local existing = session.harness_by_id[next_session.id]
   local requesting_state = options.source_state or session.harness
   if options.open_mode == "current" and not options.state and existing ~= requesting_state
     and valid_view(requesting_state) and requesting_state.composer_win
@@ -728,7 +721,7 @@ function M.open_fork(result, pending, source_state)
     return nil
   end
   local source_session_id = source_state and source_state.session and source_state.session.id
-  if source_state and source_session_id and state_by_session_id[source_session_id] ~= source_state then
+  if source_state and source_session_id and session.harness_by_id[source_session_id] ~= source_state then
     register(source_state, source_session_id)
   end
   if not valid_view(pending.state) then return nil end
@@ -805,7 +798,7 @@ function M.fail_pending(pending, message, title)
   local state, source_state = pending.state, pending.source_state
   local displayed = valid_view(state) and vim.api.nvim_get_current_tabpage() == state.timeline_tab
   if valid_view(state) and state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf) then
-    local draft = require("forge.views.harness.attachment").capture(state.composer_buf)
+    local draft = require("forge.shared.prompt.attachment").capture(state.composer_buf)
     if vim.trim(draft.text) ~= "" or #draft.attachments > 0 then
       state.start_failure = message
       controller().render(state)
@@ -832,7 +825,7 @@ end
 ---@param session_id string
 ---@return boolean
 function M.is_open(session_id)
-  local state = state_by_session_id[session_id] or session.harness_by_id[session_id]
+  local state = session.harness_by_id[session_id]
   return valid_view(state) and true or saved_navigation.find(session_id) ~= nil
 end
 
@@ -840,7 +833,7 @@ end
 ---@param options? ForgeHarnessSessionResume
 function M.resume(session_id, options)
   local startup = require("forge.harness_startup_log").begin({ operation = "resume", session_id = session_id })
-  local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
+  local existing = session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
   local reopen = existing and (existing.startup_failure ~= nil
@@ -956,7 +949,7 @@ function M.open_parent(session_id)
       vim.api.nvim_set_current_win(window)
     end,
     on_failed = function(failure)
-      local parent = state_by_session_id[session_id]
+      local parent = session.harness_by_id[session_id]
       if parent and parent.timeline_tab == vim.api.nvim_get_current_tabpage() and at_source() then
         vim.api.nvim_set_current_win(source)
       end
@@ -967,7 +960,7 @@ end
 
 ---@return table<string, ForgeHarnessPresentationState>, table<integer, ForgeHarnessPresentationState>
 function M._registry_for_test()
-  return state_by_session_id, state_by_buffer
+  return session.harness_by_id, state_by_buffer
 end
 
 return M

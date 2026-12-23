@@ -5,11 +5,9 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    buffer::session::SessionPresentation,
-    session::state_machine::{SessionPhase, WorkflowActivity},
-    timeline::TimelineEntry,
-};
+use forge_harness::session::presentation::session::SessionPresentation;
+use forge_harness::session::state_machine::{SessionPhase, WorkflowActivity};
+use forge_harness::session::updates::TimelineEntry;
 
 /// Mark the predicted hand-off so the editor can tell it from ordinary work.
 ///
@@ -50,7 +48,7 @@ fn phase_status(status: SessionPhase) -> Result<forge_buffer::block::BufferBlock
     let mut owner = SessionPresentation::new("session".into());
     owner.initialize_with_status(
         Vec::new(),
-        Some(forge_harness::timeline::StatusState {
+        Some(forge_harness::session::updates::StatusState {
             id: "status".into(),
             status,
             status_thoughts: false,

@@ -4,7 +4,7 @@ local agent_catalog = require("forge.views.harness.agent_catalog")
 local agent_summary = require("forge.render.harness.agent_summary")
 local config = require("forge.infra.config")
 local picker = require("forge.views.picker")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 
 local active = nil
 ---@param instance table

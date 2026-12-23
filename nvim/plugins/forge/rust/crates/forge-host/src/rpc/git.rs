@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Context, Result, ensure};
-use crate::runtime::ForgeRuntime;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_git::command::{CommandProgress, CommandStream};
 use forge_git::mutation::OperationId;
@@ -119,7 +118,9 @@ struct Cancellation {
 }
 
 pub(crate) async fn request(
-    host: &ForgeRuntime,
+    repositories: &forge_git::store::RepositoryStore,
+    writer: &forge_git::writer::GitWriteService,
+    prepared: &forge_git::prepared::PreparedWrites,
     request: WriteRequest,
     request_id: u64,
     sink: &MessageSender,
@@ -128,20 +129,18 @@ pub(crate) async fn request(
         WriteRequest::Trace { after } => Ok(Response::success(
             request_id,
             Trace {
-                host_id: &host.prepared.epoch,
-                trace: host.repositories.writes.trace(after),
+                host_id: &prepared.epoch,
+                trace: repositories.writes.trace(after),
             },
         )?),
         WriteRequest::Prepare { workspace, action } => {
-            let prepared = host
-                .prepared
-                .prepare(&host.writer, workspace, action.into_action())
+            let intent = prepared
+                .prepare(writer, workspace, action.into_action())
                 .await?;
-            Ok(Response::success(request_id, prepared)?)
+            Ok(Response::success(request_id, intent)?)
         }
         WriteRequest::Submit { intent } => {
-            let mut intent = host
-                .prepared
+            let mut intent = prepared
                 .take(&intent)
                 .context("prepared Git intent is absent or belongs to another host")?;
             let sink = sink.clone();
@@ -172,11 +171,11 @@ pub(crate) async fn request(
                     Ok(())
                 })
             }));
-            let outcome = host.writer.submit(intent)?.finish().await?;
+            let outcome = writer.submit(intent)?.finish().await?;
             Ok(Response::success(request_id, receipt(&outcome))?)
         }
         WriteRequest::Acknowledge { operation_id } => {
-            host.writer
+            writer
                 .acknowledge(OperationId::from_value(operation_id)?)
                 .context("Git operation has no adoptable receipt")?;
             Ok(Response::success(
@@ -193,10 +192,11 @@ pub(crate) async fn request(
                 "cancel requires exactly one intent or operation identity"
             );
             if let Some(intent) = intent {
-                host.prepared.take(&intent)
+                prepared
+                    .take(&intent)
                     .context("prepared Git intent is absent")?;
             } else if let Some(operation_id) = operation_id {
-                host.repositories
+                repositories
                     .writes
                     .cancel(OperationId::from_value(operation_id)?)?;
             }

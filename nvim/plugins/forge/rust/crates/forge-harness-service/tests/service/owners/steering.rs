@@ -1,8 +1,8 @@
 //! Preserve pending steering across root interrupts and recover only proven-unsent drafts.
 use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, settled};
-use forge_harness::exchange::ExchangeState;
 use forge_harness::protocol::configuration::ConfigurationState;
 use forge_harness::protocol::input::InterruptTurn;
+use forge_harness::session::ExchangeState;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{call_tool, held_provider, native_result, wait_gate};
 use std::sync::{Arc, atomic::Ordering};
@@ -248,32 +248,48 @@ async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
     let (native, mut turns) = held_provider(descriptor());
     let (send_receipt, mut receipts) = tokio::sync::mpsc::unbounded_channel();
     native.with_steering(move |request| {
-        send_receipt.send(request.delivery.receipt().cloned()).unwrap();
+        send_receipt
+            .send(request.delivery.receipt().cloned())
+            .unwrap();
         async { Err(forge_provider_api::ProviderError::MutationUnconfirmed) }
     });
     providers.session(native.with_models(vec![forge_test::model("mock-model")]));
     let mut test = forge_test::Test::new().provider(providers).await?;
     let session = &test.session;
-    test.client.submit(session, "bird-count", "Count the finches").await?;
+    test.client
+        .submit(session, "bird-count", "Count the finches")
+        .await?;
     let _opening = turns.recv().await.context("opening missing")?;
-    test.client.submit(session, "correction", "Include the marsh").await?;
-    let receipt = receipts.recv().await.flatten().context("steering receipt missing")?;
-    test.client.wait_for_event::<InputUpdate>(|_, update| {
-        update.upsert.iter().any(|message| {
-            message.id == "correction" && message.delivery() == InputDelivery::Failed
+    test.client
+        .submit(session, "correction", "Include the marsh")
+        .await?;
+    let receipt = receipts
+        .recv()
+        .await
+        .flatten()
+        .context("steering receipt missing")?;
+    test.client
+        .wait_for_event::<InputUpdate>(|_, update| {
+            update.upsert.iter().any(|message| {
+                message.id == "correction" && message.delivery() == InputDelivery::Failed
+            })
         })
-    }).await?;
+        .await?;
 
     receipt.record_accepted(None).await?;
-    test.client.wait_for_event::<InputUpdate>(|_, update| {
-        update.removed.iter().any(|id| id == "correction")
-            || update.upsert.iter().any(|message| {
-                message.id == "correction" && message.delivery() == InputDelivery::Accepted
-            })
-    }).await?;
+    test.client
+        .wait_for_event::<InputUpdate>(|_, update| {
+            update.removed.iter().any(|id| id == "correction")
+                || update.upsert.iter().any(|message| {
+                    message.id == "correction" && message.delivery() == InputDelivery::Accepted
+                })
+        })
+        .await?;
     let failed = settled(&test.store, session, 1).await?;
     assert_eq!(failed[0].state(), ExchangeState::Failed);
-    test.client.submit(session, "next", "Describe the habitat").await?;
+    test.client
+        .submit(session, "next", "Describe the habitat")
+        .await?;
     let next = turns.recv().await.context("successor missing")?;
     next.finish(super::normal_completion())?;
     let exchanges = settled(&test.store, session, 2).await?;
@@ -400,6 +416,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     use forge_protocol::RpcRequest;
     let first = service.dispatch(
         Some(session.to_owned()),
+        forge_harness::protocol::RuntimeMethod::SessionInputApply,
         ApplyInput::submit("before interrupt", "before interrupt", InputIntent::Auto)
             .into_request(45)?,
         &sink,
@@ -577,7 +594,7 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
             .is_some_and(|input| input.consumption.is_consumed())
     );
     assert_eq!(history[0].node_list.iter().filter(|node| {
-        matches!(node, forge_harness::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "echoed-steer")
+        matches!(node, forge_harness::session::ExchangeNode::ExchangeInput { prompt } if prompt.id == "echoed-steer")
     }).count(),1);
     test.shutdown().await
 }

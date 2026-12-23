@@ -86,7 +86,7 @@ mod tests {
     /// columns, and plain rows produce none.
     #[tokio::test]
     async fn source_style_marks_rendered_markdown_at_source_columns() -> Result<()> {
-        let host = crate::runtime::ForgeRuntime::new()?;
+        let host = crate::services::Services::new()?;
         let source =
             "## Heading\n- item\nSome **bold** text\n```lua\nlocal x = 1\n```\nPlain prose";
         let result = style(&host.syntax, request(source)).await?;

@@ -2,10 +2,11 @@
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
   - 'nvim/plugins/forge/rust/crates/forge-harness*/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-session-view/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-timeline/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-history/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-transcript/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-exchange/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-stream/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-output/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-protocol/**/*'
   - 'nvim/plugins/forge/rust/src/**/*'
   - 'nvim/plugins/forge/lua/forge/harness/**/*'
@@ -28,7 +29,7 @@ globs:
 
 - **Track migration debt.** When compatibility requires a compromise, such as leaving a column nullable even though every new row requires a value, update `nvim/plugins/forge/contributing/migration-debt.md` in the same change. Record the intended invariant, why existing data prevents it, how readers handle older rows, and what to tighten or remove at the next approved breaking format change. Review the list at that change and remove resolved entries.
 
-`storage::state::VERSION` selects `state/vN/`. The history SQLite database's `user_version` identifies the schema revision within that directory. Apply the repository's approval rules for table changes and state directory version bumps separately.
+`history::state::VERSION` selects `state/vN/`. The history SQLite database's `user_version` identifies the schema revision within that directory. Apply the repository's approval rules for table changes and state directory version bumps separately.
 
 - **Support upgrades, not downgrades.** Run each database with the Forge build that supports its format. The new build should keep existing history readable, but an older build does not need to read records written by the new build. If the schema and existing rows need no changes, and the new build can read them with their original meaning, do not migrate or hide history just because the older build cannot read a newly written value. Do not reopen an upgraded database with an old build.
 - **Migrate in place** only to add a nullable column that needs no backfill, make an existing column nullable, or relax or remove an existing SQL `CHECK` constraint. Preserve existing data and IDs. Advance the history schema revision without changing the state directory version. Recognize older schemas only as explicit migration inputs, not as runtime formats.

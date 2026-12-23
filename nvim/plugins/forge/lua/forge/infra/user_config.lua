@@ -5,6 +5,7 @@ local home = vim.env.XDG_CONFIG_HOME
 if not home or home == "" then home = vim.fs.dirname(vim.fn.stdpath("config")) end
 M.root = vim.fs.normalize(vim.fn.fnamemodify(vim.fs.joinpath(home, "forge"), ":p"))
 M.spell = vim.fs.joinpath(M.root, "spell")
+M.spell_wordlist = vim.fs.joinpath(M.spell, "en-US.txt")
 
 M.settings = vim.fs.joinpath(M.root, "config.toml")
 

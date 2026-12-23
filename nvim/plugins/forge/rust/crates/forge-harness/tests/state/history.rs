@@ -7,11 +7,9 @@
 use std::fs::{self, OpenOptions};
 
 use forge_harness::error::Result;
-use forge_harness::{
-    session::{HarnessSession, SessionStore},
-    storage::{SqliteStore, objects, prune_history, state},
-};
-use forge_harness_storage::{schema::REVISION, session::metadata::tombstones};
+use forge_harness::history::{SqliteStore, objects, prune_history, state};
+use forge_harness::session::HarnessSession;
+use forge_history::{schema::REVISION, session::metadata::tombstones};
 use rusqlite::Connection;
 
 /// Refuse incompatible revisions before decoding session fields and leave their contents intact.
@@ -31,7 +29,7 @@ fn unsupported_history_preserves_the_original_revision_and_session() -> Result<(
             SqliteStore::read_only(root.path()),
         ] {
             let error = result.err().expect("accepted incompatible history");
-            let message = forge_harness::storage::distinct_cause_message(&error);
+            let message = forge_harness::history::distinct_cause_message(&error);
             assert!(
                 message.contains(&format!("schema version {version} is incompatible")),
                 "{message}"
@@ -128,7 +126,7 @@ fn deleted_session_stays_hidden_until_explicit_prune() -> Result<()> {
 #[test]
 fn legacy_lease_retains_only_its_version() -> Result<()> {
     let root = tempfile::tempdir()?;
-    forge_harness_storage::layout::prepare(root.path())?;
+    forge_history::layout::prepare(root.path())?;
     fs::create_dir_all(root.path().join("state/v1"))?;
     fs::create_dir_all(root.path().join("state/v2"))?;
     fs::create_dir_all(root.path().join("state-locks"))?;

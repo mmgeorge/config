@@ -10,7 +10,7 @@ pub struct ListSkills {}
 
 impl RpcRequest for ListSkills {
     const METHOD: &'static str = "session.active.provider.skill.list";
-    type Response = Vec<crate::provider::SkillDefinition>;
+    type Response = Vec<crate::session::provider::SkillDefinition>;
 }
 
 /// List configured servers and their observed availability.
@@ -22,7 +22,7 @@ pub struct ListMcp {
 
 impl RpcRequest for ListMcp {
     const METHOD: &'static str = "session.active.provider.mcp.list";
-    type Response = Vec<crate::provider::McpDefinition>;
+    type Response = Vec<crate::session::provider::McpDefinition>;
 }
 
 /// Read the task attached to the active conversation, if any.
@@ -31,7 +31,7 @@ pub struct GetTask {}
 
 impl RpcRequest for GetTask {
     const METHOD: &'static str = "session.active.task.get";
-    type Response = Option<crate::task::Task>;
+    type Response = Option<crate::session::tasks::Task>;
 }
 
 /// Open the workspace permissions editor.
@@ -216,7 +216,7 @@ pub struct Resource {
 /// Describe provider models and the supported configuration controls.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ModelCatalog {
-    pub models: Vec<crate::provider::ProviderModel>,
+    pub models: Vec<crate::session::provider::ProviderModel>,
     pub capability: forge_provider_api::ProviderCapability,
     /// Identify the workspace's effective starting selection separately from global defaults.
     pub initial_model: crate::settings::InitialModel,
@@ -277,7 +277,7 @@ pub struct ProviderDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<crate::provider::ServiceTier>,
+    pub service_tier: Option<crate::session::provider::ServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_model: Option<crate::settings::AskModel>,
     #[serde(skip_serializing_if = "Option::is_none")]

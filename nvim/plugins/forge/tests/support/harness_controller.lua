@@ -15,6 +15,7 @@ function M.attach()
   local host = mock_client.new()
   local rpc = require("forge.rpc")
   local controller = require("forge.views.harness.controller")
+  require("forge.shared.prompt").setup_controls(controller.prompt_controls)
   local state = require("forge.session").harness
   local fixture = {
     host = host, sync_count = 0, model_source = {}, initial = {},

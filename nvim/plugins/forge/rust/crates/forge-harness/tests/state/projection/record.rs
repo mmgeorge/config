@@ -42,7 +42,7 @@ fn edits_after_steering_keep_their_original_attribution_and_navigation() {
     let (mut exchange, address) = steered_turn();
     let path = format!(
         "D:/editor/state/v{}/plan-workspaces/session/plan/files/src/edit.rs",
-        forge_harness::storage::state::VERSION
+        forge_harness::history::state::VERSION
     );
     forge_exchange::turn::test_support::tool(
         &mut exchange,
@@ -105,9 +105,13 @@ fn edits_after_steering_keep_their_original_attribution_and_navigation() {
         &mut Default::default(),
     )
     .unwrap();
-    assert!(narrow.entry.block.iter().any(|block| {
-        block.text.row(0) == Some("Modified …/src/edit.rs +1 -1")
-    }));
+    assert!(
+        narrow
+            .entry
+            .block
+            .iter()
+            .any(|block| { block.text.row(0) == Some("Modified …/src/edit.rs +1 -1") })
+    );
 }
 
 #[test]

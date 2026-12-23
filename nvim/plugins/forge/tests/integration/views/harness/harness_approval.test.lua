@@ -379,7 +379,7 @@ T["background_approvals_follow_their_session"] = function()
   session.select_harness(second)
   controller.present_approval(false, first)
   eq(picker.is_open(), false)
-  eq(controller.holds_question(first), true)
+  eq(require("forge.views.harness.question_presentation").holds_question(first), true)
   controller.present_approval(false, second)
   local previous = picker._state_for_test()
   local shown = second.approval_instance
@@ -406,6 +406,23 @@ T["background_approvals_follow_their_session"] = function()
   assert(vim.wait(500, function() return second.approval_open end), "second approval did not return on focus")
   eq(picker._state_for_test().state.page_index, 2)
   eq(second.approval_instance.selection.color.choice_id, "allow_once")
+end
+
+T["check review shares adjacent gutter widths and keeps context per file"] = function()
+  local rows = require("forge.views.harness.check_diff").rows(table.concat({
+    "--- a/orchard", "+++ b/orchard",
+    "@@ -998,2 +998,2 @@", "-pear", "+fig", " plum",
+    "@@ -999,2 +999,2 @@", " plum", "--- apple", "+++ cherry",
+    "--- a/pond", "+++ b/pond", "@@ -999 +999 @@", " plum",
+  }, "\n"))
+  local eq = MiniTest.expect.equality
+  eq(#rows, 6)
+  eq(rows[1].text, " 998        - pear")
+  eq(rows[2].group, "ForgeAddBg")
+  eq(rows[3].text, " 999   999    plum")
+  eq(rows[4].text, "1000        - -- apple")
+  eq(rows[5].text, "      1000  + ++ cherry")
+  eq(rows[6].text, "999  999    plum")
 end
 
 return T

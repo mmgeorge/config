@@ -1,5 +1,5 @@
 --- Own ordered thread placement and subscriptions for a single document.
-local comments = require("forge.draft_comments")
+local comments = require("forge.views.review.draft_comments")
 local discussions = require("forge.shared.inline_thread")
 local rpc = require("forge.rpc")
 local M = {}

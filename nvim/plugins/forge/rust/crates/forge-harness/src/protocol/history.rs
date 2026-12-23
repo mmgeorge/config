@@ -1,6 +1,6 @@
 //! Session history queries available without activating a conversation owner.
 
-use crate::storage::{SavedTranscriptDetail, SavedTranscriptTarget};
+use crate::history::{SavedTranscriptDetail, SavedTranscriptTarget};
 use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,7 @@ pub struct UsageBreakdown {
 
 impl RpcRequest for UsageBreakdown {
     const METHOD: &'static str = "session.usage.breakdown.get";
-    type Response = crate::service::UsageReport;
+    type Response = crate::harness::sessions::UsageReport;
 }
 
 /// Read exact decimal token counts from persisted turns.
@@ -81,7 +81,7 @@ pub struct TokenUsage {}
 
 impl RpcRequest for TokenUsage {
     const METHOD: &'static str = "session.usage.tokens.get";
-    type Response = forge_harness_storage::usage::SessionTokenReport;
+    type Response = forge_history::usage::SessionTokenReport;
 }
 
 /// Read the median timings for models used in this session.
@@ -90,7 +90,7 @@ pub struct SessionPerformance {}
 
 impl RpcRequest for SessionPerformance {
     const METHOD: &'static str = "session.performance.get";
-    type Response = Vec<forge_harness_storage::performance::ModelPerformance>;
+    type Response = Vec<forge_history::performance::ModelPerformance>;
 }
 
 /// List visible exchange boundaries for the undo picker.
@@ -107,7 +107,7 @@ impl RpcRequest for ListExchanges {
 #[derive(Debug, Deserialize)]
 pub struct ExchangeChoice {
     pub id: String,
-    pub state: crate::exchange::ExchangeState,
+    pub state: crate::session::ExchangeState,
     pub prompt: String,
     pub task_command: Option<String>,
 }
@@ -130,7 +130,7 @@ pub struct PlanChoice {
     pub session_name: String,
     pub revision_count: u32,
     pub implemented: bool,
-    pub state: crate::plan::PlanState,
+    pub state: crate::session::planning::PlanState,
     pub digest: Option<String>,
 }
 

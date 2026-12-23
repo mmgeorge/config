@@ -27,20 +27,29 @@ pub(super) async fn review(path: &str, rules: &[Line]) {
     let input = fixture(path);
     let comparison = compare(&services, &input.before, &input.after, input.language).await;
     assert_inverse(&comparison.diff, &input.before, &input.after);
-    if rules.iter().any(|line| matches!(line, Line::LoseDuplicate(_))) {
+    if rules
+        .iter()
+        .any(|line| matches!(line, Line::LoseDuplicate(_)))
+    {
         check_ambiguous_loss(path, &comparison.diff);
     }
     for limits in [one_row(), Default::default()] {
         let view = comparison.combined();
-        let mut full = view.reconfigure(forge_diff_view::view::DiffViewOptions {
-            compact_context: false,
-            ..view.options()
-        }).unwrap();
+        let mut full = view
+            .reconfigure(forge_diff_view::view::DiffViewOptions {
+                compact_context: false,
+                ..view.options()
+            })
+            .unwrap();
         let combined = expanded_frame(&mut full, limits);
         let actual = rows(&combined, 0);
         if let Err(reason) = verify(&input, rules, &actual, &comparison.diff) {
-            let display = actual.iter().filter(|row| row.kind != '=' || row.old != row.new)
-                .map(Row::markup).collect::<Vec<_>>().join(" / ");
+            let display = actual
+                .iter()
+                .filter(|row| row.kind != '=' || row.old != row.new)
+                .map(Row::markup)
+                .collect::<Vec<_>>()
+                .join(" / ");
             panic!("{path}: {reason} | {display}");
         }
         for row in actual.iter().filter(|row| row.kind == '~') {
@@ -49,10 +58,24 @@ pub(super) async fn review(path: &str, rules: &[Line]) {
             full.toggle_replacement(new - 1).unwrap();
             let split = rows(&frame(&mut full, limits), 0);
             let original = input.before.lines().nth(old - 1).unwrap();
-            assert!(split.iter().any(|r| r.old == Some(old) && r.new.is_none() && r.text == original), "{path} old {old}");
-            assert!(split.iter().any(|r| r.new == Some(new) && r.old.is_none() && r.text == row.text), "{path} new {new}");
+            assert!(
+                split
+                    .iter()
+                    .any(|r| r.old == Some(old) && r.new.is_none() && r.text == original),
+                "{path} old {old}"
+            );
+            assert!(
+                split
+                    .iter()
+                    .any(|r| r.new == Some(new) && r.old.is_none() && r.text == row.text),
+                "{path} new {new}"
+            );
             full.toggle_replacement(new - 1).unwrap();
-            assert_eq!(frame(&mut full, limits), combined, "{path} after recombination");
+            assert_eq!(
+                frame(&mut full, limits),
+                combined,
+                "{path} after recombination"
+            );
         }
     }
 }
@@ -63,18 +86,33 @@ fn check_ambiguous_loss(path: &str, diff: &Diff) {
     let [edit] = diff.document(PAIR).unwrap().hunks() else {
         panic!("{path}: expected a single duplicate deletion");
     };
-    assert!(edit.new_bytes.is_empty() && edit.old_lines.len() == 1, "{path}");
-    assert!(diff.relationships().is_empty(), "{path}: {:?}", diff.relationships());
+    assert!(
+        edit.new_bytes.is_empty() && edit.old_lines.len() == 1,
+        "{path}"
+    );
+    assert!(
+        diff.relationships().is_empty(),
+        "{path}: {:?}",
+        diff.relationships()
+    );
     for item in diff.matches() {
         for location in &diff.locations()[item.before.clone()] {
-            assert!(!edit.old_bytes.contains(&location.bytes.start), "{path}: {location:?}");
+            assert!(
+                !edit.old_bytes.contains(&location.bytes.start),
+                "{path}: {location:?}"
+            );
         }
     }
 }
 
 /// A duplicate deletion may select either indistinguishable adjacent copy. The
 /// surviving copies still have to occur once each and in source order.
-fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff) -> Result<(), String> {
+fn verify(
+    input: &ComparisonFixture,
+    rules: &[Line],
+    actual: &[Row],
+    diff: &Diff,
+) -> Result<(), String> {
     let before: Vec<_> = input.before.lines().collect();
     let after: Vec<_> = input.after.lines().collect();
     let mut old: BTreeSet<_> = (1..=before.len()).collect();
@@ -88,10 +126,17 @@ fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff
                 let same = |line: &usize| before[*line - 1] == before[first - 1];
                 let start = (1..first).rev().take_while(same).last().unwrap_or(first);
                 let end = (first..=before.len()).take_while(same).last().unwrap();
-                if start == end { return Err(format!("no duplicate at {first}")); }
-                let deleted = actual.iter().find(|row| row.new.is_none()
-                    && row.old.is_some_and(|line| (start..=end).contains(&line)));
-                (Some(deleted.and_then(|row| row.old).unwrap_or(first)), None, '-')
+                if start == end {
+                    return Err(format!("no duplicate at {first}"));
+                }
+                let deleted = actual.iter().find(|row| {
+                    row.new.is_none() && row.old.is_some_and(|line| (start..=end).contains(&line))
+                });
+                (
+                    Some(deleted.and_then(|row| row.old).unwrap_or(first)),
+                    None,
+                    '-',
+                )
             }
             Line::Change(a, b, _) => (Some(a), Some(b), '~'),
             Line::Keep(a, b) => (Some(a), Some(b), '='),
@@ -100,14 +145,19 @@ fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff
             Line::Change(_, _, edits) => edits,
             _ => &[],
         };
-        if left.is_some_and(|n| !old.remove(&n))
-            || right.is_some_and(|n| !new.remove(&n)) {
+        if left.is_some_and(|n| !old.remove(&n)) || right.is_some_and(|n| !new.remove(&n)) {
             return Err(format!("invalid or repeated coordinate {rule:?}"));
         }
         expected.push((left, right, kind, edits));
     }
-    if old.len() != new.len() { return Err("incomplete line map".into()); }
-    expected.extend(old.into_iter().zip(new).map(|(a, b)| (Some(a), Some(b), '=', &[][..])));
+    if old.len() != new.len() {
+        return Err("incomplete line map".into());
+    }
+    expected.extend(
+        old.into_iter()
+            .zip(new)
+            .map(|(a, b)| (Some(a), Some(b), '=', &[][..])),
+    );
     let revised_lines = actual.iter().filter_map(|row| row.new).collect::<Vec<_>>();
     if revised_lines.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(format!("repeated or unordered rows {revised_lines:?}"));
@@ -115,7 +165,10 @@ fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff
     // A standalone deletion belongs between its surviving neighbors. A
     // simultaneous reorder can invert those neighbors, so check this only
     // when the expected surviving lines form a monotone sequence.
-    let mut retained: Vec<_> = expected.iter().filter_map(|(a, b, _, _)| a.zip(*b)).collect();
+    let mut retained: Vec<_> = expected
+        .iter()
+        .filter_map(|(a, b, _, _)| a.zip(*b))
+        .collect();
     retained.sort_unstable();
     if retained.windows(2).all(|pair| pair[0].1 < pair[1].1)
         && !actual.iter().filter_map(|row| row.old).is_sorted()
@@ -135,11 +188,16 @@ fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff
             if let ('=', Some(left), Some(right)) = (kind, a, b) {
                 let mut ends = (0, 0);
                 for hunk in diff.document(PAIR).unwrap().hunks() {
-                    if hunk.old_lines.end >= left || hunk.new_lines.end >= right { break; }
+                    if hunk.old_lines.end >= left || hunk.new_lines.end >= right {
+                        break;
+                    }
                     ends = (hunk.old_lines.end, hunk.new_lines.end);
                 }
-                if left - ends.0 == right - ends.1 && diff.document(PAIR).unwrap().hunks().iter()
-                    .all(|h| !h.old_lines.contains(&(left - 1)) && !h.new_lines.contains(&(right - 1))) {
+                if left - ends.0 == right - ends.1
+                    && diff.document(PAIR).unwrap().hunks().iter().all(|h| {
+                        !h.old_lines.contains(&(left - 1)) && !h.new_lines.contains(&(right - 1))
+                    })
+                {
                     continue;
                 }
             }
@@ -150,26 +208,37 @@ fn verify(input: &ComparisonFixture, rules: &[Line], actual: &[Row], diff: &Diff
             return Err(format!("expected {kind} at {a:?} {b:?}"));
         }
         if kind == '~' {
-            let strikes = edits.iter().filter_map(|edit| match *edit {
-                Edit::Strike(at, text) => Some((at, text.to_owned())),
-                _ => None,
-            }).collect::<Vec<_>>();
-            let highlights = edits.iter().filter_map(|edit| match *edit {
-                Edit::Highlight(at, text) => Some((at, text.to_owned())),
-                _ => None,
-            }).collect::<Vec<_>>();
+            let strikes = edits
+                .iter()
+                .filter_map(|edit| match *edit {
+                    Edit::Strike(at, text) => Some((at, text.to_owned())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let highlights = edits
+                .iter()
+                .filter_map(|edit| match *edit {
+                    Edit::Highlight(at, text) => Some((at, text.to_owned())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
             if row.removed != strikes || row.added != highlights {
                 return Err(format!("expected {edits:?} at {a:?} {b:?}"));
             }
             let mut restored = row.text.clone();
-            let mut parts = row.added.iter().map(|(at, text)| (*at, text.len(), ""))
+            let mut parts = row
+                .added
+                .iter()
+                .map(|(at, text)| (*at, text.len(), ""))
                 .chain(row.removed.iter().map(|(at, text)| (*at, 0, text.as_str())))
                 .collect::<Vec<_>>();
             parts.sort_by_key(|&(at, len, _)| (at, len));
             for (at, len, text) in parts.into_iter().rev() {
                 restored.replace_range(at..at + len, text);
             }
-            if Some(restored.as_str()) != original { return Err(format!("incomplete strike {edits:?}")); }
+            if Some(restored.as_str()) != original {
+                return Err(format!("incomplete strike {edits:?}"));
+            }
         } else if !row.removed.is_empty() || (kind == '=' && !row.added.is_empty()) {
             return Err(format!("unexpected inline style at {a:?} {b:?}"));
         }

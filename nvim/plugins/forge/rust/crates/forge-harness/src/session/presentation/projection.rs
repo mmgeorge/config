@@ -1,0 +1,4311 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use crate::error::{Context, Result};
+use forge_buffer::block::{
+    BlockAnchor, BufferBlock, ContentLayout, Decoration, FoldRange, LiveClock, TargetRange,
+    TextPosition, TextRange,
+};
+use forge_buffer::identity::{BlockId, FoldId, TargetId};
+use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
+use forge_buffer::width::{LayoutWidth, WidthProfile};
+use serde::Serialize;
+
+use crate::session::state_machine::ExecutionStatus;
+use crate::session::updates::{SessionEventKind, TimelineEntry};
+use crate::session::{
+    ConversationSection, Exchange, ExchangeActivity, ExchangeNode, ExchangeState, ToolClock,
+};
+
+use super::changes::ChangeTree;
+use super::document::TranscriptEntry;
+use super::tool::ToolOutputView;
+use super::transcript::TranscriptRenderer;
+
+mod activity;
+mod checks;
+mod compaction;
+mod implementation_report;
+use forge_transcript::agent::observed_heading_text;
+use forge_transcript::event::session_event_text;
+use forge_transcript::event::turn_stop_notice;
+use forge_transcript::heading;
+use heading::{exchange_lifecycle_label, history_prefix};
+mod message;
+pub(super) use message::markdown_actions;
+mod review;
+pub(super) mod tool;
+pub(crate) mod workspace;
+
+use forge_exchange::checks::facts::CheckRunFacts;
+use forge_transcript::tool_group::{refresh_retained_tool_labels, refresh_tool_group_heading};
+pub(super) use heading::heading_width;
+#[cfg(test)]
+use heading::settled_exchange_heading;
+use heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, compose_heading};
+pub(crate) use message::MarkdownRole;
+pub(super) use message::message_suffix_block;
+use message::render_message;
+pub(super) use message::{ProjectedMessage, message_block, reproject_message, response_tail_block};
+pub(super) use tool::{FirstToolGroup, ToolGroupSummary, first_tool_group, tool_append_blocks};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TranscriptAction {
+    Question {
+        question_set_id: String,
+    },
+    #[serde(skip)]
+    SavedQuestion {
+        exchange_id: i64,
+        question_set_id: String,
+    },
+    HistoricalQuestions {
+        question_set_id: String,
+        questions: Vec<HistoricalQuestion>,
+    },
+    Tool {
+        call_id: super::identity::DisplayId,
+    },
+    Diff {
+        text: String,
+        #[serde(skip)]
+        syntax: bool,
+        #[serde(skip)]
+        checkpoint: Option<SavedCheckpoint>,
+    },
+    CheckpointDiff {
+        #[serde(skip)]
+        source: crate::history::IndexedCheckpointDiff,
+    },
+    ProviderChanges {
+        #[serde(skip)]
+        source: crate::history::IndexedFileChanges,
+    },
+    IndexedPlanPatch {
+        #[serde(skip)]
+        source: crate::history::IndexedPlanPatch,
+    },
+    File {
+        path: String,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column: Option<usize>,
+    },
+    Declaration {
+        plan_id: String,
+        revision: u32,
+        path: String,
+        baseline: bool,
+        document: bool,
+        line: usize,
+    },
+    Plan {
+        plan_id: String,
+        revision: Option<u32>,
+    },
+    /// Open the reviewed revision at the saved comment or a specific discussion message.
+    PlanReview {
+        plan_id: String,
+        revision: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        annotation_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_index: Option<u32>,
+    },
+    Agent {
+        run_id: String,
+    },
+    AgentExchange {
+        session_id: String,
+        exchange_id: String,
+    },
+    Session {
+        session_id: String,
+    },
+    Url {
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column: Option<usize>,
+    },
+    /// Resolve the captured transcript column when the editor activates a verified row.
+    #[serde(skip)]
+    SourceLine {
+        url: String,
+        prefix: usize,
+    },
+    /// Confirm and apply a reply's verified replacement to the captured source.
+    Suggestion {
+        /// Captured lines, replaced span, and replacement text.
+        edit: forge_markdown::suggestion::SuggestionEdit,
+    },
+}
+
+use forge_history::question::display::HistoricalQuestion;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedCheckpoint {
+    pub session_id: String,
+    pub before: String,
+    pub after: String,
+}
+
+pub struct ProjectedEntry {
+    pub(crate) order: Option<crate::session::updates::order::DisplayOrder>,
+    /// Source conversation and whether this exchange has a durable close boundary.
+    pub(crate) saved_exchange: Option<(String, bool)>,
+    /// Identify a saved Agents fold without loading child rows to issue its expansion target.
+    pub(crate) agent_summary_version: Option<String>,
+    pub(crate) fork: Option<forge_history::fork_lineage::ForkNotice>,
+    pub(crate) workspace_error: Option<String>,
+    pub entry: TranscriptEntry,
+    pub prompt: Vec<BlockId>,
+    pub action: HashMap<TargetId, TranscriptAction>,
+    pub tool: HashMap<super::identity::DisplayId, ToolOutputView>,
+    pub(crate) text_body: HashMap<BlockId, crate::history::DocumentTextBody>,
+    pub(super) tool_groups: HashMap<String, ToolGroupSummary>,
+    pub(super) exchange_headings: HashMap<String, ExchangeHeading>,
+    pub(super) message_tail: HashMap<BlockId, RenderedTail>,
+    pub(super) response_tail: Option<ResponseTail>,
+    pub(super) activity_tail: Option<ActivityTail>,
+    pub(crate) syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+    /// Suggestion targets applied to settled final messages in this entry, which
+    /// the session retains so later reprojection keeps the preview.
+    pub(super) suggestion: HashMap<BlockId, Arc<forge_markdown::suggestion::SuggestionTarget>>,
+}
+
+pub(super) use forge_timeline::entry::{ActivityTail, RenderedTail, ResponseTail};
+impl ProjectedEntry {
+    /// Reuse immutable rendered rows and text while giving the child independent navigation.
+    pub(super) fn fork_copy(
+        entry: TranscriptEntry,
+        order: Option<crate::session::updates::order::DisplayOrder>,
+        source: String,
+        action: HashMap<TargetId, TranscriptAction>,
+        syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+        text_body: HashMap<BlockId, crate::history::DocumentTextBody>,
+    ) -> Self {
+        let mut fork = Self {
+            order,
+            saved_exchange: Some((source, true)),
+            agent_summary_version: None,
+            fork: None,
+            workspace_error: None,
+            entry,
+            prompt: Vec::new(),
+            action,
+            syntax,
+            text_body,
+            tool: HashMap::new(),
+            tool_groups: HashMap::new(),
+            exchange_headings: HashMap::new(),
+            message_tail: HashMap::new(),
+            response_tail: None,
+            activity_tail: None,
+            suggestion: HashMap::new(),
+        };
+        fork.restrict_fork_navigation();
+        fork
+    }
+
+    /// Retain read-only links through the child's pinned prefix.
+    pub(crate) fn restrict_fork_navigation(&mut self) {
+        self.action.retain(|_, action| {
+            matches!(
+                action,
+                TranscriptAction::File { .. }
+                    | TranscriptAction::Url { .. }
+                    | TranscriptAction::SourceLine { .. }
+                    | TranscriptAction::AgentExchange { .. }
+            )
+        });
+        for block in &mut self.entry.block {
+            block.metadata.prompt_input_id = None;
+            block
+                .metadata
+                .target
+                .retain(|target| self.action.contains_key(&target.id));
+        }
+    }
+
+    /// Project durable prose through the same Markdown links and source-decoration pipeline as live prose.
+    pub(crate) fn retained_prose(
+        id: BlockId,
+        text: &str,
+        role: MarkdownRole,
+        node: Option<NodeState>,
+        exchange_id: &str,
+        width: &WidthProfile,
+    ) -> Result<Self> {
+        let mut rendered = render_message(&id, text, Some(role), 2, width, &Default::default())?;
+        if node.is_some() {
+            rendered.block.metadata.node = node;
+        }
+        rendered.block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut entry = Self::retained_block(rendered.block, width, false)?;
+        entry.action = rendered.action;
+        entry.syntax = rendered.syntax;
+        Ok(entry)
+    }
+
+    /// Render a Plan artifact's persisted heading and retain its exact submitted patch address.
+    pub(crate) fn retained_plan_patch(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        stats: forge_diff::patch::PatchStats,
+        source: crate::history::IndexedPlanPatch,
+    ) -> Result<Self> {
+        Self::retained_patch(
+            width,
+            exchange_id,
+            id,
+            label,
+            source.subject(),
+            stats,
+            TranscriptAction::IndexedPlanPatch { source },
+        )
+    }
+
+    /// Retain the native file-change summary and defer its reported operations.
+    pub(crate) fn retained_file_changes(
+        width: &WidthProfile,
+        exchange_id: &str,
+        call_id: super::identity::DisplayId,
+        summary: crate::history::EditsSummary,
+        source: crate::history::IndexedFileChanges,
+    ) -> Result<Self> {
+        Self::retained_reported_changes(
+            width,
+            exchange_id,
+            format!("{call_id}:changes"),
+            "Changed",
+            summary,
+            source,
+        )
+    }
+
+    fn retained_reported_changes(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        summary: crate::history::EditsSummary,
+        source: crate::history::IndexedFileChanges,
+    ) -> Result<Self> {
+        let action = TranscriptAction::ProviderChanges { source };
+        match summary {
+            crate::history::EditsSummary::Compared {
+                files,
+                additions,
+                deletions,
+            } => {
+                let stats = forge_diff::patch::PatchStats {
+                    file_count: files,
+                    additions,
+                    deletions,
+                };
+                Self::retained_patch(width, exchange_id, id, label, "file", stats, action)
+            }
+            crate::history::EditsSummary::Unavailable { reason, .. } => {
+                let target = TargetId(id.clone());
+                let mut block = TranscriptRenderer::new(width)?.literal(
+                    BlockId(id),
+                    &format!("◇ {label}: preview unavailable ({reason})"),
+                    2,
+                )?;
+                block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+                TranscriptRenderer::heading_marker(&mut block, "ForgeText");
+                let range = super::changes::whole_block(&block);
+                block.metadata.target.push(TargetRange {
+                    id: target.clone(),
+                    range,
+                });
+                let mut projected = Self::retained_block(block, width, false)?;
+                projected.action.insert(target, action);
+                Ok(projected)
+            }
+        }
+    }
+
+    fn retained_patch(
+        width: &WidthProfile,
+        exchange_id: &str,
+        id: String,
+        label: &str,
+        unit: &str,
+        stats: forge_diff::patch::PatchStats,
+        action: TranscriptAction,
+    ) -> Result<Self> {
+        let target = TargetId(id.clone());
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = super::changes::summary_heading(
+            &renderer,
+            BlockId(id.clone()),
+            label,
+            unit,
+            "",
+            stats,
+        )?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let range = super::changes::whole_block(&heading);
+        heading.metadata.target.push(TargetRange {
+            id: target.clone(),
+            range,
+        });
+        let mut projected = Self::retained_block(heading, width, false)?;
+        projected.entry.block.push(BufferBlock {
+            id: BlockId(format!("{id}:unloaded")),
+            text: Default::default(),
+            metadata: Default::default(),
+        });
+        Self::retained_fold(&mut projected.entry.block, 0, NodeKind::Changes)?;
+        TranscriptRenderer::fold_marker(&mut projected.entry.block[0]);
+        TranscriptRenderer::resolve_marker(&mut projected.entry.block[0])?;
+        projected.action.insert(target, action);
+        Ok(projected)
+    }
+
+    /// Render the loaded calls under the stable fold for their original activity boundary.
+    pub(crate) fn retained_tool_group(
+        width: &WidthProfile,
+        exchange_id: &str,
+        boundary: i64,
+        rows: impl IntoIterator<Item = Self>,
+    ) -> Result<Self> {
+        let id = format!("history-tools:{boundary}");
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = activity_literal(&renderer, BlockId(id.clone()), "▸ Tools")?;
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut group = Self::retained_block(heading, width, false)?;
+        group.retain_rows(rows);
+        group.finish_activity(&id, NodeKind::ToolGroup)?;
+        refresh_retained_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
+        group.tool.clear();
+        Ok(group)
+    }
+
+    /// Apply the timeline's section structure to already materialized history rows.
+    pub(crate) fn finish_activity(&mut self, id: &str, kind: NodeKind) -> Result<()> {
+        let blocks = &mut self.entry.block;
+        let end = blocks.last().context("missing activity heading")?;
+        let anchor = block_end(end);
+        if kind != NodeKind::ToolGroup {
+            super::layout::nest_retained(&mut blocks[1..], 2)?;
+        }
+        let heading = &mut blocks[0];
+        let more = heading.metadata.node.as_ref().is_some_and(|node| node.more);
+        // The activity fold takes over the deferred text preview's identity.
+        heading.metadata.fold.retain(|fold| fold.id.0 != id);
+        fold_heading(heading, id, true, kind, Some(anchor)).more = more;
+        TranscriptRenderer::resolve_marker(heading)?;
+        super::nodes::link(blocks);
+        Ok(())
+    }
+
+    /// Join indexed rows into the document owner for their exchange.
+    pub(crate) fn retain_rows(&mut self, rows: impl IntoIterator<Item = Self>) {
+        for mut row in rows {
+            self.entry.block.append(&mut row.entry.block);
+            self.prompt.append(&mut row.prompt);
+            self.action.extend(row.action);
+            self.tool.extend(row.tool);
+            self.text_body.extend(row.text_body);
+            self.syntax.extend(row.syntax);
+        }
+    }
+
+    /// Attach a retained fold to its stable heading and last loaded block.
+    pub(crate) fn retained_fold(
+        blocks: &mut [BufferBlock],
+        heading: usize,
+        kind: NodeKind,
+    ) -> Result<()> {
+        let end = blocks.last().context("retained section has no blocks")?;
+        let end = BlockAnchor {
+            block: end.id.clone(),
+            position: TextPosition {
+                row: end.text.row_count(),
+                column: 0,
+            },
+        };
+        let heading = &mut blocks[heading];
+        let id = FoldId(heading.id.0.clone());
+        let open = kind == NodeKind::Exchange;
+        heading.metadata.fold.retain(|fold| fold.id != id);
+        heading.metadata.fold.push(FoldRange {
+            id: id.clone(),
+            start: TextPosition {
+                row: heading.text.row_count(),
+                column: 0,
+            },
+            end,
+            closed: !open,
+            heading_start: Some(BlockAnchor {
+                block: heading.id.clone(),
+                position: TextPosition { row: 0, column: 0 },
+            }),
+            collapsed_suffix: None,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+        });
+        heading.metadata.node.get_or_insert_with(|| {
+            NodeState::new(
+                id,
+                kind,
+                if open {
+                    NodeDisplay::Full
+                } else {
+                    NodeDisplay::Heading
+                },
+            )
+        });
+        super::nodes::link(blocks);
+        Ok(())
+    }
+
+    /// Register an indexed tool with the ordinary fold and output action.
+    pub(crate) fn retained_tool(
+        width: &WidthProfile,
+        exchange_id: &str,
+        call_id: super::identity::DisplayId,
+        call: &forge_exchange::turn::ToolCall,
+        outcome: Option<String>,
+    ) -> Result<Self> {
+        let id = format!("{call_id}:tool");
+        let instant = forge_exchange::turn::ToolInstant::wall(0);
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut heading = renderer.tool_header(
+            BlockId(id.clone()),
+            TargetId(id.clone()),
+            super::transcript::ToolHeading::of(call, instant, false),
+        )?;
+        heading.metadata.target.clear();
+        let mut node = NodeState::new(FoldId(id), NodeKind::Tool, NodeDisplay::Heading);
+        node.lifecycle = forge_transcript::inline::lifecycle(call);
+        heading.metadata.node = Some(node);
+        heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
+        let mut entry = Self::retained_block(heading, width, false)?;
+        if let Some(outcome) = outcome.as_deref().or_else(|| {
+            (call.state() == forge_exchange::turn::ToolState::Denied).then_some("Permission denied")
+        }) {
+            let outcome = renderer.literal(BlockId(format!("{call_id}:outcome")), outcome, 3)?;
+            entry.retain_rows([Self::retained_block(outcome, width, false)?]);
+        }
+        let mut heading_source = ToolOutputView::new(call_id, "");
+        heading_source.heading(call, instant);
+        entry.tool.insert(call_id, heading_source);
+        Ok(entry)
+    }
+
+    /// Finish a history block with the same layout preparation used by the live timeline.
+    pub(crate) fn retained_block(
+        mut block: BufferBlock,
+        width: &WidthProfile,
+        prompt: bool,
+    ) -> Result<Self> {
+        TranscriptRenderer::resolve_marker(&mut block)?;
+        super::layout::materialize(&mut block)?;
+        super::message::prepare(&mut block, width)?;
+        let prompt = prompt.then(|| block.id.clone()).into_iter().collect();
+        Ok(Self {
+            order: None,
+            agent_summary_version: None,
+            fork: None,
+            saved_exchange: None,
+            workspace_error: None,
+            entry: TranscriptEntry {
+                id: block.id.0.clone(),
+                block: vec![block],
+            },
+            prompt,
+            action: HashMap::new(),
+            tool: HashMap::new(),
+            text_body: HashMap::new(),
+            tool_groups: HashMap::new(),
+            exchange_headings: HashMap::new(),
+            message_tail: HashMap::new(),
+            response_tail: None,
+            activity_tail: None,
+            syntax: HashMap::new(),
+            suggestion: HashMap::new(),
+        })
+    }
+
+    pub(super) fn require_workspace_preview(&self) -> Result<()> {
+        if let Some(error) = &self.workspace_error {
+            crate::error::bail!(
+                "Checkpoint preview failed, retaining the previous document: {error}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Retain the exchange address used to resolve a question set from saved history.
+pub(crate) fn retained_saved_question_action(
+    entry: &mut ProjectedEntry,
+    exchange_id: i64,
+    question_set_id: &str,
+) {
+    retained_row_action(
+        entry,
+        TranscriptAction::SavedQuestion {
+            exchange_id,
+            question_set_id: question_set_id.to_owned(),
+        },
+    );
+}
+
+/// Bind a historical block's complete text range to its saved action target.
+pub(crate) fn retained_row_action(entry: &mut ProjectedEntry, action: TranscriptAction) {
+    let target = TargetId(entry.entry.block[0].id.0.clone());
+    retained_row_action_at(entry, target, action);
+}
+
+/// Bind all rows in the historical block to the supplied action address.
+pub(crate) fn retained_row_action_at(
+    entry: &mut ProjectedEntry,
+    target: TargetId,
+    action: TranscriptAction,
+) {
+    let block = &mut entry.entry.block[0];
+    block.metadata.target.push(TargetRange {
+        id: target.clone(),
+        range: super::changes::whole_block(block),
+    });
+    entry.action.insert(target, action);
+}
+
+struct TimelineRenderer<'profile> {
+    excerpts: &'profile super::source_excerpt::ExcerptCache,
+    workspace_error: Option<String>,
+    check_source_root: Option<std::path::PathBuf>,
+    display: super::identity::DisplayProjection<'profile>,
+    width: LayoutWidth<'profile>,
+    margin: RenderMargin,
+    now_ms: i64,
+    block: Vec<RenderBlock>,
+    prompt: Vec<BlockId>,
+    action: HashMap<TargetId, TranscriptAction>,
+    tool: HashMap<super::identity::DisplayId, ToolOutputView>,
+    tool_groups: HashMap<String, ToolGroupSummary>,
+    exchange_headings: HashMap<String, ExchangeHeading>,
+    message_tail: HashMap<BlockId, super::message::MessageTail>,
+    response_tail: Option<String>,
+    activity_tail: Option<String>,
+    syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+    leading_separator: bool,
+    heading_display: HeadingDisplay,
+    expansion: &'profile HashMap<String, bool>,
+    tool_limit: &'profile HashMap<String, usize>,
+    /// Target for the next settled final message, resolved from its exchange's
+    /// prompt's single linked fence and consumed by `markdown_block`.
+    suggestion_target: Option<Arc<forge_markdown::suggestion::SuggestionTarget>>,
+    /// Targets applied during this projection, keyed by message block.
+    suggestion: HashMap<BlockId, Arc<forge_markdown::suggestion::SuggestionTarget>>,
+}
+
+#[must_use]
+struct Section {
+    start: usize,
+    margin: RenderMarginScope,
+    child_indent: usize,
+}
+
+pub(crate) const INITIAL_COMMENTARY: &str = "Considering initial steps";
+
+pub(crate) enum ActivityPart {
+    Commentary { has_activity: bool },
+    Activity,
+    Event,
+    Boundary,
+}
+
+impl ActivityPart {
+    pub(super) fn resident(
+        content: &crate::session::ExchangeContentView<'_>,
+        part: &crate::session::EntryPart<'_>,
+    ) -> Self {
+        use crate::session::{EntryPart, InputIntent};
+        match part {
+            EntryPart::Commentary(index) => {
+                let thought = &content.commentary[*index];
+                if thought.message.is_some() || thought.initial_heading {
+                    Self::Commentary {
+                        has_activity: thought.has_activity(),
+                    }
+                } else {
+                    Self::Activity
+                }
+            }
+            EntryPart::Event(nodes)
+                if nodes.iter().any(|node| match node {
+                    ExchangeNode::QuestionPresented { .. } | ExchangeNode::TurnContent { .. } => {
+                        true
+                    }
+                    ExchangeNode::ExchangeInput { prompt } => {
+                        !matches!(prompt.intent, InputIntent::User { .. })
+                    }
+                    _ => false,
+                }) =>
+            {
+                Self::Boundary
+            }
+            EntryPart::Event(nodes)
+                if nodes.iter().any(|node| match node {
+                    ExchangeNode::InstructionRead { .. }
+                    | ExchangeNode::SkillRead { .. }
+                    | ExchangeNode::AgentInteraction { .. } => true,
+                    ExchangeNode::ExchangeInput { prompt } => matches!(
+                        prompt.intent,
+                        InputIntent::User {
+                            content: crate::session::input::UserInputContent::UserText { .. }
+                        }
+                    ),
+                    _ => false,
+                }) =>
+            {
+                Self::Activity
+            }
+            EntryPart::Event(_) => Self::Event,
+        }
+    }
+}
+
+/// Steers split tool groups but keep the last commentary as their owner.
+/// Reads and steers belong to the commentary even before another tool starts.
+pub(crate) fn commentary_sections(
+    parts: impl Iterator<Item = ActivityPart>,
+) -> Vec<std::ops::RangeInclusive<usize>> {
+    let mut sections = Vec::new();
+    let mut owner = None;
+    let mut last_activity = None;
+    for (index, part) in parts.chain([ActivityPart::Boundary]).enumerate() {
+        match part {
+            ActivityPart::Commentary { .. } | ActivityPart::Boundary => {
+                if let (Some(start), Some(end)) = (owner.take(), last_activity.take()) {
+                    sections.push(start..=end);
+                }
+                if let ActivityPart::Commentary { has_activity } = part {
+                    owner = Some(index);
+                    last_activity = has_activity.then_some(index);
+                }
+            }
+            ActivityPart::Activity => last_activity = Some(index),
+            ActivityPart::Event => {}
+        }
+    }
+    sections
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentGroupKind {
+    Instructions,
+    Skills,
+    SpawnedAgents,
+    InteractedAgents,
+}
+
+impl ContentGroupKind {
+    pub(crate) fn heading(self, count: usize) -> String {
+        match self {
+            Self::Instructions => format!("≡ Loaded {count} instructions"),
+            Self::Skills => format!("≡ Used {count} skills"),
+            Self::SpawnedAgents => format!("Spawned {count} agents"),
+            Self::InteractedAgents => format!("Interacted with {count} agents"),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Instructions => "instructions",
+            Self::Skills => "skills",
+            Self::SpawnedAgents => "spawned-agents",
+            Self::InteractedAgents => "interacted-agents",
+        }
+    }
+}
+
+#[derive(Default)]
+struct RenderMargin(std::rc::Rc<std::cell::Cell<usize>>);
+
+struct RenderMarginScope {
+    margin: std::rc::Rc<std::cell::Cell<usize>>,
+    previous: usize,
+}
+
+impl RenderMargin {
+    fn enter(&self, indent: usize) -> RenderMarginScope {
+        let previous = self.0.get();
+        self.0.set(previous + indent);
+        RenderMarginScope {
+            margin: self.0.clone(),
+            previous,
+        }
+    }
+}
+
+impl Drop for RenderMarginScope {
+    fn drop(&mut self) {
+        self.margin.set(self.previous);
+    }
+}
+
+struct RenderBlock {
+    content: BufferBlock,
+    /// Rows of the heading a closed event fold must leave visible; the rest is its body.
+    heading_rows: usize,
+}
+
+impl RenderBlock {
+    fn new(mut content: BufferBlock) -> Self {
+        content.metadata.layout.get_or_insert(ContentLayout {
+            indent: 2,
+            marker: None,
+            source_indent: 0,
+        });
+        Self {
+            content,
+            heading_rows: 1,
+        }
+    }
+
+    fn layout_mut(&mut self) -> &mut ContentLayout {
+        self.content
+            .metadata
+            .layout
+            .as_mut()
+            .expect("render block has a layout")
+    }
+
+    fn into_block(self) -> BufferBlock {
+        self.content
+    }
+}
+
+impl std::ops::Deref for RenderBlock {
+    type Target = BufferBlock;
+
+    fn deref(&self) -> &Self::Target {
+        &self.content
+    }
+}
+
+impl std::ops::DerefMut for RenderBlock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.content
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ProjectionSource<'source> {
+    Entry(&'source TimelineEntry),
+    Exchange(&'source Exchange),
+    /// A partial or unavailable observed native child opened via SelectAgent.
+    ObservedAgent(&'source crate::session::agents::ObservedAgent),
+    /// A question selected by the indexed history reader.
+    RetainedQuestion {
+        identity: &'source str,
+        exchange_id: &'source str,
+        question: &'source crate::session::planning::PlanQuestionSet,
+        answer: Option<&'source str>,
+    },
+    /// Feedback loaded when the revision notice is expanded in saved history.
+    RetainedReview {
+        identity: &'source str,
+        exchange_id: &'source str,
+        plan_id: &'source str,
+        revision: u32,
+        detail: &'source forge_history::notice::PlanReviewDetail,
+    },
+    /// The body of an expanded execution report in indexed history.
+    RetainedReport {
+        identity: &'source str,
+        exchange_id: &'source str,
+        report: &'source crate::session::planning::implementation_report::ImplementationReport,
+    },
+    RetainedPlanSubmission {
+        exchange_id: &'source str,
+        resolution: Option<&'source crate::session::PlanCommentResolution>,
+        artifact: Option<&'source crate::session::ArtifactChange>,
+        event: &'source crate::session::planning::ExchangePlanEvent,
+    },
+    RetainedRead {
+        exchange_id: &'source str,
+        id: &'source str,
+        read: ReadRow<'source>,
+    },
+    /// One settled Checks fold with its authenticated result records.
+    RetainedCheckGroup {
+        exchange_id: &'source str,
+        identity: &'source str,
+        runs: &'source [crate::session::checks::CheckRun],
+    },
+    /// Active declaration comparison projected outside chronological timeline entries.
+    Comparison {
+        id: &'source str,
+        execution: &'source crate::session::state_machine::ExecutionStatus,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum ReadRow<'source> {
+    Instruction(&'source forge_provider_api::InstructionRead),
+    Skill(&'source crate::skill::SkillRead),
+}
+
+impl<'source> From<&'source TimelineEntry> for ProjectionSource<'source> {
+    fn from(entry: &'source TimelineEntry) -> Self {
+        Self::Entry(entry)
+    }
+}
+
+impl<'source> ProjectionSource<'source> {
+    fn id(self) -> String {
+        match self {
+            Self::Entry(entry) => entry.id(),
+            Self::Exchange(exchange) => exchange.id.clone(),
+            Self::ObservedAgent(agent) => agent.storage_id(),
+            Self::Comparison { id, .. } => (*id).to_owned(),
+            Self::RetainedQuestion { identity, .. }
+            | Self::RetainedReview { identity, .. }
+            | Self::RetainedReport { identity, .. } => identity.to_owned(),
+            Self::RetainedPlanSubmission { event, .. } => event.id.clone(),
+            Self::RetainedRead { id, .. } => id.to_owned(),
+            Self::RetainedCheckGroup { identity, .. } => identity.to_owned(),
+        }
+    }
+
+    /// Identify the exchange that owns the whole projected entry, including its activity.
+    fn exchange(self) -> Option<&'source Exchange> {
+        let mut entry = match self {
+            Self::Entry(entry) => entry,
+            Self::Exchange(exchange) => return Some(exchange),
+            Self::ObservedAgent(_)
+            | Self::RetainedQuestion { .. }
+            | Self::RetainedReview { .. }
+            | Self::RetainedReport { .. }
+            | Self::RetainedPlanSubmission { .. }
+            | Self::RetainedRead { .. }
+            | Self::RetainedCheckGroup { .. }
+            | Self::Comparison { .. } => return None,
+        };
+        loop {
+            match entry {
+                TimelineEntry::Inherited {
+                    entry: inherited, ..
+                } => entry = inherited,
+                TimelineEntry::Exchange { exchange, .. } => return Some(exchange),
+                TimelineEntry::SessionEvent { .. } | TimelineEntry::Checks { .. } => return None,
+            }
+        }
+    }
+}
+
+/// Project one entry, rendering elapsed labels against the caller's presentation time.
+pub fn project<'source>(
+    entry: impl Into<ProjectionSource<'source>>,
+    width: &WidthProfile,
+    now_ms: i64,
+    leading_separator: bool,
+    expansion: &HashMap<String, bool>,
+    tool_limit: &HashMap<String, usize>,
+    display: &mut crate::session::presentation::identity::DisplayRegistry,
+) -> Result<ProjectedEntry> {
+    project_with_options(
+        entry.into(),
+        width,
+        now_ms,
+        ProjectionOptions {
+            excerpts: &Default::default(),
+            leading_separator,
+            heading_display: HeadingDisplay::default(),
+        },
+        expansion,
+        tool_limit,
+        display,
+    )
+}
+
+/// Sample the section clock and tool intervals at the same instant.
+fn live_measurements(exchange: &Exchange, clock: &ToolClock, now_ms: i64) -> HeadingMeasurements {
+    let (context_before, context_after) = exchange.context_endpoints();
+    let mut usage = exchange.usage();
+    usage.output = exchange.metrics.reported_output_tokens;
+    let (output_tokens, estimated_model_active_ms) = exchange.model_throughput_measurement();
+    HeadingMeasurements {
+        elapsed_ms: Some(clock.elapsed(now_ms)),
+        tools: exchange.tool_counter.into(),
+        tool_duration_ms: exchange
+            .tool_duration_index()
+            .elapsed(clock.instant(now_ms)),
+        usage,
+        output_tokens,
+        estimated_model_active_ms,
+        context_before,
+        context_after,
+    }
+}
+
+/// Format throughput from the same normally completed turns that supplied the active time.
+pub(in crate::session::presentation) fn exchange_speed(interaction: &Exchange) -> Option<String> {
+    let (output, duration) = interaction.model_throughput_measurement();
+    heading::response_speed(output, duration)
+}
+
+/// Project the same file-change leaf or diff subtree as the complete activity renderer.
+pub(super) fn file_change_blocks(
+    tool: &forge_exchange::turn::ToolCall,
+    session_id: &str,
+    previous: &BufferBlock,
+    group: &BufferBlock,
+    order: usize,
+    width: &WidthProfile,
+) -> Result<Option<super::changes::ChangeTree>> {
+    use forge_exchange::turn::ToolState;
+
+    let profile = heading_width(width, previous);
+    let renderer = TranscriptRenderer::new(profile)?;
+    let mut tree = match tool.state() {
+        ToolState::Running => {
+            let mut block = renderer.literal(
+                previous.id.clone(),
+                &format!("◇ {}", changing_files_label(tool)),
+                2,
+            )?;
+            if block.text.row_count() != 1 {
+                return Ok(None);
+            }
+            TranscriptRenderer::heading_marker(&mut block, "ForgeText");
+            block.metadata.content_node = previous.metadata.content_node.clone();
+            super::changes::ChangeTree {
+                block: vec![block],
+                action: HashMap::new(),
+            }
+        }
+        ToolState::Completed if !tool.failed => {
+            let Some(diff) = crate::session::ProviderDiffBuilder::build(std::slice::from_ref(tool))
+            else {
+                return Ok(None);
+            };
+            ChangeTree::render_edit(&renderer, &previous.id.0, &diff, session_id)?
+        }
+        _ => return Ok(None),
+    };
+    let offset = previous
+        .metadata
+        .layout
+        .as_ref()
+        .map_or(0, |layout| layout.indent.saturating_sub(2));
+    for block in &mut tree.block {
+        block
+            .metadata
+            .layout
+            .get_or_insert(ContentLayout {
+                indent: 2,
+                marker: None,
+                source_indent: 0,
+            })
+            .indent += offset;
+        block
+            .metadata
+            .transcript_exchange
+            .clone_from(&previous.metadata.transcript_exchange);
+        TranscriptRenderer::prepare_event(block, 1);
+    }
+    if tool.state() == ToolState::Completed {
+        if tree.block.len() < 2 || tree.block[0].metadata.node.is_none() {
+            return Ok(None);
+        }
+        super::nodes::link(&mut tree.block);
+        let root = tree.block[0]
+            .metadata
+            .node
+            .as_mut()
+            .expect("diff root checked");
+        root.parent = group.metadata.node.as_ref().map(|node| node.id.clone());
+        root.order = order;
+    }
+    for block in &mut tree.block {
+        TranscriptRenderer::resolve_marker(block)?;
+        super::layout::materialize(block)?;
+    }
+    Ok(Some(tree))
+}
+
+pub(super) fn settle_file_change_group(
+    previous: &BufferBlock,
+    width: &WidthProfile,
+    operations: usize,
+) -> Result<BufferBlock> {
+    refresh_tool_group_heading(previous, width, &file_change_group_label(operations))
+        .map_err(crate::HarnessError::from)
+}
+
+/// Heading facts retained by the currently displayed entry.
+pub(super) struct ActivityHeadings {
+    pub(super) fork: Option<forge_history::fork_lineage::ForkNotice>,
+    pub(super) exchange: HashMap<String, ExchangeHeading>,
+    pub(super) tool_group: HashMap<String, ToolGroupSummary>,
+}
+
+/// Report whether the exchange heading's figure advances with the clock.
+///
+/// The heading counts the execution clock while a turn runs and the compaction's own interval
+/// while a compaction runs; a compaction stops the turn it interrupts, so either clock alone
+/// can drive it. The timeline uses these clocks to retain entries that need periodic refresh.
+pub(crate) fn heading_clock_runs(exchange: &Exchange) -> bool {
+    exchange.execution_started_at_ms().is_some() || exchange.compaction_started_at_ms().is_some()
+}
+
+/// Give a previously empty activity heading its first materialized child.
+pub(super) fn activity_heading_with_child(
+    previous: &BufferBlock,
+    child: &BufferBlock,
+) -> Result<BufferBlock> {
+    let mut heading = previous.clone();
+    let node = heading
+        .metadata
+        .node
+        .as_ref()
+        .context("activity heading has no node")?;
+    heading.metadata.fold.push(FoldRange {
+        id: node.id.clone(),
+        start: TextPosition { row: 0, column: 0 },
+        end: BlockAnchor {
+            block: child.id.clone(),
+            position: TextPosition {
+                row: child.text.row_count(),
+                column: 0,
+            },
+        },
+        closed: node.kind == NodeKind::Exchange,
+        heading_start: None,
+        collapsed_suffix: None,
+        collapse_children: false,
+        expand_children: false,
+        heading_marker: false,
+    });
+    TranscriptRenderer::fold_marker(&mut heading);
+    TranscriptRenderer::resolve_marker(&mut heading)?;
+    Ok(heading)
+}
+
+pub(super) struct ProjectionOptions<'a> {
+    /// Output shown at submission for steers in the current exchange.
+    pub excerpts: &'a super::source_excerpt::ExcerptCache,
+    pub leading_separator: bool,
+    pub heading_display: HeadingDisplay,
+}
+
+pub(super) fn project_with_options(
+    entry: ProjectionSource<'_>,
+    width: &WidthProfile,
+    now_ms: i64,
+    options: ProjectionOptions<'_>,
+    expansion: &HashMap<String, bool>,
+    tool_limit: &HashMap<String, usize>,
+    display: &mut crate::session::presentation::identity::DisplayRegistry,
+) -> Result<ProjectedEntry> {
+    let mut projection = TimelineRenderer {
+        excerpts: options.excerpts,
+        workspace_error: None,
+        check_source_root: None,
+        display: display.project(entry.id()),
+        width: width.into(),
+        margin: RenderMargin::default(),
+        now_ms,
+        block: Vec::new(),
+        prompt: Vec::new(),
+        action: HashMap::new(),
+        tool: HashMap::new(),
+        tool_groups: HashMap::new(),
+        exchange_headings: HashMap::new(),
+        message_tail: HashMap::new(),
+        response_tail: None,
+        activity_tail: None,
+        syntax: HashMap::new(),
+        leading_separator: options.leading_separator,
+        heading_display: options.heading_display,
+        expansion,
+        tool_limit,
+        suggestion_target: None,
+        suggestion: HashMap::new(),
+    };
+    match entry {
+        ProjectionSource::Entry(entry) => projection.entry(entry, 0)?,
+        ProjectionSource::Exchange(exchange) => projection.interaction(exchange, &[], 0)?,
+        ProjectionSource::ObservedAgent(agent) => {
+            projection.observed_agent(&agent.storage_id(), agent, 0)?;
+        }
+        ProjectionSource::RetainedQuestion {
+            identity,
+            question,
+            answer,
+            ..
+        } => projection.question(identity, question, answer)?,
+        ProjectionSource::RetainedReview {
+            identity,
+            plan_id,
+            revision,
+            detail,
+            ..
+        } => {
+            let _margin = projection.margin.enter(2);
+            if let Some(comment) = &detail.overall_comment {
+                projection.markdown(
+                    &format!("{identity}:comment"),
+                    comment,
+                    MarkdownRole::Detail,
+                )?;
+            }
+            projection.review_comments(identity, plan_id, revision, &detail.annotation)?;
+            projection.offset_layout(0, 1);
+        }
+        ProjectionSource::RetainedReport {
+            identity, report, ..
+        } => {
+            projection.report_body(&format!("{identity}:report"), report)?;
+            projection.offset_layout(0, 2);
+        }
+        ProjectionSource::RetainedPlanSubmission {
+            resolution,
+            artifact,
+            event,
+            ..
+        } => {
+            if let Some(resolution) = resolution {
+                projection.plan_comment_resolution(resolution)?;
+            }
+            if let Some(artifact) = artifact {
+                let label = if artifact.declaration.is_some() {
+                    None
+                } else {
+                    submitted_artifact_label(event)
+                };
+                projection.artifact_change(artifact, label.as_deref())?;
+            }
+            projection.plan_event(event)?;
+        }
+        ProjectionSource::RetainedRead { id, read, .. } => projection.read_row(id, read)?,
+        ProjectionSource::RetainedCheckGroup { identity, runs, .. } => {
+            projection.check_group(identity, runs.iter())?;
+        }
+        ProjectionSource::Comparison { id, execution } => {
+            projection.declaration_comparison(id, execution)?;
+        }
+    }
+    if projection.block.is_empty() {
+        projection.literal(&format!("{}:empty", entry.id()), "", None)?;
+    }
+    let mut blocks: Vec<_> = projection
+        .block
+        .into_iter()
+        .map(|block| {
+            let heading_rows = block.heading_rows;
+            let mut block = block.into_block();
+            TranscriptRenderer::prepare_event(&mut block, heading_rows);
+            block
+        })
+        .collect();
+    super::nodes::link(&mut blocks);
+    let exchange = entry.exchange();
+    if let Some(heading) =
+        exchange.and_then(|exchange| projection.exchange_headings.get_mut(&exchange.id))
+    {
+        heading.next_order = blocks
+            .iter()
+            .rev()
+            .filter_map(|block| block.metadata.node.as_ref())
+            .find(|node| node.parent.is_none())
+            .map_or(0, |node| node.order + 1);
+    }
+    if let Some(exchange) = exchange
+        && let Some(opening) = blocks
+            .iter_mut()
+            .find(|block| !block.id.0.ends_with(":separator"))
+    {
+        opening.metadata.exchange_opened_at_ms = Some(exchange.created_at_ms);
+    }
+    let response_tail = projection.response_tail.and_then(|section_id| {
+        let exchange = exchange?;
+        let turn_id = exchange.turn.last().map(|turn| turn.id().to_owned());
+        let order = blocks
+            .iter()
+            .filter(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.parent.is_none())
+            })
+            .count();
+        Some(ResponseTail {
+            section_id,
+            turn_id,
+            order,
+        })
+    });
+    let activity_tail = projection.activity_tail.map(|section_id| {
+        let parent = FoldId(format!("{section_id}:exchange"));
+        let next_order = blocks
+            .iter()
+            .filter(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.parent.as_ref() == Some(&parent))
+            })
+            .count();
+        ActivityTail {
+            section_id,
+            next_order,
+        }
+    });
+    let exchange_id = match entry {
+        ProjectionSource::RetainedQuestion { exchange_id, .. }
+        | ProjectionSource::RetainedReview { exchange_id, .. }
+        | ProjectionSource::RetainedReport { exchange_id, .. }
+        | ProjectionSource::RetainedPlanSubmission { exchange_id, .. }
+        | ProjectionSource::RetainedRead { exchange_id, .. }
+        | ProjectionSource::RetainedCheckGroup { exchange_id, .. } => Some(exchange_id),
+        ProjectionSource::ObservedAgent(agent) => Some(agent.parent_scope().exchange_id.as_str()),
+        ProjectionSource::Entry(_)
+        | ProjectionSource::Exchange(_)
+        | ProjectionSource::Comparison { .. } => exchange.map(|exchange| exchange.id.as_str()),
+    };
+    let mut message_tail = HashMap::with_capacity(projection.message_tail.len());
+    for block in &mut blocks {
+        if block.metadata.transcript_exchange.is_none() {
+            block.metadata.transcript_exchange = exchange_id.map(str::to_owned);
+        }
+        TranscriptRenderer::resolve_marker(block)?;
+        super::layout::materialize(block)?;
+        super::message::prepare(block, width)?;
+        if let Some(tail) = projection.message_tail.remove(&block.id) {
+            message_tail.insert(block.id.clone(), RenderedTail::capture(block, width, tail));
+        }
+    }
+    Ok(ProjectedEntry {
+        agent_summary_version: None,
+        fork: None,
+        saved_exchange: None,
+        order: if let ProjectionSource::Entry(source) = entry {
+            source.display_order()
+        } else {
+            None
+        },
+        workspace_error: projection.workspace_error,
+        entry: TranscriptEntry {
+            id: entry.id(),
+            block: blocks,
+        },
+        action: projection.action,
+        prompt: projection.prompt,
+        tool: projection.tool,
+        text_body: HashMap::new(),
+        tool_groups: projection.tool_groups,
+        exchange_headings: projection.exchange_headings,
+        message_tail,
+        response_tail,
+        activity_tail,
+        syntax: projection.syntax,
+        suggestion: projection.suggestion,
+    })
+}
+
+fn submitted_artifact_label(event: &crate::session::planning::ExchangePlanEvent) -> Option<String> {
+    use crate::session::planning::{PlanEventContent, PlanLifecycleKind};
+
+    match &event.content {
+        PlanEventContent::Lifecycle { title, lifecycle }
+            if matches!(
+                lifecycle.kind,
+                PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated
+            ) =>
+        {
+            Some(format!(
+                "Artifact: {title} (revision {})",
+                lifecycle.model_revision
+            ))
+        }
+        _ => None,
+    }
+}
+
+impl<'profile> TimelineRenderer<'profile> {
+    fn entry(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.entry_content(entry, depth))
+    }
+
+    fn entry_content(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
+        match entry {
+            TimelineEntry::Inherited {
+                captured_at_ms,
+                entry,
+            } => {
+                let previous_time = self.now_ms;
+                let first_block = self.block.len();
+                let previous_action = self
+                    .action
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::HashSet<_>>();
+                self.now_ms = *captured_at_ms;
+                let result = self.entry(entry, depth);
+                self.now_ms = previous_time;
+                result?;
+                self.action.retain(|target, action| {
+                    previous_action.contains(target)
+                        || matches!(
+                            action,
+                            TranscriptAction::Tool { .. }
+                                | TranscriptAction::Diff { .. }
+                                | TranscriptAction::File { .. }
+                                | TranscriptAction::Url { .. }
+                                | TranscriptAction::SourceLine { .. }
+                                | TranscriptAction::Session { .. }
+                        )
+                });
+                for block in &mut self.block[first_block..] {
+                    block
+                        .metadata
+                        .target
+                        .retain(|target| self.action.contains_key(&target.id));
+                    if let Some(node) = &mut block.metadata.node {
+                        node.lifecycle = NodeLifecycle::Settled;
+                    }
+                }
+            }
+            TimelineEntry::Exchange {
+                exchange: interaction,
+                agent_summaries,
+                ..
+            } => {
+                self.interaction(interaction, agent_summaries, depth)?;
+            }
+            TimelineEntry::Checks { run, .. } => self.checks(run, true, None)?,
+            TimelineEntry::SessionEvent { event, .. } => self.session_event(event)?,
+        }
+        Ok(())
+    }
+
+    /// Render a persisted plan settlement at its causal position in the execution.
+    fn plan_resolution(
+        &mut self,
+        resolution: &crate::session::planning::PlanResolutionRecord,
+        deviation: &[crate::session::planning::PlanDeviation],
+        audit: Option<&crate::session::planning::PlanAudit>,
+    ) -> Result<()> {
+        let id = &resolution.id;
+        let tasks = &resolution.task_summary;
+        let tests = &resolution.test_summary;
+        self.literal(
+            id,
+            &format!(
+                "Plan {:?} · {}/{} tasks completed · {} blocked",
+                resolution.kind, tasks.completed, tasks.total, tasks.blocked
+            ),
+            Some(TranscriptAction::Plan {
+                plan_id: resolution.plan_id.clone(),
+                revision: None,
+            }),
+        )?;
+        let section = self.begin_section(2);
+        self.literal(
+            &format!("{id}:tests"),
+            &format!(
+                "Tests: {} passed, {} failed, {} skipped, {} not run",
+                tests.passed, tests.failed, tests.skipped, tests.not_run
+            ),
+            None,
+        )?;
+        for deviation in deviation {
+            self.markdown(
+                &format!("{id}:deviation:{}", deviation.id),
+                &format!("{}\n{}", deviation.summary, deviation.reason),
+                MarkdownRole::Detail,
+            )?;
+        }
+        if let Some(audit) = audit {
+            self.literal(
+                &format!("{id}:audit"),
+                &format!(
+                    "Audit: {} unplanned paths, {} unchanged planned paths",
+                    audit.unplanned_paths.len(),
+                    audit.unchanged_planned_paths.len()
+                ),
+                None,
+            )?;
+        }
+        self.finish_section(section, id, true);
+        Ok(())
+    }
+
+    /// Render planning evidence at its owning exchange position.
+    fn plan_event(&mut self, event: &crate::session::planning::ExchangePlanEvent) -> Result<()> {
+        use crate::session::planning::{PlanEventContent, PlanLifecycleKind};
+        match &event.content {
+            PlanEventContent::Lifecycle { title, lifecycle } => {
+                if lifecycle.kind == PlanLifecycleKind::QuestionAsked
+                    && let Some(question) = &lifecycle.question
+                {
+                    return self.question(&event.id, question, lifecycle.answer.as_deref());
+                }
+                let label = match lifecycle.kind {
+                    PlanLifecycleKind::QuestionAsked => "Clarification requested",
+                    PlanLifecycleKind::QuestionAnswered => "Clarification answered",
+                    PlanLifecycleKind::QuestionWithdrawn => "Clarification withdrawn",
+                    PlanLifecycleKind::Created => "Plan submitted",
+                    PlanLifecycleKind::RevisionCreated => "Plan submitted",
+                    PlanLifecycleKind::ChangesRequested => "Plan revision requested",
+                    PlanLifecycleKind::Accepted => "Plan accepted",
+                    PlanLifecycleKind::Cancelled => "Plan rejected",
+                    PlanLifecycleKind::RevisionStopped => "Plan revision stopped",
+                };
+                let question = matches!(
+                    lifecycle.kind,
+                    PlanLifecycleKind::QuestionAsked
+                        | PlanLifecycleKind::QuestionAnswered
+                        | PlanLifecycleKind::QuestionWithdrawn
+                );
+                let summary = if lifecycle.kind == PlanLifecycleKind::QuestionAnswered {
+                    let answer = lifecycle
+                        .answer
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .strip_prefix("Planning feedback:")
+                        .unwrap_or(lifecycle.answer.as_deref().unwrap_or(""))
+                        .trim()
+                        .trim_start_matches("- ")
+                        .replace("\n- ", ", ");
+                    if answer.contains("[automatic timeout]") {
+                        format!("● Automatic timeout: {answer}")
+                    } else {
+                        format!("● You answered: {answer}")
+                    }
+                } else if question {
+                    format!("▸ {label}")
+                } else {
+                    format!("▸ {label}: {title} · revision {}", lifecycle.model_revision)
+                };
+                self.literal(
+                    &event.id,
+                    &summary,
+                    (!question).then(|| TranscriptAction::Plan {
+                        plan_id: lifecycle.plan_id.clone(),
+                        revision: Some(lifecycle.model_revision),
+                    }),
+                )?;
+                let section = self.begin_section(2);
+                if lifecycle.kind == PlanLifecycleKind::QuestionAnswered {
+                    self.prompt.push(BlockId(event.id.clone()));
+                }
+                if let Some(question) = lifecycle.question.as_ref().filter(|_| {
+                    !matches!(
+                        lifecycle.kind,
+                        PlanLifecycleKind::QuestionAnswered | PlanLifecycleKind::QuestionWithdrawn
+                    )
+                }) {
+                    for (index, question) in question.questions.iter().enumerate() {
+                        self.markdown(
+                            &format!("{}:question:{index}", event.id),
+                            &question.question,
+                            MarkdownRole::Detail,
+                        )?;
+                        for (option, value) in question.options.iter().enumerate() {
+                            self.literal(
+                                &format!("{}:question:{index}:option:{option}", event.id),
+                                &format!("{}: {}", value.label, value.description),
+                                None,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(comment) = lifecycle.overall_comment.as_ref().filter(|_| {
+                    lifecycle.kind != PlanLifecycleKind::ChangesRequested || event.node_count == 0
+                }) {
+                    self.markdown(
+                        &format!("{}:comment", event.id),
+                        comment,
+                        MarkdownRole::Detail,
+                    )?;
+                }
+                if let Some(answer) = &lifecycle.answer {
+                    self.markdown(
+                        &format!("{}:answer", event.id),
+                        answer,
+                        MarkdownRole::Detail,
+                    )?;
+                }
+                if lifecycle.kind == PlanLifecycleKind::ChangesRequested {
+                    self.review_comments(
+                        &event.id,
+                        &lifecycle.plan_id,
+                        lifecycle.model_revision,
+                        &lifecycle.annotation,
+                    )?;
+                } else {
+                    for (index, annotation) in lifecycle.annotation.iter().enumerate() {
+                        self.markdown(
+                            &format!("{}:annotation:{index}", event.id),
+                            &format!("{}\n{}", annotation.label, annotation.body),
+                            MarkdownRole::Comment,
+                        )?;
+                    }
+                }
+                self.finish_section(section, &event.id, true);
+            }
+            PlanEventContent::Execution { event: lifecycle } => {
+                self.event_row(&event.id, &lifecycle.heading(), "", None)?;
+            }
+            PlanEventContent::Resolution {
+                resolution,
+                deviation,
+                audit,
+            } => {
+                self.plan_resolution(resolution, deviation, audit.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Freeze unavailable native-child display clocks without inventing a native completion.
+    fn observed_agent(
+        &mut self,
+        id: &str,
+        agent: &crate::session::agents::ObservedAgent,
+        depth: usize,
+    ) -> Result<()> {
+        let original_now = self.now_ms;
+        if agent.availability() == crate::session::agents::ObservedAgentAvailability::Unavailable {
+            self.now_ms = agent.observation_boundary_ms();
+        }
+        let rendered = stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+            self.observed_agent_content(id, agent, depth)
+        });
+        self.now_ms = original_now;
+        rendered
+    }
+
+    /// Present native child history without managed-agent action or task controls.
+    fn observed_agent_content(
+        &mut self,
+        id: &str,
+        agent: &crate::session::agents::ObservedAgent,
+        depth: usize,
+    ) -> Result<()> {
+        use crate::session::agents::ObservedAgentState;
+        use forge_provider_api::agent::AgentOutcome;
+        let description = agent.description();
+        let state = agent.state().label();
+        let unavailable =
+            agent.availability() == crate::session::agents::ObservedAgentAvailability::Unavailable;
+        self.literal(
+            id,
+            &observed_heading_text(
+                agent.label(),
+                agent.model_label().as_deref(),
+                if unavailable {
+                    "observation unavailable"
+                } else {
+                    state
+                },
+            ),
+            Some(TranscriptAction::AgentExchange {
+                session_id: agent.history_key(),
+                exchange_id: agent.parent_scope().exchange_id.as_str().to_owned(),
+            }),
+        )?;
+        let section = self.begin_section(2);
+        if unavailable {
+            self.literal(
+                &format!("{id}:last-state"),
+                &format!("Last native state: {state}"),
+                None,
+            )?;
+        }
+        if agent.exchanges().is_empty()
+            && (unavailable || matches!(agent.state(), ObservedAgentState::Finished(_)))
+        {
+            self.literal(
+                &format!("{id}:partial"),
+                "The provider supplied no child turn detail.",
+                None,
+            )?;
+        }
+        if let Some(task) = description
+            .task
+            .as_deref()
+            .filter(|task| !task.trim().is_empty())
+        {
+            self.markdown(&format!("{id}:task"), task, MarkdownRole::Detail)?;
+        }
+        if let ObservedAgentState::Finished(AgentOutcome::Failed(failure)) = agent.state() {
+            self.literal(&format!("{id}:failure"), &failure.to_string(), None)?;
+        }
+        for exchange in agent.exchanges() {
+            self.interaction(exchange, &[], depth + 1)?;
+        }
+        let finished = unavailable || matches!(agent.state(), ObservedAgentState::Finished(_));
+        let node = self.finish_section(section, id, finished);
+        node.lifecycle = if finished {
+            NodeLifecycle::Settled
+        } else {
+            NodeLifecycle::Live
+        };
+        Ok(())
+    }
+
+    /// Summarize observed native children for this exchange with clickable child links.
+    fn agent_results(
+        &mut self,
+        section: ConversationSection<'_>,
+        agent_summaries: &[crate::session::agents::summary::ChildSummary],
+    ) -> Result<()> {
+        if agent_summaries.is_empty() {
+            return Ok(());
+        }
+        let exchange = section.exchange;
+        let identity = format!("{}:agents", section.id());
+        let heading =
+            crate::session::agents::summary::heading(agent_summaries, self.heading_display);
+        self.literal(&identity, &heading, None)?;
+        let group = self.begin_section(2);
+        let labels = crate::session::agents::summary::labels(
+            agent_summaries,
+            self.heading_display,
+            self.width,
+        )?;
+        for row in labels {
+            self.literal(
+                &format!("{identity}:{}", row.suffix),
+                &row.label,
+                row.child_key.map(|key| TranscriptAction::AgentExchange {
+                    session_id: key.to_owned(),
+                    exchange_id: exchange.id.clone(),
+                }),
+            )?;
+        }
+        self.finish_section(group, &identity, true);
+        Ok(())
+    }
+
+    fn question(
+        &mut self,
+        id: &str,
+        question: &crate::session::planning::PlanQuestionSet,
+        answer: Option<&str>,
+    ) -> Result<()> {
+        let header = question
+            .questions
+            .iter()
+            .map(|question| question.header.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.literal(
+            id,
+            &format!("▸ Question presented: {header}"),
+            Some(TranscriptAction::Question {
+                question_set_id: question.id.clone(),
+            }),
+        )?;
+        let section = self.begin_section(2);
+        for (index, question) in question.questions.iter().enumerate() {
+            self.markdown(
+                &format!("{id}:question:{index}"),
+                &question.question,
+                MarkdownRole::Detail,
+            )?;
+            for (option, value) in question.options.iter().enumerate() {
+                self.literal(
+                    &format!("{id}:question:{index}:option:{option}"),
+                    &format!("{}: {}", value.label, value.description),
+                    None,
+                )?;
+            }
+        }
+        if let Some(answer) = answer {
+            self.markdown(&format!("{id}:answer"), answer, MarkdownRole::Detail)?;
+        }
+        self.finish_section(section, id, true);
+        Ok(())
+    }
+
+    fn declaration_comparison(
+        &mut self,
+        status_id: &str,
+        execution: &ExecutionStatus,
+    ) -> Result<()> {
+        let Some(progress) = execution.progress.as_deref() else {
+            return Ok(());
+        };
+        let identity = format!("{status_id}:implementation:{}", execution.id);
+        self.literal(&identity, "▸ Declaration comparison", None)?;
+        let section = self.begin_section(2);
+        let mut file = BTreeMap::<&str, Vec<(&str, &str)>>::new();
+        for (state, findings) in [
+            ("missing", &progress.missing),
+            ("different", &progress.different),
+            ("unverified", &progress.unverified),
+        ] {
+            for finding in findings {
+                let (path, detail) = finding.split_once(": ").unwrap_or((finding, ""));
+                file.entry(path).or_default().push((state, detail));
+            }
+        }
+        for (path, findings) in &file {
+            let file_id = format!(
+                "{identity}:{}",
+                crate::session::planning::digest(path.as_bytes())
+            );
+            let state = findings
+                .iter()
+                .map(|(state, _)| *state)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            self.literal(&file_id, &format!("▸ {path} · {state}"), None)?;
+            let detail_section = self.begin_section(2);
+            for (index, (state, detail)) in findings.iter().enumerate() {
+                self.literal(
+                    &format!("{file_id}:finding:{index}"),
+                    if detail.is_empty() { state } else { detail },
+                    None,
+                )?;
+            }
+            self.finish_section(detail_section, &file_id, true);
+        }
+        if !progress.matched.is_empty() {
+            let matched_id = format!("{identity}:matched");
+            self.literal(
+                &matched_id,
+                &format!("▸ Matched files · {}", progress.matched.len()),
+                None,
+            )?;
+            let matched_section = self.begin_section(2);
+            for path in &progress.matched {
+                self.literal(
+                    &format!(
+                        "{identity}:{}",
+                        crate::session::planning::digest(path.as_bytes())
+                    ),
+                    path,
+                    None,
+                )?;
+            }
+            self.finish_section(matched_section, &matched_id, true);
+        }
+        self.finish_section(section, &identity, true);
+        Ok(())
+    }
+
+    fn interaction(
+        &mut self,
+        interaction: &Exchange,
+        agent_summaries: &[crate::session::agents::summary::ChildSummary],
+        depth: usize,
+    ) -> Result<()> {
+        self.interaction_section(
+            ConversationSection::whole(interaction),
+            agent_summaries,
+            depth,
+        )
+    }
+
+    fn interaction_section(
+        &mut self,
+        section: ConversationSection<'_>,
+        agent_summaries: &[crate::session::agents::summary::ChildSummary],
+        depth: usize,
+    ) -> Result<()> {
+        let interaction = section.exchange;
+        let id = section.id();
+        let turns = section.turns();
+        if depth == 0 && self.leading_separator {
+            self.literal(&format!("{id}:separator"), "", None)?;
+        }
+        let mut layout = super::layout::ExchangeLayout::new(section, depth)?;
+        self.content_nodes(section, depth, &layout.opening, Some(&layout.questions))?;
+        if let Some(content) = section.user_opening() {
+            let prompt_id = format!("{id}:prompt");
+            if let Some(group) = super::question::QuestionGroup::from_content(&prompt_id, content) {
+                self.question_group(&group, section, depth)?;
+            } else {
+                let text = content.label();
+                if !text.is_empty() {
+                    let access_label = turns
+                        .first()
+                        .and_then(|turn| turn.access_label())
+                        .or(interaction.opening_access_label.as_deref());
+                    let mut prompt = TranscriptRenderer::new(self.content_width())?
+                        .prompt_with_access(BlockId(prompt_id), &text, access_label)?;
+                    prompt.metadata.prompt_input_id = section.input_id().map(str::to_owned);
+                    self.prompt.push(prompt.id.clone());
+                    self.push(prompt)?;
+                }
+            }
+        } else if let crate::session::ExchangeOpening::TaskStarted { start } = &interaction.opening
+        {
+            self.task_notice(
+                &format!("{id}:start"),
+                &start.heading(),
+                &interaction.prompt,
+            )?;
+        } else if let crate::session::ExchangeOpening::TaskContinuation { reason } =
+            &interaction.opening
+        {
+            if let Some(request) = layout.opening.iter().find(|node| {
+                matches!(
+                    node, ExchangeNode::PlanEvent { event } if matches!(
+                        &event.content, crate::session::planning::PlanEventContent::Lifecycle { lifecycle, .. }
+                        if lifecycle.kind == crate::session::planning::PlanLifecycleKind::ChangesRequested
+                    )
+                )
+            }) {
+                // The decision is the opening prompt, not a second notice above the same input.
+                self.prompt.push(BlockId(request.id().to_owned()));
+            } else {
+                self.task_notice(
+                    &format!("{id}:origin"),
+                    TranscriptRenderer::continuation_heading(reason),
+                    &interaction.prompt,
+                )?;
+            }
+        }
+        let split = layout.output.filter(|_| !layout.live.is_empty()).map_or(
+            agent_summaries.len(),
+            |(_, message)| {
+                agent_summaries.partition_point(|child| child.started < message.opened_at_ms())
+            },
+        );
+        let (earlier, live) = agent_summaries.split_at(split);
+        // A task notice whose exchange settled with nothing beneath it stands alone: a heading
+        // there would summarize no work, as a goal paused before its first answer shows.
+        if !(agent_summaries.is_empty() && interaction.is_settled_output_free_task_notice()) {
+            let fold =
+                self.begin_exchange_activity(section, layout.output.map(|(node, _)| node.id()))?;
+            self.content(
+                section,
+                depth,
+                &layout.thinking,
+                Some(&layout.questions),
+                activity::ordered(&interaction.id, &layout.thinking, agent_summaries, earlier),
+            )?;
+            if depth == 0
+                && layout.output.is_none()
+                && layout.questions.group.is_empty()
+                && layout.questions.nested.is_empty()
+            {
+                self.activity_tail = Some(id.to_string());
+            }
+            self.finish_exchange_activity(section, fold);
+        }
+        self.content_nodes(section, depth, &layout.steering, Some(&layout.questions))?;
+        self.host_file_change_records(section.host_file_changes())?;
+        self.agent_results(section, agent_summaries)?;
+        self.interaction_results(section, layout.checks)?;
+        self.content_nodes(section, depth, &layout.results, Some(&layout.questions))?;
+        let response_position = self.block.len();
+        let grouped = matches!(layout.live.first(), Some(crate::session::EntryPart::Commentary(index))
+            if layout.output.is_some_and(|(node, _)| layout.thinking.commentary[*index].id == node.id()));
+        if !grouped && let Some((node, response)) = layout.output {
+            let role = super::layout::output_role(section, node, response);
+            if role == MarkdownRole::Response
+                && response.state() != forge_exchange::turn::MessageState::Streaming
+            {
+                self.suggestion_target = forge_markdown::suggestion::SuggestionTarget::resolve(
+                    &interaction.prompt,
+                    None,
+                )
+                .map(Arc::new);
+            }
+            let rendered = self.markdown(node.id(), response.text(), role);
+            self.suggestion_target = None;
+            rendered?;
+            if role == MarkdownRole::Commentary
+                && depth == 0
+                && super::layout::streams_output(section)
+            {
+                mark_progress(&mut self.block[response_position])?;
+            }
+        }
+        if !layout.live.is_empty() {
+            layout.thinking.part = layout.live;
+            self.content(
+                section,
+                depth,
+                &layout.thinking,
+                Some(&layout.questions),
+                activity::ordered(&interaction.id, &layout.thinking, agent_summaries, live),
+            )?;
+            if grouped {
+                mark_progress(&mut self.block[response_position])?;
+            }
+        }
+        // An execution's completion or failure concludes the exchange, so it follows the response.
+        self.content_nodes(section, depth, &layout.conclusion, Some(&layout.questions))?;
+        for (index, record) in section.tool_timeouts().enumerate() {
+            self.literal(
+                &format!("{id}:tool-timeout:{index}"),
+                &super::tool_outcome::timeout_notice(interaction, record),
+                None,
+            )?;
+        }
+        for turn in turns {
+            for (index, error) in turn.errors().iter().enumerate() {
+                self.literal(
+                    &format!("{id}:turn:{}:error:{index}", turn.id()),
+                    &format!("Provider turn error: {error}"),
+                    None,
+                )?;
+            }
+            if let forge_exchange::turn::TurnState::Finished {
+                outcome:
+                    forge_exchange::turn::TurnOutcome::Completed {
+                        stop_reason: reason,
+                    },
+            } = turn.state()
+                && let Some(notice) = turn_stop_notice(reason)
+            {
+                self.literal(
+                    &format!("{id}:turn:{}:stop-reason", turn.id()),
+                    notice,
+                    None,
+                )?;
+            }
+        }
+        if depth == 0
+            && response_position == self.block.len()
+            && layout.questions.group.is_empty()
+            && layout.questions.nested.is_empty()
+        {
+            self.response_tail = Some(id.into_owned());
+        }
+        Ok(())
+    }
+
+    fn begin_exchange_activity(
+        &mut self,
+        section: ConversationSection<'_>,
+        output: Option<&str>,
+    ) -> Result<Section> {
+        let id = section.id();
+        let mut facts = ExchangeHeading::for_section(section);
+        facts.output = output.map(str::to_owned);
+        let heading = facts.render(
+            ExchangeHeadingFrame::for_section(section, &id),
+            self.now_ms,
+            self.content_width(),
+            self.heading_display,
+        )?;
+        self.exchange_headings.insert(id.to_string(), facts);
+        self.push(heading)?;
+        Ok(self.begin_section(2))
+    }
+
+    fn finish_exchange_activity(&mut self, section: ConversationSection<'_>, fold: Section) {
+        let id = format!("{}:exchange", section.id());
+        // A live heading can lose wrapped rows on a clock or usage refresh. Without a
+        // child, a fold would retain an endpoint in the heading's previous last row.
+        let node = if !section.is_finished() && self.block.len() == fold.start + 1 {
+            fold_heading(
+                &mut self.block[fold.start],
+                &id,
+                true,
+                NodeKind::Exchange,
+                None,
+            )
+        } else {
+            self.finish_section(fold, &id, true)
+        };
+        node.kind = NodeKind::Exchange;
+        node.lifecycle = if section.is_finished() {
+            NodeLifecycle::Settled
+        } else {
+            NodeLifecycle::Live
+        };
+    }
+
+    /// Project the exchange's file changes and the check runs of its first turn.
+    fn interaction_results(
+        &mut self,
+        section: ConversationSection<'_>,
+        checks: Vec<&crate::session::checks::CheckRun>,
+    ) -> Result<()> {
+        let identity = format!("{}:results", section.id());
+        if section.state() == ExchangeState::Failed
+            && let Some(diagnostic) = section.finalization_error()
+        {
+            self.literal(&format!("{identity}:failure"), diagnostic, None)?;
+        }
+        self.workspace_changes(section)?;
+        self.check_group(&identity, checks.into_iter())
+    }
+
+    /// Combines attempts under a stable owner while preserving each command's output source.
+    fn check_group<'run>(
+        &mut self,
+        identity: &str,
+        runs: impl Iterator<Item = &'run crate::session::checks::CheckRun>,
+    ) -> Result<()> {
+        let mut runs: Vec<_> = runs
+            .filter(|run| run.state != crate::session::checks::CheckState::Running)
+            .collect();
+        runs.sort_by(|left, right| {
+            left.started_at_ms
+                .cmp(&right.started_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let groups = runs.chunk_by(|left, right| left.workspace == right.workspace);
+        if groups.clone().count() > 1 {
+            for group in groups {
+                self.check_workspace_group(&format!("{identity}:{}", group[0].id), group)?;
+            }
+        } else if !runs.is_empty() {
+            self.check_workspace_group(identity, &runs)?;
+        }
+        Ok(())
+    }
+
+    /// Combine attempts only when their diagnostic and artifact paths share a root.
+    fn check_workspace_group(
+        &mut self,
+        identity: &str,
+        runs: &[&crate::session::checks::CheckRun],
+    ) -> Result<()> {
+        let Some(latest) = runs.last() else {
+            return Ok(());
+        };
+        // The latest run carries the completion title and its selected skips, which explain a
+        // run that started no check; earlier runs contribute only commands that executed.
+        let mut combined = (**latest).clone();
+        combined.id = identity.to_owned();
+        combined.commands = runs
+            .iter()
+            .flat_map(|run| {
+                let latest = std::ptr::eq(*run, *latest);
+                run.commands
+                    .iter()
+                    .filter(move |command| match command.state {
+                        crate::session::checks::CheckState::Pending => false,
+                        crate::session::checks::CheckState::Skipped => latest && command.selected,
+                        _ => true,
+                    })
+            })
+            .map(|command| {
+                let mut command = command.clone();
+                command.id = format!("{}:command:{}", combined.id, command.id);
+                command
+            })
+            .collect();
+        let facts: Vec<_> = runs.iter().map(|run| CheckRunFacts::capture(run)).collect();
+        let (heading, _) = forge_transcript::checks::summary::group(&facts)
+            .context("check group lost its runs")?;
+        self.checks(&combined, false, Some(&heading))
+    }
+
+    fn verification_result(
+        &mut self,
+        _exchange_id: &str,
+        id: &str,
+        result: &crate::session::VerificationResult,
+    ) -> Result<()> {
+        use crate::session::planning::execution::VerificationStatus;
+        let status = result.status;
+        let identity = id.to_owned();
+        if status == VerificationStatus::Passed
+            && result
+                .report
+                .as_ref()
+                .is_none_or(|report| report.manual_checks.is_empty())
+        {
+            let summary = result
+                .phase_summary
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            return self.literal(
+                &identity,
+                &format!(
+                    "◇ Verification passed{}",
+                    if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {summary}")
+                    }
+                ),
+                None,
+            );
+        }
+        let label = match status {
+            VerificationStatus::Failed => "Verification failed",
+            VerificationStatus::Blocked => "Verification blocked",
+            VerificationStatus::Passed => "Verification passed",
+        };
+        let manual_checks = result
+            .report
+            .as_ref()
+            .map_or(&[][..], |report| report.manual_checks.as_slice());
+        let failed = manual_checks
+            .iter()
+            .filter(|check| check.status == VerificationStatus::Failed)
+            .count();
+        let blocked = manual_checks
+            .iter()
+            .filter(|check| check.status == VerificationStatus::Blocked)
+            .count();
+        let mut totals = Vec::new();
+        if failed > 0 {
+            totals.push(format!(
+                "{failed} failed check{}",
+                if failed == 1 { "" } else { "s" }
+            ));
+        }
+        if blocked > 0 {
+            totals.push(format!(
+                "{blocked} blocked check{}",
+                if blocked == 1 { "" } else { "s" }
+            ));
+        }
+        if !result.declaration_findings.is_empty() {
+            totals.push(format!(
+                "{} declaration mismatch{}",
+                result.declaration_findings.len(),
+                if result.declaration_findings.len() == 1 {
+                    ""
+                } else {
+                    "es"
+                }
+            ));
+        }
+        let suffix = if totals.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", totals.join(", "))
+        };
+        self.literal(&identity, &format!("▸ {label}{suffix}"), None)?;
+        let section = self.begin_section(2);
+        if !manual_checks.is_empty() {
+            let group_id = format!("{identity}:Manual");
+            let counts = [
+                (VerificationStatus::Passed, "passed"),
+                (VerificationStatus::Failed, "failed"),
+                (VerificationStatus::Blocked, "blocked"),
+            ]
+            .into_iter()
+            .filter_map(|(status, label)| {
+                let count = manual_checks
+                    .iter()
+                    .filter(|check| check.status == status)
+                    .count();
+                (count > 0).then(|| format!("{count} {label}"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+            self.literal(&group_id, &format!("▸ Manual checks · {counts}"), None)?;
+            let group = self.begin_section(2);
+            for (index, check) in manual_checks.iter().enumerate() {
+                let check_id = format!("{group_id}:{index}");
+                let status = match check.status {
+                    VerificationStatus::Passed => "passed",
+                    VerificationStatus::Failed => "failed",
+                    VerificationStatus::Blocked => "blocked",
+                };
+                self.literal(
+                    &check_id,
+                    &format!("▸ {} · {status}", check.label.replace(['\r', '\n'], " ")),
+                    None,
+                )?;
+                let check_section = self.begin_section(2);
+                self.markdown(
+                    &format!("{check_id}:note"),
+                    check.note.trim_end(),
+                    MarkdownRole::Detail,
+                )?;
+                for (source_index, evidence_id) in check.observed_in.iter().enumerate() {
+                    let action = result
+                        .evidence_sources
+                        .get(evidence_id)
+                        .and_then(|source| self.display.source_tool(source))
+                        .map(|call_id| TranscriptAction::Tool { call_id });
+                    self.literal(
+                        &format!("{check_id}:observed_in:{source_index}"),
+                        "Command output",
+                        action,
+                    )?;
+                }
+                self.finish_section(check_section, &check_id, true);
+            }
+            self.finish_section(group, &group_id, true);
+        }
+        if !result.declaration_findings.is_empty() || !result.declaration_changes.is_empty() {
+            let declaration_id = format!("{identity}:declarations");
+            let count = result
+                .declaration_findings
+                .len()
+                .max(result.declaration_changes.len());
+            self.literal(
+                &declaration_id,
+                &format!(
+                    "▸ Declarations · {count} mismatch{}",
+                    if count == 1 { "" } else { "es" }
+                ),
+                None,
+            )?;
+            let declarations = self.begin_section(2);
+            let mut files = std::collections::BTreeMap::<
+                &str,
+                Vec<&crate::session::planning::execution::DeclarationMismatch>,
+            >::new();
+            for change in &result.declaration_changes {
+                files.entry(&change.path).or_default().push(change);
+            }
+            for (file_index, (path, changes)) in files.into_iter().enumerate() {
+                let file_id = format!("{declaration_id}:{file_index}");
+                self.literal(
+                    &file_id,
+                    &format!(
+                        "▸ {path} · {} mismatch{}",
+                        changes.len(),
+                        if changes.len() == 1 { "" } else { "es" }
+                    ),
+                    None,
+                )?;
+                let file = self.begin_section(2);
+                for (index, change) in changes.iter().enumerate() {
+                    let tree = super::changes::ChangeTree::declaration(
+                        &TranscriptRenderer::new(self.content_width())?,
+                        &format!("{file_id}:{index}"),
+                        &change.name,
+                        &change.diff,
+                    )?;
+                    self.action.extend(tree.action);
+                    for block in tree.block {
+                        self.push(block)?;
+                    }
+                }
+                self.finish_section(file, &file_id, true);
+            }
+            for (index, finding) in result.declaration_findings.iter().enumerate() {
+                if result
+                    .declaration_changes
+                    .iter()
+                    .any(|change| finding == &change.finding)
+                {
+                    continue;
+                }
+                self.markdown(
+                    &format!("{declaration_id}:finding:{index}"),
+                    finding,
+                    MarkdownRole::Detail,
+                )?;
+            }
+            self.finish_section(declarations, &declaration_id, true);
+        }
+        let findings = result
+            .report
+            .as_ref()
+            .map_or(result.findings.as_slice(), |report| {
+                report.findings.as_slice()
+            });
+        if !findings.is_empty() {
+            let finding_id = format!("{identity}:findings");
+            self.literal(
+                &finding_id,
+                &format!("▸ Findings · {}", findings.len()),
+                None,
+            )?;
+            let finding_section = self.begin_section(2);
+            for (index, finding) in findings.iter().enumerate() {
+                self.markdown(
+                    &format!("{finding_id}:{index}"),
+                    finding,
+                    MarkdownRole::Detail,
+                )?;
+            }
+            self.finish_section(finding_section, &finding_id, true);
+        }
+        if manual_checks.is_empty()
+            && findings.is_empty()
+            && result.declaration_findings.is_empty()
+            && let Some(reason) = result
+                .report
+                .as_ref()
+                .and_then(|report| report.reason.as_deref())
+                .or(result.phase_summary.as_deref())
+        {
+            self.markdown(&format!("{identity}:reason"), reason, MarkdownRole::Detail)?;
+        }
+        self.finish_section(section, &identity, true);
+        Ok(())
+    }
+
+    fn content<'exchange>(
+        &mut self,
+        section: ConversationSection<'exchange>,
+        depth: usize,
+        content: &crate::session::ExchangeContentView<'exchange>,
+        questions: Option<&super::question::QuestionHistory<'exchange>>,
+        parts: Vec<activity::Part<'_, 'exchange>>,
+    ) -> Result<()> {
+        use crate::session::EntryPart;
+        use activity::Part;
+        let mut sections = commentary_sections(parts.iter().map(|part| part.activity(content)))
+            .into_iter()
+            .peekable();
+        let mut active = None;
+        let mut pending = Vec::new();
+        for (position, part) in parts.into_iter().enumerate() {
+            match part {
+                Part::Agents(kind, notices) => {
+                    self.content_nodes(section, depth, &pending, questions)?;
+                    pending.clear();
+                    self.agent_notices(&section.exchange.id, kind, notices)?;
+                }
+                Part::Resident(EntryPart::Event(nodes)) => pending.extend_from_slice(nodes),
+                Part::Resident(EntryPart::Commentary(index)) => {
+                    self.content_nodes(section, depth, &pending, questions)?;
+                    pending.clear();
+                    let thought = &content.commentary[*index];
+                    if let Some(message) = thought.message {
+                        self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
+                    } else if thought.initial_heading {
+                        self.markdown(&thought.id, INITIAL_COMMENTARY, MarkdownRole::Commentary)?;
+                    }
+                    if sections
+                        .peek()
+                        .is_some_and(|span| *span.start() == position)
+                    {
+                        active = Some((self.begin_section(2), &thought.id, false));
+                    }
+                    if let Some((_, _, live)) = &mut active {
+                        *live = thought.tools.live || thought.writes.live;
+                    }
+                    self.commentary_activity(section, thought)?;
+                }
+            }
+            if sections.next_if(|span| *span.end() == position).is_some()
+                && let Some((fold, id, live)) = active.take()
+            {
+                self.content_nodes(section, depth, &pending, questions)?;
+                pending.clear();
+                if live && let Some(heading) = self.exchange_headings.get_mut(section.id().as_ref())
+                {
+                    heading.clock_sensitive_fold = true;
+                }
+                let node = self.finish_section(fold, id, !live);
+                node.kind = NodeKind::Thought;
+                node.lifecycle = if live {
+                    NodeLifecycle::Live
+                } else {
+                    NodeLifecycle::Settled
+                };
+            }
+        }
+        self.content_nodes(section, depth, &pending, questions)
+    }
+
+    fn commentary_activity<'exchange>(
+        &mut self,
+        interaction: ConversationSection<'exchange>,
+        thought: &crate::session::CommentaryView<'exchange>,
+    ) -> Result<()> {
+        tool::render_group(self, &thought.tools, interaction)?;
+        self.approval_timeouts(&thought.tools, interaction.exchange)?;
+        if let Some(first) = thought.writes.call.first() {
+            let calls = thought.writes.call.iter().collect::<Vec<_>>();
+            let tail = self.file_change_group(first.id, &calls, interaction)?;
+            if thought.writes.current
+                && let Some(heading) = self.exchange_headings.get_mut(interaction.id().as_ref())
+            {
+                heading.current_file_change = tail;
+            }
+        }
+        self.check_group(
+            &format!("{}:results", thought.id),
+            thought.checks.iter().copied(),
+        )
+    }
+
+    /// Record each approval that expired for a call in this group directly beneath the group.
+    ///
+    /// The expiry belongs with the request that asked for it. A continuation turn, when one
+    /// follows, opens later with the same notice; when the turn completed normally there is no
+    /// continuation, and this row is the transcript's only record of the expiry.
+    fn approval_timeouts(
+        &mut self,
+        group: &crate::session::ThoughtGroup<'_>,
+        exchange: &Exchange,
+    ) -> Result<()> {
+        for call in &group.call {
+            for event in &exchange.approval_resolution {
+                let crate::session::provider::PermissionApprovalEvent::Resolved(resolution) = event
+                else {
+                    continue;
+                };
+                let crate::session::provider::ApprovalScope::Item {
+                    thread_id,
+                    turn_id,
+                    item_id,
+                } = &resolution.scope
+                else {
+                    continue;
+                };
+                if thread_id != &call.turn.provider().thread_id
+                    || turn_id != &call.turn.provider().turn_id
+                    || item_id.as_str() != call.tool.id
+                    || !resolution.targets.iter().any(|target| {
+                        matches!(
+                            target.decision,
+                            crate::session::provider::PermissionDecision::TimedOut
+                        )
+                    })
+                {
+                    continue;
+                }
+                let identity = format!("{}:approval-timeout", resolution.request_id.as_str());
+                let detail = super::tool_outcome::approval_timeout_body(exchange, call)?;
+                let heading = super::tool_outcome::APPROVAL_TIMEOUT_HEADING;
+                // An event row with a body folds closed on its own, as task notices do.
+                self.literal(&identity, &format!("{heading}\n{detail}"), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn content_nodes<'exchange>(
+        &mut self,
+        section: ConversationSection<'exchange>,
+        depth: usize,
+        visible: &[&'exchange ExchangeNode],
+        questions: Option<&super::question::QuestionHistory<'exchange>>,
+    ) -> Result<()> {
+        if visible.is_empty() {
+            return Ok(());
+        }
+        let interaction = section.exchange;
+        let group_kinds = visible
+            .iter()
+            .map(|node| match node {
+                ExchangeNode::SkillRead { .. } => Some(ContentGroupKind::Skills),
+                ExchangeNode::InstructionRead { .. } => Some(ContentGroupKind::Instructions),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut grouped_until = 0;
+        for (position, node) in visible.iter().enumerate() {
+            if position < grouped_until {
+                continue;
+            }
+            if let Some(group) = questions.and_then(|history| history.group.get(node.id())) {
+                self.question_group(group, section, depth)?;
+                continue;
+            }
+            if let Some(kind) = group_kinds[position] {
+                let end = (position + 1..visible.len())
+                    .take_while(|index| {
+                        group_kinds[*index] == Some(kind)
+                            && questions
+                                .and_then(|history| history.group.get(visible[*index].id()))
+                                .is_none()
+                    })
+                    .last()
+                    .map_or(position + 1, |index| index + 1);
+                if end - position > 1 {
+                    let identity = format!(
+                        "{}:activity-group:{}:{}",
+                        interaction.id,
+                        kind.key(),
+                        node.id()
+                    );
+                    self.literal(&identity, &kind.heading(end - position), None)?;
+                    let group = self.begin_section(2);
+                    for member in &visible[position..end] {
+                        match member {
+                            ExchangeNode::SkillRead { id, read, .. } => {
+                                self.read_row(id, ReadRow::Skill(read))?;
+                            }
+                            ExchangeNode::InstructionRead { id, read, .. } => {
+                                self.read_row(id, ReadRow::Instruction(read))?;
+                            }
+                            _ => unreachable!("activity group contains a different node kind"),
+                        }
+                    }
+                    self.finish_section(group, &identity, true);
+                    grouped_until = end;
+                    continue;
+                }
+            }
+            match node {
+                ExchangeNode::TimelineEvent { event } => match event.as_ref() {
+                    crate::session::updates::TimelineEvent::Check { .. } => {
+                        crate::error::bail!("exchange checks must belong to commentary")
+                    }
+                    crate::session::updates::TimelineEvent::Session { event } => {
+                        self.session_event(event)?
+                    }
+                },
+                ExchangeNode::SkillRead { id, read, .. } => {
+                    self.read_row(id, ReadRow::Skill(read))?;
+                }
+                ExchangeNode::InstructionRead { id, read, .. } => {
+                    self.read_row(id, ReadRow::Instruction(read))?;
+                }
+                ExchangeNode::AgentInteraction {
+                    id, interaction, ..
+                } => self.event_row(
+                    id,
+                    interaction.summary.as_str(),
+                    interaction.detail.as_deref().unwrap_or_default(),
+                    None,
+                )?,
+                ExchangeNode::Compaction { id, compaction } => compaction::render(
+                    self,
+                    id,
+                    compaction,
+                    compaction::compaction_restarted(section, compaction),
+                )?,
+                ExchangeNode::TurnContent {
+                    item: forge_exchange::turn::TurnItem::Message { .. },
+                    ..
+                } => {
+                    let message = interaction
+                        .message_for_node(node)
+                        .context("response references a missing provider message")?;
+                    if message.kind() == forge_exchange::turn::MessageKind::User {
+                        self.native_user_message(node.id(), message.text())?;
+                    } else {
+                        if message.delivery() == forge_exchange::turn::MessageDelivery::Final
+                            && message.state() != forge_exchange::turn::MessageState::Streaming
+                        {
+                            self.suggestion_target =
+                                forge_markdown::suggestion::SuggestionTarget::resolve(
+                                    &interaction.prompt,
+                                    None,
+                                )
+                                .map(Arc::new);
+                        }
+                        let rendered = self.markdown(
+                            node.id(),
+                            message.text(),
+                            MarkdownRole::activity(message, questions.is_some()),
+                        );
+                        self.suggestion_target = None;
+                        rendered?;
+                    }
+                }
+                ExchangeNode::TurnContent { .. } => {
+                    crate::error::bail!("tool content requires a commentary owner")
+                }
+                ExchangeNode::PlanEvent { event } => {
+                    self.plan_event(event)?;
+                }
+                ExchangeNode::ExchangeInput { prompt } => {
+                    if matches!(prompt.intent, crate::session::InputIntent::Clarification | crate::session::InputIntent::Answer)
+                        && section.nodes().any(|node| matches!(node,
+                            ExchangeNode::PlanEvent { event } if matches!(&event.content,
+                                crate::session::planning::PlanEventContent::Lifecycle { lifecycle, .. }
+                                if lifecycle.kind == crate::session::planning::PlanLifecycleKind::QuestionAnswered
+                                    && lifecycle.answer.as_deref() == Some(prompt.text.as_str())))) {
+                        continue;
+                    }
+                    // The marker keeps response navigation from treating a delivery attempt as a read.
+                    let unconfirmed =
+                        prompt.consumption == crate::session::InputConsumption::Unconfirmed;
+                    let label = match &prompt.intent {
+                        crate::session::InputIntent::User { content } => match content {
+                            crate::session::input::UserInputContent::UserText { .. } => None,
+                            crate::session::input::UserInputContent::StatusChange { .. } => {
+                                Some("Change request")
+                            }
+                            crate::session::input::UserInputContent::QuestionResponse {
+                                ..
+                            } => Some("Question response"),
+                            crate::session::input::UserInputContent::CheckResult { .. } => {
+                                Some("Check result")
+                            }
+                        },
+                        crate::session::InputIntent::Clarification => Some("You asked"),
+                        crate::session::InputIntent::Answer => Some("You answered"),
+                    };
+                    let text = if prompt.intent == crate::session::InputIntent::Answer {
+                        prompt
+                            .text
+                            .trim()
+                            .strip_prefix("Planning feedback:")
+                            .unwrap_or(&prompt.text)
+                            .trim()
+                            .trim_start_matches("- ")
+                            .replace("\n- ", ", ")
+                    } else {
+                        prompt.text.clone()
+                    };
+                    let width = self.content_width();
+                    let renderer = TranscriptRenderer::new(width)?;
+                    let id = BlockId(format!("{}:prompt", prompt.id));
+                    let text = match label {
+                        Some(label) => format!("{label}: {text}"),
+                        None => text,
+                    };
+                    let block = if unconfirmed {
+                        renderer.unconfirmed_prompt_with_access(
+                            id,
+                            &text,
+                            prompt.access_label.as_deref(),
+                        )?
+                    } else {
+                        renderer.prompt_with_access(id, &text, prompt.access_label.as_deref())?
+                    };
+                    self.prompt.push(block.id.clone());
+                    self.push(block)?;
+                }
+                ExchangeNode::QuestionPresented {
+                    id,
+                    question,
+                    answer,
+                } => {
+                    self.question(id, question, answer.as_deref())?;
+                }
+                ExchangeNode::QuestionWithdrawn { .. } => {}
+                ExchangeNode::PlanCommentResolution { resolution } => {
+                    self.plan_comment_resolution(resolution)?;
+                }
+                ExchangeNode::ImplementationReport {
+                    id,
+                    reference,
+                    report,
+                } => self.implementation_report(id, reference, report.as_deref())?,
+                ExchangeNode::VerificationResult { id, result } => {
+                    self.verification_result(&section.id(), id, result)?;
+                }
+                ExchangeNode::ArtifactChange { change } => {
+                    let label = if change.declaration.is_some() {
+                        None
+                    } else {
+                        visible
+                            .iter()
+                            .skip(position + 1)
+                            .take_while(|node| !matches!(node, ExchangeNode::ArtifactChange { .. }))
+                            .find_map(|node| match node {
+                                ExchangeNode::PlanEvent { event } => {
+                                    submitted_artifact_label(event)
+                                }
+                                _ => None,
+                            })
+                    };
+                    self.artifact_change(change, label.as_deref())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_comment_resolution(
+        &mut self,
+        resolution: &crate::session::PlanCommentResolution,
+    ) -> Result<()> {
+        for (index, annotation) in resolution.annotation.iter().enumerate() {
+            let identity = format!("{}:comment:{index}", resolution.id);
+            self.literal(&identity, &format!("▸ Resolved {}", annotation.label), None)?;
+            let section = self.begin_section(2);
+            self.markdown(
+                &format!("{identity}:body"),
+                &annotation.body,
+                MarkdownRole::Detail,
+            )?;
+            self.finish_section(section, &identity, true);
+        }
+        Ok(())
+    }
+
+    fn artifact_change(
+        &mut self,
+        change: &crate::session::ArtifactChange,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let Some(declaration) = &change.declaration else {
+            return self.diff(
+                &change.id,
+                "Changed",
+                &change.diff_text,
+                "",
+                label.map(|label| (change.path.as_str(), label)),
+                None,
+            );
+        };
+        let revision_section = if change.revision_request {
+            self.literal(
+                &format!("{}:request", change.id),
+                &format!(
+                    "▸ Plan revision requested · revision {}",
+                    declaration.revision
+                ),
+                None,
+            )?;
+            Some(self.begin_section(2))
+        } else {
+            None
+        };
+        if let Some(reason) = &declaration.reason {
+            self.literal(&format!("{}:reason", change.id), reason, None)?;
+        }
+        self.diff(
+            &change.id,
+            if change.revision_request {
+                "Changes"
+            } else {
+                "Proposed changes"
+            },
+            &change.diff_text,
+            "",
+            None,
+            Some((declaration, false)),
+        )?;
+        self.diff(
+            &format!("{}:document", change.id),
+            "Plan overview",
+            &declaration.document_diff,
+            "",
+            None,
+            Some((declaration, true)),
+        )?;
+        if let Some(section) = revision_section {
+            self.finish_section(section, &format!("{}:request", change.id), true);
+        }
+        Ok(())
+    }
+
+    fn question_group(
+        &mut self,
+        group: &super::question::QuestionGroup<'_>,
+        exchange: ConversationSection<'_>,
+        depth: usize,
+    ) -> Result<()> {
+        let cancelled =
+            exchange.state() == crate::session::ExchangeState::Cancelled && !group.resolved;
+        let settled = group.resolved || cancelled;
+        let answered = group
+            .branch
+            .iter()
+            .filter(|branch| branch.answer.is_some())
+            .count();
+        let label = if group.withdrawal.is_some() {
+            "▸ Questions · Withdrawn".into()
+        } else if cancelled {
+            format!(
+                "▸ Questions · Cancelled · {answered}/{} answered",
+                group.branch.len()
+            )
+        } else if group.resolved && answered > 0 {
+            format!(
+                "▸ Answered {answered} {}",
+                if answered == 1 {
+                    "question"
+                } else {
+                    "questions"
+                }
+            )
+        } else {
+            format!("▸ Questions · {answered}/{} answered", group.branch.len())
+        };
+        self.literal(
+            group.id,
+            &label,
+            (!cancelled).then(|| TranscriptAction::Question {
+                question_set_id: group.set.id.clone(),
+            }),
+        )?;
+        if group.resolved && answered > 0 {
+            let heading = self
+                .block
+                .last_mut()
+                .expect("question heading was just rendered");
+            if let Some(marker) = &mut heading.layout_mut().marker {
+                marker.capture = "ForgeHarnessPrompt".into();
+            }
+            let row_count = heading.text.row_count();
+            heading.metadata.decoration.push(Decoration {
+                range: TextRange {
+                    start: TextPosition { row: 0, column: 0 },
+                    end: TextPosition {
+                        row: row_count,
+                        column: 0,
+                    },
+                },
+                capture: "ForgeHarnessPrompt".into(),
+                priority: 100,
+            });
+            self.prompt.push(heading.id.clone());
+        }
+        let section = self.begin_section(2);
+        for branch in &group.branch {
+            let id = format!("{}:question:{}", group.id, branch.question.id);
+            let status = branch
+                .answer
+                .as_deref()
+                .unwrap_or(if group.withdrawal.is_some() {
+                    "Withdrawn"
+                } else if cancelled {
+                    "Cancelled"
+                } else if group.resolved {
+                    "Resolved"
+                } else {
+                    "Awaiting answer"
+                });
+            self.literal(
+                &id,
+                &if group.resolved && branch.answer.is_some() {
+                    branch.question.question.clone()
+                } else {
+                    format!("▸ {} · {status}", branch.question.question)
+                },
+                (!cancelled).then(|| TranscriptAction::Question {
+                    question_set_id: branch.question_set_id.to_owned(),
+                }),
+            )?;
+            let question_section = self.begin_section(2);
+            for (index, option) in branch.question.options.iter().enumerate() {
+                self.literal(
+                    &format!("{id}:option:{index}"),
+                    &format!("○ {}: {}", option.label, option.description),
+                    None,
+                )?;
+            }
+            for (index, clarification) in branch.clarification.iter().enumerate() {
+                self.clarification(
+                    clarification,
+                    exchange,
+                    depth,
+                    settled || index + 1 < branch.clarification.len(),
+                )?;
+            }
+            if let Some(answer) = &branch.answer {
+                let label = if branch.source == crate::session::ResolutionSource::Timeout {
+                    "Automatic timeout"
+                } else {
+                    "You answered"
+                };
+                let mut block = TranscriptRenderer::new(self.content_width())?.literal(
+                    BlockId(format!("{id}:answer")),
+                    &format!("● {label}: {answer}"),
+                    2,
+                )?;
+                TranscriptRenderer::heading_marker(&mut block, "ForgeHarnessPrompt");
+                block.metadata.decoration.push(Decoration {
+                    range: TextRange {
+                        start: TextPosition { row: 0, column: 0 },
+                        end: TextPosition {
+                            row: block.text.row_count(),
+                            column: 0,
+                        },
+                    },
+                    capture: "ForgeHarnessPrompt".into(),
+                    priority: 100,
+                });
+                self.prompt.push(block.id.clone());
+                self.push(block)?;
+            }
+            self.finish_section(question_section, &id, settled && !group.resolved);
+        }
+        for clarification in &group.clarification {
+            self.clarification(clarification, exchange, depth, settled)?;
+        }
+        if let Some(reason) = group.withdrawal {
+            self.markdown(
+                &format!("{}:withdrawal", group.id),
+                &format!("Clarification withdrawn: {reason}"),
+                MarkdownRole::Detail,
+            )?;
+        }
+        self.finish_section(section, group.id, settled);
+        Ok(())
+    }
+
+    fn clarification(
+        &mut self,
+        clarification: &super::question::Clarification<'_>,
+        exchange: ConversationSection<'_>,
+        depth: usize,
+        closed: bool,
+    ) -> Result<()> {
+        let id = format!("{}:prompt", clarification.prompt.id);
+        let block = TranscriptRenderer::new(self.content_width())?.prompt(
+            BlockId(id.clone()),
+            &format!("You asked: {}", clarification.prompt.text),
+        )?;
+        self.prompt.push(block.id.clone());
+        self.push(block)?;
+        let section = self.begin_section(2);
+        let content = exchange.content(&clarification.content, false)?;
+        self.content(
+            exchange,
+            depth,
+            &content,
+            None,
+            activity::ordered(&exchange.exchange.id, &content, &[], &[]),
+        )?;
+        self.finish_section(section, &id, closed);
+        Ok(())
+    }
+
+    fn workspace_changes(&mut self, section: ConversationSection<'_>) -> Result<()> {
+        use crate::session::ExchangeChangeResult;
+        use workspace::Checkpoint;
+
+        let edits = section.exchange.metrics.edit_view();
+        let previous;
+        let checkpoint = match section.change_result() {
+            ExchangeChangeResult::Delegated => return Ok(()),
+            ExchangeChangeResult::NotStarted | ExchangeChangeResult::Pending { previous: None } => {
+                Checkpoint::Absent
+            }
+            ExchangeChangeResult::Captured(comparison) => self.workspace_comparison(comparison, ""),
+            ExchangeChangeResult::Pending {
+                previous: Some(comparison),
+            } => self.workspace_comparison(comparison, " · previous capture · pending"),
+            ExchangeChangeResult::Unavailable {
+                previous: Some(comparison),
+                reason,
+            } => {
+                previous = format!(" · previous capture · unavailable: {reason}");
+                self.workspace_comparison(comparison, &previous)
+            }
+            ExchangeChangeResult::Unavailable { previous: None, .. }
+                if section.exchange.checkpoint_before.is_none()
+                    && section.exchange.checkpoint_after.is_none()
+                    && section.finalization_error().is_none() =>
+            {
+                Checkpoint::Absent
+            }
+            ExchangeChangeResult::Unavailable {
+                previous: None,
+                reason,
+            } => Checkpoint::Unavailable(reason),
+        };
+        let id = section.id();
+        let plan_revision = section
+            .exchange
+            .metrics
+            .live_edits
+            .as_ref()
+            .and_then(|edits| edits.plan_revision());
+        if let Some(revision) = plan_revision {
+            let source = crate::history::IndexedFileChanges::plan(
+                &section.exchange.session_id,
+                id.parse()?,
+                Some(revision),
+            );
+            let renderer = TranscriptRenderer::new(self.content_width())?;
+            let row = workspace::plan_edits(&renderer, &id, source)?;
+            self.push_change_tree(row)?;
+        }
+        for row in workspace::rows(
+            &TranscriptRenderer::new(self.content_width())?,
+            &id,
+            edits.as_deref().map(workspace::Edits::resident),
+            checkpoint,
+        )? {
+            self.push_change_tree(row)?;
+        }
+        Ok(())
+    }
+
+    /// Keep each committed host callback's diff stable before and after native transcript admission.
+    fn host_file_change_records<'exchange>(
+        &mut self,
+        effects: impl IntoIterator<Item = &'exchange crate::session::tools::lsp::HostFileChange>,
+    ) -> Result<()> {
+        for effect in effects {
+            let Some(diff) = crate::session::ProviderDiffBuilder::build_changes(&effect.changes)
+            else {
+                continue;
+            };
+            let identity = effect.heading_id()?;
+            self.diff(&identity, "Host file changes", &diff, "", None, None)?;
+        }
+        Ok(())
+    }
+
+    fn workspace_comparison<'a>(
+        &mut self,
+        comparison: crate::session::CheckpointComparison<'_>,
+        suffix: &'a str,
+    ) -> workspace::Checkpoint<'a> {
+        use forge_diff::patch::UnifiedPatch;
+        let parsed = UnifiedPatch::parse(comparison.text())
+            .map_err(|error| error.to_string())
+            .and_then(|patch| patch.display().map_err(|error| error.to_string()));
+        let stats = match parsed {
+            Ok(patch) => patch.stats(),
+            Err(error) => {
+                self.workspace_error.get_or_insert(error);
+                return workspace::Checkpoint::Unavailable("invalid captured patch");
+            }
+        };
+        workspace::Checkpoint::Captured {
+            stats,
+            suffix,
+            action: TranscriptAction::Diff {
+                text: comparison.text().into(),
+                syntax: false,
+                checkpoint: Some(SavedCheckpoint {
+                    session_id: comparison.session_id.into(),
+                    before: comparison.before.into(),
+                    after: comparison.after.into(),
+                }),
+            },
+        }
+    }
+
+    fn file_change_group(
+        &mut self,
+        id: &str,
+        calls: &[&crate::session::ThoughtCall<'_>],
+        section: ConversationSection<'_>,
+    ) -> Result<Option<FileChangeTail>> {
+        use forge_exchange::turn::ToolState;
+        let identity = format!("{id}:changes");
+        let running = calls
+            .iter()
+            .filter(|call| call.tool.state() == ToolState::Running)
+            .count();
+        // A change refused by a permission decision never ran, so it is denied, not unsuccessful.
+        let denied = calls
+            .iter()
+            .filter(|call| call.tool.state() == ToolState::Denied)
+            .count();
+        let unknown = calls
+            .iter()
+            .filter(|call| call.tool.state() == ToolState::Unknown)
+            .count();
+        let unsuccessful = calls
+            .iter()
+            .filter(|call| {
+                !matches!(
+                    call.tool.state(),
+                    ToolState::Running | ToolState::Denied | ToolState::Unknown
+                ) && (call.tool.failed || call.tool.state() != ToolState::Completed)
+            })
+            .count();
+        let label = file_change_group_status(calls.len(), running, denied, unsuccessful, unknown);
+        self.literal(&identity, &label, None)?;
+        let fold = self.begin_section(2);
+        let instant = section.tool_clock().instant(self.now_ms);
+        let mut stable_prefix = true;
+        let mut tail = None;
+        for call in calls {
+            let start = self.block.len();
+            let operation = BlockId(format!("{}:operation:changes", call.id));
+            if call.tool.state() != ToolState::Running
+                && (call.tool.failed
+                    || call.tool.state() != ToolState::Completed
+                    || call.tool.change.is_empty())
+            {
+                let tool_start = self.block.len();
+                let (call_id, _) = tool::render_call(
+                    self,
+                    call,
+                    Some(&identity),
+                    &identity,
+                    section.exchange,
+                    instant,
+                    false,
+                )?;
+                self.fold(tool_start, &format!("{call_id}:tool"), true, NodeKind::Tool);
+            } else {
+                self.file_change(
+                    &format!("{}:operation", call.id),
+                    call.tool,
+                    &section.exchange.session_id,
+                )?;
+            }
+            if stable_prefix && call.tool.state() == ToolState::Running {
+                tail = Some(FileChangeTail {
+                    anchor: operation,
+                    order: calls.len() - 1,
+                });
+            } else {
+                tail = None;
+            }
+            stable_prefix &= call.tool.state() == ToolState::Completed
+                && !call.tool.failed
+                && self
+                    .block
+                    .get(start)
+                    .and_then(|block| block.metadata.node.as_ref())
+                    .is_some_and(|node| node.kind == NodeKind::Changes);
+        }
+        self.finish_section(fold, &identity, true).kind = NodeKind::Changes;
+        Ok(tail)
+    }
+
+    fn file_change(
+        &mut self,
+        id: &str,
+        tool: &crate::session::ToolCall,
+        session_id: &str,
+    ) -> Result<()> {
+        use forge_exchange::turn::ToolState;
+        let identity = format!("{id}:changes");
+        if let Some(diff) = crate::session::ProviderDiffBuilder::build(std::slice::from_ref(tool)) {
+            let tree = ChangeTree::render_edit(
+                &TranscriptRenderer::new(self.content_width())?,
+                &identity,
+                &diff,
+                session_id,
+            )?;
+            return self.push_change_tree(tree);
+        }
+        let label = match tool.state() {
+            ToolState::Running => changing_files_label(tool),
+            ToolState::Completed if !tool.failed => "Changed files · details unavailable".into(),
+            ToolState::Completed | ToolState::Failed => "File changes failed".into(),
+            ToolState::Cancelled => "File changes cancelled".into(),
+            ToolState::Denied => "File changes denied".into(),
+            ToolState::Interrupted => "File changes interrupted".into(),
+            ToolState::Unknown => "File change outcome unknown".into(),
+        };
+        let details = tool.state() != ToolState::Running && !tool.output.trim().is_empty();
+        self.literal(
+            &identity,
+            &format!("{} {label}", if details { "▸" } else { "◇" }),
+            None,
+        )?;
+        if details {
+            let section = self.begin_section(2);
+            self.markdown(
+                &format!("{identity}:details"),
+                &tool.output,
+                MarkdownRole::Detail,
+            )?;
+            self.finish_section(section, &identity, true);
+        }
+        Ok(())
+    }
+
+    fn session_event(&mut self, event: &crate::session::updates::SessionEventRecord) -> Result<()> {
+        if let SessionEventKind::TaskStarted { start, prompt } = &event.detail {
+            return self.task_notice(&format!("{}:start", event.id), &start.heading(), prompt);
+        }
+        if let SessionEventKind::Compaction { compaction } = &event.detail {
+            return compaction::render(self, &event.id, compaction, false);
+        }
+        let text = session_event_text(&event.detail);
+        let (heading, body) = text.split_once('\n').unwrap_or((&text, ""));
+        self.event_row(&event.id, heading, body, None)
+    }
+
+    /// Render an event row whose heading stays whole, so only its body starts folded.
+    ///
+    /// Task rows name their task by title, and a closed fold over the heading's own wrapped rows
+    /// would cut that title mid-phrase. The heading wraps in full instead, as `Plan submitted`
+    /// does, and the fold covers only the lines after it.
+    fn event_row(
+        &mut self,
+        identity: &str,
+        heading: &str,
+        body: &str,
+        action: Option<TranscriptAction>,
+    ) -> Result<()> {
+        let renderer = TranscriptRenderer::new(self.content_width())?;
+        let mut block = renderer.notice_heading(BlockId(identity.into()), heading)?;
+        let heading_rows = block.text.row_count();
+        if !body.trim().is_empty() {
+            block.text = renderer
+                .literal(block.id.clone(), &format!("◇ {heading}\n{body}"), 2)?
+                .text;
+        }
+        self.literal_action(&mut block, action);
+        let mut block = RenderBlock::new(block);
+        block.heading_rows = heading_rows;
+        self.block.push(block);
+        Ok(())
+    }
+
+    /// Render a task start or continuation as one notice whose Harness-authored input stays folded.
+    ///
+    /// The provider receives the input, but the user reads only the notice heading; a multi-line
+    /// literal starts as a closed fold, so the complete instruction remains inspectable without
+    /// filling the transcript.
+    fn task_notice(&mut self, identity: &str, heading: &str, input: &str) -> Result<()> {
+        self.event_row(identity, heading, input, None)?;
+        self.prompt.push(BlockId(identity.to_owned()));
+        Ok(())
+    }
+
+    fn diff(
+        &mut self,
+        id: &str,
+        label: &str,
+        text: &str,
+        suffix: &str,
+        file_label: Option<(&str, &str)>,
+        declaration: Option<(&crate::session::DeclarationRevision, bool)>,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let tree = super::changes::ChangeTree::render(
+            &TranscriptRenderer::new(self.content_width())?,
+            id,
+            label,
+            suffix,
+            text,
+            file_label,
+            declaration,
+        )?;
+        self.push_change_tree(tree)
+    }
+
+    fn push_change_tree(&mut self, tree: ChangeTree) -> Result<()> {
+        self.action.extend(tree.action);
+        for block in tree.block {
+            self.push(block)?;
+        }
+        Ok(())
+    }
+
+    fn markdown(&mut self, id: &str, text: &str, role: MarkdownRole) -> Result<()> {
+        let block = message::markdown_block(self, id, text, role)?;
+        self.push(block)
+    }
+
+    /// Render positive native user content with the same sender treatment as submitted prompts.
+    fn native_user_message(&mut self, id: &str, text: &str) -> Result<()> {
+        let block =
+            TranscriptRenderer::new(self.content_width())?.prompt(BlockId(id.into()), text)?;
+        self.prompt.push(block.id.clone());
+        self.push(block)
+    }
+
+    fn read_row(&mut self, id: &str, read: ReadRow<'_>) -> Result<()> {
+        let (label, path) = match read {
+            ReadRow::Instruction(read) => (
+                format!("≡ Instruction · {}", instruction_display_path(&read.path)),
+                &read.path,
+            ),
+            ReadRow::Skill(read) => (format!("≡ Skill · {}", read.name), &read.path),
+        };
+        self.literal(
+            id,
+            &label,
+            Some(TranscriptAction::File {
+                path: path.clone(),
+                line: 1,
+                column: None,
+            }),
+        )
+    }
+
+    fn literal(&mut self, id: &str, text: &str, action: Option<TranscriptAction>) -> Result<()> {
+        let renderer = TranscriptRenderer::new(self.content_width())?;
+        let mut block = activity_literal(&renderer, BlockId(id.into()), text)?;
+        self.literal_action(&mut block, action);
+        self.push(block)
+    }
+
+    /// Bind an action to the complete literal, including its wrapped rows.
+    fn literal_action(&mut self, block: &mut BufferBlock, action: Option<TranscriptAction>) {
+        if let Some(action) = action {
+            let target = TargetId(block.id.0.clone());
+            block.metadata.target.push(TargetRange {
+                id: target.clone(),
+                range: TextRange {
+                    start: TextPosition { row: 0, column: 0 },
+                    end: TextPosition {
+                        row: block.text.row_count(),
+                        column: 0,
+                    },
+                },
+            });
+            self.action.insert(target, action);
+        }
+    }
+
+    fn push(&mut self, block: BufferBlock) -> Result<()> {
+        self.block.push(RenderBlock::new(block));
+        Ok(())
+    }
+
+    fn offset_layout(&mut self, start: usize, depth: usize) {
+        for block in &mut self.block[start..] {
+            block.layout_mut().indent += depth * 2;
+        }
+    }
+
+    fn content_width(&self) -> LayoutWidth<'profile> {
+        self.width.inset(self.margin.0.get())
+    }
+
+    fn begin_section(&mut self, child_indent: usize) -> Section {
+        Section {
+            start: self.block.len() - 1,
+            margin: self.margin.enter(child_indent),
+            child_indent,
+        }
+    }
+
+    fn finish_section(&mut self, section: Section, identity: &str, closed: bool) -> &mut NodeState {
+        drop(section.margin);
+        self.offset_layout(section.start + 1, section.child_indent / 2);
+        self.fold(section.start, identity, closed, NodeKind::Group)
+    }
+
+    fn fold(
+        &mut self,
+        start: usize,
+        identity: &str,
+        closed: bool,
+        kind: NodeKind,
+    ) -> &mut NodeState {
+        let selected = &self.block[start..];
+        let has_body = kind == NodeKind::Tool
+            || selected
+                .iter()
+                .map(|block| block.text.row_count())
+                .sum::<usize>()
+                >= 2;
+        let end = has_body.then(|| block_end(selected.last().expect("fold has a heading")));
+        fold_heading(&mut self.block[start], identity, closed, kind, end)
+    }
+}
+
+pub(crate) fn activity_literal(
+    renderer: &TranscriptRenderer<'_>,
+    id: BlockId,
+    text: &str,
+) -> Result<BufferBlock> {
+    let mut block = renderer.literal(id, text, 2)?;
+    TranscriptRenderer::heading_marker(&mut block, "ForgeText");
+    Ok(block)
+}
+
+pub(super) fn mark_progress(block: &mut BufferBlock) -> Result<()> {
+    let marker = block
+        .metadata
+        .layout
+        .as_mut()
+        .and_then(|layout| layout.marker.as_mut())
+        .context("live commentary has no marker")?;
+    marker.text = "●".into();
+    marker.capture = "ForgeHarnessProgress".into();
+    let node = block
+        .metadata
+        .node
+        .as_mut()
+        .context("live commentary has no node")?;
+    node.lifecycle = NodeLifecycle::Live;
+    node.default_display = NodeDisplay::Full;
+    node.display = NodeDisplay::Full;
+    for fold in &mut block.metadata.fold {
+        if fold.id == node.id {
+            fold.closed = false;
+        }
+    }
+    Ok(())
+}
+
+fn block_end(block: &BufferBlock) -> BlockAnchor {
+    BlockAnchor {
+        block: block.id.clone(),
+        position: TextPosition {
+            row: block.text.row_count(),
+            column: 0,
+        },
+    }
+}
+
+fn fold_heading<'a>(
+    heading: &'a mut BufferBlock,
+    identity: &str,
+    closed: bool,
+    kind: NodeKind,
+    end: Option<BlockAnchor>,
+) -> &'a mut NodeState {
+    let node = NodeState::new(
+        FoldId(identity.into()),
+        kind,
+        if closed {
+            NodeDisplay::Heading
+        } else {
+            NodeDisplay::Full
+        },
+    );
+    if let Some(anchor) = end {
+        heading.metadata.fold.push(FoldRange {
+            collapsed_suffix: None,
+            heading_start: None,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+            id: FoldId(identity.into()),
+            start: TextPosition { row: 0, column: 0 },
+            end: anchor,
+            closed,
+        });
+        TranscriptRenderer::fold_marker(heading);
+    }
+    heading.metadata.node.insert(node)
+}
+
+/// Refresh an existing Agents summary fold in place when only summary text changed.
+///
+/// Returns `Ok(None)` when the fold does not exist yet or its child set changed so the caller can
+/// fall back to reprojecting the owning entry once.
+pub(super) fn refresh_agent_summary_blocks(
+    entry_id: &str,
+    summaries: &[crate::session::agents::summary::ChildSummary],
+    document: &forge_buffer::document::BufferDocument,
+    width: &WidthProfile,
+    heading_display: HeadingDisplay,
+) -> Result<Option<Vec<BufferBlock>>> {
+    if summaries.is_empty() {
+        return Ok(None);
+    }
+    let identity = format!("{entry_id}:agents");
+    let heading_id = BlockId(identity.clone());
+    let Some(previous_heading) = document.block(&heading_id) else {
+        return Ok(None);
+    };
+    let Some(heading_node) = previous_heading.metadata.node.as_ref() else {
+        return Ok(None);
+    };
+    let Some(heading_fold) = previous_heading
+        .metadata
+        .fold
+        .iter()
+        .find(|fold| fold.id == heading_node.id)
+    else {
+        return Ok(None);
+    };
+    let Some(start) = document.block_index(&heading_id) else {
+        return Ok(None);
+    };
+    let Some(end) = document.block_index(&heading_fold.end.block) else {
+        return Ok(None);
+    };
+    let labels = crate::session::agents::summary::labels(summaries, heading_display, width.into())?;
+    if end != start + labels.len() {
+        return Ok(None);
+    }
+    let expected_ids = labels
+        .iter()
+        .map(|row| BlockId(format!("{identity}:{}", row.suffix)))
+        .collect::<Vec<_>>();
+    let mut previous_rows = Vec::with_capacity(labels.len());
+    for (offset, expected_id) in expected_ids.iter().enumerate() {
+        let Some(block) = document.block(expected_id) else {
+            return Ok(None);
+        };
+        if document.block_index(expected_id) != Some(start + 1 + offset) {
+            return Ok(None);
+        }
+        previous_rows.push(block);
+    }
+    let heading_text = crate::session::agents::summary::heading(summaries, heading_display);
+    let mut updates = Vec::new();
+    let mut last_row_count = 0;
+    for (previous, row) in previous_rows.into_iter().zip(labels) {
+        let mut block = activity_literal(
+            &TranscriptRenderer::new(heading_width(width, previous))?,
+            previous.id.clone(),
+            &row.label,
+        )?;
+        let new_layout = block.metadata.layout.take();
+        let decoration = std::mem::take(&mut block.metadata.decoration);
+        let conceal = std::mem::take(&mut block.metadata.conceal);
+        block.metadata = previous.metadata.clone();
+        if let Some(mut layout) = new_layout {
+            if let Some(prev_layout) = &previous.metadata.layout {
+                layout.indent = prev_layout.indent;
+            }
+            block.metadata.layout = Some(layout);
+        }
+        block.metadata.decoration = decoration;
+        block.metadata.conceal = conceal;
+        for target in &mut block.metadata.target {
+            target.range.end.row = block.text.row_count();
+        }
+        TranscriptRenderer::resolve_marker(&mut block)?;
+        super::layout::materialize(&mut block)?;
+        super::message::prepare(&mut block, width)?;
+        last_row_count = block.text.row_count();
+        if block != *previous {
+            updates.push(block);
+        }
+    }
+    let mut heading = activity_literal(
+        &TranscriptRenderer::new(heading_width(width, previous_heading))?,
+        previous_heading.id.clone(),
+        &heading_text,
+    )?;
+    let new_layout = heading.metadata.layout.take();
+    let decoration = std::mem::take(&mut heading.metadata.decoration);
+    let conceal = std::mem::take(&mut heading.metadata.conceal);
+    heading.metadata = previous_heading.metadata.clone();
+    if let Some(mut layout) = new_layout {
+        if let Some(prev_layout) = &previous_heading.metadata.layout {
+            layout.indent = prev_layout.indent;
+        }
+        heading.metadata.layout = Some(layout);
+    }
+    heading.metadata.decoration = decoration;
+    heading.metadata.conceal = conceal;
+    for fold in &mut heading.metadata.fold {
+        if fold.id == heading_node.id && Some(&fold.end.block) == expected_ids.last() {
+            fold.end.position.row = last_row_count;
+        }
+    }
+    TranscriptRenderer::resolve_marker(&mut heading)?;
+    super::layout::materialize(&mut heading)?;
+    super::message::prepare(&mut heading, width)?;
+    if heading != *previous_heading {
+        // Apply the last child before its fold can reference newly wrapped rows.
+        updates.push(heading);
+    }
+    Ok(Some(updates))
+}
+
+/// Locate the live file change row within its exchange.
+pub(super) struct FileChangeTail {
+    pub(super) anchor: BlockId,
+    pub(super) order: usize,
+}
+
+pub(super) struct ExchangeHeading {
+    /// Visible assistant item that subsequent pending prompts follow.
+    pub(super) output: Option<String>,
+    /// Next top-level sibling in the resident entry.
+    pub(super) next_order: usize,
+    activity: &'static str,
+    compaction: Option<(i64, Option<i64>)>,
+    clock_sensitive_fold: bool,
+    pub(super) current_file_change: Option<FileChangeTail>,
+}
+
+struct ExchangeHeadingFrame<'source> {
+    exchange: &'source Exchange,
+    id: &'source str,
+    clock: ToolClock,
+    finished: bool,
+    yellow_marker: bool,
+    finalization_error: Option<&'source str>,
+}
+
+impl<'source> ExchangeHeadingFrame<'source> {
+    fn for_section(section: ConversationSection<'source>, id: &'source str) -> Self {
+        Self {
+            exchange: section.exchange,
+            id,
+            clock: section.tool_clock(),
+            finished: section.is_finished(),
+            yellow_marker: matches!(
+                section.state(),
+                ExchangeState::Interrupted | ExchangeState::Unknown
+            ),
+            finalization_error: section
+                .finalization_error()
+                .filter(|_| section.state() != ExchangeState::Failed),
+        }
+    }
+}
+
+impl ExchangeHeading {
+    #[cfg(test)]
+    fn new(exchange: &Exchange) -> Self {
+        Self::for_section(ConversationSection::whole(exchange))
+    }
+
+    fn for_section(section: ConversationSection<'_>) -> Self {
+        let (activity, compaction) = exchange_activity_kind(section);
+        Self {
+            output: None,
+            next_order: 0,
+            activity,
+            compaction,
+            clock_sensitive_fold: false,
+            current_file_change: None,
+        }
+    }
+
+    fn render(
+        &self,
+        frame: ExchangeHeadingFrame<'_>,
+        now_ms: i64,
+        width: LayoutWidth<'_>,
+        heading_display: HeadingDisplay,
+    ) -> Result<BufferBlock> {
+        render_exchange_activity_heading(self, frame, now_ms, width, heading_display)
+    }
+
+    /// Refresh this heading using its section clock and cached facts.
+    pub(super) fn refresh(
+        &self,
+        section: ConversationSection<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        heading_display: HeadingDisplay,
+    ) -> Result<BufferBlock> {
+        self.refresh_frame(
+            ExchangeHeadingFrame::for_section(section, &section.id()),
+            previous,
+            width,
+            now_ms,
+            heading_display,
+        )
+    }
+
+    /// Include the first live tool under a retained commentary fold.
+    pub(super) fn attach_live_tool(&mut self) {
+        self.clock_sensitive_fold = true;
+    }
+
+    /// A newly current commentary can leave earlier folds alone when none depends on current activity.
+    pub(super) fn has_clock_sensitive_fold(&self) -> bool {
+        self.clock_sensitive_fold
+    }
+
+    pub(super) fn settle_current_activity(&mut self) {
+        self.clock_sensitive_fold = false;
+    }
+
+    /// Change the activity label while retaining the presentation's heading facts.
+    pub(super) fn refresh_activity(
+        &mut self,
+        section: ConversationSection<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        heading_display: HeadingDisplay,
+    ) -> Result<BufferBlock> {
+        (self.activity, self.compaction) = exchange_activity_kind(section);
+        self.refresh(section, previous, width, now_ms, heading_display)
+    }
+
+    pub(super) fn refresh_after_pause(
+        &mut self,
+        exchange: &Exchange,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        heading_display: HeadingDisplay,
+    ) -> Result<Option<BufferBlock>> {
+        if self.clock_sensitive_fold || exchange.tool_counter.running != 0 {
+            return Ok(None);
+        }
+        self.refresh_activity(
+            ConversationSection::whole(exchange),
+            previous,
+            width,
+            now_ms,
+            heading_display,
+        )
+        .map(Some)
+    }
+
+    fn refresh_frame(
+        &self,
+        frame: ExchangeHeadingFrame<'_>,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now_ms: i64,
+        heading_display: HeadingDisplay,
+    ) -> Result<BufferBlock> {
+        let mut block = self.render(
+            frame,
+            now_ms,
+            heading_width(width, previous),
+            heading_display,
+        )?;
+        let decoration = std::mem::take(&mut block.metadata.decoration);
+        let clocks = std::mem::take(&mut block.metadata.clocks);
+        let marker = block.metadata.layout.and_then(|layout| layout.marker);
+        block.metadata = previous.metadata.clone();
+        block.metadata.decoration = decoration;
+        block.metadata.clocks = clocks;
+        if let Some(layout) = &mut block.metadata.layout {
+            layout.marker = marker;
+        }
+        if !block.metadata.fold.is_empty() {
+            TranscriptRenderer::fold_marker(&mut block);
+        }
+        TranscriptRenderer::resolve_marker(&mut block)?;
+        Ok(block)
+    }
+}
+
+fn file_change_group_label(count: usize) -> String {
+    format!(
+        "▸ Edits · {count} {}",
+        if count == 1 {
+            "operation"
+        } else {
+            "operations"
+        }
+    )
+}
+
+fn file_change_group_status(
+    count: usize,
+    running: usize,
+    denied: usize,
+    unsuccessful: usize,
+    unknown: usize,
+) -> String {
+    let mut label = file_change_group_label(count);
+    if running > 0 {
+        label.push_str(&format!(" · {running} running"));
+    }
+    if denied > 0 {
+        label.push_str(&format!(" · {denied} denied"));
+    }
+    if unsuccessful > 0 {
+        label.push_str(&format!(" · {unsuccessful} unsuccessful"));
+    }
+    if unknown > 0 {
+        label.push_str(&format!(" · {unknown} unknown"));
+    }
+    label
+}
+
+fn changing_files_label(tool: &forge_exchange::turn::ToolCall) -> String {
+    let count = tool.change.files().len();
+    if count == 0 {
+        "Changing files".into()
+    } else {
+        format!(
+            "Changing {count} {}",
+            if count == 1 { "file" } else { "files" }
+        )
+    }
+}
+
+fn exchange_activity_kind(
+    section: ConversationSection<'_>,
+) -> (&'static str, Option<(i64, Option<i64>)>) {
+    let interaction = section.exchange;
+    let complete = section.is_finished();
+    let status = section.activity();
+    let paused = status == ExchangeActivity::Paused;
+    let mut compaction = None;
+    let activity = if let Some(overdue) = section
+        .collection()
+        .and_then(crate::session::ExchangeCollection::overdue_label)
+    {
+        overdue
+    } else if section.collection().is_some() {
+        // The turn is still being collected, which the reader is not shown: a cancelled
+        // exchange already reads as cancelled, and a turn stopped to run again as thinking.
+        if interaction.cancellation_requested {
+            "Cancelled"
+        } else {
+            "Thinking"
+        }
+    } else if let Some(label) =
+        exchange_lifecycle_label(section.state(), interaction.finalization_outcome())
+    {
+        label
+    } else if status == ExchangeActivity::AwaitingApproval {
+        "Waiting for your approval"
+    } else if status == ExchangeActivity::AwaitingInput {
+        "Waiting for your answer"
+    } else if status == ExchangeActivity::WaitingForAgent {
+        "Working"
+    } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(section, status) {
+        // A compaction stops the turn it interrupts, so the exchange has no live execution and
+        // reads as paused; the status row names the compaction and counts it from its start,
+        // and so does the heading, until the stopped turn runs again.
+        compaction = Some((started_at_ms, completed_at_ms));
+        "Compacting"
+    } else {
+        if complete {
+            "Thought"
+        } else if paused {
+            "Paused"
+        } else {
+            "Thinking"
+        }
+    };
+    (activity, compaction)
+}
+
+#[cfg(test)]
+fn exchange_activity_heading(
+    interaction: &Exchange,
+    now_ms: i64,
+    width: &WidthProfile,
+    heading_display: HeadingDisplay,
+) -> Result<BufferBlock> {
+    ExchangeHeading::new(interaction).render(
+        ExchangeHeadingFrame::for_section(ConversationSection::whole(interaction), &interaction.id),
+        now_ms,
+        width.into(),
+        heading_display,
+    )
+}
+
+fn render_exchange_activity_heading(
+    facts: &ExchangeHeading,
+    frame: ExchangeHeadingFrame<'_>,
+    now_ms: i64,
+    width: LayoutWidth<'_>,
+    heading_display: HeadingDisplay,
+) -> Result<BufferBlock> {
+    let mut measurements = live_measurements(frame.exchange, &frame.clock, now_ms);
+    let capture = if frame.finished {
+        "ForgeHarnessThought"
+    } else {
+        "ForgeHarnessThinking"
+    };
+    let exchange_live_clock = match facts.compaction {
+        Some((start, None)) => Some((start, 0u64)),
+        Some((_, Some(_))) => None,
+        None if !frame.finished && frame.clock.running => match frame.clock.clock {
+            crate::session::ExchangeClock::Running {
+                elapsed_ms,
+                started_at_ms,
+            } => Some((started_at_ms, elapsed_ms)),
+            crate::session::ExchangeClock::Paused { .. } => None,
+        },
+        None => None,
+    };
+    let mut clocks = Vec::new();
+    let prefix = if let Some((started_at_ms, base_elapsed_ms)) = exchange_live_clock {
+        let text = format!(
+            "● {}{}",
+            history_prefix(frame.exchange.disposition()),
+            facts.activity
+        );
+        clocks.push((
+            text.len(),
+            LiveClock {
+                row: 0,
+                column: 0,
+                started_at_ms: Some(started_at_ms),
+                base_elapsed_ms,
+                countdown_to_ms: None,
+                prefix: " ".into(),
+                suffix: String::new(),
+                width: None,
+                capture: capture.into(),
+            },
+        ));
+        text
+    } else {
+        let duration = facts.compaction.map_or_else(
+            || {
+                measurements
+                    .elapsed_ms
+                    .expect("live clock has elapsed time")
+            },
+            |(start, end)| end.unwrap_or(now_ms).saturating_sub(start).max(0) as u64,
+        ) / 1000;
+        format!(
+            "● {}{} {}",
+            history_prefix(frame.exchange.disposition()),
+            facts.activity,
+            forge_transcript::duration::elapsed_label(duration)
+        )
+    };
+    let tool_clock_ticks = !frame.finished
+        && frame.exchange.tool_counter.running > 0
+        && frame.clock.running
+        && frame.clock.clock.started_at_ms().is_some();
+    if tool_clock_ticks && let Some(tool_elapsed_ms) = measurements.tool_duration_ms {
+        measurements.tool_duration_ms = None;
+        if let Some(tool_label) = heading::tool_count_label(measurements.tools, None) {
+            let offset = prefix.len() + " │ ".len() + tool_label.len();
+            clocks.push((
+                offset,
+                LiveClock {
+                    row: 0,
+                    column: 0,
+                    started_at_ms: Some(now_ms),
+                    base_elapsed_ms: tool_elapsed_ms,
+                    countdown_to_ms: None,
+                    prefix: " · ".into(),
+                    suffix: String::new(),
+                    width: None,
+                    capture: capture.into(),
+                },
+            ));
+        }
+    }
+    let heading = compose_heading(
+        prefix,
+        &measurements,
+        HeadingFiles::None,
+        heading_display,
+        frame.finalization_error,
+    );
+    let id = BlockId(format!("{}:summary", frame.id));
+    let mut block = heading
+        .render(width, id, frame.finished)
+        .map_err(crate::HarnessError::from)?;
+    if frame.yellow_marker
+        && let Some(marker) = block
+            .metadata
+            .layout
+            .as_mut()
+            .and_then(|layout| layout.marker.as_mut())
+    {
+        marker.capture = "ForgeHarnessToolInterrupted".into();
+    }
+    if !clocks.is_empty() {
+        let continuation_indent = 2.min(width.columns().saturating_sub(1));
+        let rows = block.text.wire_rows();
+        for (offset, mut clock) in clocks {
+            let (row, column) = map_wrapped_heading_offset(&rows, continuation_indent, offset);
+            clock.row = row;
+            clock.column = column;
+            block.metadata.clocks.push(clock);
+        }
+    }
+    Ok(block)
+}
+
+fn map_wrapped_heading_offset(
+    rows: &[&str],
+    continuation_indent: usize,
+    byte_offset: usize,
+) -> (usize, usize) {
+    let mut consumed = 0;
+    for (row_index, row) in rows.iter().enumerate() {
+        let indent = if row_index == 0 {
+            0
+        } else {
+            continuation_indent.min(row.len())
+        };
+        let row_bytes = row.len().saturating_sub(indent);
+        if byte_offset <= consumed + row_bytes {
+            let column = indent + (byte_offset - consumed);
+            if row.is_char_boundary(column) {
+                return (row_index, column);
+            }
+        }
+        consumed += row_bytes;
+    }
+    let last = rows.len().saturating_sub(1);
+    (last, rows.get(last).map_or(0, |row| row.len()))
+}
+
+/// Find the compaction that holds the exchange heading, as its start and, once it has ended,
+/// its end.
+///
+/// A running compaction holds it, as it holds the status row. A manual compaction that stopped
+/// the turn and has completed keeps holding it while the exchange waits, paused, for that turn
+/// to run again; the first turn started after the compaction began releases it.
+fn heading_compaction(
+    section: ConversationSection<'_>,
+    status: ExchangeActivity,
+) -> Option<(i64, Option<i64>)> {
+    if let ExchangeActivity::Compacting { started_at_ms } = status {
+        return Some((started_at_ms, None));
+    }
+    if status != ExchangeActivity::Paused {
+        return None;
+    }
+    if let Some(started_at_ms) = section.compaction_started_at_ms() {
+        return Some((started_at_ms, None));
+    }
+    section.compactions().rev().find_map(|compaction| {
+        let started_at_ms = compaction.started_at_ms?;
+        (compaction.manual
+            && compaction.state == crate::session::provider::CompactionState::Completed
+            && section
+                .turns()
+                .iter()
+                .all(|turn| turn.started_at_ms() < started_at_ms))
+        .then_some((started_at_ms, compaction.completed_at_ms))
+    })
+}
+
+fn instruction_display_path(path: &str) -> String {
+    use std::path::Path;
+
+    let path = Path::new(path);
+    if let Ok(working_directory) = std::env::current_dir()
+        && let Ok(relative_path) = path.strip_prefix(&working_directory)
+    {
+        return relative_path.display().to_string();
+    }
+    for home_directory in ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(std::path::PathBuf::from)
+    {
+        if let Ok(relative_path) = path.strip_prefix(home_directory) {
+            return format!("~{}{}", std::path::MAIN_SEPARATOR, relative_path.display());
+        }
+    }
+    path.display().to_string()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{HeadingDisplay, live_measurements, settled_exchange_heading};
+    use crate::session::ExchangeState;
+    use crate::session::updates::TimelineEntry;
+    use forge_buffer::{identity::BlockId, width::WidthProfile};
+    use std::collections::HashMap;
+
+    /// Check all combinations against the same measured exchange before and after settlement.
+    #[test]
+    fn live_and_settled_metrics_match_for_each_display_setting() -> crate::error::Result<()> {
+        use crate::session::agents::{ObservedAgentState, summary::ChildSummary};
+        use forge_exchange::agent::AgentTotals;
+        use forge_exchange::metrics::context::TurnContext;
+        use forge_provider_api::agent::AgentOutcome;
+
+        let mut parent = crate::history::test::running_exchange("parent");
+        let turn = crate::session::turn_fixtures::address(&parent, "turn");
+        parent.start_turn(turn.clone(), 0)?;
+        parent.metrics.reported_output_tokens = Some(60);
+        parent.metrics.context.apply(
+            turn.turn_id.as_str(),
+            TurnContext {
+                before: Some(0),
+                after: Some(58_700),
+                compacted: None,
+            },
+        );
+        let child_summary = ChildSummary {
+            key: "child-0".into(),
+            native_id: None,
+            profile_pending: false,
+            name: "research".into(),
+            line_counts: None,
+            profile: None,
+            model: None,
+            state: ObservedAgentState::Finished(AgentOutcome::Completed),
+            started: 50,
+            finished: Some(5_000),
+            totals: AgentTotals {
+                agent_completed_count: Some(1),
+                agent_elapsed_ms: Some(4_950),
+                agent_token_output_count: Some(60),
+                ..Default::default()
+            },
+            has_plan_edits: false,
+        };
+        let mut entry = TimelineEntry::Exchange {
+            id: parent.id.clone(),
+            created_at_ms: parent.created_at_ms,
+            exchange: parent.into(),
+            agent_summaries: vec![child_summary],
+        };
+        let width = WidthProfile::default();
+        let TimelineEntry::Exchange { exchange, .. } = &entry else {
+            unreachable!()
+        };
+        let measurements = live_measurements(exchange, &exchange.tool_clock(), 2);
+        for tokens in [false, true] {
+            for growth in [false, true] {
+                let display = HeadingDisplay::from_settings(Some(tokens), Some(growth));
+                let live = super::exchange_activity_heading(exchange, 2, &width, display)?;
+                let settled = settled_exchange_heading(
+                    &width,
+                    BlockId("saved:summary".into()),
+                    ExchangeState::Complete,
+                    &measurements,
+                    display,
+                )?;
+                let live = live.text.wire_rows().join("");
+                let settled = settled.text.wire_rows().join("");
+                assert_eq!(live.contains("out 60"), tokens, "{live}");
+                assert_eq!(live.contains(" │ 0 → 58.7k"), growth, "{live}");
+                assert_eq!(
+                    live.split(" │ ").skip(1).collect::<Vec<_>>(),
+                    settled.split(" │ ").skip(1).collect::<Vec<_>>()
+                );
+                let projected = super::project_with_options(
+                    super::ProjectionSource::Entry(&entry),
+                    &WidthProfile::default(),
+                    6_000,
+                    super::ProjectionOptions {
+                        excerpts: &Default::default(),
+                        leading_separator: false,
+                        heading_display: display,
+                    },
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut Default::default(),
+                )?;
+                let child = projected
+                    .entry
+                    .block
+                    .iter()
+                    .find(|block| block.id.0.starts_with("parent:agents:"))
+                    .expect("child result");
+                let label = child.text.wire_rows().join("");
+                assert_eq!(label.contains("out 60"), tokens, "{label}");
+                assert!(!label.contains('→'), "{label}");
+                assert!(child.metadata.target.iter().any(|target| matches!(
+                    projected.action.get(&target.id),
+                    Some(super::TranscriptAction::AgentExchange { session_id, exchange_id })
+                        if session_id == "child-0" && exchange_id == "parent"
+                )));
+            }
+        }
+        let display = HeadingDisplay::from_settings(Some(true), Some(true));
+        let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
+            unreachable!()
+        };
+        exchange.metrics.context.apply(
+            turn.turn_id.as_str(),
+            TurnContext {
+                before: None,
+                after: Some(58_700),
+                compacted: None,
+            },
+        );
+        let live = super::exchange_activity_heading(exchange, 2, &width, display)?;
+        assert!(!live.text.wire_rows().join("").contains('→'));
+        let mut missing = measurements;
+        missing.context_after = None;
+        let settled = settled_exchange_heading(
+            &width,
+            BlockId("saved:missing".into()),
+            ExchangeState::Complete,
+            &missing,
+            display,
+        )?;
+        assert!(!settled.text.wire_rows().join("").contains('→'));
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_agent_summary_blocks_preserves_fold_when_child_wraps() -> crate::error::Result<()> {
+        let parent = crate::history::test::running_exchange("parent");
+        let running = crate::session::agents::summary::ChildSummary {
+            key: "child-0".into(),
+            native_id: None,
+            profile_pending: false,
+            name: "Worker".into(),
+            line_counts: None,
+            profile: None,
+            model: Some("model-a".into()),
+            state: crate::session::agents::ObservedAgentState::Active(
+                forge_provider_api::agent::AgentActiveState::Running,
+            ),
+            started: 10,
+            finished: None,
+            totals: Default::default(),
+            has_plan_edits: false,
+        };
+        let entry = TimelineEntry::Exchange {
+            id: parent.id.clone(),
+            created_at_ms: parent.created_at_ms,
+            exchange: parent.into(),
+            agent_summaries: vec![running.clone()],
+        };
+        let width = WidthProfile {
+            columns: 44,
+            ..Default::default()
+        };
+        let display = HeadingDisplay::from_settings(Some(true), Some(true));
+        let projected = super::project_with_options(
+            super::ProjectionSource::Entry(&entry),
+            &width,
+            6_000,
+            super::ProjectionOptions {
+                excerpts: &Default::default(),
+                leading_separator: false,
+                heading_display: display,
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut Default::default(),
+        )?;
+        let initial_heading = projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "parent:agents")
+            .expect("agents heading")
+            .clone();
+        let initial_child = projected
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "parent:agents:child-0")
+            .expect("agents child")
+            .clone();
+        let expected_marker = initial_heading
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
+            .expect("heading marker")
+            .clone();
+        assert_eq!(expected_marker.text, "▸");
+        let expected_child_indent = initial_child.metadata.layout.as_ref().map(|l| l.indent);
+
+        let mut document = forge_buffer::document::BufferDocument::new(
+            forge_buffer::identity::DocumentId("test".into()),
+            projected.entry.block,
+        )?;
+        let completed = crate::session::agents::summary::ChildSummary {
+            state: crate::session::agents::ObservedAgentState::Finished(
+                forge_provider_api::agent::AgentOutcome::Completed,
+            ),
+            finished: Some(1_010),
+            totals: forge_exchange::agent::AgentTotals {
+                agent_tool_count: Some(5),
+                agent_tool_success_count: Some(5),
+                agent_elapsed_ms: Some(1_000),
+                agent_file_changed_count: Some(2),
+                ..Default::default()
+            },
+            ..running
+        };
+        let updates = super::refresh_agent_summary_blocks(
+            "parent",
+            &[completed],
+            &document,
+            &width,
+            display,
+        )?
+        .expect("in-place summary refresh");
+        for block in updates {
+            document.replace_block(block)?;
+        }
+        let refreshed_heading = document
+            .block(&initial_heading.id)
+            .expect("refreshed heading");
+        let refreshed_child = document.block(&initial_child.id).expect("refreshed child");
+        assert!(refreshed_child.text.row_count() > initial_child.text.row_count());
+        let end = &refreshed_heading.metadata.fold[0].end;
+        assert_eq!(end.block, refreshed_child.id);
+        assert_eq!(end.position.row, refreshed_child.text.row_count());
+        assert_eq!(
+            refreshed_heading
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref()),
+            Some(&expected_marker)
+        );
+        assert_eq!(
+            refreshed_heading.metadata.layout.as_ref().map(|l| l.indent),
+            initial_heading.metadata.layout.as_ref().map(|l| l.indent)
+        );
+        assert_eq!(
+            refreshed_child.metadata.layout.as_ref().map(|l| l.indent),
+            expected_child_indent
+        );
+        Ok(())
+    }
+}

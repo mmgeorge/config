@@ -1,8 +1,8 @@
 use super::*;
-use forge_harness::exchange::ExchangeOpening;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::{CommandCompletionState, input::SessionStatus};
-use forge_harness::task::{Task, TaskInputDelivery, TaskKind, TaskStatus};
+use forge_harness::session::ExchangeOpening;
+use forge_harness::session::tasks::{Task, TaskInputDelivery, TaskKind, TaskStatus};
 use forge_provider_api::CompactionState;
 
 #[tokio::test]
@@ -139,7 +139,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     let replaced = events
         .iter()
         .filter_map(|event| match &event.detail {
-            forge_harness::timeline::SessionEventKind::TaskFinished { outcome }
+            forge_harness::session::updates::SessionEventKind::TaskFinished { outcome }
                 if outcome.summary == "Task replaced" =>
             {
                 Some(&outcome.id)

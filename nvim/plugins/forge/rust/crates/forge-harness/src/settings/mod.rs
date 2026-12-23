@@ -36,6 +36,6 @@ pub fn register_config_directory(
 ) -> crate::error::Result<()> {
     use crate::error::Context;
     let home = std::env::home_dir().context("missing home directory")?;
-    forge_harness_storage::config_file::Paths::register(data_root, global_dir, &home)?;
+    forge_history::config_file::Paths::register(data_root, global_dir, &home)?;
     Ok(())
 }

@@ -8,10 +8,9 @@ use forge_harness::protocol::configuration::{
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::{
     generation::TextGenerationConfig,
-    permissions::document::{
+    session::approvals::document::{
         PermissionDecision, PermissionDocument, serialize_permission_document, set_permission_rule,
     },
-    session::SessionStore,
 };
 use forge_provider_api::{
     PromptRequest, TestMessageContent,
@@ -450,7 +449,9 @@ fn naming_provider(
 
 #[tokio::test]
 async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() -> Result<()> {
-    use forge_harness::{buffer::session::PresentationRequest, service::DocumentReply};
+    use forge_harness::{
+        harness::sessions::DocumentReply, session::presentation::session::PresentationRequest,
+    };
     let mut test = forge_test::Test::new().await?;
     let mut prompts = naming_provider(&test.providers)?;
     test.provider().respond("Earlier response").await?;
@@ -564,7 +565,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{generation::CancellationToken, provider::TextGeneration};
+    use forge_harness::{generation::CancellationToken, session::provider::TextGeneration};
 
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
@@ -616,7 +617,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 #[tokio::test]
 async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{generation::CancellationToken, provider::TextGeneration};
+    use forge_harness::{generation::CancellationToken, session::provider::TextGeneration};
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
     let (submitted, mut prompts) = mpsc::unbounded_channel();
@@ -660,9 +661,9 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
         assert!(prompts.try_recv().is_err());
     }
     let cancel = CancellationToken::new();
-    let task =
-        host.sessions
-            .generate_text(config, &workspace, purpose, "diff", cancel.clone());
+    let task = host
+        .sessions
+        .generate_text(config, &workspace, purpose, "diff", cancel.clone());
     let (outcome, ()) = tokio::join!(task, async {
         prompts.recv().await.expect("generation submitted");
         cancel.cancel();
@@ -721,7 +722,7 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     let (turn, _, release) = turns.recv().await.context("planning never started")?;
     drop(turns);
     let plan = store.list_plan(&session)?.pop().context("no plan")?;
-    let files = forge_harness_storage::state::directory(&root.path().join("data"))
+    let files = forge_history::state::directory(&root.path().join("data"))
         .join("plan-workspaces")
         .join(&session)
         .join(plan.id)

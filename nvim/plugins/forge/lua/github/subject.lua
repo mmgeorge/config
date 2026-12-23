@@ -30,7 +30,7 @@ function M.open(item, cwd, background)
     return
   end
   if item.kind == "pr" then
-    require("forge.review_document").open({
+    require("forge.views.review.document").open({
       repository = repository, number = item.number, directory = cwd,
       overview = true, window = source_window(), background = true,
     })

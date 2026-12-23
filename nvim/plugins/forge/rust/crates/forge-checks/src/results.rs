@@ -395,7 +395,7 @@ pub struct CaseResult {
     pub failures: Vec<TestFailure>,
     pub item: Option<TestItem>,
     #[serde(skip)]
-    output: Option<forge_stream::ToolOutputText>,
+    output: Option<forge_output::ToolOutputText>,
     pub output_truncated_bytes: u64,
 }
 
@@ -415,7 +415,7 @@ impl Eq for CaseResult {}
 
 impl CaseResult {
     /// Borrow the transient output while this case remains resident.
-    pub fn output(&self) -> Option<&forge_stream::ToolOutputText> {
+    pub fn output(&self) -> Option<&forge_output::ToolOutputText> {
         self.output.as_ref()
     }
 
@@ -427,7 +427,7 @@ impl CaseResult {
     }
 
     /// Restore the matched capture without copying bytes into serialized evidence.
-    pub fn restore_output(&mut self, captured: Option<forge_stream::ToolOutputText>) {
+    pub fn restore_output(&mut self, captured: Option<forge_output::ToolOutputText>) {
         self.output = captured;
     }
 }

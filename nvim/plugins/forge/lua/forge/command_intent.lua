@@ -36,10 +36,10 @@ local action_names = {
   start_plan = "plan", attach_plan = "attach_plan", fork_plan = "fork", replan = "replan", set_auto_accept = "plan_accept",
 }
 local aliases = {}
-for family, actions in pairs(routes) do
-  for action, method in pairs(actions) do
+for _, actions in pairs(routes) do
+  for _, method in pairs(actions) do
     if method ~= "session.active.command.apply" and method ~= "session.active.exchange.recovery" then
-      aliases[method] = { command = family, action = action ~= "default" and action or nil }
+      aliases[method] = true
     end
   end
 end
@@ -55,29 +55,17 @@ end
 
 ---Recognize legacy lifecycle aliases without interpreting provider or workflow state.
 ---@param spec ForgeRequestSpec
----@return ForgeCommandSpec?
-function M.from_request(spec)
-  if type(spec) ~= "table" or not spec.session_id then return end
-  if spec.params ~= nil and type(spec.params) ~= "table" then return end
-  local alias = aliases[spec.method]
-  local params = spec.params or {}
+---@return boolean
+function M.is_legacy_command(spec)
+  if type(spec) ~= "table" or not spec.session_id then return false end
+  if spec.params ~= nil and type(spec.params) ~= "table" then return false end
+  local action = spec.params and spec.params.action
   if spec.method == "session.active.command.apply" then
-    local action = task_actions[params.action]
-    if action then alias = { command = "task", action = action }
-    elseif params.action == "continue" then alias = { command = "continue_workflow" }
-    elseif params.action == "configure" then alias = { command = "configure_session", action = "settings" }
-    elseif params.action == "permission" then alias = { command = "configure_session", action = "permission" }
-    elseif params.action == "compact" then alias = { command = "compact_context" }
-    elseif params.action == "cancel" or params.action == "stop" then alias = { command = "cancel_exchange" }
-    elseif params.action == "undo" then alias = { command = "rollback", action = "apply" }
-    end
-  elseif spec.method == "session.active.exchange.recovery" then
-    if params.action == "continue" then alias = { command = "rollback", action = "resume_restore" }
-    elseif params.action == "undo" then alias = { command = "rollback", action = "prepare_undo_restore" }
-    end
+    return task_actions[action] ~= nil or action == "continue" or action == "configure"
+      or action == "permission" or action == "compact" or action == "cancel" or action == "stop" or action == "undo"
   end
-  if not alias then return end
-  return { session_id = spec.session_id, command = { command = alias.command, action = alias.action, request = params } }
+  if spec.method == "session.active.exchange.recovery" then return action == "continue" or action == "undo" end
+  return aliases[spec.method] == true
 end
 
 ---Encode public caller intent using existing IPC aliases; Rust supplies private source guards.

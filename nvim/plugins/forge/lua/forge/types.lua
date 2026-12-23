@@ -70,8 +70,6 @@
 ---@field git_status? string
 ---@field diff_source_id? string
 ---@field diff_file_key? string
----@field preview_state? ForgePreviewState
----@field preview_source? ForgePreviewSource
 ---@field preview_oid? string
 ---@field preview_mode? string
 ---@field preview_binary? boolean

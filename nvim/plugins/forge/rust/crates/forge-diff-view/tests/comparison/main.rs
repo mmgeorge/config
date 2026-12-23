@@ -59,8 +59,8 @@ use forge_diff::{
     cache::AnalysisStore,
     comparison::Diff,
     engine::DiffEngine,
-    test_support::assert_inverse,
     source::{Document, PairId},
+    test_support::assert_inverse,
 };
 use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
 use forge_syntax::{
@@ -121,7 +121,13 @@ struct Services {
 }
 
 fn engine(profile: Arc<Measurements>) -> Services {
-    let pool = Arc::new(AnalysisPool::new(PoolLimits { workers: 1, jobs: 2 }).with_profiler(profile));
+    let pool = Arc::new(
+        AnalysisPool::new(PoolLimits {
+            workers: 1,
+            jobs: 2,
+        })
+        .with_profiler(profile),
+    );
     let syntax = SourceAnalysis::new(pool.clone());
     let engine = DiffEngine::new(
         Arc::new(AnalysisStore::new(Default::default())),
@@ -138,25 +144,38 @@ async fn compare(
     new: &str,
     language: Option<SyntaxLanguage>,
 ) -> Comparison {
-    let diff = services.engine.compare_documents(
-        Document::from_text(old, language).unwrap(),
-        Document::from_text(new, language).unwrap(),
-        Default::default(),
-    ).await.unwrap();
+    let diff = services
+        .engine
+        .compare_documents(
+            Document::from_text(old, language).unwrap(),
+            Document::from_text(new, language).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
     let source = diff.document(PAIR).unwrap().source();
     let syntax = &services.syntax;
-    let parse = |source: &SourceVersion| syntax.analyze(ParseRequest {
-        source: source.clone(),
-        language: language.unwrap(),
-        priority: WorkPriority::Foreground,
-        deadline: None,
-    });
+    let parse = |source: &SourceVersion| {
+        syntax.analyze(ParseRequest {
+            source: source.clone(),
+            language: language.unwrap(),
+            priority: WorkPriority::Foreground,
+            deadline: None,
+        })
+    };
     let (before, after) = if language.is_some() {
-        (Some(parse(source.old()).await.unwrap()), Some(parse(source.new_side()).await.unwrap()))
+        (
+            Some(parse(source.old()).await.unwrap()),
+            Some(parse(source.new_side()).await.unwrap()),
+        )
     } else {
         (None, None)
     };
-    Comparison { diff, before, after }
+    Comparison {
+        diff,
+        before,
+        after,
+    }
 }
 
 fn frame(view: &mut SourceDiffProjection, limits: ChunkLimits) -> Vec<BufferBlock> {
@@ -169,7 +188,10 @@ fn frame(view: &mut SourceDiffProjection, limits: ChunkLimits) -> Vec<BufferBloc
 }
 
 fn one_row() -> ChunkLimits {
-    ChunkLimits { rows: 1, ..Default::default() }
+    ChunkLimits {
+        rows: 1,
+        ..Default::default()
+    }
 }
 
 /// Reveal unchanged runs inside moved declarations before comparing the complete guide.
@@ -183,16 +205,27 @@ fn expanded_frame(view: &mut SourceDiffProjection, limits: ChunkLimits) -> Vec<B
             view.expand_gap(&GapExpansion {
                 id: gap.id.clone(),
                 remaining: gap.remaining,
-                direction: if gap.down { GapDirection::Down } else { GapDirection::Up },
-            }).unwrap();
+                direction: if gap.down {
+                    GapDirection::Down
+                } else {
+                    GapDirection::Up
+                },
+            })
+            .unwrap();
         }
         if hidden == 0 {
             return blocks;
         }
         blocks = frame(view, limits);
-        let remaining: usize = blocks.iter().flat_map(|block| &block.metadata.gaps)
-            .map(|gap| gap.remaining).sum();
-        assert!(remaining < hidden, "expanding context did not reveal any source lines");
+        let remaining: usize = blocks
+            .iter()
+            .flat_map(|block| &block.metadata.gaps)
+            .map(|gap| gap.remaining)
+            .sum();
+        assert!(
+            remaining < hidden,
+            "expanding context did not reveal any source lines"
+        );
     }
 }
 
@@ -205,7 +238,14 @@ fn rows(blocks: &[BufferBlock], offset: usize) -> Vec<Row> {
             if columns.len() != 6 {
                 continue;
             }
-            let line = |index: usize| columns[index].text.trim().parse::<usize>().ok().map(|n| n - offset);
+            let line = |index: usize| {
+                columns[index]
+                    .text
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .map(|n| n - offset)
+            };
             let (old, new) = (line(0), line(2));
             if old.is_none() && new.is_none() {
                 continue;
@@ -225,19 +265,37 @@ fn rows(blocks: &[BufferBlock], offset: usize) -> Vec<Row> {
                 "~" => '~',
                 other => panic!("unexpected marker {other}"),
             };
-            let removed = block.metadata.gutter.iter()
+            let removed = block
+                .metadata
+                .gutter
+                .iter()
                 .filter(|g| g.position.row == row && g.chunk[0].capture == "ForgeInlineRemovedText")
                 .map(|g| (g.position.column, g.chunk[0].text.clone()))
                 .collect();
-            let added = block.metadata.visible_decoration.iter()
-                .filter(|d| d.range.start.row == row && matches!(d.capture.as_str(),
-                    "ForgeInlineAddBg" | "ForgeModifyRange" | "ForgeInlineDeleteBg"))
+            let added = block
+                .metadata
+                .visible_decoration
+                .iter()
+                .filter(|d| {
+                    d.range.start.row == row
+                        && matches!(
+                            d.capture.as_str(),
+                            "ForgeInlineAddBg" | "ForgeModifyRange" | "ForgeInlineDeleteBg"
+                        )
+                })
                 .map(|d| {
                     let start = d.range.start.column;
                     (start, text[start..d.range.end.column].to_owned())
                 })
                 .collect();
-            result.push(Row { old, new, kind, text: text.into(), removed, added });
+            result.push(Row {
+                old,
+                new,
+                kind,
+                text: text.into(),
+                removed,
+                added,
+            });
         }
     }
     result
@@ -247,7 +305,11 @@ fn rows(blocks: &[BufferBlock], offset: usize) -> Vec<Row> {
 fn row_mismatches(actual: &[Row], expected: &[Row]) -> Vec<String> {
     let mut errors = Vec::new();
     if actual.len() != expected.len() {
-        errors.push(format!("expected {} rows, got {}", expected.len(), actual.len()));
+        errors.push(format!(
+            "expected {} rows, got {}",
+            expected.len(),
+            actual.len()
+        ));
     }
     // Every expected row claims exactly one new line or a standalone deletion.
     let key = |row: &Row| (row.new, row.old.filter(|_| row.new.is_none()));
@@ -264,16 +326,28 @@ fn row_mismatches(actual: &[Row], expected: &[Row]) -> Vec<String> {
         };
         let coordinates = (row.old, row.new);
         if position != index {
-            errors.push(format!("{coordinates:?} expected position {}, got {}", index + 1, position + 1));
+            errors.push(format!(
+                "{coordinates:?} expected position {}, got {}",
+                index + 1,
+                position + 1
+            ));
         }
-        if (row.old, row.new, row.kind, &row.text) != (found.old, found.new, found.kind, &found.text) {
+        if (row.old, row.new, row.kind, &row.text)
+            != (found.old, found.new, found.kind, &found.text)
+        {
             errors.push(format!("expected {row:?}\n     got {found:?}"));
         } else if matches!(row.kind, '~' | '=') {
             if found.removed != row.removed {
-                errors.push(format!("{coordinates:?} removed expected {:?}, got {:?}", row.removed, found.removed));
+                errors.push(format!(
+                    "{coordinates:?} removed expected {:?}, got {:?}",
+                    row.removed, found.removed
+                ));
             }
             if found.added != row.added {
-                errors.push(format!("{coordinates:?} added expected {:?}, got {:?}", row.added, found.added));
+                errors.push(format!(
+                    "{coordinates:?} added expected {:?}, got {:?}",
+                    row.added, found.added
+                ));
             }
         }
     }
@@ -287,17 +361,30 @@ async fn verify_case(case: &str) -> Diff {
     let case_data = fixture(case);
     let language = case_data.input.language;
     let engine = engine(Default::default());
-    let comparison = compare(&engine, &case_data.input.before, &case_data.input.after, language).await;
-    assert_inverse(&comparison.diff, &case_data.input.before, &case_data.input.after);
+    let comparison = compare(
+        &engine,
+        &case_data.input.before,
+        &case_data.input.after,
+        language,
+    )
+    .await;
+    assert_inverse(
+        &comparison.diff,
+        &case_data.input.before,
+        &case_data.input.after,
+    );
     let mut pages = Vec::new();
     for limits in [ChunkLimits::default(), one_row()] {
         let mut view = comparison.combined();
         let combined = expanded_frame(&mut view, limits);
-        let visible: Vec<_> = rows(&combined, 0).into_iter().filter(|row| {
-            row.old.is_some_and(|n| case_data.old_lines.contains(&n))
-                || row.new.is_some_and(|n| case_data.new_lines.contains(&n))
-                || row.kind != '='
-        }).collect();
+        let visible: Vec<_> = rows(&combined, 0)
+            .into_iter()
+            .filter(|row| {
+                row.old.is_some_and(|n| case_data.old_lines.contains(&n))
+                    || row.new.is_some_and(|n| case_data.new_lines.contains(&n))
+                    || row.kind != '='
+            })
+            .collect();
         let errors = row_mismatches(&visible, &case_data.rows);
         pages.push((limits, view, combined, errors));
     }
@@ -305,28 +392,58 @@ async fn verify_case(case: &str) -> Diff {
         let report = if pages[0].3 == pages[1].3 {
             format!("both page sizes\n{}", pages[0].3.join("\n"))
         } else {
-            pages.iter().map(|(limits, _, _, errors)| {
-                format!("page size {}\n{}", limits.rows, errors.join("\n"))
-            }).collect::<Vec<_>>().join("\n")
+            pages
+                .iter()
+                .map(|(limits, _, _, errors)| {
+                    format!("page size {}\n{}", limits.rows, errors.join("\n"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        let ranges: Vec<_> = comparison.diff.document(PAIR).unwrap().hunks().iter()
-            .map(|h| (h.old_lines.clone(), h.new_lines.clone())).collect();
+        let ranges: Vec<_> = comparison
+            .diff
+            .document(PAIR)
+            .unwrap()
+            .hunks()
+            .iter()
+            .map(|h| (h.old_lines.clone(), h.new_lines.clone()))
+            .collect();
         panic!("{case} zero-based edits {ranges:?}\n{report}");
     }
     for (limits, mut view, combined, _) in pages {
-        if let Some(row) = case_data.rows.iter().find(|r| r.kind == '~' && r.old.is_some()) {
+        if let Some(row) = case_data
+            .rows
+            .iter()
+            .find(|r| r.kind == '~' && r.old.is_some())
+        {
             let old = row.old.unwrap();
             let new = row.new.unwrap();
             view.toggle_replacement(new - 1).unwrap();
             let split = rows(&frame(&mut view, limits), 0);
             let original = case_data.input.before.lines().nth(old - 1).unwrap();
-            assert!(split.iter().any(|r| r.old == Some(old) && r.new.is_none() && r.text == original));
-            assert!(split.iter().any(|r| r.new == Some(new) && r.old.is_none() && r.text == row.text));
+            assert!(
+                split
+                    .iter()
+                    .any(|r| r.old == Some(old) && r.new.is_none() && r.text == original)
+            );
+            assert!(
+                split
+                    .iter()
+                    .any(|r| r.new == Some(new) && r.old.is_none() && r.text == row.text)
+            );
             view.toggle_replacement(new - 1).unwrap();
-            assert_eq!(frame(&mut view, limits), combined, "{case} after recombination");
+            assert_eq!(
+                frame(&mut view, limits),
+                combined,
+                "{case} after recombination"
+            );
         }
     }
-    forge_diff::test_support::assert_comparison(&case_data.input, &comparison.diff, &case_data.expected);
+    forge_diff::test_support::assert_comparison(
+        &case_data.input,
+        &comparison.diff,
+        &case_data.expected,
+    );
     comparison.diff
 }
 

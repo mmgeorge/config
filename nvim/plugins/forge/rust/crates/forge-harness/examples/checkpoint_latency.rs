@@ -2,8 +2,9 @@
 #![allow(clippy::disallowed_methods)]
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result, ensure};
-use forge_harness::session::{HarnessSession, SessionStore};
-use forge_harness::{checkpoint::GitCheckpoint, storage::SqliteStore};
+use forge_harness::history::SqliteStore;
+use forge_harness::session::HarnessSession;
+use forge_harness::session::checkpoints::GitCheckpoint;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -49,7 +50,7 @@ async fn main() -> Result<()> {
             approval_timeout: Default::default(),
             tool_timeout: Default::default(),
             context_window: None,
-            service_tier: forge_harness::provider::ServiceTier::Standard,
+            service_tier: forge_harness::session::provider::ServiceTier::Standard,
             access: Default::default(),
             shell: Default::default(),
             approval_mode: Default::default(),

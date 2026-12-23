@@ -3,12 +3,12 @@ use super::{
     Client, Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
 use forge_harness::error::ensure;
-use forge_harness::exchange::{Exchange, ExchangeState};
 use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
-use forge_harness::provider::{
+use forge_harness::session::provider::{
     ApprovalDecisionSource, ApprovalScope, PermissionApprovalEvent, PermissionApprovalResolution,
     PermissionDecision,
 };
+use forge_harness::session::{Exchange, ExchangeState};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
@@ -330,7 +330,10 @@ async fn stop_rejects_a_late_persistent_approval() -> Result<()> {
         )
         .await
         .expect_err("the retired approval must be rejected at dispatch");
-    assert!(format!("{late:#}").contains("no longer pending"), "{late:#}");
+    assert!(
+        format!("{late:#}").contains("no longer pending"),
+        "{late:#}"
+    );
     assert_eq!(
         test.settled(&prompt).await?.state(),
         ExchangeState::Cancelled
@@ -464,53 +467,61 @@ async fn resolve_pending(
 async fn incomplete_observation_does_not_interrupt_successful_retry() -> Result<()> {
     let providers = crate::MockProvider::default();
     let (result, mut outcome) = tokio::sync::mpsc::unbounded_channel();
-    let native = EventFixtureProvider::new(
-        descriptor(),
-        move |request, sink, start, mut cancelled| {
-        let result = result.clone();
-        async move {
-            start.observed(1).await?;
-            let first = ItemId::new("initial-operation").expect("valid item ID");
-            start_command(&request, &sink, &first).await?;
-            let decision = request.permissions.authorize(
-                &request.scope,
-                PermissionRequest {
-                    id: "reconcile-initial".into(),
-                    provider: descriptor().kind,
-                    subject: PermissionSubject::Tool(first),
-                    reason: None,
-                    target_list: vec![PermissionTarget::Tool { target: "reconcile".into() }],
-                },
-            ).await;
-            assert!(matches!(decision, PermissionResponse::Allow));
-            let retry = ItemId::new("retried-operation").expect("valid item ID");
-            start_command(&request, &sink, &retry).await?;
-            finish_command(&request, &sink, &retry, ToolOutcome::Succeeded).await?;
-            tokio::select! {
-                _ = cancelled.wait_for(|flag| *flag) => {
-                    let _ = result.send(false);
-                    return finished_turn(&request, vec![], TurnOutcome::Interrupted);
+    let native =
+        EventFixtureProvider::new(descriptor(), move |request, sink, start, mut cancelled| {
+            let result = result.clone();
+            async move {
+                start.observed(1).await?;
+                let first = ItemId::new("initial-operation").expect("valid item ID");
+                start_command(&request, &sink, &first).await?;
+                let decision = request
+                    .permissions
+                    .authorize(
+                        &request.scope,
+                        PermissionRequest {
+                            id: "reconcile-initial".into(),
+                            provider: descriptor().kind,
+                            subject: PermissionSubject::Tool(first),
+                            reason: None,
+                            target_list: vec![PermissionTarget::Tool {
+                                target: "reconcile".into(),
+                            }],
+                        },
+                    )
+                    .await;
+                assert!(matches!(decision, PermissionResponse::Allow));
+                let retry = ItemId::new("retried-operation").expect("valid item ID");
+                start_command(&request, &sink, &retry).await?;
+                finish_command(&request, &sink, &retry, ToolOutcome::Succeeded).await?;
+                tokio::select! {
+                    _ = cancelled.wait_for(|flag| *flag) => {
+                        let _ = result.send(false);
+                        return finished_turn(&request, vec![], TurnOutcome::Interrupted);
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(620)) => {}
                 }
-                _ = tokio::time::sleep(Duration::from_secs(620)) => {}
+                let next = ItemId::new("follow-up").expect("valid item ID");
+                start_command(&request, &sink, &next).await?;
+                finish_command(&request, &sink, &next, ToolOutcome::Succeeded).await?;
+                let _ = result.send(true);
+                completed_turn(&request, vec![])
             }
-            let next = ItemId::new("follow-up").expect("valid item ID");
-            start_command(&request, &sink, &next).await?;
-            finish_command(&request, &sink, &next, ToolOutcome::Succeeded).await?;
-            let _ = result.send(true);
-            completed_turn(&request, vec![])
-        }
-        },
-    );
+        });
     providers.session(crate::with_models(native)?);
     let mut test = forge_test::Test::new().provider(providers).await?;
     let prompt = test.submit("Reconcile the order").await?;
     wait_for_approval(&mut test.client).await?;
-    test.client.rpc(
-        Some(&test.session),
-        PermissionCommand::identified("mode", PermissionChange::SetApproval {
-            mode: forge_harness::session::ApprovalMode::Allow,
-        }),
-    ).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            PermissionCommand::identified(
+                "mode",
+                PermissionChange::SetApproval {
+                    mode: forge_harness::session::ApprovalMode::Allow,
+                },
+            ),
+        )
+        .await?;
     assert_eq!(outcome.recv().await, Some(true), "provider was interrupted");
     let exchange = test.settled(&prompt).await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
@@ -712,7 +723,9 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
     let mut test = forge_test::Test::new().provider(providers).await?;
     let client = &mut test.client;
     let first = test.session.as_str();
-    let sibling = client.rpc(Some(first), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(first), NewSessionRequest::default())
+        .await?;
     let second = sibling.session.id.as_str();
     client.submit(first, "maps", "Review maps").await?;
     let maps = turns.recv().await.context("missing maps turn")?;
@@ -723,7 +736,9 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
         provider: descriptor().kind,
         subject: PermissionSubject::Unattached,
         reason: None,
-        target_list: vec![PermissionTarget::Tool { target: name.into() }],
+        target_list: vec![PermissionTarget::Tool {
+            target: name.into(),
+        }],
     };
     let answer = |pending: &PermissionApprovalRequest| Resolve {
         approval_id: pending.request_id.clone().into(),
@@ -733,8 +748,14 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
         }],
     };
     {
-        let a = maps.request.permissions.authorize(&maps.request.scope, request("map-reader"));
-        let b = routes.request.permissions.authorize(&routes.request.scope, request("route-reader"));
+        let a = maps
+            .request
+            .permissions
+            .authorize(&maps.request.scope, request("map-reader"));
+        let b = routes
+            .request
+            .permissions
+            .authorize(&routes.request.scope, request("route-reader"));
         tokio::pin!(a, b);
         let review = tokio::select! {
             response = &mut a => panic!("unexpected maps response {response:?}"),
@@ -744,7 +765,10 @@ async fn approval_answers_require_the_requesting_session() -> Result<()> {
             response = &mut b => panic!("unexpected routes response {response:?}"),
             event = client.wait_for_event::<Review>(|_, event| event.kind == "approval_requested") => event?.data,
         };
-        let error = client.rpc_response(Some(second), answer(&review)).await.unwrap_err();
+        let error = client
+            .rpc_response(Some(second), answer(&review))
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("no longer pending"));
         tokio::select! {
             biased;

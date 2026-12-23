@@ -1,0 +1,633 @@
+//! Own the foreground request phase and poll its resident transaction.
+
+use crate::session::state::*;
+
+/// Describe how far a turn's provider send has progressed, for owners that must not stop it mid-send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchStage {
+    /// The journal still records the input as `Prepared`, so stopping the turn prevents the send.
+    Unsent,
+    /// The submission is running and the provider has not yet reported the turn's native start.
+    /// Stopping the turn now interrupts a send whose delivery is then unknown, or one the provider
+    /// still runs after the stop.
+    InFlight,
+    /// The send ended without confirmation, so the turn fails and its provider generation with it.
+    Lost,
+    /// The provider started the turn its send dispatched, or the turn has no send left.
+    Settled,
+}
+
+/// Own a foreground request across admission, native execution and host settlement.
+pub(crate) enum TurnTransaction {
+    Admitting(Box<ForegroundAdmission>),
+    Running {
+        transaction: Box<ForegroundTransaction>,
+        admission: Box<ForegroundAdmission>,
+    },
+    Finalizing {
+        transaction: Box<ForegroundTransaction>,
+        admission: Box<ForegroundAdmission>,
+    },
+    Done(ForegroundResult),
+    /// An internal, synchronous ownership transfer between dispatch phases.
+    Transitioning,
+}
+
+impl TurnTransaction {
+    /// Release a callback observer on failure while retaining its mutation evidence for recovery.
+    pub(crate) fn fail_live_host_observer(&mut self) {
+        let transaction = match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction,
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => return,
+        };
+        transaction.fail_live_host_observer();
+    }
+
+    /// Get the committed exchange still owned by this foreground.
+    pub(crate) fn resident_exchange(&self) -> Option<&Exchange> {
+        match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                Some(transaction.state.interaction.record())
+            }
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => None,
+        }
+    }
+
+    /// Get the exact submission prepared for a replacement foreground.
+    pub(crate) fn prepared_submission(
+        &self,
+    ) -> Option<&Arc<crate::session::provider::submission::Submission>> {
+        let Self::Admitting(admission) = self else {
+            return None;
+        };
+        admission
+            .staged_interaction
+            .as_ref()
+            .map(|staged| &staged.submission)
+    }
+
+    /// Get whether the owner has revoked admission for this foreground's invocation work.
+    pub(crate) fn collection_requested(&self) -> bool {
+        match self {
+            Self::Admitting(admission) => admission.owner_collection_requested(),
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                transaction.collection.is_some()
+            }
+            Self::Done(_) | Self::Transitioning => false,
+        }
+    }
+
+    /// Capture the latest admitted invocation in this foreground's explicit execution chain.
+    pub(crate) fn invocation_scope(
+        &self,
+    ) -> Result<Option<crate::session::provider::InvocationScope>, ProviderError> {
+        let transaction = match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction,
+            Self::Admitting(_) => return Ok(None),
+            Self::Done(_) | Self::Transitioning => return Ok(None),
+        };
+        let scope = transaction
+            .engine
+            .active_invocation_scope()?
+            .unwrap_or_else(|| transaction.state.scope.clone());
+        if scope.owner() != transaction.state.scope.owner()
+            || scope.exchange_id != transaction.state.scope.exchange_id
+        {
+            return Err(ProviderError::from(
+                forge_provider_api::ProviderFailure::new(
+                    forge_provider_api::ProviderOperation::TurnInterrupt,
+                    forge_provider_api::ProviderFailureKind::WrongInvocation,
+                ),
+            ));
+        }
+        Ok(Some(scope))
+    }
+
+    /// Admit steering only while this foreground can still consume native input.
+    pub(crate) fn accepts_steering(&self) -> bool {
+        matches!(self, Self::Running { transaction, .. } if transaction.accepts_steering())
+    }
+
+    /// Authorize native work only while the owner admits effects for this exact foreground.
+    pub(crate) fn authorize_submission(&mut self) {
+        match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                if transaction.collection.is_none() && !transaction.failure_cleanup_active {
+                    transaction.native.authorize_submission();
+                }
+            }
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => {}
+        }
+    }
+
+    /// Capture the publication owner for one short broker state step.
+    pub(crate) fn publication_sink(&self) -> Result<publication::SessionUpdateSink> {
+        match self {
+            Self::Admitting(admission)
+            | Self::Running { admission, .. }
+            | Self::Finalizing { admission, .. } => admission
+                .sink
+                .clone()
+                .context("foreground publication sink is detached"),
+            Self::Done(_) | Self::Transitioning => {
+                crate::error::bail!("foreground publication owner is unavailable")
+            }
+        }
+    }
+
+    /// Determine whether the foreground permits native draft withdrawal before collection starts.
+    pub(crate) fn output_free(&self) -> bool {
+        match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction
+                .state
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.retraction_eligibility.is_output_free()),
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => false,
+        }
+    }
+
+    /// Retire the opening user prompt if the submission journal proves it never sent.
+    pub(crate) fn stop_unsent_prompt(
+        &self,
+    ) -> Result<Option<(String, forge_provider_api::SubmissionId)>> {
+        let submission = match self {
+            Self::Admitting(admission) => admission
+                .staged_interaction
+                .as_ref()
+                .map(|staged| &staged.submission)
+                .or(admission.input_submission.as_ref()),
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }
+                if self.output_free() || self.dispatch_stage() == DispatchStage::Unsent =>
+            {
+                transaction.request.submission.as_ref()
+            }
+            Self::Running { .. }
+            | Self::Finalizing { .. }
+            | Self::Done(_)
+            | Self::Transitioning => None,
+        };
+        let Some(submission) = submission else {
+            return Ok(None);
+        };
+        let record = submission.record()?;
+        if !record.belongs_to_queue() || record.task_receipt.is_some() {
+            return Ok(None);
+        }
+        let Some(input_id) = record.input_message_id else {
+            return Ok(None);
+        };
+        let retirement = submission.retire_prepared_for_restoration(&record.attempt_id)?;
+        Ok(
+            (retirement == crate::session::provider::submission::SubmissionRetirement::Cancelled)
+                .then(|| (input_id, submission.receipt_id().clone())),
+        )
+    }
+
+    /// Name this turn's send, which a Stop that keeps the provider leaves for it to answer.
+    ///
+    /// The provider can acknowledge the send until the Stop's interrupt settles, so a copy the
+    /// Stop queues for it stays unsettled until then.
+    pub(crate) fn interrupted_send(&self) -> Option<forge_provider_api::SubmissionId> {
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return None;
+        };
+        transaction
+            .request
+            .submission
+            .as_ref()
+            .map(|submission| submission.receipt_id().clone())
+    }
+
+    /// Get how far this turn's provider send has progressed.
+    pub(crate) fn dispatch_stage(&self) -> DispatchStage {
+        match self {
+            Self::Admitting(_) => DispatchStage::Unsent,
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
+                match transaction.request.dispatch.observer().current() {
+                    // Only the journal proves the adapter has not crossed the send boundary; a
+                    // turn without a readable `Prepared` record may already be sending.
+                    Ok(None) => match transaction
+                        .request
+                        .submission
+                        .as_ref()
+                        .map(|submission| submission.record())
+                    {
+                        Some(Ok(record))
+                            if matches!(
+                                record.delivery,
+                                crate::session::provider::submission::SendAttemptState::Prepared
+                            ) =>
+                        {
+                            DispatchStage::Unsent
+                        }
+                        Some(Ok(_) | Err(_)) | None => DispatchStage::InFlight,
+                    },
+                    // The confirmation is the adapter's own report that it handed the input to
+                    // the provider, which may still be taking it in: Copilot begins the turn a
+                    // moment after it accepts the input, and an abort in that moment reaches it
+                    // before the turn it then runs anyway. Only the native start the provider
+                    // reports for this invocation, output of the turn, or the end of native
+                    // work settles the send. Claude Code reports reasoning before the turn's
+                    // start, so output counts, but only this invocation's own output: a replayed
+                    // or continued turn inherits the exchange's earlier output.
+                    Ok(Some(_))
+                        if matches!(self, Self::Running { .. })
+                            && self.invocation_scope().ok().flatten().is_none_or(|scope| {
+                                transaction
+                                    .state
+                                    .runtime
+                                    .as_ref()
+                                    .is_some_and(|runtime| runtime.invocation_output_free(&scope))
+                                    && !transaction
+                                        .state
+                                        .interaction
+                                        .record()
+                                        .turn
+                                        .iter()
+                                        .any(|turn| turn.provider().scope == scope)
+                            }) =>
+                    {
+                        DispatchStage::InFlight
+                    }
+                    Ok(Some(_)) => DispatchStage::Settled,
+                    Err(_) => DispatchStage::Lost,
+                }
+            }
+            Self::Done(_) | Self::Transitioning => DispatchStage::Settled,
+        }
+    }
+
+    /// Determine whether Stop leaves this foreground with a possible native send but no checkpoint.
+    pub(crate) fn stop_unrecorded_provider_work(&self) -> bool {
+        if self.dispatch_stage() == DispatchStage::Unsent {
+            return false;
+        }
+        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
+        else {
+            return true;
+        };
+        let Some(scope) = self.invocation_scope().ok().flatten() else {
+            return true;
+        };
+        !transaction
+            .state
+            .interaction
+            .record()
+            .turn
+            .iter()
+            .any(|turn| {
+                turn.provider().scope == scope
+                    && turn
+                        .completed()
+                        .is_some_and(|completed| completed.result().checkpoint_id().is_some())
+            })
+    }
+
+    /// Get the scoped handoff observer once native request preparation has an invocation identity.
+    /// Pending host admission and immediate local commands have no native handoff to observe.
+    pub(crate) fn dispatch_observer(
+        &self,
+    ) -> Option<(
+        crate::session::provider::InvocationScope,
+        crate::session::provider::DispatchObserver,
+    )> {
+        match self {
+            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => Some((
+                transaction.state.scope.clone(),
+                transaction.request.dispatch.observer(),
+            )),
+            Self::Admitting(_) | Self::Done(_) | Self::Transitioning => None,
+        }
+    }
+
+    /// Attach resolved files to this request before admission begins.
+    pub(crate) fn set_attachments(
+        &mut self,
+        attachments: Vec<crate::attachment::InputAttachment>,
+    ) -> Result<()> {
+        let Self::Admitting(admission) = self else {
+            crate::error::bail!("attachments arrived after admission");
+        };
+        admission.set_attachments(attachments)
+    }
+
+    /// Poll the owned phase without retaining the broker lock.
+    pub(crate) async fn next(&mut self) -> Result<ForegroundSignal> {
+        match self {
+            Self::Admitting(admission) => admission.next().await,
+            Self::Running { transaction, .. } => transaction.next().await,
+            Self::Finalizing { transaction, .. } => {
+                if transaction
+                    .finalization
+                    .as_ref()
+                    .is_some_and(|finalization| finalization.goal_waiting_questions)
+                {
+                    transaction.question_enabled = true;
+                }
+                if !transaction.failure_cleanup_active
+                    && !transaction.observation_publication_in_flight
+                    && !transaction.pending_session_observations.is_empty()
+                {
+                    Ok(ForegroundSignal::SessionObservationsReady)
+                } else if !transaction.failure_cleanup_active
+                    && !transaction.observation_publication_in_flight
+                    && transaction.pending_session_observations.is_empty()
+                    && transaction.finalization.as_ref().is_some_and(|finalization| {
+                        finalization.phase() == execution::settlement::FinalizationPhase::WaitingBackgroundTerminal
+                    })
+                    && !transaction.session_events.has_pending()?
+                    && transaction.finalization.as_mut().is_some_and(|finalization| {
+                        finalization.take_background_close(transaction.state.interaction.record())
+                    })
+                {
+                    Ok(ForegroundSignal::PublicationDrained)
+                } else if !transaction.failure_cleanup_active
+                    && !transaction.observation_publication_in_flight
+                    && transaction.pending_session_observations.is_empty()
+                    && transaction
+                        .finalization
+                        .as_mut()
+                        .is_some_and(|finalization| finalization.take_effect_request())
+                {
+                    Ok(ForegroundSignal::FinalizeEffectsRequested)
+                } else if !transaction.failure_cleanup_active
+                    && !transaction.observation_publication_in_flight
+                    && transaction.pending_session_observations.is_empty()
+                    && transaction
+                        .finalization
+                        .as_mut()
+                        .is_some_and(|finalization| finalization.take_check_request())
+                {
+                    Ok(ForegroundSignal::FinalizeChecksRequested)
+                } else if !transaction.failure_cleanup_active
+                    && !transaction.observation_publication_in_flight
+                    && transaction.pending_session_observations.is_empty()
+                    && transaction
+                        .finalization
+                        .as_mut()
+                        .is_some_and(|finalization| finalization.take_check_continuation_request())
+                {
+                    Ok(ForegroundSignal::FinalizeCheckContinuationRequested)
+                } else {
+                    transaction.next().await
+                }
+            }
+            Self::Done(_) => crate::error::bail!("settled foreground dispatch cannot be polled"),
+            Self::Transitioning => {
+                crate::error::bail!("foreground dispatch is transferring ownership")
+            }
+        }
+    }
+}
+
+/// Own the mutable exchange and its runtime while the service waits for provider work.
+pub(crate) struct OwnedForegroundTransaction {
+    pub(in crate::session::state) scope: crate::session::provider::InvocationScope,
+    pub(in crate::session::state) pending_message_ids: Arc<[String]>,
+    pub(in crate::session::state) interaction: crate::session::state::ActiveExchange,
+    pub(in crate::session::state) runtime: Option<ExchangeRuntime>,
+}
+
+/// Own all resources polled during one foreground request outside the broker lock.
+pub(crate) struct ForegroundTransaction {
+    /// Keep the live todo read and its rows with this foreground alone.
+    pub(in crate::session::state) todos: Option<todos::TodoRefresh>,
+    pub(crate) live_host_receiver:
+        tokio::sync::mpsc::Receiver<crate::session::provider::LiveHostEffect>,
+    pub(crate) live_host: Option<live_host_effect::LiveHostState>,
+    pub(crate) state: OwnedForegroundTransaction,
+    pub(crate) request: ProviderRequest,
+    pub(crate) mode: PromptMode,
+    pub(crate) settlement: Arc<crate::session::provider::session_execution::SettlementCell>,
+    pub(crate) dispatched_task_permit: Option<crate::session::tasks::TaskPermit>,
+    pub(crate) dispatched_execution_id: Option<String>,
+    pub(crate) dispatched_entry_id: Option<crate::session::tasks::TaskInputId>,
+    pub(crate) _repository_lease: crate::session::tools::repository::RepositoryToolLease,
+    pub(crate) _inspection_lease: crate::session::tools::session::InspectionLease,
+    pub(crate) _lsp_lease: crate::session::tools::lsp::LspLease,
+    pub(crate) native: ForegroundWait<ProviderAttempt>,
+    pub(crate) native_open: bool,
+    pub(crate) collection: Option<ForegroundCollection>,
+    pub(crate) provider_event_sink: HarnessEventSink,
+    pub(crate) engine: Arc<crate::session::provider::session_execution::ThreadExecution>,
+    pub(crate) steering: ProviderSteering,
+    pub(crate) question_changes: tokio::sync::watch::Receiver<u64>,
+    pub(crate) execution_receiver:
+        tokio::sync::mpsc::Receiver<crate::session::planning::execution::ExecutionControl>,
+    pub(in crate::session::state) pending_execution_phase:
+        Option<Box<plan_execution::PendingExecutionPhase>>,
+    pub(crate) task_authority: Option<crate::session::tasks::TaskAuthority>,
+    pub(in crate::session::state) user_publication: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) session_events: Arc<crate::session::provider::session_execution::EventQueue>,
+    pub(crate) delivery_sink: Option<publication::SessionUpdateSink>,
+    pub(crate) scan_interval: tokio::time::Interval,
+    pub(crate) execution_id: Option<String>,
+    pub(crate) question_enabled: bool,
+    pub(crate) question_stop_pending: bool,
+    pub(crate) question_override: Option<ProviderCompletion>,
+    pub(crate) pending_native_ready: Option<Result<ProviderCompletion, ProviderError>>,
+    pub(crate) withdrawn_input: Option<forge_provider_api::CoveredInput>,
+    pub(crate) retraction_boundary: Option<(
+        crate::session::provider::InvocationScope,
+        forge_provider_api::CheckpointId,
+    )>,
+    pub(crate) scan_enabled: bool,
+    pub(crate) execution_open: bool,
+    pub(crate) _check_lease: crate::session::checks::CheckToolLease,
+    pub(crate) pending_session_observations: std::collections::VecDeque<QueueItem>,
+    /// Keeps the session-wide intake off `session_events` while this foreground consumes it,
+    /// so the inbox has one consumer and a native child's events apply in native order.
+    pub(crate) inbox_claim: Option<crate::session::provider::session_execution::ForegroundClaim>,
+    pub(crate) observation_publication_in_flight: bool,
+    pub(crate) finalization: Option<Box<execution::settlement::ForegroundFinalization>>,
+    pub(crate) failure_cleanup_active: bool,
+    pub(crate) failure_inbox_open: bool,
+    pub(crate) failure: Option<execution::failure::ForegroundFailure>,
+    pub(crate) failure_secondary: Vec<crate::HarnessError>,
+}
+
+impl ForegroundTransaction {
+    /// Resolve callback waiters before collecting their native invocation, retaining durable effects.
+    pub(crate) fn fail_live_host_observer(&mut self) {
+        if let Some(live) = self.live_host.as_mut() {
+            live.fail_observer();
+        }
+        self.live_host_receiver.close();
+        while let Ok(request) = self.live_host_receiver.try_recv() {
+            request.reject(ProviderError::Cancelled);
+        }
+    }
+
+    /// Keep periodic observations out of collection, review, and phase settlement.
+    pub(in crate::session::state) fn plan_scan_hold(&self) -> Option<plan_execution::ScanDiscard> {
+        if self.pending_execution_phase.is_some() {
+            Some(plan_execution::ScanDiscard::PhasePending)
+        } else if self.collection.is_some() {
+            Some(plan_execution::ScanDiscard::Collecting)
+        } else if !self.native_open
+            || self.finalization.is_some()
+            || self.pending_native_ready.is_some()
+        {
+            Some(plan_execution::ScanDiscard::TurnFinishing)
+        } else {
+            None
+        }
+    }
+
+    /// Reject later steering once native completion has been observed or retained.
+    pub(crate) fn accepts_steering(&self) -> bool {
+        self.native_open && self.pending_native_ready.is_none()
+    }
+
+    /// Close native polling when the broker consumes a result that collection may have queued first.
+    pub(crate) fn acknowledge_native_result(&mut self) {
+        self.native.acknowledge_result();
+        self.native_open = self.native.has_dispatched_task();
+    }
+
+    /// Wait for one source without retaining the broker or presentation lock.
+    pub(crate) async fn next(&mut self) -> Result<ForegroundSignal> {
+        loop {
+            if self.failure_cleanup_active {
+                // Retained events wait for their preceding publication's acknowledgment.
+                // Re-selecting a ready failed inbox would starve that publication's job.
+                if !self.observation_publication_in_flight
+                    && !self.pending_session_observations.is_empty()
+                {
+                    return Ok(ForegroundSignal::SessionObservationsReady);
+                }
+                tokio::select! {
+                    checkpoint = async {
+                        match self.state.runtime.as_mut().and_then(|runtime| runtime.checkpoint.as_mut()) {
+                            Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(crate::error::HarnessError::from)),
+                            None => std::future::pending().await,
+                        }
+                    } => return Ok(ForegroundSignal::Checkpoint(checkpoint)),
+                    event = self.native.events.recv(), if self.native.stream_open && !self.observation_publication_in_flight && self.pending_session_observations.len() < forge_protocol::MAX_PENDING_FRAMES => match event {
+                        Ok(Some(event)) => return Ok(ForegroundSignal::Native(NativeForegroundSignal::ProviderEvent(event))),
+                        Ok(None) => { self.native.stream_open = false; continue; }
+                        Err(error) => { self.native.stream_open = false; return Ok(ForegroundSignal::EffectFailed(error.into())); }
+                    },
+                    ready = self.session_events.notified(), if self.failure_inbox_open && !self.observation_publication_in_flight && self.pending_session_observations.len() < forge_protocol::MAX_PENDING_FRAMES => match ready {
+                        Ok(()) => return Ok(ForegroundSignal::SessionObservationsReady),
+                        Err(_) => { self.failure_inbox_open = false; self.inbox_claim = None; continue; }
+                    },
+                    else => std::future::pending::<()>().await,
+                }
+                continue;
+            }
+            if !self.observation_publication_in_flight
+                && !self.pending_session_observations.is_empty()
+            {
+                return Ok(ForegroundSignal::SessionObservationsReady);
+            }
+            if !self.observation_publication_in_flight
+                && !self.question_stop_pending
+                && self.steering.pending_deliveries.is_empty()
+                && self.pending_native_ready.is_some()
+            {
+                // A bounded staging window is not the entire accepted observation prefix.
+                // Recheck both upstream owners before exposing a deferred native result.
+                if let Some(event) = self.native.events.try_next()? {
+                    self.pending_session_observations.push_back(event);
+                    return Ok(ForegroundSignal::SessionObservationsReady);
+                }
+                if self.session_events.has_pending()? {
+                    return Ok(ForegroundSignal::SessionObservationsReady);
+                }
+                let ready = self.pending_native_ready.take().expect(
+                    "deferred native result was checked before draining its observation prefix",
+                );
+                return Ok(ForegroundSignal::Native(
+                    NativeForegroundSignal::NativeReady(ProviderAttempt::Ready(Box::new(ready))),
+                ));
+            }
+            let cancellation = self.native.cancellation.clone();
+            tokio::select! {
+                biased;
+                request = self.live_host_receiver.recv(), if self.live_host.is_none() && !self.live_host_receiver.is_closed() => {
+                    if let Some(request) = request { return Ok(ForegroundSignal::LiveHost(Box::new(request))); }
+                }
+                () = self.steering.pending_deliveries.changed.notified(), if self.pending_native_ready.is_some() => continue,
+                () = cancellation.cancelled(), if self.collection.is_none() => return Ok(ForegroundSignal::Native(NativeForegroundSignal::Cancelled)),
+                changed = self.question_changes.changed(), if self.question_enabled => {
+                    changed.context("question controller closed during execution")?;
+                    return Ok(ForegroundSignal::QuestionChanged);
+                }
+                checkpoint = async {
+                    match self.state.runtime.as_mut().and_then(|runtime| runtime.checkpoint.as_mut()) {
+                        Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(crate::error::HarnessError::from)),
+                        None => std::future::pending().await,
+                    }
+                } => return Ok(ForegroundSignal::Checkpoint(checkpoint)),
+                () = async {
+                    if let Some(publication) = &self.user_publication {
+                        publication.notified().await;
+                    }
+                }, if self.user_publication.is_some() => {
+                    self.user_publication = None;
+                    continue;
+                }
+                input = self.steering.active.receive(), if self.user_publication.is_none() && self.steering.deferred.is_empty() && self.pending_native_ready.is_none() => {
+                    let input = input.context("parent input receiver closed")?;
+                    return Ok(ForegroundSignal::UserInput(input));
+                }
+                control = self.execution_receiver.recv(), if self.execution_open => match control {
+                    Some(control) => return Ok(ForegroundSignal::ExecutionControl(control)),
+                    None => self.execution_open = false,
+                },
+                _ = self.scan_interval.tick(), if self.scan_enabled && self.plan_scan_hold().is_none() => return Ok(ForegroundSignal::PlanScan),
+                () = todos::read(&mut self.todos), if !self.observation_publication_in_flight => return Ok(ForegroundSignal::TodosRead),
+                native = async {
+                    if self.collection.is_some() { self.native.next_collected().await } else { self.native.next().await }
+                }, if self.native_open && !self.observation_publication_in_flight && self.pending_session_observations.len() < forge_protocol::MAX_PENDING_FRAMES => {
+                    let native = native?;
+                    if matches!(&native, NativeForegroundSignal::NativeReady(_)) { self.native_open = false; }
+                    return Ok(ForegroundSignal::Native(native));
+                },
+                ready = self.session_events.notified(), if !self.observation_publication_in_flight && self.pending_session_observations.len() < forge_protocol::MAX_PENDING_FRAMES => { ready?; return Ok(ForegroundSignal::SessionObservationsReady); }
+                error = publication::failed(self.delivery_sink.as_ref()) => return Ok(ForegroundSignal::PublicationFailed(error)),
+            }
+        }
+    }
+}
+
+impl HarnessBroker {
+    /// Extract only a fully settled foreground response.
+    pub(crate) fn finish_foreground(
+        &mut self,
+        dispatch: TurnTransaction,
+    ) -> Result<ForegroundResult> {
+        match dispatch {
+            TurnTransaction::Done(result) => Ok(result),
+            _ => crate::error::bail!("foreground dispatch has not settled"),
+        }
+    }
+}
+
+impl HarnessBroker {
+    /// Capture publications for one serialized state step and restore the previous owner.
+    pub(crate) fn with_publication_sink<T>(
+        &mut self,
+        sink: &publication::SessionUpdateSink,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.event_sink.replace(sink.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(self)));
+        self.event_sink = previous;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl HarnessBroker {
+    /// Reset request-local state before admission work begins.
+    pub(crate) fn begin_foreground_request(&mut self) {
+        self.timeline_reconciled_after_dispatch = false;
+        self.active_operation_id = None;
+    }
+}

@@ -1,14 +1,14 @@
 use forge_harness::error::Result;
-use forge_harness::permissions::{
+use forge_harness::session::ApprovalMode;
+use forge_harness::session::approvals::{
     document::{CATEGORY_BASH, CATEGORY_MCP, PermissionDecision},
     store::PermissionStore,
 };
-use forge_harness::provider::{
+use forge_harness::session::provider::{
     ApprovalScope, InvocationScope, ThreadOwner,
     approval::{ApprovalAnswer, ApprovalResolution, PermissionCoordinator},
     events,
 };
-use forge_harness::session::ApprovalMode;
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
 
 /// Honor another host's grant without prompting again or retiring this turn.
@@ -137,7 +137,7 @@ fn malformed_permissions_block_a_rule_merge() -> Result<()> {
         )])
         .unwrap_err();
     assert!(
-        forge_harness::storage::distinct_cause_message(&error)
+        forge_harness::history::distinct_cause_message(&error)
             .contains("validate permission document")
     );
     assert_eq!(std::fs::read_to_string(path)?, "[permission");

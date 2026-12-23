@@ -15,15 +15,13 @@ use forge_buffer::{
     identity::{DocumentId, ViewId},
     patch::BufferPatch,
 };
-use forge_harness::{
-    buffer::{NodeAction, NodeRequest, session::PresentationRequest},
-    protocol::{
-        history::{ExchangeChoice, ListExchanges},
-        input::{ComposerSubmission, GetState, SubmitPrompt},
-        session::SessionSnapshot,
-    },
-    provider::mock_response::{MockReply, MockResponseCommand},
+use forge_harness::protocol::{
+    history::{ExchangeChoice, ListExchanges},
+    input::{ComposerSubmission, GetState, SubmitPrompt},
+    session::SessionSnapshot,
 };
+use forge_harness::session::presentation::{NodeAction, NodeRequest, session::PresentationRequest};
+use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_protocol::{
     RpcRequest,
     message::{Message, Response},
@@ -276,7 +274,7 @@ impl SavedSession {
         loop {
             let exchanges: Vec<ExchangeChoice> = result(&self.request(ListExchanges {}).await);
             if let Some(exchange) = exchanges.get(self.ordinal) {
-                use forge_harness::exchange::ExchangeState;
+                use forge_harness::session::ExchangeState;
                 match exchange.state {
                     ExchangeState::Complete => break,
                     ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing => {}

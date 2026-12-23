@@ -1,6 +1,6 @@
 //! Validate executable model settings before a workflow can commit or dispatch them.
 
-use crate::provider::{ProviderCapability, ProviderModel, ServiceTier};
+use crate::session::provider::{ProviderCapability, ProviderModel, ServiceTier};
 use crate::session::{HarnessSession, PlanExecutor};
 
 /// Retain a complete catalog-validated selection for a tool-free or executor invocation.

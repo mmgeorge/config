@@ -1,0 +1,76 @@
+//! Validate a session's inherited model tuning against a catalog that may answer late.
+
+use super::*;
+
+impl SessionControl {
+    /// Check the session's inherited model, thinking, context, and speed against the provider's
+    /// catalog in the background, once per controller, and publish any correction.
+    ///
+    /// A provider's model list can take tens of seconds on a loaded machine, and opening a
+    /// session, which every provider switch waits on, must not depend on it. The catalog query
+    /// therefore runs after the open without holding the broker, and a configuration committed
+    /// meanwhile wins over the late catalog. Until the catalog answers, the provider binding
+    /// validates the inherited values when it opens. A catalog that cannot be read leaves the
+    /// values as saved. Admission retries discovery before sending the first prompt.
+    pub(super) fn resolve_inherited_model_settings(
+        self: &Arc<Self>,
+        sink: &MessageSender,
+        catalog: Result<crate::session::state::InheritedModelCatalog>,
+    ) {
+        let mut slot = self
+            .inherited_model_resolution
+            .lock()
+            .expect("inherited model resolution slot poisoned");
+        if slot.is_some() {
+            return;
+        }
+        let controller = Arc::downgrade(self);
+        let sink = sink.clone();
+        *slot = Some(tokio::spawn(async move {
+            let Some(started_controller) = controller.upgrade() else {
+                return;
+            };
+            let session_id = started_controller.observer.session_id().to_owned();
+            // Discovery must not keep a closed session's controller alive.
+            drop(started_controller);
+            let result = match catalog {
+                Ok(catalog) => catalog.run().await,
+                Err(error) => Err(error),
+            };
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            let catalog = match result {
+                Ok(catalog) => catalog,
+                Err(_) => return,
+            };
+            let applied = HarnessBroker::apply_startup_catalog(&controller.broker, catalog).await;
+            let event = match applied {
+                Ok(Some(event)) => event,
+                Ok(None) => return,
+                Err(error) => ProviderNotice::error(
+                    format!(
+                        "The saved model settings do not match the provider's model list: \
+                             {error:#}. Choose a model with /model."
+                    ),
+                    None,
+                )
+                .event(session_id.clone()),
+            };
+            let _ = controller.publications.publish(event, Some(&sink));
+        }));
+    }
+
+    /// Stop a catalog check that has not answered; it only reads the catalog, so stopping it
+    /// changes nothing.
+    pub(super) fn stop_inherited_model_resolution(&self) {
+        if let Some(task) = self
+            .inherited_model_resolution
+            .lock()
+            .expect("inherited model resolution slot poisoned")
+            .take()
+        {
+            task.abort();
+        }
+    }
+}

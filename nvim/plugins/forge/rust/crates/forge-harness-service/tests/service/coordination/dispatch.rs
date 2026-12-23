@@ -35,7 +35,7 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.tools().count(), cases.len());
     for ((_, tool), (_, reason)) in exchange.tools().zip(cases) {
-        assert_eq!(tool.state(), forge_harness::turn::ToolState::Denied);
+        assert_eq!(tool.state(), forge_exchange::turn::ToolState::Denied);
         assert!(
             tool.saved_diagnostic()
                 .is_some_and(|text| text.contains(reason)),
@@ -76,7 +76,7 @@ async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<
         reason: None,
         target_list: vec![PermissionTarget::Command {
             command: command.into(),
-            shell: Some(forge_harness::permissions::shell::CommandShell::PowerShell),
+            shell: Some(forge_harness::session::approvals::shell::CommandShell::PowerShell),
         }],
     };
     let response = turn

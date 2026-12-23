@@ -1,10 +1,10 @@
 use forge_harness::error::Result;
-use forge_harness::{
-    buffer::session::SessionPresentation,
-    checks::{CheckRun, CheckState, CheckSupervisor, CheckSupervisorContext},
-    storage::state,
-    timeline::TimelineOwner,
+use forge_harness::history::state;
+use forge_harness::session::checks::{
+    CheckRun, CheckState, CheckSupervisor, CheckSupervisorContext,
 };
+use forge_harness::session::presentation::session::SessionPresentation;
+use forge_harness::session::updates::TimelineOwner;
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -49,7 +49,7 @@ fn reopening_checks_skips_incompatible_and_torn_runs_without_erasing_them() -> R
     }
     let supervisor = CheckSupervisor::open(
         CheckSupervisorContext {
-            executor: Arc::new(forge_harness::checks::LocalCheckCommands),
+            executor: Arc::new(forge_harness::session::checks::LocalCheckCommands),
             session_id: "session".into(),
             data_root: data.into(),
             workspace: workspace.path().into(),

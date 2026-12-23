@@ -10,7 +10,7 @@ use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_markdown::markdown::RenderedMarkdown;
 use forge_markdown::suggestion::{SuggestionEdit, SuggestionTarget};
 
-use super::projection::{ComparisonProjection, PageCursor};
+use super::paging::ComparisonProjection;
 use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
@@ -33,7 +33,9 @@ impl Preview {
         diff: &Arc<DiffEngine>,
     ) -> Result<Self, ContractError> {
         let lines: Vec<_> = text.lines().collect();
-        if edit.first_line == 0 || edit.start_line < edit.first_line || edit.end_line < edit.start_line
+        if edit.first_line == 0
+            || edit.start_line < edit.first_line
+            || edit.end_line < edit.start_line
             || edit.end_line - edit.first_line >= edit.original.len() as u64
         {
             return Err(ContractError("invalid suggestion range"));
@@ -43,7 +45,8 @@ impl Preview {
         let start = usize::try_from(edit.start_line - edit.first_line)
             .map_err(|_| ContractError("source start overflow"))?;
         let end = usize::try_from(edit.end_line - edit.first_line)
-            .map_err(|_| ContractError("source end overflow"))? + 1;
+            .map_err(|_| ContractError("source end overflow"))?
+            + 1;
         let mut proposed = edit.original.clone();
         proposed.splice(start..end, edit.replacement.iter().cloned());
         let Some(offset) = locate(&lines, &edit.original, expected) else {
@@ -66,18 +69,28 @@ impl Preview {
         let from = if first == 0 {
             0
         } else {
-            boundaries.nth(first - 1).ok_or(ContractError("missing start"))?
+            boundaries
+                .nth(first - 1)
+                .ok_or(ContractError("missing start"))?
         };
-        let to = boundaries.nth(end - start - 1).ok_or(ContractError("missing end"))?;
-        let newline = if text[from..to].contains("\r\n") { "\r\n" } else { "\n" };
+        let to = boundaries
+            .nth(end - start - 1)
+            .ok_or(ContractError("missing end"))?;
+        let newline = if text[from..to].contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let mut replacement = edit.replacement.join(newline);
         if !edit.replacement.is_empty() && (text[..to].ends_with('\n') || replacement.is_empty()) {
             replacement.push_str(newline);
         }
         let mut after = text.to_owned();
         after.replace_range(from..to, &replacement);
-        let version = |bytes| SourceVersion::new(bytes, Representation::Raw)
-            .map_err(|_| ContractError("invalid suggestion document"));
+        let version = |bytes| {
+            SourceVersion::new(bytes, Representation::Raw)
+                .map_err(|_| ContractError("invalid suggestion document"))
+        };
         let pair = DocumentPair::Both(
             version(text.as_bytes().to_vec())?,
             version(after.into_bytes())?,
@@ -107,7 +120,8 @@ impl Preview {
             .analyze_one(priority)
             .await
             .map_err(|_| ContractError("suggestion comparison failed"))?;
-        let projection = ComparisonProjection::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
+        let projection =
+            ComparisonProjection::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
         let stream = SuggestionPages::from_projection(edit, id, projection)?;
         Ok(Self::Ready(Box::new(stream)))
     }
@@ -124,9 +138,14 @@ impl Preview {
             Self::Applied => "Diff applied",
             Self::Outdated => "Suggestion outdated",
         };
-        let fence = rendered.suggestion_fence.first().ok_or(ContractError("missing suggestion"))?;
+        let fence = rendered
+            .suggestion_fence
+            .first()
+            .ok_or(ContractError("missing suggestion"))?;
         let range = fence.rows.start.saturating_sub(1)..fence.rows.end;
-        rendered.code.retain(|code| !code.row.iter().any(|row| range.contains(&row.position.row)));
+        rendered
+            .code
+            .retain(|code| !code.row.iter().any(|row| range.contains(&row.position.row)));
         forge_markdown::suggestion::replace_rows(rendered, range, vec![status.to_owned()])?;
         Ok(None)
     }
@@ -230,14 +249,17 @@ pub fn project(
     Ok(prepared)
 }
 
-struct SuggestionSource<'a>(&'a SuggestionEdit);
+/// A reply owns its immutable edit and the cursor following the last delivered page.
+#[derive(Clone)]
+pub struct SuggestionPages {
+    id: TargetId,
+    edit: Arc<SuggestionEdit>,
+    projection: ComparisonProjection,
+    blocks: Vec<Arc<[BufferBlock]>>,
+}
 
-impl super::source::ComparisonSource for SuggestionSource<'_> {
-    type Key = ();
-    type Error = ContractError;
-
-    fn content(&self, _: &()) -> Result<Option<super::source::Comparison>, ContractError> {
-        let edit = self.0;
+impl SuggestionPages {
+    fn new(edit: &SuggestionEdit, id: &TargetId) -> Result<Self, ContractError> {
         let line_offset = usize::try_from(edit.first_line - 1)
             .map_err(|_| ContractError("source offset overflow"))?;
         let start = usize::try_from(edit.start_line - edit.first_line)
@@ -254,39 +276,15 @@ impl super::source::ComparisonSource for SuggestionSource<'_> {
                     .chain(&original[end + 1..]),
             )?,
         );
-        Ok(Some(super::source::Comparison {
-            source,
-            line_offset,
-            language: None,
-            matching: super::source::Matching::Lines,
-        }))
-    }
-}
-
-/// A reply owns its immutable edit and the cursor following the last delivered page.
-#[derive(Clone)]
-pub struct SuggestionPages {
-    id: TargetId,
-    edit: Arc<SuggestionEdit>,
-    projection: ComparisonProjection,
-    blocks: Vec<Arc<[BufferBlock]>>,
-}
-
-impl SuggestionPages {
-    fn new(edit: &SuggestionEdit, id: &TargetId) -> Result<Self, ContractError> {
-        use super::source::ComparisonSource;
-        let comparison = SuggestionSource(edit)
-            .content(&())?
-            .ok_or(ContractError("missing captured comparison"))?;
-        let projection = ComparisonProjection::new(
-            BlockId(id.0.clone()),
-            comparison.source.clone(),
-            comparison.line_offset,
-        )?;
+        let projection = ComparisonProjection::new(BlockId(id.0.clone()), source, line_offset)?;
         Self::from_projection(edit, id, projection)
     }
 
-    fn from_projection(edit: &SuggestionEdit, id: &TargetId, projection: ComparisonProjection) -> Result<Self, ContractError> {
+    fn from_projection(
+        edit: &SuggestionEdit,
+        id: &TargetId,
+        projection: ComparisonProjection,
+    ) -> Result<Self, ContractError> {
         Ok(Self {
             id: id.clone(),
             edit: Arc::new(edit.clone()),
@@ -318,7 +316,11 @@ pub struct SuggestionStore(Mutex<HashMap<(BlockId, u64), SuggestionPages>>);
 impl SuggestionStore {
     /// Clone the page state for rendering without holding the map lock across asynchronous work.
     pub fn snapshot(&self, id: &BlockId, base: u64) -> Option<SuggestionPages> {
-        self.0.lock().expect("suggestion pages").get(&(id.clone(), base)).cloned()
+        self.0
+            .lock()
+            .expect("suggestion pages")
+            .get(&(id.clone(), base))
+            .cloned()
     }
 
     /// Consume the parent once and publish any remaining pages under the new generation.
@@ -343,7 +345,10 @@ impl SuggestionStore {
 
     /// Retire retained pages for a released generation.
     pub fn release(&self, id: BlockId, generation: u64) {
-        self.0.lock().expect("suggestion pages").remove(&(id, generation));
+        self.0
+            .lock()
+            .expect("suggestion pages")
+            .remove(&(id, generation));
     }
 }
 

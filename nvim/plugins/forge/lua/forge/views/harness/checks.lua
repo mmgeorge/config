@@ -432,4 +432,27 @@ function Checks.open(state, host)
   refresh()
 end
 
+--- Set the session's check editing permission through its command owner.
+---@param state ForgeHarnessPresentationState
+---@param enabled boolean
+---@param completed? fun(applied: boolean)
+function Checks.set_editing(state, enabled, completed, refresh, synchronize)
+  local session_id, generation, epoch = state.session.id, client.host_get_generation(), state.runtime_epoch
+  rpc.active.check_editing_set(session_id, { enabled = enabled }, function(result, failure)
+    if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
+      or client.host_get_generation() ~= generation then
+      if completed then completed(false) end
+      return
+    end
+    if failure then
+      notifications.error(failure, "Harness checks")
+    else
+      state.check_editing = result.check_editing == true
+      refresh(state)
+    end
+    if completed then completed(not failure)
+    else synchronize(nil, state) end
+  end)
+end
+
 return Checks

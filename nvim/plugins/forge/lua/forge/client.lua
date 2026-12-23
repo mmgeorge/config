@@ -624,6 +624,16 @@ local function retained_session_snapshot(result)
   return snapshot
 end
 
+---@param client ForgeClient
+---@param session_id? string
+---@return string?
+local function session_epoch(client, session_id)
+  if not session_id then return end
+  local active = session.harness_by_id[session_id]
+  local cached = client.snapshot_by_id[session_id]
+  return active and active.runtime_epoch or cached and cached.runtime_epoch
+end
+
 ---@param message table
 ---@param replayed? boolean
 local function host_dispatch_message(message, timing, replayed)
@@ -839,8 +849,7 @@ local function host_dispatch_message(message, timing, replayed)
     local result_session_id = message.result and message.result.session and message.result.session.id
     if result_session_id and pending.method ~= "session.transcript.get" then
       local cached = client.snapshot_by_id[result_session_id]
-      local active = session.harness_by_id[result_session_id]
-      local current_epoch = active and active.runtime_epoch or cached and cached.runtime_epoch
+      local current_epoch = session_epoch(client, result_session_id)
       local result_epoch = message.result.runtime_epoch
       local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
         and pending.runtime_epoch ~= current_epoch and result_epoch ~= current_epoch
@@ -1468,8 +1477,7 @@ send_request = function(session_id, method, params, callback, sending, progress)
         if M._client ~= client or client.generation ~= generation or not client.pending[id] then return end
         if sending then sending(generation) end
         if not client.pending[id] then return end
-        local cached = session_id and client.snapshot_by_id[session_id]
-        client.pending[id].runtime_epoch = owner and owner.runtime_epoch or cached and cached.runtime_epoch
+        client.pending[id].runtime_epoch = session_epoch(client, session_id)
         client.pending[id].dispatched = true
         host_write_request(id, method, params, session_id)
       end)
@@ -1513,21 +1521,13 @@ local function dispatch_request(spec, callback, progress, owned_command)
   end
 end
 
----Execute one caller command; completion reports its finite committed outcome, never the eventual answer.
----Legacy aliases pass their exact wire shape privately so existing UI response projections remain compatible.
----@param spec ForgeCommandSpec
+---Dispatch a command with its original wire shape and normalize its result.
+---@param request ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
----@param legacy_spec? ForgeRequestSpec
----@return integer? request_id
-function M.execute_command(spec, callback, progress, legacy_spec)
+local function request_command(request, callback, progress)
   callback = callback or function() end
-  local valid, request = pcall(command_intent.to_request, spec)
-  if not valid then
-    protect_consumer(callback, "command validation")(nil, tostring(request), { code = "invalid_command" })
-    return
-  end
-  return dispatch_request(legacy_spec or request, function(result, failure, detail)
+  return dispatch_request(request, function(result, failure, detail)
     if not failure and result and result.state == "failed" then
       callback(nil, result.error or "Command failed", { code = result.error_code or "command_failed", operation_id = result.id })
     elseif not failure and result and result.state == "outcome_unknown" then
@@ -1540,14 +1540,29 @@ function M.execute_command(spec, callback, progress, legacy_spec)
   end, progress, true)
 end
 
----Keep transport aliases compatible while every lifecycle caller enters execute_command.
+---Execute one caller command; completion reports its finite committed outcome, never the eventual answer.
+---Legacy aliases pass their exact wire shape privately so existing UI response projections remain compatible.
+---@param spec ForgeCommandSpec
+---@param callback? ForgeCallback
+---@param progress? fun(payload: table)
+---@return integer? request_id
+function M.execute_command(spec, callback, progress)
+  callback = callback or function() end
+  local valid, request = pcall(command_intent.to_request, spec)
+  if not valid then
+    protect_consumer(callback, "command validation")(nil, tostring(request), { code = "invalid_command" })
+    return
+  end
+  return request_command(request, callback, progress)
+end
+
+---Dispatch a request, retaining command recovery for lifecycle aliases.
 ---@param spec ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
 ---@return integer? request_id
 function M.request(spec, callback, progress)
-  local intent = command_intent.from_request(spec)
-  if intent then return M.execute_command(intent, callback, progress, spec) end
+  if command_intent.is_legacy_command(spec) then return request_command(spec, callback, progress) end
   return dispatch_request(spec, callback, progress)
 end
 
@@ -1669,7 +1684,8 @@ end
 
 ---Stop the host before clearing state versions, fencing requests until native cleanup settles.
 ---@param callback? fun(error?: string)
-function M.history_clear(callback)
+---@param clear_views? fun()
+function M.history_clear(callback, clear_views)
   if history_clearing then
     local failure = "Forge history is already being cleared"
     notifications.error(failure, "ForgeHistoryClear")
@@ -1692,16 +1708,14 @@ function M.history_clear(callback)
       client.stopped_initial_session_id = nil
       client.live_publication_by_session = {}
       client.observed_live_by_session = {}
-      local cleaned, cleanup_error = pcall(function()
-        require("forge.views.harness.session_navigation").history_clear()
-      end)
-      if not cleaned then
-        failure = (failure and (failure .. "\n") or "") .. "State cleared, but view cleanup failed: " .. tostring(cleanup_error)
+      if clear_views then
+        local cleaned, cleanup_error = pcall(clear_views)
+        if not cleaned then
+          failure = (failure and (failure .. "\n") or "") .. "State cleared, but view cleanup failed: " .. tostring(cleanup_error)
+        end
       end
     end
-    if failure then
-      notifications.error("History clear failed: " .. failure, "ForgeHistoryClear")
-    end
+    if failure then notifications.error("History clear failed: " .. failure, "ForgeHistoryClear") end
     if callback then callback(failure) end
   end
   M.host_stop("Forge history is being cleared", function()

@@ -12,7 +12,7 @@ pub mod session;
 pub mod settings;
 pub mod thread;
 
-pub use crate::task::command::{CommandCompletionState, SessionCommand, TaskReceipt};
+pub use crate::session::tasks::command::{CommandCompletionState, SessionCommand, TaskReceipt};
 pub use method::RuntimeMethod;
 
 /// The presence of any non-null target disqualifies a root-only control.

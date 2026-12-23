@@ -193,7 +193,9 @@ fn malformed_logging_settings_are_rejected() {
         .unwrap()
         .configure(LogLevel::None)
         .unwrap();
-    let path = forge_harness_storage::config_file::Paths::load(directory.path()).unwrap().user;
+    let path = forge_history::config_file::Paths::load(directory.path())
+        .unwrap()
+        .user;
     std::fs::write(path, "[settings]\nlogging = 'unsupported'\n").unwrap();
     let error = open(directory.path()).err().unwrap();
     assert!(error.to_string().contains("logging"), "{error}");

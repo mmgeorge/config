@@ -2,7 +2,7 @@ use forge_harness::error::Result;
 
 #[test]
 fn stop_commit_restores_the_running_clock_on_rejection() -> Result<()> {
-    use forge_harness::exchange::ExchangeState;
+    use forge_harness::session::ExchangeState;
     let mut exchange = forge_exchange::test_support::running_exchange("stop-clock");
     exchange.metrics.user_wait_resume = true;
     exchange.cancellation_requested = true;

@@ -4,7 +4,7 @@ Neovim runs one local Rust host per editor process. The editor owns windows, inp
 
 ## Executable
 
-The [executable](../../rust/src/lib.rs) selects the command and sets up tracing. Its default command, `forge editor`, calls [forge_host::serve](../../rust/crates/forge-host/src/host.rs) to serve one connection over standard input and output. The CLI also accepts `forge nvim`. History maintenance, diagram rendering and MCP run independently of the editor connection.
+The [executable](../../rust/src/lib.rs) selects the command and sets up tracing. Its default command, `forge editor`, calls [forge_host::serve](../../rust/crates/forge-host/src/connection.rs) to serve one connection over standard input and output. The CLI also accepts `forge nvim`. History maintenance, diagram rendering and MCP run independently of the editor connection.
 
 Neovim launches a built executable. On Windows it runs an immutable cached copy so Cargo can replace the build output. A running host retains its executable and a lease on its versioned state directory. Settings and permissions live outside that directory.
 
@@ -16,7 +16,9 @@ The handshake includes the registered providers and the default provider. Neovim
 
 The router validates the method and envelope and retains the request ID for the response. Ordinary document requests can run without initializing [Harness](harness.md). Harness adds session ownership and command admission when a request needs those services.
 
-Harness classifies requests that require ordered preparation. The host queues them by session, then Harness normalizes each command and selects its owner before execution. This keeps a later command from overtaking an earlier decision while unrelated reads continue.
+The connection classifies each incoming request before spawning it. When a request requires ordered admission, the reader reserves the session’s queue ticket in wire order. A waiting request releases its ticket when the selected owner accepts it or the request exits. An answer or skip counts as accepted after its event enters the owner’s queue. This preserves the order of decisions within a session while reads and other sessions continue. [Session queue](../../rust/crates/forge-host/src/connection/session_queue.rs)
+
+The router hands Harness requests to the same dispatch entry used by embedded clients. That entry normalizes the operation, resolves its session and correlates the reply using the receipt. The session queue can release the ticket before the operation produces its response. [Harness dispatch](../../rust/crates/forge-harness-service/src/lib.rs)
 
 Clients initiate operations and send approvals and answers. Forge sends documents, progress and state changes. Harness's [LSP service](lsp.md) is the only service that requests work from the editor over this connection. It matches replies with pending requests and releases them on cancellation.
 
@@ -40,7 +42,7 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 ## Request tasks and shutdown
 
-Before the writer starts, the host flushes any handshake rejection and shuts down the runtime under a deadline. A failure to open input or decode initialization follows the same cleanup path. After startup the connection owns shutdown.
+Before the writer starts, the host flushes any handshake rejection and shuts down the runtime under a deadline. A failure to open input or decode initialization follows the same cleanup path. After startup the connection owns the request tasks, writer and status subscription. It closes admission before draining those resources.
 
 Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.
 

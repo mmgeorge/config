@@ -334,7 +334,7 @@ T["plan_review_prompts"] = function()
   local fixture = text_fixture.open()
   local review_buf, review_win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
   vim.bo[review_buf].filetype = "forge"
-  require("forge.draft_comments").attach(review_buf, review_win, { "Proposed change" }, {},
+  require("forge.views.review.draft_comments").attach(review_buf, review_win, { "Proposed change" }, {},
     { markdown = true, popup_input = true })
   local review_harness = {
     session = { id = "review", provider = "mock", model = "mock-model" },
@@ -346,7 +346,7 @@ T["plan_review_prompts"] = function()
   text_fixture.run(function()
     for _, question in ipairs({ true, false }) do
       vim.api.nvim_win_set_cursor(0, { 1, 0 })
-      local target = assert(require("forge.draft_comments").input_target(review_buf))
+      local target = assert(require("forge.views.review.draft_comments").input_target(review_buf))
       require("forge.shared.comment_input").open(target, question, function() end, review_harness)
       fixture.type("i ")
       fixture.wait("I ")

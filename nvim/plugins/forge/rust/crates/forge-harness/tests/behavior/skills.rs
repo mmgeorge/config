@@ -1,15 +1,13 @@
+use forge_harness::Harness;
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    Harness,
-    permissions::{
-        document::{
-            CATEGORY_READ,
-            PermissionDecision::{Allow, Ask, Deny},
-            PermissionDocument, set_permission_rule,
-        },
-        matcher::PermissionTarget,
-        shell::CommandShell,
+use forge_harness::session::approvals::{
+    document::{
+        CATEGORY_READ,
+        PermissionDecision::{Allow, Ask, Deny},
+        PermissionDocument, set_permission_rule,
     },
+    matcher::PermissionTarget,
+    shell::CommandShell,
 };
 use std::path::Path;
 
@@ -33,10 +31,7 @@ fn resource_selection_rejects_same_scope_duplicates() -> Result<()> {
 #[test]
 fn resource_selection_applies_disabled_bundles_before_expansion() -> Result<()> {
     let harness = Harness::in_memory()
-        .skill_document(
-            "review",
-            "---\r\nname: inspect\r\n---\r\nReview source.",
-        )
+        .skill_document("review", "---\r\nname: inspect\r\n---\r\nReview source.")
         .skill_document("disabled", "---\nname: inspect\n---\nWrong source.")
         .disable_skill("disabled")
         .skill_document(

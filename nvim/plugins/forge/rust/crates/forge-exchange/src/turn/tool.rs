@@ -542,7 +542,7 @@ pub struct ToolEventUndo(ToolEventFields);
 #[derive(Debug)]
 enum ToolEventFields {
     Output(super::ToolOutputText),
-    Append(forge_stream::OutputAppendUndo),
+    Append(forge_output::OutputAppendUndo),
     Completion(Box<(ToolCall, ToolExecution)>),
     Started {
         wall_ms: Option<i64>,
@@ -576,8 +576,10 @@ impl ToolTurnFinish {
         outcome: super::TurnOutcome,
     ) -> bool {
         tool.state == ToolState::Running
-            && (!matches!(outcome, super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown)
-                || execution.lifetime != ToolExecutionLifetime::Background)
+            && (!matches!(
+                outcome,
+                super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown
+            ) || execution.lifetime != ToolExecutionLifetime::Background)
     }
 
     pub fn prepare(
@@ -844,7 +846,9 @@ impl ToolStore {
                 execution.descriptor.clone_from(descriptor)
             }
             ToolMetadataChange::Changes(changes) => tool.change.clone_from(changes),
-            ToolMetadataChange::Outcome(previous) => revise_outcome(tool, execution, previous.clone()),
+            ToolMetadataChange::Outcome(previous) => {
+                revise_outcome(tool, execution, previous.clone())
+            }
         }
     }
 
@@ -1261,15 +1265,13 @@ impl ToolExecution {
                 }
                 ToolItemEvent::Output(TextUpdate::Replace(text)) => tool.output.replace(text),
                 ToolItemEvent::Changes(changes) => tool.change.clone_from(changes),
-                ToolItemEvent::OutcomeUnconfirmed => {
-                    match self.outcome {
-                        Some(ToolOutcome::Succeeded | ToolOutcome::Failed { .. }) => {
-                            revise_outcome(tool, self, ToolOutcome::Unknown);
-                        }
-                        Some(_) => return Ok(false),
-                        None => return Err(protocol()),
+                ToolItemEvent::OutcomeUnconfirmed => match self.outcome {
+                    Some(ToolOutcome::Succeeded | ToolOutcome::Failed { .. }) => {
+                        revise_outcome(tool, self, ToolOutcome::Unknown);
                     }
-                }
+                    Some(_) => return Ok(false),
+                    None => return Err(protocol()),
+                },
             },
             ItemEvent::Completed(completion) => return self.complete(tool, completion, now),
             ItemEvent::Message { .. } => return Err(protocol()),
@@ -1401,7 +1403,9 @@ fn turn_tool_outcome(
                 .expect("static diagnostic is nonempty"),
             },
         }),
-        super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown => Some(ToolOutcome::Unknown),
+        super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown => {
+            Some(ToolOutcome::Unknown)
+        }
         super::TurnOutcome::Interrupted => Some(ToolOutcome::Interrupted),
     }
 }

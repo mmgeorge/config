@@ -1,8 +1,8 @@
 use super::{Client, Context, Duration, Result, descriptor, normal_completion, settled};
-use forge_harness::exchange::ExchangeState;
 use forge_harness::protocol::configuration::{
     ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
 };
+use forge_harness::session::ExchangeState;
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
@@ -59,7 +59,7 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
     let mut client = Client::new(&service);
     let (session, _store) = client.open_with(initialization).await?;
 
-    use forge_harness::permissions::document::{
+    use forge_harness::session::approvals::document::{
         PermissionDecision::{Allow, Deny},
         PermissionDocument, serialize_permission_document, set_permission_rule,
     };
@@ -142,15 +142,34 @@ async fn check_editing_refreshes_the_active_turn() -> Result<()> {
     let tool = "check_definition_edit";
     assert!(!turn.request.tools.iter().any(|item| item.name == tool));
     for enabled in [true, false] {
-        let result = test.client.rpc(Some(&test.session), SetCheckEditing { enabled }).await?;
+        let result = test
+            .client
+            .rpc(Some(&test.session), SetCheckEditing { enabled })
+            .await?;
         assert_eq!(result.check_editing, enabled);
         let next = tokio::time::timeout(Duration::from_millis(500), turns.recv())
             .await?
             .context("missing replacement turn")?;
-        assert_eq!(next.request.scope.exchange_id, turn.request.scope.exchange_id);
-        assert_eq!(next.request.tools.iter().any(|item| item.name == tool), enabled);
-        let permissions = next.request.context.permissions.as_ref().context("missing permissions")?;
-        assert!(permissions.toolsets.iter().any(|set| set.name == tool && set.enabled == enabled));
+        assert_eq!(
+            next.request.scope.exchange_id,
+            turn.request.scope.exchange_id
+        );
+        assert_eq!(
+            next.request.tools.iter().any(|item| item.name == tool),
+            enabled
+        );
+        let permissions = next
+            .request
+            .context
+            .permissions
+            .as_ref()
+            .context("missing permissions")?;
+        assert!(
+            permissions
+                .toolsets
+                .iter()
+                .any(|set| set.name == tool && set.enabled == enabled)
+        );
         turn = next;
     }
     turn.finish(normal_completion())?;
@@ -177,28 +196,41 @@ async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
     let (native, mut turns) = held_provider(descriptor());
     providers.session(crate::with_models(native)?);
     let mut test = forge_test::Test::new().provider(providers).await?;
-    test.client.rpc(Some(&test.session), SetCheckEditing { enabled: true }).await?;
+    test.client
+        .rpc(Some(&test.session), SetCheckEditing { enabled: true })
+        .await?;
     test.submit("Configure the garden checks").await?;
     let turn = turns.recv().await.context("missing turn")?;
     let catalog: Catalog = forge_test::provider::query_tool(
         &turn.request,
         "check_definition_list",
         forge_test::provider::empty_arguments(),
-    ).await?;
-    test.client.rpc(
-        Some(&test.session),
-        PermissionCommand::identified("allow", PermissionChange::SetApproval {
-            mode: ApprovalMode::Allow,
-        }),
-    ).await?;
+    )
+    .await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            PermissionCommand::identified(
+                "allow",
+                PermissionChange::SetApproval {
+                    mode: ApprovalMode::Allow,
+                },
+            ),
+        )
+        .await?;
     let edit = Edit {
         expected_revision: catalog.revision,
-        config: vec![forge_checks::explicit::Definition::build("garden", vec!["garden".into()])?],
+        config: vec![forge_checks::explicit::Definition::build(
+            "garden",
+            vec!["garden".into()],
+        )?],
     };
     let reply = tokio::time::timeout(
         Duration::from_millis(500),
         call_tool(&turn.request, "check_definition_edit", edit),
-    ).await.context("check edit still requested review")??;
+    )
+    .await
+    .context("check edit still requested review")??;
     assert!(!reply.is_failure(), "{}", reply.text);
     turn.finish(normal_completion())?;
     test.shutdown().await
@@ -275,7 +307,7 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
 
 #[tokio::test(start_paused = true)]
 async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> Result<()> {
-    use forge_harness::session::{SessionStore, WriteScope};
+    use forge_harness::session::WriteScope;
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
@@ -422,7 +454,6 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_reply() -> Result<()>
 {
-    use forge_harness::session::SessionStore;
     let mut test = forge_test::Test::new().await?;
     let attachment = test.state.path().join("input.txt");
     std::fs::write(&attachment, "attached evidence")?;
@@ -552,7 +583,9 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
     let mut test = forge_test::Test::new().provider(providers).await?;
     let client = &mut test.client;
     let first = test.session.as_str();
-    let sibling = client.rpc(Some(first), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(first), NewSessionRequest::default())
+        .await?;
     let second = sibling.session.id.as_str();
     let policy = client.state(second).await?.session;
     client.submit(second, "notes", "Review notes").await?;
@@ -566,10 +599,22 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
         semantics: Default::default(),
         arguments: forge_provider_api::InspectableArguments::empty(),
     };
-    original.item(&item, ItemEvent::Started(ItemStart::CommandExecution(tool))).await?;
-    original.item(&item, ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }).await?;
+    original
+        .item(&item, ItemEvent::Started(ItemStart::CommandExecution(tool)))
+        .await?;
+    original
+        .item(
+            &item,
+            ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            },
+        )
+        .await?;
     let mut editor = client.observer();
-    let change = editor.rpc_response(Some(first), SetPermission::new("index-access", PermissionChange::ToggleYolo));
+    let change = editor.rpc_response(
+        Some(first),
+        SetPermission::new("index-access", PermissionChange::ToggleYolo),
+    );
     let stop = async {
         interrupted.notified().await;
         let receipt = client.stop(first, "cancel-index").await?;
@@ -578,7 +623,9 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
     };
     let (change, stop) = tokio::try_join!(change, stop)?;
     assert!(stop.cancel_requested);
-    if let Some(receipt) = change.decode_result::<forge_harness::protocol::configuration::ConfigurationReceipt>()? {
+    if let Some(receipt) =
+        change.decode_result::<forge_harness::protocol::configuration::ConfigurationReceipt>()?
+    {
         assert_ne!(receipt.state, ConfigurationState::Completed);
     }
     let history = settled(&test.store, first, 1).await?;
@@ -588,9 +635,16 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
     assert_eq!(current.approval_mode, policy.approval_mode);
     assert_eq!(current.access, policy.access);
     notes.finish(normal_completion())?;
-    assert_eq!(settled(&test.store, second, 1).await?[0].state(), ExchangeState::Complete);
+    assert_eq!(
+        settled(&test.store, second, 1).await?[0].state(),
+        ExchangeState::Complete
+    );
     client.submit(first, "summary", "Summarize records").await?;
-    turns.recv().await.context("missing subsequent turn")?.finish(normal_completion())?;
+    turns
+        .recv()
+        .await
+        .context("missing subsequent turn")?
+        .finish(normal_completion())?;
     let history = settled(&test.store, first, 2).await?;
     assert_eq!(history[1].input_message_id.as_deref(), Some("summary"));
     assert_eq!(history[1].state(), ExchangeState::Complete);

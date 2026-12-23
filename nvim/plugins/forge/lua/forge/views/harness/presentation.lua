@@ -1,4 +1,7 @@
 local rpc = require("forge.rpc")
+local session = require("forge.session")
+local picker = require("forge.views.picker")
+local notifications = require("forge.infra.notifications")
 local M = {}
 local client = require("forge.client")
 local replica = require("forge.buffer")
@@ -1516,5 +1519,97 @@ function M.open(options, callback)
   end
   return owner
 end
+
+function M.render(state, callbacks)
+  if picker.is_open("sessions") then require("forge.views.harness.session_picker").refresh_activity() end
+  if state.initial_snapshot_pending or state.host_error or state.switching_provider then
+    callbacks.refresh_winbar(state)
+    return
+  end
+  if not (state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
+      and state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)) then return end
+  if not (state.session and state.session.id) then
+    callbacks.refresh_winbar(state)
+    return
+  end
+  ---@type HarnessPresentation?
+  local owner = state.presentation
+  -- A presentation belongs to the host session owner that opened its documents. Another session,
+  -- a new host generation, or the owner that replaced a failed one in the same host, which the
+  -- snapshot reports as a new runtime epoch, holds none of them and gets a new presentation.
+  if owner and (owner.session_id ~= state.session.id or owner.host_generation ~= client.host_get_generation()
+      or (owner.runtime_epoch ~= nil and owner.runtime_epoch ~= state.runtime_epoch)) then
+    if not owner.close({ preserve_buffer = true }) then return end
+    state.presentation = nil
+    owner = nil
+  end
+  if owner and not owner.closed then
+    callbacks.render_status_hint(state)
+    owner.sync()
+    callbacks.write_winbar(state)
+    return
+  end
+  if not (state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)) then
+    state.transcript_win = vim.fn.win_findbuf(state.transcript_buf)[1]
+    if not state.transcript_win then return end
+  end
+  local opening_session_id, opening_generation = state.session.id, client.host_get_generation()
+  local opening_epoch = state.runtime_epoch
+  local opening_revision = state.timeline_revision
+  local startup_attachment = state.startup_attachment
+  state.startup_attachment = nil
+  local function displays_session()
+    return state.session ~= nil and state.session.id == opening_session_id
+  end
+  local function presentation_epoch()
+    -- /clear reuses this view for another session. Its epoch says nothing about whether the
+    -- original session still holds the document, including while its close waits to dispatch.
+    local view = displays_session() and state or session.harness_by_id[opening_session_id]
+    if view and view.session and view.session.id == opening_session_id then return view.runtime_epoch end
+    return opening_epoch
+  end
+  local function owns_presentation()
+    return not state.switching_provider and displays_session()
+      and client.host_get_generation() == opening_generation
+      and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
+  end
+  state.presentation = M.open({
+    workspace = state.session.workspace,
+    show_exchange_timestamps = state.show_exchange_timestamps,
+    show_sticky_prompt = state.show_sticky_prompt,
+    auto_scroll_timeline = state.auto_scroll_timeline,
+    startup_trace = state.startup_trace,
+    attachment = startup_attachment,
+    capability = function() return state.capability end,
+    runtime_epoch = presentation_epoch,
+    session_id = state.session.id, transcript_buffer = state.transcript_buf, composer_buffer = state.composer_buf,
+    -- A presentation rebuilt behind the view binds the composer once the retired one releases it.
+    transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
+    is_alive = function() return displays_session()
+      and vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
+    notice = function(message) if owns_presentation() then notifications.error(message, "ForgeHarness") end end,
+    status_context = callbacks.status_context,
+    on_update = function(speed_changed)
+      if speed_changed and owns_presentation() then callbacks.write_winbar(state) end
+      if callbacks.observer then callbacks.observer(vim.api.nvim_buf_get_lines(state.transcript_buf, 0, -1, false), { native = true }) end
+    end,
+  }, function(opened, failure)
+    if not owns_presentation() then return end
+    if failure then notifications.error(failure, "ForgeHarness") return end
+    if state.selected_agent_run_id then
+      local run_id, exchange_id = state.selected_agent_run_id, state.selected_agent_exchange_id
+      opened.select_agent(run_id, function(selection_failure)
+        if selection_failure and owns_presentation() and state.selected_agent_run_id == run_id
+          and state.selected_agent_exchange_id == exchange_id then
+          state.selected_agent_run_id, state.selected_agent_exchange_id = nil, nil
+          callbacks.render(state)
+        end
+      end, nil, exchange_id)
+    end
+    if not startup_attachment or state.timeline_revision ~= opening_revision then opened.sync() end
+  end)
+  callbacks.refresh_winbar(state)
+end
+
 
 return M

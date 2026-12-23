@@ -44,10 +44,10 @@ pub enum HarnessError {
     },
     SyntaxError(#[from] forge_syntax::syntax::SyntaxError),
     CheckpointFailure(#[from] forge_checkpoint::CheckpointFailure),
-    Settlement(#[source] Box<crate::provider::session_execution::SettlementError>),
+    Settlement(#[source] Box<crate::session::provider::session_execution::SettlementError>),
     /// SQLite confirmed rollback of a failed task progress update.
     TaskProgressRolledBack(#[source] Box<Self>),
-    ExecutionRegistry(#[source] Box<crate::provider::session_execution::RegistryError>),
+    ExecutionRegistry(#[source] Box<crate::session::provider::session_execution::RegistryError>),
     /// The operation failed with a more specific cause.
     Classified {
         classification: Box<Self>,
@@ -60,7 +60,7 @@ pub enum HarnessError {
     Io(#[from] std::io::Error),
     Json(#[from] serde_json::Error),
     Sqlite(#[from] rusqlite::Error),
-    Database(#[from] forge_harness_storage::database::DatabaseError),
+    Database(#[from] forge_history::database::DatabaseError),
     Join(#[from] tokio::task::JoinError),
     Elapsed(#[from] tokio::time::error::Elapsed),
     Yaml(#[from] serde_yaml_ng::Error),
@@ -74,27 +74,27 @@ pub enum HarnessError {
     ProviderError(#[source] Box<forge_provider_api::error::ProviderError>),
     TurnCancelled(#[from] forge_provider_api::error::TurnCancelled),
     SessionLeaseConflict(#[from] crate::session::SessionLeaseConflict),
-    TranscriptProjectionFailure(#[from] crate::buffer::TranscriptProjectionFailure),
-    StaleTask(#[from] crate::task::StaleTask),
+    TranscriptProjectionFailure(#[from] crate::session::presentation::TranscriptProjectionFailure),
+    StaleTask(#[from] crate::session::tasks::StaleTask),
     ResolutionTimeout(#[from] forge_plan::resolution_deadline::ResolutionTimeout),
-    RequestNotAdmitted(#[from] crate::broker::RequestNotAdmitted),
-    PromptRefused(#[from] crate::broker::PromptRefused),
-    SessionNotFound(#[from] crate::broker::SessionNotFound),
-    TurnRetracted(#[from] crate::broker::TurnRetracted),
-    CompactionEvidenceError(#[from] crate::broker::compaction::CompactionEvidenceError),
+    RequestNotAdmitted(#[from] crate::session::state::RequestNotAdmitted),
+    PromptRefused(#[from] crate::session::state::PromptRefused),
+    SessionNotFound(#[from] SessionNotFound),
+    TurnRetracted(#[from] crate::session::state::TurnRetracted),
+    CompactionEvidenceError(#[from] crate::session::state::compaction::CompactionEvidenceError),
     SessionOwnerUnavailable(#[from] crate::session::SessionOwnerUnavailable),
-    ExistingCompactionOwner(#[from] crate::storage::ExistingCompactionOwner),
+    ExistingCompactionOwner(#[from] crate::history::ExistingCompactionOwner),
     ProviderLifecycleFailure(
-        #[source] Box<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>,
+        #[source] Box<crate::session::provider_lifecycle::ProviderLifecycleFailure>,
     ),
     RepositoryAccessError(#[source] Box<crate::workspace_lock::RepositoryAccessError>),
-    WorkingDocumentChanged(#[from] crate::plan::WorkingDocumentChanged),
-    StorageError(#[source] Box<forge_harness_storage::StorageError>),
-    CommandFailure(#[source] Box<crate::exchange::command::CommandFailure>),
-    ConfigurationRejection(#[from] crate::exchange::command::ConfigurationRejection),
-    TaskCommandFailure(#[source] Box<crate::exchange::command::TaskCommandFailure>),
-    CommandJournalError(#[source] Box<crate::exchange::journal::CommandJournalError>),
-    InputRejection(#[source] Box<crate::input::InputRejection>),
+    WorkingDocumentChanged(#[from] crate::session::planning::WorkingDocumentChanged),
+    StorageError(#[source] Box<forge_history::StorageError>),
+    CommandFailure(#[source] Box<crate::session::command::CommandFailure>),
+    ConfigurationRejection(#[from] crate::session::command::ConfigurationRejection),
+    TaskCommandFailure(#[source] Box<crate::session::command::TaskCommandFailure>),
+    CommandJournalError(#[source] Box<crate::session::journal::CommandJournalError>),
+    InputRejection(#[source] Box<crate::session::input::InputRejection>),
     CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
     PermissionPattern(#[from] forge_shell::command::CommandTokenError),
     LspTarget(#[from] forge_tools::lsp::request::TargetError),
@@ -107,8 +107,8 @@ pub enum HarnessError {
     RetryableFailure(#[source] Box<forge_provider_api::retry::RetryableFailure>),
     EventDeliveryError(#[from] forge_provider_api::events::EventDeliveryError),
     ThreadOwnerError(#[from] forge_thread_identity::ThreadOwnerError),
-    HistoryWriteFailure(#[from] crate::storage::writer::HistoryWriteFailure),
-    DescendantUnsettled(#[from] crate::storage::DescendantUnsettled),
+    HistoryWriteFailure(#[from] crate::history::writer::HistoryWriteFailure),
+    DescendantUnsettled(#[from] crate::history::DescendantUnsettled),
     TraceError(#[source] Box<forge_trace::TraceError>),
     ContractError(#[from] forge_buffer::ContractError),
     InputTimeoutError(#[from] crate::session::InputTimeoutError),
@@ -119,12 +119,12 @@ pub enum HarnessError {
     CheckError(#[source] Box<forge_checks::CheckError>),
     PlanError(#[source] Box<forge_plan::PlanError>),
     PlanReviewError(#[source] Box<forge_plan_review::PlanReviewError>),
-    SessionViewError(#[source] Box<forge_session_view::SessionViewError>),
+    TimelineError(#[source] Box<forge_timeline::TimelineError>),
     TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
-    ForegroundFailureContext(#[source] Box<crate::broker::ForegroundFailureContext>),
-    CheckFailure(#[from] crate::checks::failure::CheckFailure),
-    CommandTimeout(#[from] crate::checks::CommandTimeout),
-    TuiTestDisabled(#[from] crate::provider::approval::TuiTestDisabled),
+    ForegroundFailureContext(#[source] Box<crate::session::state::ForegroundFailureContext>),
+    CheckFailure(#[from] crate::session::checks::failure::CheckFailure),
+    CommandTimeout(#[from] crate::session::checks::CommandTimeout),
+    TuiTestDisabled(#[from] crate::session::provider::approval::TuiTestDisabled),
 }
 
 impl std::fmt::Display for HarnessError {
@@ -222,7 +222,7 @@ impl std::fmt::Display for HarnessError {
             Self::CheckError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::PlanError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::PlanReviewError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::SessionViewError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TimelineError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::TranscriptError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ForegroundFailureContext(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CheckFailure(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -232,14 +232,14 @@ impl std::fmt::Display for HarnessError {
     }
 }
 
-impl From<crate::provider::session_execution::SettlementError> for HarnessError {
-    fn from(source: crate::provider::session_execution::SettlementError) -> Self {
+impl From<crate::session::provider::session_execution::SettlementError> for HarnessError {
+    fn from(source: crate::session::provider::session_execution::SettlementError) -> Self {
         Self::Settlement(Box::new(source))
     }
 }
 
-impl From<crate::provider::session_execution::RegistryError> for HarnessError {
-    fn from(source: crate::provider::session_execution::RegistryError) -> Self {
+impl From<crate::session::provider::session_execution::RegistryError> for HarnessError {
+    fn from(source: crate::session::provider::session_execution::RegistryError) -> Self {
         Self::ExecutionRegistry(Box::new(source))
     }
 }
@@ -265,8 +265,8 @@ external_sources!(
     tokio::sync::mpsc::error::TryRecvError,
     tokio::sync::oneshot::error::TryRecvError,
     forge_provider_api::session::BindingIdError,
-    crate::command::ExecutionClosed,
-    crate::plan::question_answer::PlanQuestionAnswerError,
+    crate::session::receipts::ExecutionClosed,
+    crate::session::planning::question_answer::PlanQuestionAnswerError,
     forge_provider_api::CheckpointIdError,
     forge_provider_api::access::AccessPolicyError,
     forge_provider_api::model::AccessCapabilityError,
@@ -277,10 +277,10 @@ external_sources!(
     std::env::VarError,
     std::path::StripPrefixError,
     std::array::TryFromSliceError,
-    crate::input::InputAuthorityError,
-    crate::exchange::command::SettingsPatchError,
-    crate::question::QuestionCreationReplayError,
-    crate::question::QuestionWaitError,
+    crate::session::input::InputAuthorityError,
+    crate::session::command::SettingsPatchError,
+    crate::session::questions::QuestionCreationReplayError,
+    crate::session::questions::QuestionWaitError,
     tokio::sync::watch::error::RecvError,
     tokio::sync::AcquireError,
     tokio::sync::TryAcquireError,
@@ -305,11 +305,11 @@ external_sources!(
     forge_diff_view::saved_projection::SavedDiffProjectionError,
     forge_tools::lsp::request::WorkspaceSelectionError,
     forge_tools::ArgumentError,
-    crate::tools::ToolError,
-    crate::provider::session_execution::CleanupError,
-    crate::provider::session_execution::RetainedCleanupFailure,
+    crate::session::tools::ToolError,
+    crate::session::provider::session_execution::CleanupError,
+    crate::session::provider::session_execution::RetainedCleanupFailure,
     crate::settings::ModelSelectionError,
-    crate::agent::ObservedAgentError,
+    crate::session::agents::ObservedAgentError,
 );
 
 impl From<crate::workspace_lock::RepositoryAccessError> for HarnessError {
@@ -337,7 +337,7 @@ impl From<HarnessError> for forge_transcript::TranscriptError {
 }
 
 // Preserve callback classifications on the round trip through the writer.
-impl From<HarnessError> for forge_harness_storage::StorageError {
+impl From<HarnessError> for forge_history::StorageError {
     fn from(error: HarnessError) -> Self {
         match error {
             HarnessError::StorageError(error) => *error,
@@ -346,9 +346,9 @@ impl From<HarnessError> for forge_harness_storage::StorageError {
     }
 }
 
-impl From<forge_harness_storage::StorageError> for HarnessError {
-    fn from(source: forge_harness_storage::StorageError) -> Self {
-        use forge_harness_storage::StorageError;
+impl From<forge_history::StorageError> for HarnessError {
+    fn from(source: forge_history::StorageError) -> Self {
+        use forge_history::StorageError;
         match source {
             StorageError::Owner(source) => match source.downcast::<Self>() {
                 Ok(error) => *error,
@@ -359,26 +359,26 @@ impl From<forge_harness_storage::StorageError> for HarnessError {
     }
 }
 
-impl From<crate::exchange::command::CommandFailure> for HarnessError {
-    fn from(source: crate::exchange::command::CommandFailure) -> Self {
+impl From<crate::session::command::CommandFailure> for HarnessError {
+    fn from(source: crate::session::command::CommandFailure) -> Self {
         Self::CommandFailure(Box::new(source))
     }
 }
 
-impl From<crate::exchange::command::TaskCommandFailure> for HarnessError {
-    fn from(source: crate::exchange::command::TaskCommandFailure) -> Self {
+impl From<crate::session::command::TaskCommandFailure> for HarnessError {
+    fn from(source: crate::session::command::TaskCommandFailure) -> Self {
         Self::TaskCommandFailure(Box::new(source))
     }
 }
 
-impl From<crate::exchange::journal::CommandJournalError> for HarnessError {
-    fn from(source: crate::exchange::journal::CommandJournalError) -> Self {
+impl From<crate::session::journal::CommandJournalError> for HarnessError {
+    fn from(source: crate::session::journal::CommandJournalError) -> Self {
         Self::CommandJournalError(Box::new(source))
     }
 }
 
-impl From<crate::input::InputRejection> for HarnessError {
-    fn from(source: crate::input::InputRejection) -> Self {
+impl From<crate::session::input::InputRejection> for HarnessError {
+    fn from(source: crate::session::input::InputRejection) -> Self {
         Self::InputRejection(Box::new(source))
     }
 }
@@ -458,9 +458,9 @@ impl From<forge_plan_review::PlanReviewError> for HarnessError {
     }
 }
 
-impl From<forge_session_view::SessionViewError> for HarnessError {
-    fn from(source: forge_session_view::SessionViewError) -> Self {
-        Self::SessionViewError(Box::new(source))
+impl From<forge_timeline::TimelineError> for HarnessError {
+    fn from(source: forge_timeline::TimelineError) -> Self {
+        Self::TimelineError(Box::new(source))
     }
 }
 
@@ -476,15 +476,14 @@ impl From<forge_transcript::TranscriptError> for HarnessError {
     }
 }
 
-impl From<crate::broker::ForegroundFailureContext> for HarnessError {
-    fn from(source: crate::broker::ForegroundFailureContext) -> Self {
+impl From<crate::session::state::ForegroundFailureContext> for HarnessError {
+    fn from(source: crate::session::state::ForegroundFailureContext) -> Self {
         Self::ForegroundFailureContext(Box::new(source))
     }
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
-
 
 impl From<String> for HarnessError {
     fn from(message: String) -> Self {
@@ -576,7 +575,7 @@ impl HarnessError {
 
     /// Render the public chain, stopping before private adapter evidence.
     pub(crate) fn render_diagnostic(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
-        use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
+        use crate::session::provider_lifecycle::ProviderLifecycleFailure;
         use forge_provider_api::ProviderError;
 
         let mut message = String::new();
@@ -618,7 +617,7 @@ impl HarnessError {
                 || cause.is::<Box<forge_provider_api::lifecycle::ExecutionFault>>()
                 || cause.is::<forge_provider_api::lifecycle::ExecutionFault>()
                 || cause.is::<forge_provider_api::events::EventDeliveryError>()
-                || cause.is::<crate::broker::ForegroundFailureContext>()
+                || cause.is::<crate::session::state::ForegroundFailureContext>()
                 || matches!(
                     cause.downcast_ref::<ProviderLifecycleFailure>(),
                     Some(ProviderLifecycleFailure::Provider(_))
@@ -655,8 +654,8 @@ impl From<forge_provider_api::error::ProviderError> for HarnessError {
     }
 }
 
-impl From<crate::exchange::provider_lifecycle::ProviderLifecycleFailure> for HarnessError {
-    fn from(source: crate::exchange::provider_lifecycle::ProviderLifecycleFailure) -> Self {
+impl From<crate::session::provider_lifecycle::ProviderLifecycleFailure> for HarnessError {
+    fn from(source: crate::session::provider_lifecycle::ProviderLifecycleFailure) -> Self {
         Self::ProviderLifecycleFailure(Box::new(source))
     }
 }
@@ -707,3 +706,30 @@ macro_rules! ensure {
 }
 
 pub use {bail, ensure};
+
+#[derive(Debug)]
+/// Rejects a request naming a durable session that does not exist, which no retry can repair.
+pub struct SessionNotFound {
+    /// Identifies the requested session.
+    pub session_id: String,
+}
+
+impl SessionNotFound {
+    /// Return the loaded session, or the typed absence that clients treat as terminal.
+    pub(crate) fn require<Session>(session: Option<Session>, session_id: &str) -> Result<Session> {
+        session.ok_or_else(|| {
+            Self {
+                session_id: session_id.to_owned(),
+            }
+            .into()
+        })
+    }
+}
+
+impl std::fmt::Display for SessionNotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "session not found: {}", self.session_id)
+    }
+}
+
+impl std::error::Error for SessionNotFound {}

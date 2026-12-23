@@ -6,9 +6,9 @@ use crate::{
     provider::MockProvider,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    exchange::Exchange, protocol::session::NewSessionRequest, storage::SqliteStore,
-};
+use forge_harness::history::SqliteStore;
+use forge_harness::protocol::session::NewSessionRequest;
+use forge_harness::session::Exchange;
 use std::{
     future::{Future, IntoFuture},
     pin::Pin,

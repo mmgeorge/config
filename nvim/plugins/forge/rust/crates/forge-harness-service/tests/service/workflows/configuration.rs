@@ -55,12 +55,22 @@ async fn first_prompt_persists_and_requests_the_first_concrete_model() -> Result
     providers.session(peer.with_models(vec![forge_test::model("auto"), atlas, older]));
     let mut test = Test::new().provider(providers).await?;
     test.chat("Review").await?;
-    let saved = test.store.load_session(&test.session)?.context("missing session")?;
+    let saved = test
+        .store
+        .load_session(&test.session)?
+        .context("missing session")?;
     assert_eq!(saved.model, "atlas-2");
     assert_eq!(saved.effort, "high");
-    let requested = turns.try_recv().context("missing first prompt")?.configuration.model;
+    let requested = turns
+        .try_recv()
+        .context("missing first prompt")?
+        .configuration
+        .model;
     assert_eq!(requested.model.as_deref(), Some("atlas-2"));
-    assert_eq!(requested.reasoning, forge_provider_api::generation::ReasoningSelection::Level("high".into()));
+    assert_eq!(
+        requested.reasoning,
+        forge_provider_api::generation::ReasoningSelection::Level("high".into())
+    );
     test.shutdown().await
 }
 
@@ -417,16 +427,18 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
                 start.observed(1).await?;
                 loss.notified().await;
                 Err(forge_provider_api::ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed.with_cause(
-                        "fixture result delivery",
-                        forge_provider_api::ProviderError::from_failure(
-                            forge_provider_api::ProviderFailure::new(
-                                forge_provider_api::ProviderOperation::TurnStart,
-                                forge_provider_api::ProviderFailureKind::Protocol,
-                            ),
-                            Some("result omitted its collection key".into()),
-                        ).with_source(std::io::Error::other("private fixture payload")),
-                    ),
+                    forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed
+                        .with_cause(
+                            "fixture result delivery",
+                            forge_provider_api::ProviderError::from_failure(
+                                forge_provider_api::ProviderFailure::new(
+                                    forge_provider_api::ProviderOperation::TurnStart,
+                                    forge_provider_api::ProviderFailureKind::Protocol,
+                                ),
+                                Some("result omitted its collection key".into()),
+                            )
+                            .with_source(std::io::Error::other("private fixture payload")),
+                        ),
                 ))
             }
         });
@@ -437,16 +449,13 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
     release.notify_one();
     test.client
         .wait_for_event::<ProviderUpdate>(|_, update| {
-            update
-                .text
-                .as_deref()
-                .is_some_and(|text| {
-                    text.contains("native lifecycle observation is unavailable")
-                        && text.contains("fixture result delivery")
-                        && text.contains("TurnStart")
-                        && text.contains("result omitted its collection key")
-                        && !text.contains("private fixture payload")
-                })
+            update.text.as_deref().is_some_and(|text| {
+                text.contains("native lifecycle observation is unavailable")
+                    && text.contains("fixture result delivery")
+                    && text.contains("TurnStart")
+                    && text.contains("result omitted its collection key")
+                    && !text.contains("private fixture payload")
+            })
         })
         .await?;
     assert_eq!(
@@ -628,13 +637,16 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
     });
     let host = crate::service_with(&providers);
     let request = initialize(&root)?;
-    forge_harness_storage::history_file::History::update(
+    forge_history::history_file::History::update(
         std::path::Path::new(&request.data_root),
         |history| {
-            history.providers.insert("mock".into(), serde_json::json!({
-                "model": "fixture-model",
-                "effort": "xhigh"
-            }));
+            history.providers.insert(
+                "mock".into(),
+                serde_json::json!({
+                    "model": "fixture-model",
+                    "effort": "xhigh"
+                }),
+            );
             Ok(())
         },
     )?;

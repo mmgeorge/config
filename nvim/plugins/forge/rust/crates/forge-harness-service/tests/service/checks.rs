@@ -3,15 +3,10 @@ use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::{
-    ConfigurationState, PermissionChange, SetPermission,
-};
-use forge_harness::{
-    exchange::ExchangeState,
-    storage::SqliteStore,
-};
-use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+use forge_harness::protocol::configuration::{ConfigurationState, PermissionChange, SetPermission};
+use forge_harness::{history::SqliteStore, session::ExchangeState};
 use forge_provider_api::forge::{CheckResult, CheckResultState};
+use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_provider_api::{
     AdapterActivity, ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
     TurnMetadataEvent,
@@ -238,7 +233,10 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     command.exit(0)?;
     let result = delivered_check(&mut turns, &started).await?;
     assert_eq!(result.state, CheckResultState::Failed);
-    let error = result.checks[0].error.as_deref().context("missing failure")?;
+    let error = result.checks[0]
+        .error
+        .as_deref()
+        .context("missing failure")?;
     assert!(error.contains("execution deadline"), "{error}");
     test.settled(&prompt).await?;
     test.shutdown().await
@@ -277,7 +275,10 @@ async fn duplicate_checks_replace_running_and_queued_requests() -> Result<()> {
     let (provider, mut turns) = held_provider(super::descriptor());
     provider.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
     providers.session(crate::with_models(provider)?);
-    let mut test = Test::new().provider(providers).checks(["local-build"]).await?;
+    let mut test = Test::new()
+        .provider(providers)
+        .checks(["local-build"])
+        .await?;
     let prompt = test.submit("Verify the latest changes").await?;
     let turn = turns.recv().await.context("missing provider turn")?;
     let start = || {
@@ -311,7 +312,10 @@ async fn duplicate_checks_replace_running_and_queued_requests() -> Result<()> {
     running.exit(0)?;
     let original = delivered_check(&mut turns, &first).await?;
     assert_eq!(original.state, CheckResultState::Cancelled);
-    let reason = original.checks[0].error.as_ref().context("missing reason")?;
+    let reason = original.checks[0]
+        .error
+        .as_ref()
+        .context("missing reason")?;
     assert!(reason.contains(&second.run_id), "{reason}");
     test.checks.started("local-build").await?.exit(0)?;
     let final_result = delivered_check(&mut turns, &third).await?;
@@ -458,17 +462,12 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     turn.finish(COMPLETED)?;
     parked(&mut test.client, &test.store, &test.session).await?;
     assert!(
-        !transcript
-            .snapshot()
-            .await?
-            .block
-            .iter()
-            .any(|block| block
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")),
+        !transcript.snapshot().await?.block.iter().any(|block| block
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
+            .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")),
         "interim reply presented as final before check completed"
     );
     check.exit(0)?;
@@ -542,11 +541,11 @@ enum FirstLaunch {
 }
 
 async fn overlapping_work(first: FirstLaunch) -> Result<()> {
+    use forge_harness::session::agents::ObservedAgentState;
     use forge_provider_api::forge::TurnKind;
-    use forge_harness::agent::ObservedAgentState;
     use forge_provider_api::{
-        AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent,
-        AgentOutcome,
+        AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId,
+        AgentLifecycleEvent, AgentOutcome,
     };
     use std::sync::Arc;
 
@@ -582,7 +581,11 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
             parent_turn_id: turn.turn_id,
             parent_item_id: None,
         }),
-        thread_id: Some(turn.thread_id.child(&agent_id).expect("valid fixture thread")),
+        thread_id: Some(
+            turn.thread_id
+                .child(&agent_id)
+                .expect("valid fixture thread"),
+        ),
         definition: forge_provider_api::AgentProfile::Known("surveyor".into()),
         nickname: None,
         task: None,
@@ -591,22 +594,26 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
         agent_id: agent_id.clone(),
         event: AgentEvent::Lifecycle { event },
     };
-    let child = async {
-        parent.sink.send_wait(lifecycle(AgentLifecycleEvent::Started {
-            agent: agent.clone(),
-            state: AgentActiveState::Running,
-        })).await?;
-        loop {
-            let state = client.state(session).await?;
-            if state.observed_agents.iter().any(|child| {
-                child.state() == ObservedAgentState::Active(AgentActiveState::Running)
-            }) {
-                break;
+    let child =
+        async {
+            parent
+                .sink
+                .send_wait(lifecycle(AgentLifecycleEvent::Started {
+                    agent: agent.clone(),
+                    state: AgentActiveState::Running,
+                }))
+                .await?;
+            loop {
+                let state = client.state(session).await?;
+                if state.observed_agents.iter().any(|child| {
+                    child.state() == ObservedAgentState::Active(AgentActiveState::Running)
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
-        Ok::<_, forge_harness::HarnessError>(())
-    };
+            Ok::<_, forge_harness::HarnessError>(())
+        };
     let check = match first {
         FirstLaunch::Check => {
             let running = check.await?;
@@ -619,17 +626,29 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
         }
     };
     check.exit(0)?;
-    offers.recv().await.context("check result was not offered")?;
+    offers
+        .recv()
+        .await
+        .context("check result was not offered")?;
     let active = client.state(session).await?;
     assert_eq!(active.observed_agents.len(), 1);
-    assert_eq!(active.observed_agents[0].state(), ObservedAgentState::Active(AgentActiveState::Running));
-    parent.sink.send_wait(lifecycle(AgentLifecycleEvent::Finished {
-        agent,
-        outcome: AgentOutcome::Completed,
-    })).await?;
+    assert_eq!(
+        active.observed_agents[0].state(),
+        ObservedAgentState::Active(AgentActiveState::Running)
+    );
+    parent
+        .sink
+        .send_wait(lifecycle(AgentLifecycleEvent::Finished {
+            agent,
+            outcome: AgentOutcome::Completed,
+        }))
+        .await?;
     parent.finish(COMPLETED)?;
     let result = turns.recv().await.context("check result missing")?;
-    assert!(matches!(result.request.input.kind(), TurnKind::CheckResult { .. }));
+    assert!(matches!(
+        result.request.input.kind(),
+        TurnKind::CheckResult { .. }
+    ));
     assert_eq!(result.request.scope.exchange_id.as_str(), parent_id);
     result.finish(COMPLETED)?;
     let exchange = settled(&test.store, session, 1).await?.remove(0);
@@ -696,7 +715,10 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
         .session
         .active_task
         .context("missing resumed task")?;
-    assert_eq!(task.status(), forge_harness::task::TaskStatus::Running);
+    assert_eq!(
+        task.status(),
+        forge_harness::session::tasks::TaskStatus::Running
+    );
     assert_ne!(
         store
             .load_exchange(&chat.id)?
@@ -799,7 +821,12 @@ setting = true
     assert!(saved.contains("# Unrelated settings."));
     assert!(saved.contains("setting = true"));
     let document = forge_checks::config::read_document(fixture.path())?;
-    let names: Vec<_> = document.checks.entries()?.iter().map(Definition::name).collect();
+    let names: Vec<_> = document
+        .checks
+        .entries()?
+        .iter()
+        .map(Definition::name)
+        .collect();
     assert_eq!(names, ["keep"]);
     service.sessions.shutdown(Duration::from_secs(5)).await?;
     Ok(())

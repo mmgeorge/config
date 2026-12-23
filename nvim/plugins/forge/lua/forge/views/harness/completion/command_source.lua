@@ -7,12 +7,12 @@ local rpc = require("forge.rpc")
 local CommandSource = {}
 local notifications = require("forge.infra.notifications")
 local model_order = require("forge.views.harness.model_order")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 local model_pins = require("forge.views.harness.model_pins")
 local provider_catalog = require("forge.views.harness.provider_catalog")
 local session = require("forge.session")
 
-local command_list = require("forge.views.harness.slash_command").completions
+local command_list = require("forge.shared.prompt.slash_command").completions
 
 ---@return ForgeHarnessCommandSource
 function CommandSource.new()

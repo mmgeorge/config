@@ -11,11 +11,8 @@ use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputDelivery};
-use forge_harness::task::TaskStatus;
-use forge_harness::{
-    exchange::{ExchangeOpening, ExchangeState},
-    session::SessionStore,
-};
+use forge_harness::session::tasks::TaskStatus;
+use forge_harness::session::{ExchangeOpening, ExchangeState};
 use forge_provider_api::{
     CompactionState, ReasoningKind, TestMessageContent,
     testing::{TestPromptStep, TestPromptTerminal},
@@ -352,17 +349,27 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
         expanded.contains("notes.txt") && expanded.contains(checkpoint),
         "{expanded}"
     );
-    transcript.expand(&frame, 2, |node| node.kind == NodeKind::File).await?;
+    transcript
+        .expand(&frame, 2, |node| node.kind == NodeKind::File)
+        .await?;
     let edits = transcript.snapshot().await?;
-    let rows = edits.block.iter().flat_map(|block| &block.metadata.source_lines)
+    let rows = edits
+        .block
+        .iter()
+        .flat_map(|block| &block.metadata.source_lines)
         .filter(|target| target.path == "notes.txt")
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 1, "{}", text(&edits));
     assert_eq!(rows[0].line, 1);
     assert!(text(&edits).contains("Shelf label: Birch"));
-    assert!(edits.block.iter().flat_map(|block| &block.metadata.gutter)
-        .flat_map(|mark| &mark.chunk)
-        .any(|chunk| chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Cedar"));
+    assert!(
+        edits
+            .block
+            .iter()
+            .flat_map(|block| &block.metadata.gutter)
+            .flat_map(|mark| &mark.chunk)
+            .any(|chunk| chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Cedar")
+    );
     transcript
         .expand(&edits, 3, |node| node.id.0.ends_with(":results:changes"))
         .await?;
@@ -506,7 +513,7 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
 
 #[tokio::test]
 async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> Result<()> {
-    use forge_harness::agent::{ObservedAgentAvailability, ObservedAgentState};
+    use forge_harness::session::agents::{ObservedAgentAvailability, ObservedAgentState};
 
     let mut test = Test::new().await?;
     test.provider()
@@ -564,11 +571,7 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
     let group = format!("{}:agents", exchange.id);
     let frame = transcript.snapshot().await?;
     let visible = text(&frame);
-    assert_eq!(
-        visible.matches("Agents · ✓ 2/2").count(),
-        1,
-        "{visible}"
-    );
+    assert_eq!(visible.matches("Agents · ✓ 2/2").count(), 1, "{visible}");
     assert!(!visible.contains("North trail clear."));
     transcript
         .expand(&frame, 1, |node| node.id.0 == group)
@@ -764,7 +767,7 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
             if state.observed_agents.iter().any(|child| {
                 matches!(
                     child.state(),
-                    forge_harness::agent::ObservedAgentState::Finished(_)
+                    forge_harness::session::agents::ObservedAgentState::Finished(_)
                 ) && child
                     .exchanges()
                     .iter()

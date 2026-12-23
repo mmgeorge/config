@@ -88,7 +88,7 @@ function M.new(origin, windows, cwd)
         require("github.subject").open(item, cwd, false)
         return
       end
-      require("forge.review_document").open({
+      require("forge.views.review.document").open({
         directory = cwd, repository = target.repository, number = item.number, overview = true, window = origin,
         take_preview = function(cached)
           if not cached then
@@ -188,7 +188,7 @@ function M.new(origin, windows, cwd)
         displayed = request
         if metadata then sidebar.preview(request, metadata) end
         if item.kind == "pr" then
-          request.view = require("forge.review_document").open_view(request)
+          request.view = require("forge.views.review.document").open_view(request)
         else
           request.columns = issue_columns
           request.view = require("github.issue_document").present(request, window)
@@ -196,7 +196,7 @@ function M.new(origin, windows, cwd)
       end
       if item.kind == "pr" then
         request.fields = delivery.field
-        require("forge.review_document").present(request, delivery)
+        require("forge.views.review.document").present(request, delivery)
       end
       if item.kind == "pr" and not request.projects then field_editor.load_projects(request) end
       sidebar.refresh(request)
@@ -242,7 +242,7 @@ function M.new(origin, windows, cwd)
       request.hostname = request.repository.hostname
       local width = require("forge.width").capture(window)
       if item.kind == "pr" then
-        request.close = require("forge.review_document").picker_preview(request, width, current, publish)
+        request.close = require("forge.views.review.document").picker_preview(request, width, current, publish)
       else
         require("github.issue_document").picker_preview(request, width, publish)
       end

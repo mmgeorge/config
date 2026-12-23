@@ -499,9 +499,15 @@ fn sanitize_server(
     for (name, present) in [
         ("enabled", !matches!(source.enabled, NativeField::Missing)),
         ("disabled", !matches!(source.disabled, NativeField::Missing)),
-        ("serverUrl", !matches!(source.server_url, NativeField::Missing)),
+        (
+            "serverUrl",
+            !matches!(source.server_url, NativeField::Missing),
+        ),
     ] {
-        ensure!(!present, "MCP option cannot transfer without changing behavior: {name}");
+        ensure!(
+            !present,
+            "MCP option cannot transfer without changing behavior: {name}"
+        );
     }
     ensure!(
         source.unsupported.is_empty(),
@@ -674,10 +680,18 @@ mod tests {
         let file = directory.path().join("sources.toml");
         std::fs::write(&file, "[mcp_servers.labels]\ncommand = 'printer'\n")?;
         let preview = NativeImport::read(ImportKind::Mcp, &file, "workspace", directory.path())?;
-        let server = preview.resource.into_iter().next().and_then(ImportedResource::into_server).context("missing server")?;
+        let server = preview
+            .resource
+            .into_iter()
+            .next()
+            .and_then(ImportedResource::into_server)
+            .context("missing server")?;
         for (definition, reason) in [
             ("command = 'scanner'", "launch structure changed"),
-            ("command = 'printer'\ndisabled_tools = ['stamp']", "disabled_tools"),
+            (
+                "command = 'printer'\ndisabled_tools = ['stamp']",
+                "disabled_tools",
+            ),
         ] {
             std::fs::write(&file, format!("[mcp_servers.labels]\n{definition}\n"))?;
             let error = server.launch().err().context("accepted a changed import")?;

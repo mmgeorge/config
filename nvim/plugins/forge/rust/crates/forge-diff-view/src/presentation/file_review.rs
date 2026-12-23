@@ -113,6 +113,9 @@ impl ReviewProgress {
         boundary: &str,
     ) -> Result<(), forge_buffer::ContractError> {
         use forge_buffer::ContractError;
+        if blocks.is_empty() {
+            return Err(ContractError("review selection expired"));
+        }
         let mut selected = Vec::new();
         let boundary = document.block_index(&BlockId(boundary.to_owned()));
         for id in blocks {

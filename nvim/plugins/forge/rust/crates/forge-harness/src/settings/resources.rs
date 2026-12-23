@@ -1,6 +1,6 @@
 use super::{SettingsStore, SkillResource};
 use crate::error::Result;
-use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
+use crate::session::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use forge_provider_api::capability::CapabilityId;
 use forge_provider_api::registry::ProviderCatalog;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceOverrides};
@@ -231,7 +231,7 @@ pub(crate) fn select_skills(
     definitions: Vec<SkillResource>,
     settings: &super::PortableSettings,
 ) -> Result<SessionResources> {
-    use crate::provider::ResourceScope;
+    use crate::session::provider::ResourceScope;
     let requested = |entry: &SkillResource| settings.skill.get(&entry.id) != Some(&false);
     let mut workspace = HashMap::new();
     let mut global = HashMap::new();

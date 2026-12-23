@@ -2,10 +2,10 @@
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
+    history::SavedTranscriptDetail,
     protocol::history::{DetailRequest, TokenUsage, TranscriptRequest},
-    storage::SavedTranscriptDetail,
 };
-use forge_harness::{protocol::settings::ListMcp, provider::McpDefinition};
+use forge_harness::{protocol::settings::ListMcp, session::provider::McpDefinition};
 use forge_harness::{
     protocol::settings::{
         ApplyImport, GetSettings, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
@@ -20,7 +20,7 @@ use std::time::Duration;
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let edge = forge_harness::buffer::sections::PAGE_BYTES - 1;
+    let edge = forge_harness::session::presentation::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
     test.seed_paged_notice(&source)?;
@@ -417,7 +417,7 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
 /// A completed exchange reopens with the provider's interleaved prose, read and accounting.
 #[tokio::test]
 async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result<()> {
-    use forge_harness::exchange::ExchangeState;
+    use forge_harness::session::ExchangeState;
     let mut test = forge_test::Test::new().await?;
     test.provider().turn(streamed_history()?).await?;
     let exchange = test.chat("Read the source").await?;
@@ -428,7 +428,7 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
         clippy::disallowed_methods,
         reason = "verify saved ordering through a fresh reader after closing the session"
     )]
-    let saved = forge_harness::storage::SqliteStore::read_only(&state.path().join("data"))?
+    let saved = forge_harness::history::SqliteStore::read_only(&state.path().join("data"))?
         .load_exchange(&exchange.id)?
         .context("saved exchange missing")?;
     let [turn] = saved.turn.as_slice() else {
@@ -441,7 +441,7 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
         .map(|message| message.text())
         .collect::<Vec<_>>();
     assert_eq!(messages, ["Inspect the source.", "The answer is 終."]);
-    use forge_harness::turn::TurnItem;
+    use forge_exchange::turn::TurnItem;
     assert!(
         matches!(
             turn.items(),

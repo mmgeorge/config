@@ -3,14 +3,12 @@
 use forge_diff::DiffVisibility;
 
 pub mod action;
-pub mod anchor;
 pub mod controller;
 pub mod grouping;
 /// Render agent-authored examples without attaching repository actions.
 pub mod illustration;
 pub mod model;
-pub mod projection;
-pub mod source;
+pub mod paging;
 pub mod suggestion;
 
 /// Get the common delivery budget for one interactive file page.
@@ -48,7 +46,10 @@ pub struct DiffViewOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_context: bool,
     /// Use complete syntax units for cross-line comparisons in inline source views.
-    #[serde(default = "structural_default", skip_serializing_if = "structural_enabled")]
+    #[serde(
+        default = "structural_default",
+        skip_serializing_if = "structural_enabled"
+    )]
     pub tree_sitter_diff: bool,
     /// Neutral display for references to a renamed declaration in the same file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -190,11 +191,18 @@ impl DiffViewState {
     pub fn request(&mut self, action: DiffViewAction) -> Result<DiffViewRequest, DiffViewError> {
         let mut options = self.requested.options;
         match action {
-            DiffViewAction::ToggleAdds | DiffViewAction::ToggleDeletes | DiffViewAction::ToggleModified
-            | DiffViewAction::ToggleImports | DiffViewAction::ToggleComments | DiffViewAction::ToggleTypes => {
-                let f = options.filters.get_or_insert(crate::source_filter::SourceFilters {
-                    imports: true, ..Default::default()
-                });
+            DiffViewAction::ToggleAdds
+            | DiffViewAction::ToggleDeletes
+            | DiffViewAction::ToggleModified
+            | DiffViewAction::ToggleImports
+            | DiffViewAction::ToggleComments
+            | DiffViewAction::ToggleTypes => {
+                let f = options
+                    .filters
+                    .get_or_insert(crate::source_filter::SourceFilters {
+                        imports: true,
+                        ..Default::default()
+                    });
                 let value = match action {
                     DiffViewAction::ToggleAdds => &mut f.adds,
                     DiffViewAction::ToggleDeletes => &mut f.deletes,

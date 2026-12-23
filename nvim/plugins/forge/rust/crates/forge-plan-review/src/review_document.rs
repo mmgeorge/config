@@ -853,15 +853,12 @@ impl PlanReviewStore {
             document.validate_input(&input)?;
             let mut files = document.source.read_viewed_files()?;
             let previous = files.clone();
-            use forge_diff_view::view::action::{BlockSelection, ReviewCommands};
-            files.execute(
-                BlockSelection {
-                    document: &document.document,
-                    blocks: selected_blocks.unwrap_or_else(|| std::slice::from_ref(&input.block)),
-                    visual: selected_blocks.is_some(),
-                    boundary: "plan:section:changes:viewed",
-                },
+            files.apply_blocks(
+                &document.document,
+                selected_blocks.unwrap_or_else(|| std::slice::from_ref(&input.block)),
+                selected_blocks.is_some(),
                 action == "viewed",
+                "plan:section:changes:viewed",
             )?;
             if previous != files {
                 document.source.save_viewed_files(&files)?;
@@ -1331,7 +1328,10 @@ impl EditablePlanReview<'_> {
                 && files.pin(&retained)
             {
                 (block, target) = super::review_projection::project(
-                    &source, &document.width, &[], &document.annotation_revision,
+                    &source,
+                    &document.width,
+                    &[],
+                    &document.annotation_revision,
                     document.focused_annotation.as_deref(),
                 )?;
             }
@@ -2692,14 +2692,24 @@ impl ReadOnlyPlanReview {
         focused_annotation: Option<String>,
     ) -> Result<Self> {
         view.validate()?;
-        if source.files.is_none() && let Some(design) = &source.document.design {
+        if source.files.is_none()
+            && let Some(design) = &source.document.design
+        {
             let mut files = super::review_files::ReviewFiles::new(
-                design, &source.rendered, &std::collections::BTreeSet::new(),
+                design,
+                &source.rendered,
+                &std::collections::BTreeSet::new(),
             )?;
-            files.loaded.extend(files.files.iter().map(|file| file.id.clone()));
-            files.loaded.extend(design.document.tests.iter().map(|test| {
-                format!("plan:tests:file:{}", super::digest(test.file.as_bytes()))
-            }));
+            files
+                .loaded
+                .extend(files.files.iter().map(|file| file.id.clone()));
+            files.loaded.extend(
+                design
+                    .document
+                    .tests
+                    .iter()
+                    .map(|test| format!("plan:tests:file:{}", super::digest(test.file.as_bytes()))),
+            );
             source.files = Some(files);
         }
         source.viewed_files = source.read_viewed_files()?;
@@ -3446,12 +3456,12 @@ impl ReadOnlyPlanReview {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
     use crate::review_input::FileComparison;
     use forge_buffer::change::ChangeLine;
     use forge_diff_view::presentation::file_review::ReviewProgress;
     use forge_syntax::source::SourceSide;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -3480,10 +3490,17 @@ mod tests {
         }
         let mut review = catalog_review(plan)?;
         let initial = review.snapshot();
-        let signature = initial.block.iter().find(|block| {
-            block.text.row(0).is_some_and(|row| row.contains("fn tally("))
-                && block.metadata.conceal.is_empty()
-        }).unwrap();
+        let signature = initial
+            .block
+            .iter()
+            .find(|block| {
+                block
+                    .text
+                    .row(0)
+                    .is_some_and(|row| row.contains("fn tally("))
+                    && block.metadata.conceal.is_empty()
+            })
+            .unwrap();
         assert_eq!(signature.metadata.collapse.len(), 1);
         refresh_catalog(&mut review)?;
         assert!(review_text(&review).contains("# keep the rounding rule"));
@@ -3492,24 +3509,40 @@ mod tests {
 
     #[test]
     fn change_hunks_pair_only_inside_authored_boundaries() -> Result<()> {
-        let plan = catalog_behavior("- total ← subtotal()\n+ total ← estimate()\n...\n- count ← estimate()\n+ count ← subtotal()")?;
+        let plan = catalog_behavior(
+            "- total ← subtotal()\n+ total ← estimate()\n...\n- count ← estimate()\n+ count ← subtotal()",
+        )?;
         let review = catalog_review(plan)?;
         let text = review_text(&review);
         assert_eq!(text.matches("total ← subtotal()").count(), 1);
         assert_eq!(text.matches("count ← subtotal()").count(), 1);
         let snapshot = review.snapshot();
-        let omission = snapshot.block.iter().find(|block| {
-            block.text.row(0).is_some_and(|row| row.trim() == "...")
-        }).unwrap();
+        let omission = snapshot
+            .block
+            .iter()
+            .find(|block| block.text.row(0).is_some_and(|row| row.trim() == "..."))
+            .unwrap();
         assert!(omission.metadata.gaps.is_empty());
         let comparison = catalog_comparison(review.source.document.design.as_ref().unwrap())?;
-        let old: Vec<_> = compared_text(&comparison, SourceSide::Old).lines().collect();
-        let new: Vec<_> = compared_text(&comparison, SourceSide::New).lines().collect();
+        let old: Vec<_> = compared_text(&comparison, SourceSide::Old)
+            .lines()
+            .collect();
+        let new: Vec<_> = compared_text(&comparison, SourceSide::New)
+            .lines()
+            .collect();
         for hunk in comparison.handle.hunks().iter().take(2) {
             assert_eq!(hunk.old_lines.len(), 1);
             assert_eq!(hunk.new_lines.len(), 1);
-            let before = old[hunk.old_lines.start].trim().split_once(" ← ").unwrap().0;
-            let after = new[hunk.new_lines.start].trim().split_once(" ← ").unwrap().0;
+            let before = old[hunk.old_lines.start]
+                .trim()
+                .split_once(" ← ")
+                .unwrap()
+                .0;
+            let after = new[hunk.new_lines.start]
+                .trim()
+                .split_once(" ← ")
+                .unwrap()
+                .0;
             assert_eq!(before, after);
         }
         Ok(())
@@ -3524,18 +3557,34 @@ mod tests {
         };
         let before = ChangeLine::Before(body.old_lines.start);
         let after = ChangeLine::After(body.new_lines.start);
-        let (ChangeLine::After(saved_before), ChangeLine::After(saved_after)) =
-            (comparison.saved_change(before), comparison.saved_change(after))
-        else {
+        let (ChangeLine::After(saved_before), ChangeLine::After(saved_after)) = (
+            comparison.saved_change(before),
+            comparison.saved_change(after),
+        ) else {
             panic!("both statements come from proposed behavior")
         };
         assert_eq!(saved_before + 1, saved_after);
-        assert_eq!(comparison.current_change(ChangeLine::After(saved_before)), Some(before));
-        assert_eq!(comparison.current_change(ChangeLine::After(saved_after)), Some(after));
-        assert_eq!(comparison.current_change(ChangeLine::After(saved_before - 1)), None);
-        assert_eq!(comparison.current_change(ChangeLine::After(saved_after + 1)), None);
+        assert_eq!(
+            comparison.current_change(ChangeLine::After(saved_before)),
+            Some(before)
+        );
+        assert_eq!(
+            comparison.current_change(ChangeLine::After(saved_after)),
+            Some(after)
+        );
+        assert_eq!(
+            comparison.current_change(ChangeLine::After(saved_before - 1)),
+            None
+        );
+        assert_eq!(
+            comparison.current_change(ChangeLine::After(saved_after + 1)),
+            None
+        );
         let later = ChangeLine::After(signature.new_lines.start);
-        assert_eq!(comparison.current_change(comparison.saved_change(later)), Some(later));
+        assert_eq!(
+            comparison.current_change(comparison.saved_change(later)),
+            Some(later)
+        );
         Ok(())
     }
 
@@ -3547,9 +3596,12 @@ mod tests {
         let authored = FileComparison::authored(design, CATALOG_PATH, CATALOG_PATH)?;
         assert!(compared_text(&authored, SourceSide::New).contains("- total ← subtotal()"));
         assert!(saved.contains("- total ← subtotal()"));
-        design.baseline_calls.insert(CATALOG_PATH.into(), vec![catalog_body(
-            forge_plan::FunctionBehavior::Algorithm("return stored()".into()),
-        )]);
+        design.baseline_calls.insert(
+            CATALOG_PATH.into(),
+            vec![catalog_body(forge_plan::FunctionBehavior::Algorithm(
+                "return stored()".into(),
+            ))],
+        );
         design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
         let captured = catalog_comparison(design)?;
         assert!(compared_text(&captured, SourceSide::Old).contains("return stored()"));
@@ -3563,7 +3615,9 @@ mod tests {
         design.parsed_insert(
             CATALOG_PATH,
             "pub fn tally() -> u32;\n".into(),
-            vec![catalog_body(forge_plan::FunctionBehavior::Algorithm("return computed()".into()))],
+            vec![catalog_body(forge_plan::FunctionBehavior::Algorithm(
+                "return computed()".into(),
+            ))],
         )?;
         let algorithm = catalog_comparison(design)?;
         assert!(algorithm.sides.before.is_none());
@@ -3575,13 +3629,17 @@ mod tests {
     fn distant_edits_reveal_local_context_and_enclosing_declarations() -> Result<()> {
         let fields = catalog_fields();
         let before = format!("export class Shelf {{\n{fields}}}\n");
-        let after = before.replace("slot_09: number", "slot_09: string")
+        let after = before
+            .replace("slot_09: number", "slot_09: string")
             .replace("slot_31: number", "slot_31: string");
         let review = catalog_review(catalog_plan("catalog.ts", &before, &after)?)?;
         let text = review_text(&review);
         assert_eq!(text.matches("class Shelf").count(), 1);
         for index in [6, 7, 8, 9, 10, 11, 12, 28, 29, 30, 31, 32, 33, 34] {
-            assert!(text.contains(&format!("slot_{index:02}")), "missing neighboring field {index}");
+            assert!(
+                text.contains(&format!("slot_{index:02}")),
+                "missing neighboring field {index}"
+            );
         }
         assert!(!text.contains("slot_20"));
         assert!(!text.contains("slot_03"));
@@ -3591,14 +3649,20 @@ mod tests {
     #[test]
     fn context_expansion_stops_at_scope_boundaries() -> Result<()> {
         let fields = catalog_fields();
-        let before = format!("export class Shelf {{\n{fields}}}\n\nexport class Rack {{\n{fields}}}\n");
+        let before =
+            format!("export class Shelf {{\n{fields}}}\n\nexport class Rack {{\n{fields}}}\n");
         let after = before.replacen("slot_14: number", "slot_14: string", 1);
         let mut review = catalog_review(catalog_plan("catalog.ts", &before, &after)?)?;
         for sequence in 1..=20 {
             let snapshot = review.snapshot();
-            let Some((block, gap)) = snapshot.block.iter()
-                .find_map(|block| block.metadata.gaps.iter().find(|gap| gap.up || gap.down).map(|gap| (block, gap)))
-            else {
+            let Some((block, gap)) = snapshot.block.iter().find_map(|block| {
+                block
+                    .metadata
+                    .gaps
+                    .iter()
+                    .find(|gap| gap.up || gap.down)
+                    .map(|gap| (block, gap))
+            }) else {
                 assert!(!review_text(&review).contains("class Rack"));
                 assert!(review_text(&review).contains("slot_14: string"));
                 assert!(sequence > 1, "expected an expandable gap");
@@ -3659,7 +3723,12 @@ mod tests {
         review.editable()?.update(next)?;
         assert_eq!(review_text(&review).matches("slot_17").count(), 1);
         let saved = review.annotation.annotation()[0].source.start_line;
-        assert!(review.target.values().any(|anchor| anchor.line == saved && anchor.label.contains("slot_17")));
+        assert!(
+            review
+                .target
+                .values()
+                .any(|anchor| anchor.line == saved && anchor.label.contains("slot_17"))
+        );
         Ok(())
     }
 
@@ -3670,20 +3739,25 @@ mod tests {
         plan.design.as_mut().unwrap().parsed_insert(
             CATALOG_PATH,
             after.into(),
-            vec![catalog_body(forge_plan::FunctionBehavior::Change(change.into()))],
+            vec![catalog_body(forge_plan::FunctionBehavior::Change(
+                change.into(),
+            ))],
         )?;
         Ok(plan)
     }
 
     fn catalog_body(behavior: forge_plan::FunctionBehavior) -> forge_plan::FunctionBody {
-        forge_plan::FunctionBody { owner: "tally".into(), behavior: Some(behavior) }
+        forge_plan::FunctionBody {
+            owner: "tally".into(),
+            behavior: Some(behavior),
+        }
     }
 
     fn catalog_plan(path: &str, before: &str, after: &str) -> Result<forge_plan::PlanDocument> {
         let mut plan = forge_plan::test_fixture("catalog", "Review the catalog");
-        let mut design = forge_plan::DeclarationDesign::scratch(
-            std::collections::BTreeMap::from([(path.into(), after.into())]),
-        )?;
+        let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from(
+            [(path.into(), after.into())],
+        ))?;
         design.baseline.insert(
             path.into(),
             forge_plan::DeclarationFile::new(path, before.into(), "before".into(), &[])?,
@@ -3696,13 +3770,16 @@ mod tests {
     fn comment_catalog() -> Result<forge_plan::PlanDocument> {
         let fields = catalog_fields();
         let before = format!("export class Shelf {{\n{fields}}}\n");
-        let after = before.replace("slot_03: number", "slot_03: string")
+        let after = before
+            .replace("slot_03: number", "slot_03: string")
             .replace("slot_36: number", "slot_36: string");
         catalog_plan("catalog.ts", &before, &after)
     }
 
     fn catalog_fields() -> String {
-        (0..42).map(|index| format!("  slot_{index:02}: number;\n")).collect()
+        (0..42)
+            .map(|index| format!("  slot_{index:02}: number;\n"))
+            .collect()
     }
 
     fn catalog_review(plan: forge_plan::PlanDocument) -> Result<ReadOnlyPlanReview> {
@@ -3730,14 +3807,25 @@ mod tests {
     }
 
     fn review_text(review: &ReadOnlyPlanReview) -> String {
-        review.snapshot().block.iter()
+        review
+            .snapshot()
+            .block
+            .iter()
             .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>().join("\n")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn catalog_comment(review: &ReadOnlyPlanReview, name: &str) -> ReviewAnnotation {
-        let line = review.source.rendered.navigation.anchor.iter()
-            .find(|anchor| anchor.label.contains(name)).unwrap().line;
+        let line = review
+            .source
+            .rendered
+            .navigation
+            .anchor
+            .iter()
+            .find(|anchor| anchor.label.contains(name))
+            .unwrap()
+            .line;
         ReviewAnnotation {
             id: "catalog-comment".into(),
             parent_id: None,
@@ -3779,7 +3867,10 @@ mod tests {
             Ok(())
         }
 
-        fn feedback_input(&self, annotation: &ReviewAnnotation) -> Result<forge_plan::PlanAnnotationInput> {
+        fn feedback_input(
+            &self,
+            annotation: &ReviewAnnotation,
+        ) -> Result<forge_plan::PlanAnnotationInput> {
             Ok(annotation.source.clone())
         }
     }
@@ -3980,9 +4071,12 @@ mod tests {
         let progress = opened.state.walkthrough;
         assert_eq!((progress.step, progress.total), (0, 6));
 
-        let syntax = forge_syntax::syntax::SourceAnalysis::new(
-            std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })),
-        );
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+            forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+                workers: 1,
+                jobs: 1,
+            }),
+        ));
         let action = |sequence, action: &str, block: &BlockId, row| -> Result<_> {
             let reviews = review_store.document.lock().unwrap();
             let document = &reviews[&id].0.document;

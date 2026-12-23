@@ -4,7 +4,7 @@ The timeline shows a session while it runs and after it reopens. Harness owns ex
 
 ## Timeline stream
 
-Each session has one presentation. Harness selects the entries to show, `forge-transcript` renders their content and `forge-session-view` maintains the document and its block index. Windows can share that document while keeping their own widths and input sequences.
+Each session has one presentation. Harness selects entries, reads the relevant saved ranges and binds actions to the session. `forge-timeline` maintains the block index, revisions, expansion and Markdown fragments. It uses `forge-transcript` to render rows from prepared records and loaded text. Windows can share that document while keeping their own widths and input sequences.
 
 Streaming text updates the active fragment under a stable identity. Root exchange updates project in O(1) without reprojecting the entire exchange. Starting a new turn updates the exchange incrementally, `refresh_tool_lifecycle` updates a completed tool's heading, tool-group heading, and exchange summary blocks in place, and `begin_visible_tool_group` opens the first visible tool group in place even on multi-turn exchanges. A change in role or visibility can still replace the containing entry. A client that falls behind the retained sequence of patches receives a snapshot. [Buffers and rendering](buffers-and-rendering.md) describes how the editor publishes either result.
 
@@ -14,7 +14,7 @@ Each `TimelineEntry::Exchange` stores compact child headers in `agent_summaries:
 
 `SessionPublications` buffers pending document wakes as a typed `DocumentChange` struct rather than pre-encoded JSON. Inside the 64 ms coalescing window, `DocumentChange::overlay` merges newer revisions and retains the newest status-bearing revision in memory, encoding `document_changed` to JSON once on flush.
 
-### Saved timeline hydration
+### Loading a saved timeline
 
 Admission reserves one summary per exchange in the same transaction. Settlement fills the summary and moves the selected final response to that row under its original body address. The exchange owns ordering, opening text and closure. A detached exchange without a committed result shows its opening and an interruption label, or a cancellation label if it recorded Stop.
 
@@ -36,7 +36,7 @@ An exchange groups an opening request, steering messages, reasoning, tools, chil
 
 [Native child observations](child-agents.md#execution-and-observation) use a binding-scoped identity. The broker filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave partial detail. Neither condition implies success.
 
-At exchange settlement, the [settlement writer](../../rust/crates/forge-harness/src/storage/event_store/settlement.rs) commits native children under the delegating exchange and their observed turns and items under each child's ID in one transaction. Expanding a saved `Agents` or `Thought` fold reads the stored child summaries through [history_observed.rs](../../rust/crates/forge-harness/src/storage/history_observed.rs). Thought uses the summaries' start times to place spawn rows alongside other activity. Previously active children appear incomplete if the provider stopped reporting before a result.
+At exchange settlement, the [settlement writer](../../rust/crates/forge-harness/src/history/event_store/settlement.rs) commits native children under the delegating exchange and their observed turns and items under each child's ID in one transaction. Expanding a saved `Agents` or `Thought` fold reads the stored child summaries through [history_observed.rs](../../rust/crates/forge-harness/src/history/history_observed.rs). Thought uses the summaries' start times to place spawn rows alongside other activity. Previously active children appear incomplete if the provider stopped reporting before a result.
 
 Spawn rows link to the corresponding child transcript. Codex child interactions appear as notices under the owning turn's commentary, with a folded message body when available. Consecutive spawns or consecutive interactions of the same kind share a collapsed group. Harness records interaction notices and their bodies at exchange settlement, and the final response selector considers assistant replies separately.
 

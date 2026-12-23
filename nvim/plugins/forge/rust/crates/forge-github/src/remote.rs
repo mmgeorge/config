@@ -10,7 +10,7 @@ use crate::pull_request::{
 };
 
 mod api;
-pub use api::project_change::ProjectChange;
+pub use api::project_change::{ProjectChange, ProjectChangeResult, ProjectEditOutcome};
 pub use api::projects;
 pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};

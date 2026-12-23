@@ -148,64 +148,8 @@ local perf = require("forge.infra.perf")
 
 highlights.setup()
 
----@class ForgeGutterSpec
----@field width integer
----@field old_width integer
----@field new_width integer
-
----@class ForgeHunkChangeRegion
----@field first_item integer
----@field last_item integer
----@field context_line integer?
----@field changed_line integer?
----@field after_line integer?
----@field added integer
----@field removed integer
-
----@alias ForgeDiffSyntaxSide "old"|"new"
-
----@class ForgeHunkContextPaddingLine
----@field line_number integer
----@field old_line? integer
----@field new_line? integer
----@field text string
-
----@class ForgeHunkRenderPlan
----@field block ForgeParsedBlock
----@field hunk ForgeParsedHunk
----@field hunk_index integer
----@field region ForgeHunkChangeRegion
----@field region_index integer
----@field region_count integer
----@field render_items table[]
----@field include_render_line fun(parsed_line: ForgeParsedHunkLine): boolean
----@field gutter ForgeGutterSpec
----@field source_lines string[]?
----@field occupied_lines table<integer, boolean>
----@field syntax_by_item table<integer, { syntax?: ForgeTreeSitterSyntax, row?: integer }>
----@field before_padding_lines ForgeHunkContextPaddingLine[]
----@field after_padding_lines ForgeHunkContextPaddingLine[]
----@field changed_lines table<integer, boolean>
----@field display_start integer?
----@field display_end integer?
-
----@class ForgeHunkDisplayGroup
----@field plans ForgeHunkRenderPlan[]
----@field gutter ForgeGutterSpec
----@field added integer
----@field removed integer
----@field display_start integer?
----@field display_end integer?
----@field changed_lines table<integer, boolean>
-
----@class ForgeSectionConfig
----@field name string
----@field title string
----@field default_folded boolean
-
 ---@class ForgeStatusCommandSpec
 ---@field prompt_slash? string Slash command registered on agent-facing prompts.
----@field prompt_picker? string Harness controller method for a prompt picker.
 ---@field id string
 ---@field label string
 ---@field desc string
@@ -218,6 +162,9 @@ highlights.setup()
 --- Initializes plugin configuration, highlights, and performance options.
 ---@param opts? ForgeConfig User configuration overrides merged into defaults.
 function M.setup(opts)
+  require("forge.shared.prompt").setup_controls(function()
+    return require("forge.views.harness.controller").prompt_controls()
+  end)
   require("forge.lsp.server_status").setup()
   M.config = config.setup(opts)
   perf.configure_from_forge_options(M.config)

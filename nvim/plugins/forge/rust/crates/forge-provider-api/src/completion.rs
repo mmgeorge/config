@@ -1,6 +1,4 @@
-use crate::{
-    ProviderCapability, ProviderEvent, ProviderRuntime, ProviderSessionId, context::ContextUsage,
-};
+use crate::{ProviderCapability, ProviderRuntime, ProviderSessionId, context::ContextUsage};
 use serde::{Deserialize, Serialize};
 
 /// Represents observable evidence produced by one provider turn.
@@ -30,14 +28,6 @@ pub struct ProviderCompletion {
     pub runtime: ProviderRuntime,
     #[serde(skip)]
     pub metrics: TurnMetrics,
-}
-
-/// Collect normalized provider events and their settled native observations.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct ProviderOutput {
-    pub event: Vec<ProviderEvent>,
-    #[serde(flatten)]
-    pub completion: ProviderCompletion,
 }
 
 impl crate::progress::TurnProgress for ProviderCompletion {

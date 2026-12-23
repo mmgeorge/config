@@ -30,7 +30,7 @@ The host captures one pending operation per comment. A save confirms only the su
 
 ## Batched review
 
-The local draft holds the review summary, inline comments and replies. A revision check prevents stale saves from overwriting newer work. Viewed progress is tracked separately against raw hunks, so filtering or rearranging display rows cannot change which edits have been reviewed.
+The shared GitHub document draft holds the review summary, inline comments and replies. An issue field save preserves the full review draft under the same revision check that prevents stale review saves from overwriting newer work. Viewed progress is tracked separately against raw hunks, so filtering or rearranging display rows cannot change which edits have been reviewed.
 
 Submission freezes a capture against the reviewed head. A stale anchor blocks publication. When replies require a pending GitHub review, the host verifies its membership before publishing. A confirmed submission clears the draft, a proven rejection unlocks it and an unknown outcome keeps it frozen. The recovery journal allows local settlement to resume after remote confirmation without posting the review again.
 

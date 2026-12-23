@@ -73,7 +73,7 @@ pub enum HostError {
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
     #[error("{0}")]
-    Status(#[source] Box<forge_git_status::StatusError>),
+    Status(#[source] Box<forge_status::StatusError>),
     #[error("{0}")]
     Github(#[source] Box<forge_github::error::GithubError>),
     #[error("{0}")]
@@ -81,9 +81,9 @@ pub enum HostError {
     #[error("{0}")]
     SourceView(#[source] Box<forge_source_view::SourceViewError>),
     #[error("{0}")]
-    Issue(#[source] Box<forge_github_issues::error::IssueDocumentError>),
+    Issue(#[source] Box<forge_github_documents::issues::error::IssueDocumentError>),
     #[error("{0}")]
-    Review(#[source] Box<forge_github_review::error::ReviewDocumentError>),
+    Review(#[source] Box<forge_github_documents::error::ReviewDocumentError>),
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
 }
@@ -109,8 +109,8 @@ impl From<forge_git::GitError> for HostError {
     }
 }
 
-impl From<forge_git_status::StatusError> for HostError {
-    fn from(source: forge_git_status::StatusError) -> Self {
+impl From<forge_status::StatusError> for HostError {
+    fn from(source: forge_status::StatusError) -> Self {
         Self::Status(Box::new(source))
     }
 }
@@ -133,14 +133,14 @@ impl From<forge_source_view::SourceViewError> for HostError {
     }
 }
 
-impl From<forge_github_issues::error::IssueDocumentError> for HostError {
-    fn from(source: forge_github_issues::error::IssueDocumentError) -> Self {
+impl From<forge_github_documents::issues::error::IssueDocumentError> for HostError {
+    fn from(source: forge_github_documents::issues::error::IssueDocumentError) -> Self {
         Self::Issue(Box::new(source))
     }
 }
 
-impl From<forge_github_review::error::ReviewDocumentError> for HostError {
-    fn from(source: forge_github_review::error::ReviewDocumentError) -> Self {
+impl From<forge_github_documents::error::ReviewDocumentError> for HostError {
+    fn from(source: forge_github_documents::error::ReviewDocumentError) -> Self {
         Self::Review(Box::new(source))
     }
 }

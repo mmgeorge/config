@@ -1194,7 +1194,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "forge-protocol",
- "forge-stream",
+ "forge-output",
  "glob",
  "hex",
  "schemars 1.2.2",
@@ -1252,7 +1252,7 @@ dependencies = [
  "forge-provider-api",
  "forge-provider-runtime",
  "forge-shell",
- "forge-stream",
+ "forge-output",
  "forge-thread-identity",
  "serde",
  "serde_json",
@@ -1283,7 +1283,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-git-status"
+name = "forge-status"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -1324,23 +1324,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-github-issues"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-github",
- "forge-github-review",
- "forge-syntax",
- "forge-test-support",
- "serde",
- "tempfile",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "forge-github-review"
+name = "forge-github-documents"
 version = "0.1.0"
 dependencies = [
  "forge-buffer",
@@ -1375,7 +1359,7 @@ dependencies = [
  "forge-diff-view",
  "forge-exchange",
  "forge-git",
- "forge-harness-storage",
+ "forge-history",
  "forge-markdown",
  "forge-permissions",
  "forge-plan",
@@ -1383,9 +1367,9 @@ dependencies = [
  "forge-process",
  "forge-protocol",
  "forge-provider-api",
- "forge-provider-bridge",
+ "forge-provider-bindings",
  "forge-provider-runtime",
- "forge-session-view",
+ "forge-timeline",
  "forge-shell",
  "forge-syntax",
  "forge-test",
@@ -1425,9 +1409,10 @@ dependencies = [
  "forge-buffer",
  "forge-checks",
  "forge-diff",
+ "forge-exchange",
  "forge-git",
  "forge-harness",
- "forge-harness-storage",
+ "forge-history",
  "forge-plan",
  "forge-protocol",
  "forge-provider-api",
@@ -1443,7 +1428,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-harness-storage"
+name = "forge-history"
 version = "0.1.0"
 dependencies = [
  "dunce",
@@ -1478,10 +1463,9 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
- "forge-git-status",
+ "forge-status",
  "forge-github",
- "forge-github-issues",
- "forge-github-review",
+ "forge-github-documents",
  "forge-harness",
  "forge-harness-service",
  "forge-markdown",
@@ -1647,7 +1631,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-provider-bridge"
+name = "forge-provider-bindings"
 version = "0.1.0"
 dependencies = [
  "forge-provider-api",
@@ -1818,7 +1802,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-session-view"
+name = "forge-timeline"
 version = "0.1.0"
 dependencies = [
  "forge-buffer",
@@ -1883,7 +1867,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-stream"
+name = "forge-output"
 version = "0.1.0"
 dependencies = [
  "hex",
@@ -1955,7 +1939,7 @@ dependencies = [
  "forge-git",
  "forge-harness",
  "forge-harness-service",
- "forge-harness-storage",
+ "forge-history",
  "forge-protocol",
  "forge-provider-antigravity-definition",
  "forge-provider-api",

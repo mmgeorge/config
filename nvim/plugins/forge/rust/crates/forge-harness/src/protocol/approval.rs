@@ -1,5 +1,5 @@
 //! Editor choices for a pending approval.
-pub use crate::provider::approval::{ApprovalAnswer, ApprovalRequestView};
+pub use crate::session::provider::approval::{ApprovalAnswer, ApprovalRequestView};
 pub use forge_exchange::approval::{ApprovalScope, PermissionApprovalRequest};
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};

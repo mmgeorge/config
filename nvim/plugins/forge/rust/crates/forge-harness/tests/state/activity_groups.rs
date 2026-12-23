@@ -1,9 +1,7 @@
 use forge_buffer::width::WidthProfile;
 use forge_exchange::turn::test_support::ObserveEvent;
-use forge_harness::{
-    buffer::projection::{ProjectionSource, project},
-    error::Result,
-};
+use forge_harness::error::Result;
+use forge_harness::session::presentation::projection::{ProjectionSource, project};
 use std::collections::HashMap;
 
 #[test]
@@ -52,7 +50,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         |_, _| -> Result<bool> { Ok(true) },
     )?;
 
-    let mut display = forge_harness::buffer::identity::DisplayRegistry::default();
+    let mut display = forge_harness::session::presentation::identity::DisplayRegistry::default();
     let projected = project(
         ProjectionSource::Exchange(&exchange),
         &WidthProfile::default(),
@@ -70,7 +68,10 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         .collect::<Vec<_>>();
     let transcript = rows.join("\n");
 
-    assert!(transcript.contains("Interacted with 2 agents"), "{transcript}");
+    assert!(
+        transcript.contains("Interacted with 2 agents"),
+        "{transcript}"
+    );
     for label in ["mason", "planter", "Review the garden layout"] {
         assert!(transcript.contains(label), "{transcript}");
     }
@@ -114,7 +115,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
             .values()
             .filter(|action| matches!(
                 action,
-                forge_harness::buffer::projection::TranscriptAction::File { .. }
+                forge_harness::session::presentation::projection::TranscriptAction::File { .. }
             ))
             .count(),
         4

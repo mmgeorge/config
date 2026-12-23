@@ -220,7 +220,7 @@ function M.provider_switch_refusal(target_state)
     return ("Cannot switch providers yet: this tab has %s. Finish or cancel it first."):format(work)
   end
   local buffer = state.composer_buf
-  if buffer and require("forge.views.harness.attachment").pending(buffer) then
+  if buffer and require("forge.shared.prompt.attachment").pending(buffer) then
     return "Cannot switch providers yet: this tab is still importing an attachment."
   end
   if buffer and vim.api.nvim_buf_is_valid(buffer)

@@ -430,7 +430,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             .any(|block| block.id.0 == marker)
     );
     if !warm {
-        use forge_harness::buffer::session::PresentationRequest;
+        use forge_harness::session::presentation::session::PresentationRequest;
         let document = fork.attachment.document;
         assert!(document.history_pending);
         let rows = |snapshot: &forge_buffer::patch::BufferSnapshot, content: &str| {

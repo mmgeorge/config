@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    broker::ElicitationOwner,
-    exchange::{ActiveWait, Exchange, ExchangeActivity, ExchangeState},
-    plan::{PlanExecutionRecord, PlanRecord, PlanState, execution::SemanticProgress},
+use crate::session::planning::{
+    PlanExecutionRecord, PlanRecord, PlanState, execution::SemanticProgress,
 };
+use crate::session::state::ElicitationOwner;
+use crate::session::{ActiveWait, Exchange, ExchangeActivity, ExchangeState};
 
 /// Represents the user-visible work class rendered by the timeline status.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -148,8 +148,11 @@ impl SessionPhase {
     ///
     /// Only an idle phase yields: a turn still stopping or finalizing, or queued input handing
     /// off to its turn, describes what happens next better than the block it replaces.
-    pub(crate) fn blocked_by(self, task: Option<&crate::task::Task>) -> Self {
-        match (self, task.and_then(crate::task::Task::blocked_cause)) {
+    pub(crate) fn blocked_by(self, task: Option<&crate::session::tasks::Task>) -> Self {
+        match (
+            self,
+            task.and_then(crate::session::tasks::Task::blocked_cause),
+        ) {
             (Self::Idle, Some(reason)) => Self::Blocked { reason },
             (phase, _) => phase,
         }
@@ -176,7 +179,7 @@ pub enum SessionPhase {
     /// The owner is collecting the exchange's turn. The status never names this interval:
     /// it reads as stopped when the turn was cancelled and as work when the turn runs again.
     Stopping {
-        collection: crate::exchange::ExchangeCollection,
+        collection: crate::session::ExchangeCollection,
         /// The turn was cancelled, as opposed to stopped so that it can run again.
         cancelled: bool,
     },
@@ -189,7 +192,7 @@ pub enum SessionPhase {
     },
     Finalizing {
         exchange_id: String,
-        outcome: Option<crate::exchange::ExchangeOutcome>,
+        outcome: Option<crate::session::ExchangeOutcome>,
         error: Option<String>,
     },
     Working {
@@ -228,7 +231,7 @@ pub enum SessionPhase {
         activity: WorkflowActivity,
     },
     RetryingProvider {
-        retry: crate::provider::retry::ProviderRetry,
+        retry: crate::session::provider::retry::ProviderRetry,
         activity: WorkflowActivity,
     },
     PlanningFailed {
@@ -347,7 +350,7 @@ pub(crate) struct PlanStatus {
     pub model_revision: u32,
     pub review_questions_pending: bool,
     pub elicitation: bool,
-    pub generation: crate::plan::PlanGeneration,
+    pub generation: crate::session::planning::PlanGeneration,
 }
 
 impl From<&PlanRecord> for PlanStatus {
@@ -372,7 +375,9 @@ impl SessionPhase {
             *execution = Some(Box::new(ExecutionStatus::from_record(record)));
             return;
         }
-        if matches!(self, Self::Idle) && record.state == crate::plan::PlanExecutionState::Paused {
+        if matches!(self, Self::Idle)
+            && record.state == crate::session::planning::PlanExecutionState::Paused
+        {
             *self = Self::Paused { waiting: None };
         }
     }
@@ -605,15 +610,15 @@ impl SessionPhase {
                 | Self::Compacting { .. }
                 | Self::WaitingForAgent { .. }
                 | Self::Stopping {
-                    collection: crate::exchange::ExchangeCollection::Pending
-                        | crate::exchange::ExchangeCollection::Settling,
+                    collection: crate::session::ExchangeCollection::Pending
+                        | crate::session::ExchangeCollection::Settling,
                     cancelled: false,
                 }
         ) || matches!(
             self,
             // A cancelled exchange reads as stopped while its result is saved.
             Self::Finalizing { error: None, outcome, .. }
-                if *outcome != Some(crate::exchange::ExchangeOutcome::Cancelled)
+                if *outcome != Some(crate::session::ExchangeOutcome::Cancelled)
         )
     }
 }

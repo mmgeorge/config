@@ -14,6 +14,8 @@ The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/crates/
 
 Harness coordinates conversations, permissions and tools. Providers own native delegation. Harness links child observations to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
+The connection owns request tasks and sends each admitted operation to its feature service. Harness owns the session registry. A session runner coordinates live work, records it through history and publishes it through the timeline. Exchange records and timeline rendering are separate crates so saved data and views can be used independently of the session runner. [Connection](../../rust/crates/forge-host/src/connection.rs) · [Harness](../../rust/crates/forge-harness/src/harness.rs) · [Session runner](../../rust/crates/forge-harness/src/session/runner.rs)
+
 ## Subsystem documents
 
 Each chapter follows one part of this flow.

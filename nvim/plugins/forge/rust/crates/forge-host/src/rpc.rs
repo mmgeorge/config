@@ -12,7 +12,9 @@ pub use self::{
     markdown_preview::{PreviewRequest, SuggestionContext},
     markdown_source_style::{SourceStyleRequest, SourceStyleResult},
 };
-pub use forge_harness::service::commit_message::{Comparison, GeneratedMessage, GenerationInput, GenerationRequest};
+pub use forge_harness::harness::sessions::commit_message::{
+    Comparison, GeneratedMessage, GenerationInput, GenerationRequest,
+};
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -93,7 +95,7 @@ pub struct InitializeSession {
     #[serde(default, deserialize_with = "services_only")]
     pub services_only: bool,
     #[serde(flatten)]
-    pub initialize: forge_harness::broker::InitializeRequest,
+    pub initialize: forge_harness::session::state::InitializeRequest,
 }
 
 impl RpcRequest for InitializeSession {
@@ -160,8 +162,6 @@ impl RpcRequest for SourceStyleRequest {
     const METHOD: &'static str = "markdown.source_style";
     type Response = SourceStyleResult;
 }
-
-
 
 /// Retain the initialization diagnostic for a non-boolean mode.
 fn services_only<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {

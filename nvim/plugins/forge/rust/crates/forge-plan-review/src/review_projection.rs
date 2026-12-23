@@ -74,8 +74,8 @@ pub(super) fn group_changes(
             .map(|anchor| anchor.line)
     });
     use forge_diff_view::presentation::file_review::FileReviewSection;
-    use forge_diff_view::view::grouping::{Partition, ReviewGrouping, review_body};
-    let grouping = ReviewGrouping(|mut file: Vec<BufferBlock>| {
+    use forge_diff_view::view::grouping::{review_body, review_sections};
+    let place = |mut file: Vec<BufferBlock>| {
         let identity = file[0].id.0.clone();
         for block in &mut file {
             block
@@ -87,8 +87,8 @@ pub(super) fn group_changes(
                 });
         }
         review_body(viewed, &identity, file)
-    });
-    for (section, files) in grouping.sections(files) {
+    };
+    for (section, files) in review_sections(files, place) {
         let id = match section {
             FileReviewSection::Unviewed => UNVIEWED_GROUP,
             FileReviewSection::Viewed => {
@@ -856,7 +856,11 @@ pub(super) fn append_semantic_style(
                 metadata,
                 text.len() - text.trim_start().len(),
                 text.len(),
-                if *offset == 0 { "ForgeText" } else { "@comment" },
+                if *offset == 0 {
+                    "ForgeText"
+                } else {
+                    "@comment"
+                },
             );
         }
         PlanReviewTarget::Call { name, .. } => {

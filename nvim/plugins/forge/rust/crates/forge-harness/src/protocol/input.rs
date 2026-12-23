@@ -1,5 +1,5 @@
 //! Editor operations for the active session's input queue.
-pub use crate::input::{InputAction, InputOperation, InputSnapshot, InputUpdate};
+pub use crate::session::input::{InputAction, InputOperation, InputSnapshot, InputUpdate};
 pub use forge_exchange::input::{AttachmentSelection, InputChoice, InputConfig};
 pub use forge_exchange::input::{
     InputDelivery, InputDraft, InputIntent, InputMessage, InputPurpose, InputSubmissionTarget,
@@ -114,7 +114,7 @@ pub struct CancelReceipt {
     pub command_id: String,
     pub sequence: u64,
     pub revision: u64,
-    pub(crate) outcome: crate::exchange::command::CommandOutcome,
+    pub(crate) outcome: crate::session::command::CommandOutcome,
     pub input_control_revision: u64,
     pub input_control_operation_id: Option<String>,
     pub input_suspended: bool,
@@ -161,9 +161,9 @@ pub struct ActiveState {
     pub input: InputSnapshot,
     pub live_publication: PublicationBoundary,
     pub questions: forge_exchange::question::QuestionSnapshot,
-    pub artifact: Vec<crate::plan::ArtifactSummary>,
+    pub artifact: Vec<crate::session::planning::ArtifactSummary>,
     pub agent: AgentState,
-    pub observed_agents: Vec<crate::agent::ObservedAgent>,
+    pub observed_agents: Vec<crate::session::agents::ObservedAgent>,
     #[serde(default)]
     pub prompt_recall: bool,
     pub prompt_history: Option<Vec<crate::attachment::PromptDraft>>,
@@ -171,11 +171,11 @@ pub struct ActiveState {
 
 impl ActiveState {
     /// A paused task can coexist with an unrelated working chat turn.
-    pub fn task_status(&self) -> Option<crate::task::TaskStatus> {
+    pub fn task_status(&self) -> Option<crate::session::tasks::TaskStatus> {
         self.session
             .active_task
             .as_ref()
-            .map(crate::task::Task::status)
+            .map(crate::session::tasks::Task::status)
     }
 }
 
@@ -190,7 +190,7 @@ pub struct PublicationBoundary {
 
 #[derive(Debug, Deserialize)]
 pub struct AgentState {
-    pub summary: std::collections::HashMap<String, crate::broker::AgentSummary>,
+    pub summary: std::collections::HashMap<String, crate::protocol::input::AgentSummary>,
 }
 
 /// Submit a prompt from the composer, optionally retaining its document lifetime.
@@ -215,7 +215,7 @@ pub struct SubmitPrompt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<crate::provider::ServiceTier>,
+    pub service_tier: Option<crate::session::provider::ServiceTier>,
     #[serde(default, skip_serializing_if = "InputChoice::is_omitted")]
     pub context_window: InputChoice<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,7 +223,7 @@ pub struct SubmitPrompt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<super::RootTarget>,
     #[serde(rename = "_command", skip_serializing_if = "Option::is_none")]
-    pub command: Option<crate::command::CommandIdentity>,
+    pub command: Option<crate::session::receipts::CommandIdentity>,
 }
 
 impl SubmitPrompt {
@@ -293,16 +293,39 @@ impl RpcRequest for InterruptTurn {
 
 #[derive(Serialize, Deserialize)]
 pub struct InterruptReceipt {
-    pub(crate) outcome: crate::exchange::command::CommandOutcome,
+    pub(crate) outcome: crate::session::command::CommandOutcome,
 }
 
 impl InterruptReceipt {
     /// Identify an interrupt that had no eligible turn.
     pub fn no_work(&self) -> bool {
-        use crate::exchange::command::{CancellationOutcome, CommandOutcome};
+        use crate::session::command::{CancellationOutcome, CommandOutcome};
         matches!(
             self.outcome,
             CommandOutcome::Cancelled(CancellationOutcome::NoWork)
         )
     }
+}
+
+/// Project the latest exchange state when one exists, otherwise the agent's own lifecycle.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AgentSummaryState {
+    /// Preserve the identity's opening or closing state before its first assignment.
+    Agent(crate::session::agents::AgentState),
+    /// Show the most recent assignment's lifecycle.
+    Exchange(crate::session::ExchangeState),
+}
+
+/// Publish the latest assignment and cumulative tool usage for a managed child.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AgentSummary {
+    pub state: AgentSummaryState,
+    pub elapsed_ms: u64,
+    pub running_since_ms: Option<i64>,
+    pub tool_label: Option<String>,
+    pub run_tool_label: Option<String>,
+    pub target: Option<forge_provider_api::TurnAddress>,
+    pub exchange_count: usize,
+    pub latest_exchange_id: Option<String>,
 }

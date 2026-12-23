@@ -133,8 +133,11 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
     loop {
         let state = test.client.state(&test.session).await?;
         let status = state.task_status();
-        if status != Some(forge_harness::task::TaskStatus::Running) {
-            assert_eq!(status, Some(forge_harness::task::TaskStatus::Paused));
+        if status != Some(forge_harness::session::tasks::TaskStatus::Running) {
+            assert_eq!(
+                status,
+                Some(forge_harness::session::tasks::TaskStatus::Paused)
+            );
             break;
         }
         tokio::task::yield_now().await;
@@ -246,7 +249,7 @@ async fn unsupported_native_rewind_preserves_the_saved_conversation() -> Result<
     assert_eq!(saved[1].id, *latest);
     assert_eq!(
         saved[1].disposition(),
-        forge_harness::exchange::HistoryDisposition::Current
+        forge_harness::session::HistoryDisposition::Current
     );
     assert_eq!(
         store

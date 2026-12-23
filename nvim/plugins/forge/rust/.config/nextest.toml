@@ -32,7 +32,7 @@ session-storage = { max-threads = 2 }
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
 filter = """(package(=forge-git) & binary(=writer) & test(=directory_replacement_round_trips_through_selected_and_section_writes)) | \
-    (package(=forge-git-status) & binary(=status) & (test(=mixed_lfs_section_unstages_and_stages_whole_files) | \
+    (package(=forge-status) & binary(=status) & (test(=mixed_lfs_section_unstages_and_stages_whole_files) | \
         test(=displayed_group_selects_the_same_edits_from_each_row)))"""
 threads-required = "num-test-threads"
 
@@ -44,7 +44,7 @@ threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = '(package(=forge-harness-service) & binary(=service)) | (package(=forge-harness) & test(/^provider::bridge::tests::/))'
+filter = '(package(=forge-harness-service) & binary(=service)) | (package(=forge-harness) & test(/^session::provider::bridge::tests::/))'
 test-group = 'session-storage'
 
 # Every package's tests create temporary directories, so every test gets the per-run root.
@@ -78,7 +78,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Status writer suite: status actions stage, unstage and discard through Git, and these tests
 # check the result against real `git diff --cached` and `git show`.
 [[profile.default.overrides]]
-filter = "package(=forge-git-status) & (test(/^tests::/) | binary(=status))"
+filter = "package(=forge-status) & (test(/^tests::/) | binary(=status))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Spelling model suites: these tests decide corrections with the bundled model, built from the
@@ -99,7 +99,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # after every turn, which is how they verify rollback, resume and automatic checks. Each test
 # runs several such turns.
 [[profile.default.overrides]]
-filter = "package(forge-harness) & test(/^broker::/)"
+filter = "package(forge-harness) & test(/^(broker|session::state)::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # The service workflows and owner tests start the session runtime with its registry, SQLite
@@ -110,7 +110,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # threads, and the multi-request ones take up to two seconds.
 [[profile.default.overrides]]
 filter = """
-    (package(=forge-harness) & test(/^service::/)) | \
+    (package(=forge-harness) & test(/^harness::sessions::/)) | \
     (package(=forge-harness-service) & binary(=service) & (\
         test(=checks::check_deletion_preserves_other_definitions_and_rejects_stale_requests) | \
         test(=composer::composer_recall_seeks_one_draft_across_sessions) | \
@@ -124,7 +124,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # the backpressure scenario pushes ordered output past queue capacity while a successor
 # interrupts, because surviving that volume is what it verifies.
 [[profile.default.overrides]]
-filter = "package(forge-harness) & test(/^provider::session_execution::runtime::owner_conformance::/)"
+filter = "package(forge-harness) & test(/^session::provider::session_execution::runtime::owner_conformance::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Two real plan revisions share a file store. Only this workflow checks that refreshing

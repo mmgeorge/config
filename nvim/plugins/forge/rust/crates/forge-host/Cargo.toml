@@ -17,14 +17,13 @@ forge-github = { workspace = true }
 forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-providers = { workspace = true }
-forge-github-review = { workspace = true }
-forge-github-issues = { workspace = true }
+forge-github-documents = { workspace = true }
 forge-walkthrough = { workspace = true }
 forge-source-view = { workspace = true }
 forge-syntax = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-markdown = { workspace = true }
-forge-git-status = { workspace = true }
+forge-status = { workspace = true }
 forge-spelling = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

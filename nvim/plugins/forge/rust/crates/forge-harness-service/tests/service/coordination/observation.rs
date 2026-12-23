@@ -1,12 +1,12 @@
 //! Keep an unfinished native item independent of a completed retry and subsequent work.
 use super::*;
 use crate::plan_review::submit_plan;
+use forge_exchange::turn::ToolState;
 use forge_harness::{
-    exchange::Exchange,
     protocol::{SessionCommand, configuration::ConfigureSession, plan::ExecuteSelection},
     session::ApprovalMode,
-    task::{TaskKind, TaskStatus},
-    turn::ToolState,
+    session::Exchange,
+    session::tasks::{TaskKind, TaskStatus},
 };
 use forge_provider_api::{
     InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion,

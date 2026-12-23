@@ -2,12 +2,11 @@
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    exchange::{ExchangeState, HistoryDisposition},
     protocol::{
         input::GetInput,
         session::{ForkSession, ListSessions, RenameSession, ResumeSession, SessionSnapshot},
     },
-    session::SessionStore,
+    session::{ExchangeState, HistoryDisposition},
 };
 use std::time::Duration;
 

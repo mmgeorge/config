@@ -2,8 +2,8 @@ use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
 use forge_diff::ChunkLimits;
-use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
 use forge_diff::DiffVisibility;
+use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
 use forge_diff_view::saved_projection::{
     SavedDiffProjection, SavedDiffProjectionError, SavedDiffTarget, SavedPatchPresentation,
 };
@@ -159,9 +159,11 @@ async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
     assert_eq!(hunk.metadata.gutter[0].chunk[2].text.trim(), "20");
     assert_eq!(hunk.metadata.source_lines[0].line, 20);
     assert!(hunk.metadata.gutter.iter().any(|gutter| {
-        gutter.position.row == 0 && gutter.chunk.iter().any(|chunk| {
-            chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Old"
-        })
+        gutter.position.row == 0
+            && gutter
+                .chunk
+                .iter()
+                .any(|chunk| chunk.capture == "ForgeInlineRemovedText" && chunk.text == "Old")
     }));
     let text = hunk.text.row(0).unwrap();
     for (capture, expected) in [
@@ -169,11 +171,15 @@ async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
         ("@property.json", "\"title\""),
         ("@string.json", "\"New title\""),
     ] {
-        assert!(hunk.metadata.visible_decoration.iter().any(|decoration| {
-            let range = &decoration.range;
-            range.start.row == 0 && decoration.capture == capture
-                && &text[range.start.column..range.end.column] == expected
-        }), "missing {capture} for {expected}");
+        assert!(
+            hunk.metadata.visible_decoration.iter().any(|decoration| {
+                let range = &decoration.range;
+                range.start.row == 0
+                    && decoration.capture == capture
+                    && &text[range.start.column..range.end.column] == expected
+            }),
+            "missing {capture} for {expected}"
+        );
     }
 }
 
@@ -402,7 +408,10 @@ fn pair(before: &str, after: &str) -> DocumentPair<forge_syntax::source::SourceV
     )
 }
 
-fn captured(text: String, source: DocumentPair<forge_syntax::source::SourceVersion>) -> SavedDiffSource {
+fn captured(
+    text: String,
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
+) -> SavedDiffSource {
     SavedDiffSource {
         text: Arc::new(text),
         file: vec![SavedFileSource {
@@ -423,4 +432,11 @@ fn rows(model: &SavedDiffProjection) -> String {
         .flat_map(|block| block.text.wire_rows())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn duplicate_saved_path_has_no_unique_key() {
+    let files = ["first", "second"].map(|old| (old.into(), "notes".into(), pair("a", "b")));
+    let saved = SavedDiffProjection::from_pairs(files.into(), false);
+    assert_eq!(saved.key_for_path("notes"), None);
 }

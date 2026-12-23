@@ -2,7 +2,7 @@ local M = {}
 local ask_model = require("forge.views.harness.ask_model")
 local display_text = require("forge.render.display_text")
 local winbar = require("forge.shared.winbar")
-local model_options = require("forge.views.harness.model_options")
+local model_options = require("forge.shared.prompt.model_options")
 local model_status = require("forge.render.harness.model_status")
 local prompt = require("forge.shared.prompt")
 

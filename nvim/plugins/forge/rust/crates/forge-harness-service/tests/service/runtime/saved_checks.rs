@@ -8,10 +8,10 @@ use forge_checks::{
 };
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    checks::{CheckRun, CheckState, CommandCheck},
-    session::{HarnessSession, SessionStore},
-    storage::SqliteStore,
-    timeline::TimelineOwner,
+    history::SqliteStore,
+    session::HarnessSession,
+    session::checks::{CheckRun, CheckState, CommandCheck},
+    session::updates::TimelineOwner,
 };
 use forge_provider_api::session::PromptRequest;
 use forge_test::provider::query_tool;

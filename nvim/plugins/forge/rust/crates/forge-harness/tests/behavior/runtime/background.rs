@@ -1,19 +1,27 @@
 use forge_buffer::identity::{DocumentId, ViewId};
 use forge_git::store::RepositoryStore;
-use forge_harness::buffer::session::PresentationRequest;
 use forge_harness::error::{Context, Result};
 use forge_harness::generation::{
     BackgroundContext, BackgroundManager, BackgroundPresentation, BackgroundRequest,
     BackgroundTimelineRequest, TextGenerationConfig,
 };
+use forge_harness::session::presentation::session::PresentationRequest;
 use std::sync::Arc;
 
 /// Reject model output that could select a different namespace or filesystem path.
 #[test]
 fn worktree_branch_generation_accepts_only_two_words() -> Result<()> {
-    let purpose = forge_harness::provider::TextGeneration::WorktreeBranch;
+    let purpose = forge_harness::session::provider::TextGeneration::WorktreeBranch;
     assert_eq!(purpose.validate(" Garden-Watering\n")?, "garden-watering");
-    for invalid in ["../orchard", "team/pear-crop", "fruit", "a-b-c", "a-b\nc-d", "-b", "a-1"] {
+    for invalid in [
+        "../orchard",
+        "team/pear-crop",
+        "fruit",
+        "a-b-c",
+        "a-b\nc-d",
+        "-b",
+        "a-1",
+    ] {
         assert!(purpose.validate(invalid).is_err(), "{invalid:?}");
     }
     Ok(())
@@ -27,10 +35,10 @@ async fn background_request(
 ) -> Result<BackgroundRequest> {
     Ok(BackgroundRequest {
         cancellation: forge_harness::generation::CancellationToken::new(),
-        purpose: forge_harness::provider::TextGeneration::CommitMessage,
+        purpose: forge_harness::session::provider::TextGeneration::CommitMessage,
         config: TextGenerationConfig {
             data_root: root.join("data"),
-            provider: forge_harness::provider::ProviderLaunch {
+            provider: forge_harness::session::provider::ProviderLaunch {
                 kind: forge_test::provider::catalog()
                     .nonselectable_id()
                     .context("missing mock provider")?,
@@ -59,8 +67,18 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
     std::fs::create_dir_all(&workspace)?;
     forge_git::test_support::init_repository(&workspace);
     let repositories = Arc::new(RepositoryStore::default());
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    let diff = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax.clone(),
+        syntax.pool(),
+        1,
+    );
     let manager = || {
         BackgroundManager::new(
             forge_test::provider::catalog(),

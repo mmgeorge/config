@@ -1,5 +1,5 @@
 //! Correlate editor callbacks with an outstanding LSP request.
-pub use crate::tools::lsp::Reply;
+pub use crate::session::tools::lsp::Reply;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

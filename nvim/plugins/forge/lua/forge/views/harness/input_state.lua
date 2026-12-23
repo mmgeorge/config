@@ -468,7 +468,7 @@ function M.retry(state, entry)
     return
   end
   local compact = entry.purpose and entry.purpose.kind == "compact"
-  if not compact and require("forge.views.harness.slash_command").parse(entry.text).name then
+  if not compact and require("forge.shared.prompt.slash_command").parse(entry.text).name then
     notifications.warn("Edit this queued draft before sending it as a prompt.", "Harness messages")
     return
   end

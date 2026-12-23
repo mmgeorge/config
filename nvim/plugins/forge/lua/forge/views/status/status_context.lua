@@ -436,7 +436,7 @@ function M.attach(options)
         elapsed_us = math.floor((vim.uv.hrtime() - lookup_started) / 1000), ok = result.ok })
       if result.ok and owner.pr_view and owner.pr_view.active and pr and pr.snapshot
         and owner.pr_view.number == pr.number then
-        require("forge.review_document").refresh_snapshot(owner.pr_view, pr.snapshot)
+        require("forge.views.review.document").refresh_snapshot(owner.pr_view, pr.snapshot)
       end
       if result.error then notifications.error("Status pull request lookup failed: " .. tostring(result.error)) end
       publish()

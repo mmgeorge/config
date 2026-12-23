@@ -1,4 +1,4 @@
-local comments = require("forge.draft_comments")
+local comments = require("forge.views.review.draft_comments")
 local discussions = require("forge.shared.inline_thread")
 local diff_selection = require("forge.shared.diff_selection")
 local review_threads = require("forge.shared.review_threads")

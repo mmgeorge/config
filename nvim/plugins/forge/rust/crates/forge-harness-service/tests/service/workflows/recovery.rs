@@ -4,8 +4,8 @@ use crate::initialize;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::{
-    exchange::HistoryDisposition,
     protocol::session::{ForkSession, NewSessionRequest, SessionPreviewRequest},
+    session::HistoryDisposition,
 };
 use forge_test::provider::step;
 
@@ -368,7 +368,7 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
     let state = test.client.state(&test.session).await?;
     assert_eq!(
         state.task_status(),
-        Some(forge_harness::task::TaskStatus::Paused),
+        Some(forge_harness::session::tasks::TaskStatus::Paused),
         "{state:?}"
     );
     crate::history::undo(&mut test.client, &test.session, &exchanges[1].id, current).await?;
@@ -462,7 +462,12 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     assert!(
         test.client
             .service
-            .dispatch(Some(test.session.clone()), request, &sink)
+            .dispatch(
+                Some(test.session.clone()),
+                forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
+                request,
+                &sink
+            )
             .await
             .is_err()
     );

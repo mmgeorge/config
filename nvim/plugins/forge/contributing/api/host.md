@@ -12,7 +12,7 @@ Negotiate the client/host protocol and initialize host-owned storage paths.
 - **Input:** protocol_version plus optional recovery_directory, status_ignored_directory, and git_config_cache_path.
 - **Result and effects:** Returns the negotiated version and startup/cache information.
 - **Boundary:** A version mismatch prevents feature dispatch.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/host.rs`](../../rust/src/host.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`. Recovery: `none`.
 
@@ -47,7 +47,7 @@ Stop accepting work and drain the shared host.
 - **Input:** An empty parameter object.
 - **Result and effects:** Returns shutdown acknowledgement after the host's shutdown path settles.
 - **Boundary:** A lost connection does not establish the outcome of an unfinished mutation.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/host.rs`](../../rust/src/host.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`. Recovery: `none`.
 
@@ -71,7 +71,7 @@ Set whether tracing is enabled.
 - **Input:** enabled, with optional default_only for initial defaults.
 - **Result and effects:** Persists/applies trace configuration and returns status.
 - **Boundary:** default_only must not overwrite an established preference.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
 
@@ -94,7 +94,7 @@ With the runtime data directory `/tmp/forge`, a successful example is:
 {"id":3,"result":{"enabled":true,"configured":true,"path":"/tmp/forge/harness-trace.jsonl"}}
 ```
 
-[The trace control regression](../../rust/crates/forge-harness/src/service.rs) exercises this operation while a provider owns the session broker. [`shared::trace`](../../rust/crates/forge-harness/src/service/shared.rs) owns its decoding and response.
+[The trace control regression](../../rust/crates/forge-harness/src/harness/sessions.rs) exercises this operation while a provider owns the session broker. [`shared::trace`](../../rust/crates/forge-harness/src/harness/sessions/shared.rs) owns its decoding and response.
 
 ## `host.trace.status`
 
@@ -104,7 +104,7 @@ Read tracing status and the selected log information.
 - **Input:** No mutation fields.
 - **Result and effects:** Returns current trace configuration/status.
 - **Boundary:** Reading status does not enable tracing.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/service.rs`](../../rust/crates/forge-harness/src/service.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
@@ -122,7 +122,7 @@ For an unconfigured runtime rooted at `/tmp/forge`:
 {"id":4,"result":{"enabled":false,"configured":false,"path":"/tmp/forge/harness-trace.jsonl"}}
 ```
 
-The [shared-runtime regression](../../rust/crates/forge-harness/src/service.rs) checks this read without an interactive session. The [trace handler](../../rust/crates/forge-harness/src/service/shared.rs) also validates explicit context.
+The [shared-runtime regression](../../rust/crates/forge-harness/src/harness/sessions.rs) checks this read without an interactive session. The [trace handler](../../rust/crates/forge-harness/src/harness/sessions/shared.rs) also validates explicit context.
 
 ## `host.transport.consumed`
 
@@ -132,7 +132,7 @@ Return receive credit for data already processed by Lua.
 - **Input:** Cumulative bytes and frames counters.
 - **Result and effects:** Updates outbound flow control without a normal feature result.
 - **Boundary:** Counters belong to the current connection and cannot be reused after replacement.
-- **Inspected source:** [`nvim/plugins/forge/rust/src/host.rs`](../../rust/src/host.rs).
+- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `none`.
 
@@ -149,4 +149,4 @@ This frame has **no response or progress event**. The Lua transport owns it and 
 {"id":0,"method":"host.transport.consumed","params":{"bytes":0,"frames":0}}
 ```
 
-[Receive-credit validation](../../rust/crates/forge-protocol/src/credit.rs) verifies exact prefixes; a client grants the real handshake byte count before shutdown. The [host reader](../../rust/src/host.rs) intercepts this frame even while ordinary requests drain.
+[Receive-credit validation](../../rust/crates/forge-protocol/src/credit.rs) verifies exact prefixes; a client grants the real handshake byte count before shutdown. The [host reader](../../rust/crates/forge-host/src/connection.rs) intercepts this frame even while ordinary requests drain.

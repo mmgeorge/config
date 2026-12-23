@@ -3,9 +3,7 @@ use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::protocol::settings::{GetSettings, UpdateSettings};
 use forge_harness::settings::{PortableSettings, SettingScope};
-use forge_harness::{
-    exchange::ExchangeState, protocol::session::NewSessionRequest, session::SessionStore,
-};
+use forge_harness::{protocol::session::NewSessionRequest, session::ExchangeState};
 use forge_provider_api::testing::{TestMessageContent, TestPromptStep, TestToolEvent};
 use forge_test::provider::step::{barrier, commentary, response};
 
@@ -95,7 +93,7 @@ async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instance() -> Result<()> {
-    use forge_harness::provider::mock_response::MockResponseCommand;
+    use forge_harness::session::provider::mock_response::MockResponseCommand;
 
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::Test::new().provider(providers).await?;
@@ -130,79 +128,138 @@ async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instan
 }
 
 #[tokio::test(start_paused = true)]
-async fn shared_binding_loss_preserves_partial_history_and_dispatches_queued_input_once() -> Result<()> {
+async fn shared_binding_loss_preserves_partial_history_and_dispatches_queued_input_once()
+-> Result<()> {
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::Test::new().provider(providers).await?;
     let session = &test.session;
     let client = &mut test.client;
     let first = instances.recv().await.context("missing shared instance")?;
-    let sibling = client.rpc(Some(session), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(session), NewSessionRequest::default())
+        .await?;
     let sibling = sibling.session.id.as_str();
-    client.provider(sibling)
+    client
+        .provider(sibling)
         .turn([commentary("Found two seed trays"), barrier("inventory")])
         .await?;
-    client.submit(sibling, "inventory", "Count the seed trays").await?;
+    client
+        .submit(sibling, "inventory", "Count the seed trays")
+        .await?;
     client.wait(sibling, "inventory").await?;
-    client.queue(sibling, "catalog", "Catalog the envelopes").await?;
+    client
+        .queue(sibling, "catalog", "Catalog the envelopes")
+        .await?;
     let before = saved_conversation(&test.store, sibling)?;
-    assert!(instances.try_recv().is_err(), "sessions must share the original instance");
+    assert!(
+        instances.try_recv().is_err(),
+        "sessions must share the original instance"
+    );
 
     trigger_binding_loss(client, session).await?;
-    client.submit(session, "after", "Read the next label").await?;
+    client
+        .submit(session, "after", "Read the next label")
+        .await?;
     let next = instances.recv().await.context("no replacement")?;
     // Let the paused runtime drive the handoff timers before polling persistent history.
     client.wait_for_idle_event().await?;
     client.wait_for_idle_event().await?;
     let sibling_history = settled(&test.store, sibling, 2).await?;
     assert_eq!(sibling_history[0].state(), ExchangeState::Interrupted);
-    assert_eq!(sibling_history[0].input_message_id.as_deref(), Some("inventory"));
+    assert_eq!(
+        sibling_history[0].input_message_id.as_deref(),
+        Some("inventory")
+    );
     assert!(
-        sibling_history[0].turn.iter().flat_map(|turn| turn.messages())
+        sibling_history[0]
+            .turn
+            .iter()
+            .flat_map(|turn| turn.messages())
             .any(|message| message.text() == "Found two seed trays")
     );
     assert_eq!(sibling_history[1].state(), ExchangeState::Complete);
-    assert_eq!(sibling_history[1].input_message_id.as_deref(), Some("catalog"));
+    assert_eq!(
+        sibling_history[1].input_message_id.as_deref(),
+        Some("catalog")
+    );
     assert_eq!(saved_conversation(&test.store, sibling)?, before);
-    assert_eq!(settled(&test.store, session, 2).await?[1].state(), ExchangeState::Complete);
+    assert_eq!(
+        settled(&test.store, session, 2).await?[1].state(),
+        ExchangeState::Complete
+    );
     assert!(!first.instance_healthy());
     assert!(next.instance_healthy());
-    assert!(instances.try_recv().is_err(), "both sessions must reuse the replacement");
+    assert!(
+        instances.try_recv().is_err(),
+        "both sessions must reuse the replacement"
+    );
     test.shutdown().await
 }
 
 #[tokio::test]
-async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_binding() -> Result<()> {
-    use forge_harness::{protocol::session::StopSession, provider::mock_response::MockResponseCommand};
+async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_binding()
+-> Result<()> {
+    use forge_harness::{
+        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
+    };
 
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::Test::new().provider(providers).await?;
     let session = &test.session;
     let client = &mut test.client;
     instances.recv().await.context("missing shared instance")?;
-    let sibling = client.rpc(Some(session), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(session), NewSessionRequest::default())
+        .await?;
     let sibling = sibling.session.id.as_str();
-    client.submit(sibling, "before", "List the spring seeds").await?;
+    client
+        .submit(sibling, "before", "List the spring seeds")
+        .await?;
     settled(&test.store, sibling, 1).await?;
     let before = saved_conversation(&test.store, sibling)?;
-    assert!(instances.try_recv().is_err(), "sessions must share the original instance");
-    client.rpc(Some(session), MockResponseCommand::FailClose).await?;
+    assert!(
+        instances.try_recv().is_err(),
+        "sessions must share the original instance"
+    );
+    client
+        .rpc(Some(session), MockResponseCommand::FailClose)
+        .await?;
     let stopped = client.rpc(Some(session), StopSession {}).await?;
     assert_eq!(stopped.stopped, session.as_str());
 
-    instances.recv().await.context("idle sibling did not initiate replacement")?;
-    client.submit(sibling, "after", "List the autumn seeds").await?;
-    assert_eq!(settled(&test.store, sibling, 2).await?[1].state(), ExchangeState::Complete);
+    instances
+        .recv()
+        .await
+        .context("idle sibling did not initiate replacement")?;
+    client
+        .submit(sibling, "after", "List the autumn seeds")
+        .await?;
+    assert_eq!(
+        settled(&test.store, sibling, 2).await?[1].state(),
+        ExchangeState::Complete
+    );
     assert_eq!(saved_conversation(&test.store, sibling)?, before);
     assert_eq!(client.rpc(Some(session), StopSession {}).await?, stopped);
-    assert!(instances.try_recv().is_err(), "only the idle sibling should reattach");
+    assert!(
+        instances.try_recv().is_err(),
+        "only the idle sibling should reattach"
+    );
     test.shutdown().await
 }
 
 #[tokio::test]
-async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_open() -> Result<()> {
-    use forge_harness::{protocol::session::StopSession, provider::mock_response::MockResponseCommand};
-    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, registry::ProviderPurpose};
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_open() -> Result<()>
+{
+    use forge_harness::{
+        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
+    };
+    use forge_provider_api::{
+        ProviderError, ProviderFailureKind, ProviderOperation, registry::ProviderPurpose,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     let providers = crate::MockProvider::default();
     let launches = Arc::new(AtomicUsize::new(0));
@@ -218,26 +275,37 @@ async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_
     });
     let mut test = forge_test::Test::new().provider(providers).await?;
     let client = &mut test.client;
-    let sibling = client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(&test.session), NewSessionRequest::default())
+        .await?;
     let sibling = sibling.session.id.as_str();
     client.hold_turn(sibling).await?;
     let before = saved_conversation(&test.store, sibling)?;
-    client.rpc(Some(&test.session), MockResponseCommand::FailClose).await?;
+    client
+        .rpc(Some(&test.session), MockResponseCommand::FailClose)
+        .await?;
     client.rpc(Some(&test.session), StopSession {}).await?;
 
-    client.wait_for_event::<super::ProviderNotice>(|name, notice| {
-        name == "provider_event" && notice.code.as_deref() == Some("provider_restart_failed")
-    }).await?;
-    assert_eq!(settled(&test.store, sibling, 1).await?[0].state(), ExchangeState::Interrupted);
+    client
+        .wait_for_event::<super::ProviderNotice>(|name, notice| {
+            name == "provider_event" && notice.code.as_deref() == Some("provider_restart_failed")
+        })
+        .await?;
+    assert_eq!(
+        settled(&test.store, sibling, 1).await?[0].state(),
+        ExchangeState::Interrupted
+    );
     assert_eq!(saved_conversation(&test.store, sibling)?, before);
     assert_eq!(launches.load(Ordering::Acquire), 2);
     test.shutdown().await
 }
 
 async fn trigger_binding_loss(client: &mut super::Client, session: &str) -> Result<()> {
-    use forge_harness::provider::mock_response::MockResponseCommand;
+    use forge_harness::session::provider::mock_response::MockResponseCommand;
 
-    client.rpc(Some(session), MockResponseCommand::FailClose).await?;
+    client
+        .rpc(Some(session), MockResponseCommand::FailClose)
+        .await?;
     client.provider(session).hold_interrupt().await?;
     client.hold_turn(session).await?;
     client.stop(session, "cancel-held-turn").await?;
@@ -248,8 +316,12 @@ async fn trigger_binding_loss(client: &mut super::Client, session: &str) -> Resu
     Ok(())
 }
 
-fn saved_conversation(store: &forge_harness::storage::SqliteStore, session: &str) -> Result<String> {
-    store.load_session(session)?
+fn saved_conversation(
+    store: &forge_harness::history::SqliteStore,
+    session: &str,
+) -> Result<String> {
+    store
+        .load_session(session)?
         .context("missing saved session")?
         .provider_session_id
         .context("missing native conversation")
@@ -257,7 +329,9 @@ fn saved_conversation(store: &forge_harness::storage::SqliteStore, session: &str
 
 fn tracked_shared_provider() -> (
     crate::MockProvider,
-    tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<dyn forge_provider_api::provider::Provider>>,
+    tokio::sync::mpsc::UnboundedReceiver<
+        std::sync::Arc<dyn forge_provider_api::provider::Provider>,
+    >,
 ) {
     use forge_provider_api::registry::ProviderPurpose;
 
@@ -274,7 +348,8 @@ fn tracked_shared_provider() -> (
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_deadline() -> Result<()> {
+async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_deadline() -> Result<()>
+{
     let (mut test, sending) = super::dispatch::dispatch(false)?.start().await?;
     let session = &test.session;
     let client = &mut test.client;
@@ -282,7 +357,9 @@ async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_dead
     let notice = tokio::time::timeout(Duration::from_secs(21), next_interrupt_notice(client)).await;
     assert!(notice.is_err(), "{notice:?}");
     assert!(sending.release.send(Ok(())).is_ok());
-    client.submit(session, "next", "Read the label again").await?;
+    client
+        .submit(session, "next", "Read the label again")
+        .await?;
     let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
@@ -727,25 +804,37 @@ async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Resu
 }
 
 #[tokio::test]
-async fn shared_binding_loss_does_not_resubmit_a_dispatched_prompt_without_a_receipt() -> Result<()> {
-    use forge_harness::{protocol::session::StopSession, provider::mock_response::MockResponseCommand};
+async fn shared_binding_loss_does_not_resubmit_a_dispatched_prompt_without_a_receipt() -> Result<()>
+{
+    use forge_harness::{
+        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
+    };
 
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::Test::new().provider(providers).await?;
     let client = &mut test.client;
     instances.recv().await.context("missing shared instance")?;
-    let sibling = client.rpc(Some(&test.session), NewSessionRequest::default()).await?;
+    let sibling = client
+        .rpc(Some(&test.session), NewSessionRequest::default())
+        .await?;
     let sibling = sibling.session.id.as_str();
-    client.provider(sibling)
+    client
+        .provider(sibling)
         .acknowledge_after_response([barrier("dispatched")])
         .await?;
-    client.submit(sibling, "transfer", "Move the potted fern").await?;
+    client
+        .submit(sibling, "transfer", "Move the potted fern")
+        .await?;
     client.wait(sibling, "dispatched").await?;
-    client.rpc(Some(&test.session), MockResponseCommand::FailClose).await?;
+    client
+        .rpc(Some(&test.session), MockResponseCommand::FailClose)
+        .await?;
     client.rpc(Some(&test.session), StopSession {}).await?;
 
     instances.recv().await.context("missing replacement")?;
-    client.submit(sibling, "inspect", "Inspect the shelf").await?;
+    client
+        .submit(sibling, "inspect", "Inspect the shelf")
+        .await?;
     let history = settled(&test.store, sibling, 2).await?;
     assert_eq!(history[0].state(), ExchangeState::Interrupted);
     assert_eq!(history[0].input_message_id.as_deref(), Some("transfer"));

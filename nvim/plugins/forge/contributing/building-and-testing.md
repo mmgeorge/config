@@ -15,7 +15,7 @@ cargo build --profile dev --locked --bin forge
 
 Workspace test discovery can select a different binary artifact for the same output path. On Windows, Cargo can replace the hard link at `target/debug/forge.exe` even when nextest reports no compilation. Finish Rust discovery and tests before the final host build when possible. If a later check switches the executable, use the build command above to restore the development artifact. Cargo can reuse the compiled binary when the sources and build inputs are unchanged.
 
-The development profile optimizes `forge-git-status` because the interactive host
+The development profile optimizes `forge-status` because the interactive host
 runs prediction and projection once per affected heading. Other workspace
 crates keep the workspace's development settings.
 

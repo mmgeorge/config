@@ -129,7 +129,7 @@ submitted_layer! {
     sandbox_override: bool,
     clear_sandbox_override: bool,
     shell: session::CheckShell,
-    check_timing: crate::checks::CheckTiming,
+    check_timing: crate::session::checks::CheckTiming,
     automatic_checks: bool,
     check_editing: bool,
     tui_test: bool,

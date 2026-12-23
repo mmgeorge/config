@@ -1,12 +1,9 @@
 use forge_harness::error::Result;
-use forge_harness::{
-    plan::{
-        PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet, PlanReview,
-        PlanState,
-        state_machine::{PlanEvent, PlanStateMachine},
-    },
-    session::{ApprovalMode, ResolutionSource},
+use forge_harness::session::planning::{
+    PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet, PlanReview, PlanState,
+    state_machine::{PlanEvent, PlanStateMachine},
 };
+use forge_harness::session::{ApprovalMode, ResolutionSource};
 
 #[test]
 fn rejected_event_leaves_the_clock_and_pending_question_unchanged() -> Result<()> {

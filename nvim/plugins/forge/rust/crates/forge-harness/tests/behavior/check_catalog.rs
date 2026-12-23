@@ -2,11 +2,9 @@ use forge_checks::{
     ChangeInventory,
     explicit::{Invocation, Operation, Selector},
 };
+use forge_harness::Harness;
 use forge_harness::error::Result;
-use forge_harness::{
-    Harness,
-    checks::{Builtin, CheckSelection, Definition, RunRequest},
-};
+use forge_harness::session::checks::{Builtin, CheckSelection, Definition, RunRequest};
 
 #[test]
 fn cargo_checks_admit_package_scope_without_widening_file_requests() -> Result<()> {
@@ -37,9 +35,11 @@ fn cargo_checks_admit_package_scope_without_widening_file_requests() -> Result<(
             CheckSelection::Explicit { invocation } if invocation.select == package
         ));
         assert!(
-            select(Selector::File(forge_checks::explicit::FileSelection::Single {
-                path: "src/lib.rs".into()
-            }))
+            select(Selector::File(
+                forge_checks::explicit::FileSelection::Single {
+                    path: "src/lib.rs".into()
+                }
+            ))
             .is_err()
         );
     }

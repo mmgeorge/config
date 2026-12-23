@@ -115,9 +115,12 @@ pub fn workspace_line_counts(exchange: &Exchange) -> Option<(u64, u64)> {
     let native_changes = exchange.tools().filter_map(|(turn, tool)| {
         (successful_file_change(tool)
             && !host_items.contains(&(&turn.provider().scope, tool.id.as_str())))
-            .then_some(&tool.change)
+        .then_some(&tool.change)
     });
-    let host_changes = exchange.host_file_changes.iter().map(|effect| &effect.changes);
+    let host_changes = exchange
+        .host_file_changes
+        .iter()
+        .map(|effect| &effect.changes);
     native_changes
         .chain(host_changes)
         .try_fold((0, 0), add_workspace_lines)
@@ -401,4 +404,12 @@ fn render_projection(output: &mut String, projection: FileProjection) {
         output.push_str(&hunk);
         output.push('\n');
     }
+}
+
+/// Resolved Git revisions staged in memory until the exchange settlement transaction commits.
+#[derive(Clone, Debug)]
+pub struct PinnedDiffRevisions {
+    pub exchange_id: String,
+    pub stream_id: String,
+    pub revisions: std::collections::BTreeMap<String, String>,
 }

@@ -1,4 +1,7 @@
 local Approval = {}
+local client = require("forge.client")
+local rpc = require("forge.rpc")
+local notifications = require("forge.infra.notifications")
 
 local config = require("forge.infra.config")
 local picker = require("forge.views.picker")
@@ -285,6 +288,119 @@ end
 ---Release an approval picker left in another tab so the new tab can present its own.
 function Approval.leave_tab()
   if active and active.tab ~= vim.api.nvim_get_current_tabpage() then Approval.close(active) end
+end
+
+function Approval.remove_pending(state, approval_id)
+  for index, approval in ipairs(state.approval or {}) do
+    if approval.request_id == approval_id then
+      table.remove(state.approval, index)
+      return true
+    end
+  end
+  return false
+end
+
+---@param state table
+function Approval.reconcile(state, forget_held_popup)
+  if #(state.approval or {}) == 0 then forget_held_popup(state, "approval") end
+  if state.dismissed_approval_id and not vim.iter(state.approval or {}):any(function(approval)
+    return approval.request_id == state.dismissed_approval_id
+  end) then state.dismissed_approval_id = nil end
+  local instance = state.approval_instance
+  if not instance or instance.host.current() then return end
+  Approval.close(instance)
+  state.approval_instance = nil
+  state.approval_open = false
+
+end
+
+---Show the first pending approval when its session owns the view.
+---
+---The view's windows may be gone, for example after `:tabclose` while the session kept its
+---event subscription. Presentation then waits: the flags stay clear, so reopening the view
+---presents the approval through `activate_snapshot`.
+---@param reopen? boolean
+---@param state ForgeHarnessPresentationState
+function Approval.present(state, reopen, view)
+  local request = state.approval and state.approval[1]
+  if state.approval_open or not request or not state.session or not view.owns_focus(state) then return end
+  if not reopen and state.dismissed_approval_id == request.request_id then return end
+  local id, epoch, generation = state.session.id, state.runtime_epoch, client.host_get_generation()
+  local function current()
+    return state.session ~= nil and state.session.id == id and state.runtime_epoch == epoch
+      and client.host_get_generation() == generation
+      and vim.iter(state.approval or {}):any(function(pending) return pending.request_id == request.request_id end)
+  end
+  local function retry()
+    if current() then Approval.present(state, reopen, view) end
+  end
+  if view.hold_while_typing(state, "approval", retry) then return end
+  if picker.is_open() then picker.when_idle(retry) return end
+  local host = view.picker_host(state)
+  local owner = type(request.execution_owner) == "table" and request.execution_owner or nil
+  local child_id = owner and owner.agent_id ~= (state.session.primary_agent_id or (state.session.id .. ":agent:primary"))
+    and owner.agent_id or nil
+  local owner_label = "Session " .. (state.session.name or id)
+  if child_id then
+    local run = vim.iter((state.agent and state.agent.run) or {}):find(function(candidate) return candidate.id == child_id end)
+    local name = run and (run.task_name or run.nickname or run.definition) or child_id
+    local provider = request.provider
+    owner_label = owner_label .. " · Agent " .. name .. (provider and (" · " .. provider) or "")
+  end
+  local approval_host = {
+    owner_label = owner_label,
+    current = current,
+    interrupt = function()
+      if not child_id then view.interrupt(state) end
+    end,
+    transcript_win = state.transcript_win,
+    window_list = host.window_list,
+    control_win = host.control_win,
+    resolve = function(approval_id, answer_list, callback)
+      if not current() then return end
+      rpc.active.approval_resolve(id, {
+        approval_id = approval_id,
+        answer_list = answer_list,
+      }, function(_, request_error)
+        if request_error then
+          notifications.error(request_error, "Harness approval")
+          view.synchronize(nil, state)
+          callback(false)
+          return
+        end
+        callback(true)
+      end)
+    end,
+    ---@param reason? "user"|"programmatic"
+    closed = function(reason)
+      state.approval_open = false
+
+      local still_pending = current()
+      if not still_pending then state.approval_instance = nil end
+      if reason == "user" then
+        -- Only the user's own close hides the approval until they reopen it.
+        state.dismissed_approval_id = still_pending and request.request_id or nil
+      elseif still_pending then
+        -- Another picker replaced the popup, so the approval returns once no picker is open.
+        vim.schedule(function()
+          picker.when_idle(function() Approval.present(state, false, view) end)
+        end)
+      end
+      view.refresh(state)
+    end,
+  }
+  local previous = state.approval_instance
+  if previous and not previous.host.current() then previous = nil end
+  local opened, instance = pcall(Approval.open, request, approval_host, previous)
+  if not opened then
+    notifications.error("Cannot show the Harness approval: " .. tostring(instance), "Harness approval")
+    return
+  end
+  if not instance then return end
+  state.approval_instance = instance
+  state.dismissed_approval_id = nil
+  state.approval_open = true
+
 end
 
 return Approval

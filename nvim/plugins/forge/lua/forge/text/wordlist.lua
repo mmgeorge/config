@@ -9,7 +9,7 @@ local publishing={}
 local publication_sequence=0
 local merged={}
 
-M.default_path=vim.fs.joinpath(user_config.spell,"en-US.txt")
+M.default_path=user_config.spell_wordlist
 M.programming_path=vim.fs.joinpath(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(directory))),"spell","programming.en-US.txt")
 
 local function path_key(path)

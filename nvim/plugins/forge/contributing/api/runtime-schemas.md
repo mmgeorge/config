@@ -23,7 +23,7 @@ The selected destination requires both its parent exchange and opaque agent ID.
 
 ## InitializeRequest
 
-Source: [broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Represents initialization state supplied by the Neovim client.
@@ -58,7 +58,7 @@ pub struct InitializeRequest {
 
 ## BrokerSnapshot
 
-Source: [broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Represents the complete client-visible state for one active session.
@@ -116,7 +116,7 @@ and changes waiting for startup.
 
 ## AgentSnapshot
 
-Source: [broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Retains reusable child identities and their durable timelines inside one root.
@@ -131,7 +131,7 @@ pub struct AgentSnapshot {
 
 ## SessionPreview
 
-Source: [broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Saved timeline rows for the session picker.
@@ -144,7 +144,7 @@ pub struct SessionPreview {
 
 ## ActiveElicitation
 
-Source: [broker/mod.rs](../../rust/crates/forge-harness/src/broker/mod.rs).
+Source: [session/state/mod.rs](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
 ```rust
 /// Represents the durable owner and question state presented by the Harness question UI.
@@ -159,7 +159,7 @@ pub struct ActiveElicitation {
 
 ## PlanChoice
 
-Source: [broker/observation/saved.rs](../../rust/crates/forge-harness/src/broker/observation/saved.rs).
+Source: [session/state/observation/saved.rs](../../rust/crates/forge-harness/src/session/state/observation/saved.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -191,7 +191,7 @@ pub struct ActiveWait {
 
 ## ActiveTask
 
-Source: [task/active.rs](../../rust/crates/forge-harness/src/task/active.rs).
+Source: [session/tasks/active.rs](../../rust/crates/forge-harness/src/session/tasks/active.rs).
 
 ```rust
 /// Carries the only selected workflow in a session. Transcript entries do not own this state.
@@ -211,7 +211,7 @@ pub struct ActiveTask {
 
 ## HarnessSession
 
-Source: [session/mod.rs](../../rust/crates/forge-harness/src/session/mod.rs).
+Source: [session.rs](../../rust/crates/forge-harness/src/session.rs).
 
 ```rust
 /// Names the session an aside was forked from.
@@ -298,7 +298,7 @@ pub struct HarnessSession {
 
 ## SessionPurpose
 
-Source: [session/mod.rs](../../rust/crates/forge-harness/src/session/mod.rs).
+Source: [session.rs](../../rust/crates/forge-harness/src/session.rs).
 
 ```rust
 /// Distinguishes resumable user conversations from internal answer forks.
@@ -313,7 +313,7 @@ pub enum SessionPurpose {
 
 ## PlanExecutor
 
-Source: [session/mod.rs](../../rust/crates/forge-harness/src/session/mod.rs).
+Source: [session.rs](../../rust/crates/forge-harness/src/session.rs).
 
 ```rust
 /// Selects the model used after a plan is accepted.
@@ -327,7 +327,7 @@ pub struct PlanExecutor {
 
 ## ModelSetting
 
-Source: [session/mod.rs](../../rust/crates/forge-harness/src/session/mod.rs).
+Source: [session.rs](../../rust/crates/forge-harness/src/session.rs).
 
 ```rust
 /// Stores durable controls selected for one provider model.
@@ -611,7 +611,7 @@ struct InputRecord {
 
 ## InputEdit
 
-Source: [input.rs](../../rust/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../rust/crates/forge-harness/src/session/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -627,7 +627,7 @@ pub struct InputEdit {
 
 ## InputAction
 
-Source: [input.rs](../../rust/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../rust/crates/forge-harness/src/session/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -668,7 +668,7 @@ pub enum InputAction {
 
 ## InputOperation
 
-Source: [input.rs](../../rust/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../rust/crates/forge-harness/src/session/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -683,7 +683,7 @@ pub struct InputOperation {
 
 ## InputUpdate
 
-Source: [input.rs](../../rust/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../rust/crates/forge-harness/src/session/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -705,7 +705,7 @@ pub struct InputUpdate {
 
 ## InputSnapshot
 
-Source: [input.rs](../../rust/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../rust/crates/forge-harness/src/session/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1004,7 +1004,7 @@ pub struct CapabilityManifest {
 
 ## CapabilityMenu
 
-Source: [capability_menu.rs](../../rust/crates/forge-harness/src/provider/capability_menu.rs).
+Source: [capability_menu.rs](../../rust/crates/forge-harness/src/session/capabilities.rs).
 
 Harness composes the `/capabilities` response from the effective manifest. It adds the provider label, each row's group, label, required-contract marker, implementing component, and explanation, and it adds the Harness-owned workflow rows. A row's `id` is a flat string from either `CapabilityId` or `HostCapabilityId`. When a provider reports `skill_mutation`, `mcp_mutation`, or `isolated_generation` as unsupported, the row's `reason` names that limitation instead of the default explanation.
 
@@ -1155,7 +1155,7 @@ pub struct McpDefinition {
 
 ## ApprovalRequestView
 
-Source: [approval_view.rs](../../rust/crates/forge-harness/src/provider/approval_view.rs).
+Source: [approval_view.rs](../../rust/crates/forge-harness/src/session/provider/approval_view.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1179,7 +1179,7 @@ pub struct ApprovalRequestView {
 
 ## ApprovalAnswer
 
-Source: [approval_view.rs](../../rust/crates/forge-harness/src/provider/approval_view.rs).
+Source: [approval_view.rs](../../rust/crates/forge-harness/src/session/provider/approval_view.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1192,7 +1192,7 @@ pub struct ApprovalAnswer {
 
 ## ApprovalChoice
 
-Source: [approval_view.rs](../../rust/crates/forge-harness/src/provider/approval_view.rs).
+Source: [approval_view.rs](../../rust/crates/forge-harness/src/session/provider/approval_view.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1209,7 +1209,7 @@ pub struct ApprovalChoice {
 
 ## ApprovalItem
 
-Source: [approval_view.rs](../../rust/crates/forge-harness/src/provider/approval_view.rs).
+Source: [approval_view.rs](../../rust/crates/forge-harness/src/session/provider/approval_view.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1226,7 +1226,7 @@ pub struct ApprovalItem {
 
 ## ApprovalResolution
 
-Source: [approval_view.rs](../../rust/crates/forge-harness/src/provider/approval_view.rs).
+Source: [approval_view.rs](../../rust/crates/forge-harness/src/session/provider/approval_view.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1623,28 +1623,9 @@ pub struct TraceStatus {
 }
 ```
 
-## SpawnAgentRequest
-
-Source: [agent/coordinator.rs](../../rust/crates/forge-harness/src/agent/coordinator.rs).
-
-```rust
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Describes a new child and its initial assignment.
-pub struct SpawnAgentRequest {
-    pub profile: Option<String>,
-    /// Use the profile's access mode when omitted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access: Option<SpawnAccess>,
-    pub text: String,
-}
-```
-
-Supply `profile` by name to select a built-in such as `worker`. `SpawnAccess` accepts `read` and `write`. Both `agent_spawn` and `session.active.agent.start` apply the profile's History setting and reject a caller-supplied `fork`.
-
 ## Agent
 
-Source: [agent/identity.rs](../../rust/crates/forge-harness/src/agent/identity.rs).
+Source: [session/agents/identity.rs](../../rust/crates/forge-harness/src/session/agents/identity.rs).
 
 ```rust
 /// Stores one reusable provider-backed agent identity and lifecycle.
@@ -1673,7 +1654,7 @@ pub struct Agent {
 
 ## PlanRecord
 
-Source: [plan/mod.rs](../../rust/crates/forge-harness/src/plan/mod.rs).
+Source: [session/planning/mod.rs](../../rust/crates/forge-harness/src/session/planning/mod.rs).
 
 ```rust
 /// Represents one durable plan and the exact digest under review.
@@ -1726,7 +1707,7 @@ answer identities and never grants new execution authority. New review attempts
 have distinct set and approval-question identities. Review timeout policy uses a
 typed purpose, rather than a sentinel question-set ID.
 
-Source: [plan/mod.rs](../../rust/crates/forge-harness/src/plan/mod.rs).
+Source: [session/planning/mod.rs](../../rust/crates/forge-harness/src/session/planning/mod.rs).
 
 ```rust
 /// Retain revision-scoped reviewer evidence and questions; presence is not a lifecycle state.
@@ -1786,7 +1767,7 @@ pub struct PlanTestSelection {
 
 ## QuestionOwner
 
-Source: [plan/question_answer.rs](../../rust/crates/forge-harness/src/plan/question_answer.rs).
+Source: [session/planning/question_answer.rs](../../rust/crates/forge-harness/src/session/planning/question_answer.rs).
 The target decoder uses the typed `PlanQuestionOwner`. The old `plan_acceptance`
 spelling remains a decoding alias for historical targets and immutable receipts;
 new review notifications use `plan_review`.
@@ -1809,7 +1790,7 @@ pub(crate) enum PlanQuestionOwner {
 
 ## QuestionTarget
 
-Source: [plan/question_answer.rs](../../rust/crates/forge-harness/src/plan/question_answer.rs).
+Source: [session/planning/question_answer.rs](../../rust/crates/forge-harness/src/session/planning/question_answer.rs).
 `PlanQuestionAnswerRequest` validates these source/set identities and a positive
 revision before owner intake. The source identity and question set are not
 reselected when the queued event is applied.
@@ -1826,7 +1807,7 @@ struct RawQuestionTarget {
 
 ## PresentationOpen
 
-Source: [buffer/session.rs](../../rust/crates/forge-harness/src/buffer/session.rs).
+Source: [session/presentation/session.rs](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -1841,7 +1822,7 @@ pub struct PresentationOpen {
 
 ## PresentationSync
 
-Source: [buffer/session.rs](../../rust/crates/forge-harness/src/buffer/session.rs).
+Source: [session/presentation/session.rs](../../rust/crates/forge-harness/src/session/presentation/session.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -1858,7 +1839,7 @@ The opening result includes all collapsed local history. Sync catches up from th
 
 ## OutputDelivery
 
-Source: [forge-session-view/src/output.rs](../../rust/crates/forge-session-view/src/output.rs).
+Source: [forge-timeline/src/output.rs](../../rust/crates/forge-timeline/src/output.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -1870,7 +1851,7 @@ pub struct OutputDelivery {
 
 ## TranscriptAction
 
-Source: [buffer/projection.rs](../../rust/crates/forge-harness/src/buffer/projection.rs).
+Source: [session/presentation/projection.rs](../../rust/crates/forge-harness/src/session/presentation/projection.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]

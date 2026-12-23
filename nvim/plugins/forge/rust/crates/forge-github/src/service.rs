@@ -15,14 +15,17 @@ use crate::issue_store::IssueStore;
 use crate::lease::RepositoryLease;
 use crate::metadata::{MetadataRequest, MetadataStore, RepositoryMetadata};
 use crate::model::{
-    DetailOutput, DetailRecord, DetailsOutput, IssueDetail, PageInput, RepoSyncState,
-    SnapshotState, SyncScope, UpsertOutput,
+    DetailOutput, DetailRecord, DetailsOutput, GithubRepositoryId, IssueDetail, PageInput,
+    RepoSyncState, SnapshotState, SyncScope, UpsertOutput,
 };
 use crate::pull_request::{PullRequestOperation, PullRequestRequest, PullRequestResult};
 use crate::queue::{
-    MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue, RemoteResource, RemoteScope,
+    MAX_REMOTE_OPERATIONS, RemoteCompletion, RemoteIntent, RemoteOperation, RemoteQueue,
+    RemoteResource, RemoteScope,
 };
-use crate::remote::{GithubRemote, IssueDetailRequest};
+pub use crate::remote::ProjectEditOutcome;
+use crate::remote::projects::{FieldValue, Projects};
+use crate::remote::{GithubClient, GithubRemote, IssueDetailRequest, ProjectChange};
 use crate::sync::{SyncOutcome, SyncProgress, SyncRequest};
 
 /// Classifies a failure only when the caller proves no remote mutation was dispatched.
@@ -33,12 +36,35 @@ pub fn not_started(failure: GithubError) -> GithubError {
 const MAX_STORAGE_JOBS: usize = 8;
 const MAX_REMOTE_JOBS: usize = 16;
 
+/// Select a guarded write or a read-only reconciliation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectEditMode {
+    /// Apply the edit after checking its baseline.
+    #[default]
+    Apply,
+    /// Read the remote state without resubmitting the mutation.
+    Reconcile,
+}
+
+/// One desired project membership or field edit and its original value.
+pub struct ProjectEdit {
+    /// Validated target and desired change.
+    pub change: ProjectChange,
+    /// Original field value, absent for unset fields and membership changes.
+    pub baseline: Option<FieldValue>,
+    /// Whether the caller authorizes a write.
+    pub mode: ProjectEditMode,
+}
+
 /// Issue storage operation with owned inputs retained for the blocking worker's lifetime.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IssueOperation {
     /// Query one page of open issues, without loading descriptions.
-    Search { search: Box<crate::issue_store::IssueSearch> },
+    Search {
+        search: Box<crate::issue_store::IssueSearch>,
+    },
     /// Commits one issue page and its synchronization state.
     UpsertPage { scope: SyncScope, page: PageInput },
     /// Reads repository synchronization state.
@@ -84,9 +110,13 @@ pub enum IssueResult {
     /// Normalized committed detail.
     UpsertDetail(DetailRecord),
     /// Number of completion records published to disk.
-    Published { issue_count: usize },
+    Published {
+        issue_count: usize,
+    },
     /// Whether a repository directory existed and was removed.
-    Deleted { deleted: bool },
+    Deleted {
+        deleted: bool,
+    },
 }
 
 /// Retains issue storage work independently of callers and closes admission during shutdown.
@@ -334,6 +364,60 @@ impl GithubService {
             intent,
             retained_bytes,
             move |operation| crate::pull_request::run_pull_request(remote, request, operation),
+        )
+        .await
+    }
+
+    /// Serialize project edits with other writes to the same issue or PR.
+    pub async fn project_edit(
+        &self,
+        remote: Arc<GithubClient>,
+        repository: GithubRepositoryId,
+        number: Option<u64>,
+        request: ProjectEdit,
+    ) -> Result<ProjectEditOutcome> {
+        let guard_baseline = number.is_some();
+        let number = match number {
+            Some(number) => number,
+            None => remote
+                .project_target_number(&repository, &request.change)
+                .await
+                .map_err(|failure| not_started(failure.into()))?,
+        };
+        let resource = RemoteResource::new(repository.clone(), number).map_err(not_started)?;
+        let scope = request.change.scope();
+        let intent = match request.mode {
+            ProjectEditMode::Apply => RemoteIntent::Mutation,
+            ProjectEditMode::Reconcile => RemoteIntent::Reconcile,
+        };
+        let retained_bytes = request.change.retained_bytes(request.baseline.as_ref());
+        self.run_mutation(resource, scope, intent, retained_bytes, move |operation| {
+            reconcile_or_apply_project_edit(
+                remote,
+                repository,
+                number,
+                guard_baseline,
+                request,
+                operation,
+            )
+        })
+        .await
+    }
+
+    /// Read projects and reconcile an uncertain project write for this issue or PR.
+    pub async fn projects(
+        &self,
+        remote: Arc<GithubClient>,
+        repository: GithubRepositoryId,
+        number: u64,
+    ) -> Result<Projects> {
+        let resource = RemoteResource::new(repository.clone(), number)?;
+        self.run_mutation(
+            resource,
+            RemoteScope::ProjectRefresh,
+            RemoteIntent::Reconcile,
+            0,
+            move |operation| refresh_project_scope(remote, repository, number, operation),
         )
         .await
     }
@@ -604,7 +688,9 @@ impl GithubService {
                     Box::new(store.upsert_page(scope, page)?),
                 )),
                 IssueOperation::State {} => Ok(IssueResult::State(Box::new(store.read_state()?))),
-                IssueOperation::Search { search } => Ok(IssueResult::Search(store.search(*search)?)),
+                IssueOperation::Search { search } => {
+                    Ok(IssueResult::Search(store.search(*search)?))
+                }
                 IssueOperation::DeleteCache {} => Ok(IssueResult::Deleted {
                     deleted: store.delete_repository_cache()?,
                 }),
@@ -783,4 +869,53 @@ impl GithubService {
         });
         Ok(receiver)
     }
+}
+
+async fn reconcile_or_apply_project_edit(
+    remote: Arc<GithubClient>,
+    repository: GithubRepositoryId,
+    number: u64,
+    guard_baseline: bool,
+    request: ProjectEdit,
+    operation: RemoteOperation,
+) -> Result<ProjectEditOutcome> {
+    let ProjectEdit {
+        change,
+        baseline,
+        mode,
+    } = request;
+    if guard_baseline || matches!(mode, ProjectEditMode::Reconcile) {
+        let projects = remote.projects_for_write(&repository, number).await?;
+        let observed = change.observe(&projects, baseline.as_ref())?;
+        if matches!(mode, ProjectEditMode::Reconcile) {
+            operation.complete(RemoteCompletion::Reconciled)?;
+            return Ok(observed);
+        }
+        if observed != ProjectEditOutcome::Unchanged {
+            return Ok(observed);
+        }
+    }
+    let result = remote
+        .project_change(&repository, number, change, operation)
+        .await?;
+    Ok(ProjectEditOutcome::Applied {
+        item_id: result.item_id,
+    })
+}
+
+async fn refresh_project_scope(
+    remote: Arc<GithubClient>,
+    repository: GithubRepositoryId,
+    number: u64,
+    mut operation: RemoteOperation,
+) -> Result<Projects> {
+    let Some((project, field)) = operation.project_uncertainty() else {
+        return Ok(remote.projects(&repository, number).await?);
+    };
+    let projects = remote.projects_for_write(&repository, number).await?;
+    if let (Some((project, _)), Some(field)) = (projects.membership(&project), field) {
+        project.field(&field)?;
+    }
+    operation.complete(RemoteCompletion::Reconciled)?;
+    Ok(projects)
 }

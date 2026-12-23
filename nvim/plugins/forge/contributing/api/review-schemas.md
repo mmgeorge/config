@@ -8,7 +8,7 @@ Patch and snapshot fields use the shared [buffer schemas](repository-schemas.md)
 
 ## ReviewMode
 
-Source: [review.rs](../../rust/crates/forge-github-review/src/review.rs).
+Source: [review.rs](../../rust/crates/forge-github-documents/src/review.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -21,7 +21,7 @@ pub enum ReviewMode {
 
 ## ReviewVerdict
 
-Source: [review.rs](../../rust/crates/forge-github-review/src/review.rs).
+Source: [review.rs](../../rust/crates/forge-github-documents/src/review.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -35,7 +35,7 @@ pub enum ReviewVerdict {
 
 ## ReviewField
 
-Source: [review.rs](../../rust/crates/forge-github-review/src/review.rs).
+Source: [review.rs](../../rust/crates/forge-github-documents/src/review.rs).
 
 ```rust
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -52,7 +52,7 @@ pub struct ReviewField {
 
 ## ReviewSnapshot
 
-Source: [review.rs](../../rust/crates/forge-github-review/src/review.rs).
+Source: [review.rs](../../rust/crates/forge-github-documents/src/review.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -68,7 +68,7 @@ pub struct ReviewSnapshot {
 
 ## ReviewSaveResult
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -80,7 +80,7 @@ pub struct ReviewSaveResult {
 
 ## ReviewLifecycle
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
@@ -92,7 +92,7 @@ pub struct ReviewLifecycle {
 
 ## ReviewLifecycleDelivery
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -105,7 +105,7 @@ pub struct ReviewLifecycleDelivery {
 
 ## ReviewBatchedDelivery
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -120,7 +120,7 @@ pub struct ReviewBatchedDelivery {
 
 ## ReviewBatchedSubmissionDelivery
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -142,7 +142,7 @@ pub struct ReviewBatchedSubmissionDelivery {
 
 ## ReviewDraftState
 
-Source: [review/draft.rs](../../rust/crates/forge-github-review/src/review/draft.rs).
+Source: [review/draft.rs](../../rust/crates/forge-github-documents/src/review/draft.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -186,7 +186,7 @@ pub struct ReviewDraftApplyDelivery {
 
 ## ReviewBatchedRecoveryDelivery
 
-Source: [service.rs](../../rust/crates/forge-github-review/src/service.rs).
+Source: [service.rs](../../rust/crates/forge-github-documents/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -198,7 +198,7 @@ pub struct ReviewBatchedRecoveryDelivery {
 
 ## ReviewEditResult
 
-Source: [service/document.rs](../../rust/crates/forge-github-review/src/service/document.rs).
+Source: [service/document.rs](../../rust/crates/forge-github-documents/src/service/document.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -212,7 +212,7 @@ pub struct ReviewEditResult {
 
 ## ReviewMaterialization
 
-Source: [service/document.rs](../../rust/crates/forge-github-review/src/service/document.rs).
+Source: [service/document.rs](../../rust/crates/forge-github-documents/src/service/document.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -233,7 +233,7 @@ pub struct ReviewMaterialization {
 
 ## WalkthroughPresentation
 
-Source: [service/walkthrough.rs](../../rust/crates/forge-github-review/src/service/walkthrough.rs).
+Source: [service/walkthrough.rs](../../rust/crates/forge-github-documents/src/service/walkthrough.rs).
 
 `anchor`, `first`, and `last` are zero-based rows of the comparison source that `side` names. They match the `before` and `after` ranges in a diff block's `source_anchor` metadata, which is how the editor finds the row a step's card follows.
 
@@ -289,7 +289,7 @@ pub enum WalkthroughSide {
 
 ## WalkthroughPrompt
 
-Source: [service/walkthrough.rs](../../rust/crates/forge-github-review/src/service/walkthrough.rs).
+Source: [service/walkthrough.rs](../../rust/crates/forge-github-documents/src/service/walkthrough.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -304,7 +304,7 @@ pub struct WalkthroughPrompt {
 
 ## ReviewWalkthroughDelivery
 
-Source: [service/walkthrough.rs](../../rust/crates/forge-github-review/src/service/walkthrough.rs).
+Source: [service/walkthrough.rs](../../rust/crates/forge-github-documents/src/service/walkthrough.rs).
 
 ```rust
 #[derive(Debug, Default, Serialize)]
@@ -324,7 +324,7 @@ pub struct ReviewWalkthroughDelivery {
 
 ## ReviewFileAnalysis
 
-Source: [service/file.rs](../../rust/crates/forge-github-review/src/service/file.rs).
+Source: [service/file.rs](../../rust/crates/forge-github-documents/src/service/file.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -342,7 +342,7 @@ pub struct ReviewFileAnalysis {
 
 ## ReviewFileDelivery
 
-Source: [service/file.rs](../../rust/crates/forge-github-review/src/service/file.rs).
+Source: [service/file.rs](../../rust/crates/forge-github-documents/src/service/file.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -355,7 +355,7 @@ pub struct ReviewFileDelivery {
 
 ## ReviewActionDelivery
 
-Source: [service/input.rs](../../rust/crates/forge-github-review/src/service/input.rs).
+Source: [service/input.rs](../../rust/crates/forge-github-documents/src/service/input.rs).
 
 ```rust
 #[derive(Debug, serde::Serialize)]
@@ -382,7 +382,7 @@ pub struct ReviewActionDelivery {
 
 ## ReviewActionChoice
 
-Source: [service/input.rs](../../rust/crates/forge-github-review/src/service/input.rs).
+Source: [service/input.rs](../../rust/crates/forge-github-documents/src/service/input.rs).
 
 ```rust
 #[derive(Debug, serde::Serialize)]
@@ -395,7 +395,7 @@ pub struct ReviewActionChoice {
 
 ## ReviewActionEffect
 
-Source: [service/input.rs](../../rust/crates/forge-github-review/src/service/input.rs).
+Source: [service/input.rs](../../rust/crates/forge-github-documents/src/service/input.rs).
 
 ```rust
 #[derive(Debug, serde::Serialize)]
@@ -421,7 +421,7 @@ pub struct ReviewActionEffect {
 
 ## ReviewSectionKind
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -441,7 +441,7 @@ pub enum ReviewSectionKind {
 
 ## ReviewSectionItem
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -462,7 +462,7 @@ pub struct ReviewSectionItem {
 
 ## ReviewCommitPresentation
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -475,7 +475,7 @@ pub struct ReviewCommitPresentation {
 
 ## ReviewCheckPresentation
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -488,7 +488,7 @@ pub struct ReviewCheckPresentation {
 
 ## ReviewSummaryPresentation
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -501,7 +501,7 @@ pub struct ReviewSummaryPresentation {
 
 ## ReviewComparisonIdentity
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -514,7 +514,7 @@ pub struct ReviewComparisonIdentity {
 
 ## ReviewFileSource
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -529,7 +529,7 @@ pub struct ReviewFileSource {
 
 ## ReviewSectionState
 
-Source: [service/section.rs](../../rust/crates/forge-github-review/src/service/section.rs).
+Source: [service/section.rs](../../rust/crates/forge-github-documents/src/service/section.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Serialize)]
@@ -550,7 +550,7 @@ pub struct ReviewSectionState {
 
 ## ReviewThread
 
-Source: [service/thread.rs](../../rust/crates/forge-github-review/src/service/thread.rs).
+Source: [service/thread.rs](../../rust/crates/forge-github-documents/src/service/thread.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -577,7 +577,7 @@ pub struct ReviewThread {
 
 ## ReviewThreadDelivery
 
-Source: [service/thread.rs](../../rust/crates/forge-github-review/src/service/thread.rs).
+Source: [service/thread.rs](../../rust/crates/forge-github-documents/src/service/thread.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -593,7 +593,7 @@ pub struct ReviewThreadDelivery {
 
 ## ReviewThreadComment
 
-Source: [service/thread.rs](../../rust/crates/forge-github-review/src/service/thread.rs).
+Source: [service/thread.rs](../../rust/crates/forge-github-documents/src/service/thread.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -622,7 +622,7 @@ pub struct ReviewThreadComment {
 
 ## ReviewCommentResult
 
-Source: [service/comment.rs](../../rust/crates/forge-github-review/src/service/comment.rs).
+Source: [service/comment.rs](../../rust/crates/forge-github-documents/src/service/comment.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -642,7 +642,7 @@ text and retry. A result with `draft_write_failure` has no remote outcome.
 
 ## ReviewCommentCommand
 
-Source: [review/comment.rs](../../rust/crates/forge-github-review/src/review/comment.rs).
+Source: [review/comment.rs](../../rust/crates/forge-github-documents/src/review/comment.rs).
 
 ```rust
 #[derive(Debug, Deserialize)]
@@ -691,7 +691,7 @@ pub enum ReviewCommentCommand {
 
 ## ReviewCommentSnapshot
 
-Source: [review/comment.rs](../../rust/crates/forge-github-review/src/review/comment.rs).
+Source: [review/comment.rs](../../rust/crates/forge-github-documents/src/review/comment.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -716,7 +716,7 @@ pub struct ReviewCommentSnapshot {
 
 ## IssueFieldState
 
-Source: [issue.rs](../../rust/crates/forge-github-issues/src/issue.rs).
+Source: [issue.rs](../../rust/crates/forge-github-documents/src/issues/issue.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -733,7 +733,7 @@ pub struct IssueFieldState {
 
 ## IssueEffect
 
-Source: [issue/view.rs](../../rust/crates/forge-github-issues/src/issue/view.rs).
+Source: [issue/view.rs](../../rust/crates/forge-github-documents/src/issues/issue/view.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -748,7 +748,7 @@ pub struct IssueEffect {
 
 ## IssueOpen
 
-Source: [issue_service.rs](../../rust/crates/forge-github-issues/src/issue_service.rs).
+Source: [issue_service.rs](../../rust/crates/forge-github-documents/src/issues/issue_service.rs).
 
 ```rust
 const MAX_JOBS: usize = 32;
@@ -812,7 +812,7 @@ pub struct IssueOpen {
 
 ## IssueSave
 
-Source: [issue_service.rs](../../rust/crates/forge-github-issues/src/issue_service.rs).
+Source: [issue_service.rs](../../rust/crates/forge-github-documents/src/issues/issue_service.rs).
 
 ```rust
 const MAX_JOBS: usize = 32;
@@ -883,7 +883,7 @@ pub struct IssueSave {
 
 ## IssueUpdate
 
-Source: [issue_service.rs](../../rust/crates/forge-github-issues/src/issue_service.rs).
+Source: [issue_service.rs](../../rust/crates/forge-github-documents/src/issues/issue_service.rs).
 
 ```rust
 #[derive(Serialize)]

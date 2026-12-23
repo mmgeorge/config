@@ -6,11 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-forge-session-view = { workspace = true }
+forge-timeline = { workspace = true }
 forge-transcript = { workspace = true }
-forge-harness-storage = { workspace = true }
+forge-history = { workspace = true }
 forge-exchange = { workspace = true }
-forge-provider-bridge = { workspace = true }
+forge-provider-bindings = { workspace = true }
 forge-tools = { workspace = true }
 forge-trace = { workspace = true }
 forge-checkpoint = { workspace = true }

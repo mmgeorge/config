@@ -6,33 +6,27 @@ use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    broker::InitializeRequest,
-    buffer::session::PresentationRequest,
+    harness::sessions::{self, HarnessHost, InitializationMode, SessionQuestion},
     markdown_math::MarkdownMath,
     protocol::RuntimeMethod,
-    service::{self, InitializationMode, SessionHandle, SessionQuestion, HarnessHost},
+    session::presentation::session::PresentationRequest,
+    session::state::InitializeRequest,
 };
 use forge_protocol::{
     message::{Request, Response},
     outbound::MessageSender,
 };
 use forge_syntax::syntax::SourceAnalysis;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 
-pub use forge_harness::service::DocumentReply;
+pub use forge_harness::harness::sessions::DocumentReply;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ShutdownReply {
     Shutdown(bool),
     Stopped(bool),
-}
-
-/// Hold the owner and question selected during transport admission.
-pub struct PreparedRequest {
-    owner: Option<SessionHandle>,
-    question: Option<SessionQuestion>,
 }
 
 /// Translate host requests while Harness owns session state and execution.
@@ -155,20 +149,11 @@ impl HarnessService {
         })
     }
 
-    /// Normalize the request and select its owner before scheduling.
-    pub async fn prepare(
-        &self,
-        session_id: Option<&str>,
-        request: &mut Request,
-    ) -> Result<PreparedRequest> {
-        let question = Self::normalize_request(request)?;
-        let owner = self.sessions.prepare_owner(session_id, request).await?;
-        Ok(PreparedRequest { owner, question })
-    }
-
     /// Resolve aliases and prepare a question payload without selecting a session.
-    pub fn normalize_request(request: &mut Request) -> Result<Option<SessionQuestion>> {
-        let method = RuntimeMethod::decode(&request.method)?;
+    fn normalize_request(
+        method: RuntimeMethod,
+        request: &mut Request,
+    ) -> Result<Option<SessionQuestion>> {
         if method == RuntimeMethod::SessionQuestionAnswerBatch {
             return Ok(Some(SessionQuestion::prepare_batch(request)?));
         }
@@ -183,12 +168,6 @@ impl HarnessService {
             return Ok(None);
         }
         normalize_operation_id(request)?;
-        if method != RuntimeMethod::SessionQuestionContinue
-            && let Some(task) = service::task_request(request)?
-        {
-            // SessionCommand carries the command identity through canonicalization.
-            *request = task;
-        }
         Ok(None)
     }
 
@@ -196,29 +175,22 @@ impl HarnessService {
     pub async fn dispatch(
         &self,
         session_id: Option<String>,
+        method: RuntimeMethod,
         mut request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        let prepared = self.prepare(session_id.as_deref(), &mut request).await?;
-        Box::pin(self.dispatch_admitted(session_id, request, sink, prepared)).await
-    }
-
-    /// Dispatch against the admitted controller and release execution before publishing completion.
-    pub async fn dispatch_admitted(
-        &self,
-        session_id: Option<String>,
-        request: Request,
-        sink: &MessageSender,
-        prepared: PreparedRequest,
-    ) -> Result<()> {
-        let PreparedRequest { owner, question } = prepared;
-        let method = RuntimeMethod::decode(&request.method)?;
-        // Commands must pass through the coordinator even when their method is host-scoped.
-        if CommandPresence::deserialize(&request.params)
-            .unwrap_or_default()
-            .command
-            .is_none()
-        {
+        let question = Self::normalize_request(method, &mut request)?;
+        let owner = self
+            .sessions
+            .prepare_owner(session_id.as_deref(), &request)
+            .await?;
+        let method = if question.is_some() {
+            RuntimeMethod::SessionQuestionAnswer
+        } else {
+            method
+        };
+        // A present command, including null, requires coordinator validation.
+        if request.params.get("_command").is_none() {
             if method == RuntimeMethod::SessionPreview {
                 let history = self.sessions.history(sink).await?;
                 let preview = history
@@ -253,9 +225,9 @@ impl HarnessService {
                     request.decode_params()?;
                 if let Some(root) = selection.data_root.clone() {
                     let provider = self.sessions.provider_preference(&root, Some(selection))?;
-                    sink.send_response(report_response(
+                    sink.send_response(Response::success(
                         request.id,
-                        service::SharedReport::ProviderPreference(provider),
+                        forge_harness::protocol::settings::ProviderPreference { provider },
                     )?)
                     .await?;
                     return Ok(());
@@ -264,14 +236,7 @@ impl HarnessService {
         }
         if let Some(reply) = self
             .sessions
-            .dispatch(
-                session_id,
-                request,
-                sink,
-                owner,
-                question,
-                report_response,
-            )
+            .dispatch(session_id, method, request, sink, owner, question)
             .await?
         {
             reply
@@ -282,81 +247,27 @@ impl HarnessService {
     }
 }
 
-/// Presence includes null and malformed identities, which still require coordinator validation.
-#[derive(Default, Deserialize)]
-struct CommandPresence {
-    #[serde(default, rename = "_command", deserialize_with = "supplied")]
-    command: Option<serde::de::IgnoredAny>,
-}
-
-fn supplied<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
-    serde::de::IgnoredAny::deserialize(input).map(Some)
-}
-
 /// Use the caller's command identity unless the operation already has an explicit one.
 fn normalize_operation_id(request: &mut Request) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Command<'a> {
-        id: &'a str,
+    if request.params.get("operation_id").is_some() {
+        return Ok(());
     }
-    #[derive(Deserialize)]
-    struct Operation<'a> {
-        #[serde(default, deserialize_with = "supplied")]
-        operation_id: Option<serde::de::IgnoredAny>,
-        #[serde(borrow, rename = "_command")]
-        command: Command<'a>,
-    }
-    if let Ok(Operation {
-        operation_id: None,
-        command,
-    }) = Operation::deserialize(&request.params)
+    if let Some(id) = request
+        .params
+        .get("_command")
+        .and_then(|command| command.get("id"))
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
     {
-        let id = command.id.to_owned();
-        service::identify_operation(request, &id)?;
+        sessions::identify_operation(request, &id)?;
     }
     Ok(())
-}
-
-/// Encode the report while Harness still holds admission and any command response observer.
-fn report_response(id: u64, report: service::SharedReport) -> Result<Response> {
-    use forge_harness::protocol::settings::{
-        FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
-    };
-    use service::SharedReport;
-    Ok(match report {
-        SharedReport::Sessions(sessions) => Response::success(id, sessions)?,
-        SharedReport::Usage(usage) => Response::success(id, usage)?,
-        SharedReport::Performance(samples) => Response::success(id, samples)?,
-        SharedReport::ProviderPreference(provider) => {
-            Response::success(id, ProviderPreference { provider })?
-        }
-        SharedReport::ProviderFeatures { revision, features } => Response::success(
-            id,
-            FeatureReport {
-                revision,
-                provider_features: features,
-            },
-        )?,
-        SharedReport::SavedSettings {
-            revision,
-            operation,
-        } => Response::success(
-            id,
-            SettingsReceipt {
-                state: SettingsState::Saved,
-                revision: Some(revision),
-                id: operation,
-            },
-        )?,
-    })
 }
 
 /// Preserve legacy undo fields while attaching the complete durable receipt.
 fn command_response(
     method: RuntimeMethod,
-    completion: service::CommandCompletion,
+    completion: sessions::CommandCompletion,
 ) -> impl Serialize {
     #[derive(Serialize)]
     struct UndoCompletion {
@@ -369,7 +280,7 @@ fn command_response(
     #[derive(Serialize)]
     struct CommandResponse {
         #[serde(flatten)]
-        completion: service::CommandCompletion,
+        completion: sessions::CommandCompletion,
         #[serde(flatten)]
         undo: Option<UndoCompletion>,
     }
@@ -388,7 +299,7 @@ fn initialize_failure(request_id: u64, error: &forge_harness::HarnessError) -> R
         Response::failure(
             request_id,
             "initialize_failed",
-            forge_harness::storage::error_message(error),
+            forge_harness::history::error_message(error),
         )
     })
 }
@@ -412,7 +323,6 @@ fn session_lease_conflict_response(
     )
 }
 
-
 /// Encode session recovery details or the application error code.
 pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessError) -> Response {
     if let Some(response) = session_lease_conflict_response(request_id, error) {
@@ -420,7 +330,11 @@ pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessE
     }
     let code = match error.kind() {
         forge_harness::HarnessError::TranscriptProjectionFailure(_) => "invalid_state",
-        _ => forge_harness::broker::request_failure_code(error),
+        _ => forge_harness::session::state::request_failure_code(error),
     };
-    Response::failure(request_id, code, forge_harness::storage::error_message(error))
+    Response::failure(
+        request_id,
+        code,
+        forge_harness::history::error_message(error),
+    )
 }

@@ -1,0 +1,749 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::error::{Context, Result};
+#[cfg(test)]
+use forge_buffer::patch::BufferSnapshot;
+use forge_buffer::{
+    identity::{BlockId, FoldId},
+    node::NodeKind,
+    width::WidthProfile,
+};
+use forge_history::projection as persisted;
+use rusqlite::Connection;
+use serde::Serialize;
+
+use crate::history::SqliteStore;
+use crate::session::presentation::projection::ProjectedEntry;
+pub use forge_timeline::history::{SavedTranscriptDetail, SavedTranscriptTarget};
+use forge_timeline::{
+    history::{
+        self, DetailAddress, EntryOwner, SavedDetailRead, SavedDetailSource, SavedTranscriptSource,
+    },
+    sections,
+    source_excerpt::ExcerptCache,
+};
+use forge_transcript::heading::HeadingDisplay;
+
+use super::super::{
+    activity, check::record as check, exchange::ExchangeOwner, notice,
+    question::display as question,
+};
+use super::{Body, DocumentBodyPage, display};
+
+impl SqliteStore {
+    /// Project the recorded timeline and resolve an optional focus by its owning exchange and stream.
+    #[cfg(test)]
+    pub(crate) fn saved_transcript(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        focus: Option<(&str, &str)>,
+    ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
+        self.saved_transcript_source(session_id, width, heading_display, focus)?
+            .render(session_id)
+            .map_err(Into::into)
+    }
+
+    /// Load entries, targets and focus from a single committed snapshot.
+    pub(crate) fn saved_transcript_source(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        focus: Option<(&str, &str)>,
+    ) -> Result<SavedTranscriptSource> {
+        self.read_snapshot(|| {
+            let page = self.collapsed_document(session_id, width, heading_display, false)?;
+            let mut target = Vec::new();
+            for entry in &page.entries {
+                target.extend(entry_targets(&self.connection, session_id, entry, None)?);
+            }
+            let focused = focus.and_then(|(exchange, stream)| {
+                page.entries.iter().find_map(|entry| {
+                    entry
+                        .entry
+                        .block
+                        .iter()
+                        .find(|block| {
+                            block.metadata.transcript_exchange.as_deref() == Some(exchange)
+                                && entry
+                                    .text_body
+                                    .get(&block.id)
+                                    .is_some_and(|body| body.stream_id == stream)
+                        })
+                        .map(|block| block.id.clone())
+                })
+            });
+            Ok(SavedTranscriptSource {
+                entries: page
+                    .entries
+                    .into_iter()
+                    .map(|projected| projected.entry)
+                    .collect(),
+                targets: target,
+                focus: focused,
+                focus_requested: focus.is_some(),
+            })
+        })
+    }
+
+    /// Resolve and validate a single target against the session's committed visibility.
+    #[cfg(test)]
+    pub(crate) fn saved_transcript_detail(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        target: SavedTranscriptTarget,
+    ) -> Result<SavedTranscriptDetail> {
+        self.saved_detail_source(session_id, width, heading_display, target)?
+            .render()
+            .map_err(Into::into)
+    }
+
+    /// Verify a detail version and load its owning rows in one snapshot.
+    pub(crate) fn saved_detail_source(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        target: SavedTranscriptTarget,
+    ) -> Result<SavedDetailRead> {
+        self.read_snapshot(|| {
+            self.read_saved_transcript_detail(
+                display::DisplayView {
+                    session_id,
+                    width,
+                    heading_display,
+                },
+                target,
+            )
+        })
+    }
+
+    fn read_saved_transcript_detail(
+        &self,
+        view: display::DisplayView<'_>,
+        detail: SavedTranscriptTarget,
+    ) -> Result<SavedDetailRead> {
+        let SavedTranscriptTarget {
+            block_id,
+            version,
+            address,
+        } = detail;
+        let (owner, fold, page, thought_child) = match &address {
+            DetailAddress::Section {
+                owner,
+                fold_id,
+                thought_child,
+            } => (owner, Some(fold_id), None, *thought_child),
+            DetailAddress::Body {
+                owner,
+                next_offset,
+                prefix,
+                thought_child,
+            } => {
+                crate::error::ensure!(
+                    prefix.len() == *next_offset,
+                    "saved body offset differs from its prefix"
+                );
+                (
+                    owner,
+                    None,
+                    Some((*next_offset, prefix.as_str())),
+                    *thought_child,
+                )
+            }
+        };
+        let mut folds = HashSet::new();
+        let mut intent = HashMap::new();
+        if let Some(fold) = fold {
+            intent.insert(fold.0.clone(), true);
+        }
+        if thought_child && let EntryOwner::Exchange(exchange) = owner {
+            let thought = FoldId(format!("{exchange}:exchange"));
+            intent.insert(thought.0.clone(), true);
+            folds.insert(thought);
+        }
+        // A saved run, diagnostic or output is addressed inside the checks fold.
+        let check_detail = matches!(owner, EntryOwner::Exchange(exchange)
+            if check_member(exchange, &block_id));
+        if check_detail && let EntryOwner::Exchange(exchange) = owner {
+            folds.insert(FoldId(format!("{exchange}:results:checks")));
+            folds.extend(fold.cloned());
+        }
+        let report = report_owner(&block_id);
+        if let Some(notice) = report {
+            folds.insert(FoldId(notice.to_owned()));
+            folds.extend(fold.cloned());
+        }
+        let Some(mut entry) = self.saved_target_entry(view, owner, &block_id, &folds)? else {
+            return Ok(SavedDetailRead::Missing(block_id));
+        };
+        let Some(heading) = entry
+            .entry
+            .block
+            .iter()
+            .position(|block| block.id == block_id)
+        else {
+            return Ok(SavedDetailRead::Missing(block_id));
+        };
+        let selected = &entry.entry.block[heading];
+        if let Some(fold) = fold
+            && !selected
+                .metadata
+                .fold
+                .iter()
+                .any(|candidate| &candidate.id == fold)
+        {
+            return Ok(SavedDetailRead::Missing(block_id));
+        }
+        let text = entry.text_body.get(&block_id);
+        let Some(current) = (if let Some(body) = text.filter(|_| page.is_some()) {
+            Some(text_version(body)?)
+        } else {
+            section_version(&self.connection, view.session_id, owner, &entry, heading)?
+        }) else {
+            return Ok(SavedDetailRead::Missing(block_id));
+        };
+        if current != version {
+            return Ok(SavedDetailRead::Changed(block_id));
+        }
+        if check_detail || thought_child || report.is_some() {
+            // Reopen the requested row's ancestors while leaving sibling sections folded.
+            let mut parent = selected
+                .metadata
+                .node
+                .as_ref()
+                .and_then(|node| node.parent.as_ref());
+            for ancestor in entry.entry.block[..heading].iter().rev() {
+                let Some(id) = parent else { break };
+                if let Some(node) = &ancestor.metadata.node
+                    && node.id == *id
+                {
+                    intent.insert(id.0.clone(), true);
+                    parent = node.parent.as_ref();
+                }
+            }
+        }
+
+        // Materialize the addressed range. Its anchor and descendant IDs come from the shared
+        // projection so the editor can replace the same scope after a later page.
+        let mut continuation = None;
+        if let Some(text) = text.filter(|_| page.is_some()) {
+            let (offset, prefix) = page.context("saved body has no offset")?;
+            if offset >= text.byte_end {
+                return Ok(SavedDetailRead::Missing(block_id));
+            }
+            let text = text.load_next(&self.connection, offset, prefix)?;
+            let previous = &entry.entry.block[heading];
+            entry.entry.block[heading] = history::render_text(
+                previous,
+                text.presentation_text()?,
+                view.width,
+                &ExcerptCache::default(),
+            )?
+            .block;
+            if let Some(node) = &entry.entry.block[heading].metadata.node {
+                intent.insert(node.id.0.clone(), true);
+            }
+            if text.has_more() {
+                continuation = Some(text.text()?.to_owned());
+            }
+        } else if selected
+            .metadata
+            .fold
+            .iter()
+            .any(|fold| fold.end.block.0 == format!("{}:summary", block_id.0))
+        {
+            let (offset, prefix) = page.unwrap_or((0, ""));
+            let Some(page) = display::body_page(
+                &self.connection,
+                &self.objects,
+                view.session_id,
+                &block_id,
+                offset,
+                sections::PAGE_BYTES,
+            )?
+            else {
+                return Ok(SavedDetailRead::Missing(block_id));
+            };
+            let next = page.next_offset;
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend(page.bytes);
+            let text = DocumentBodyPage::visible_text(&bytes, next.is_some())?;
+            history::replace_summary(
+                &mut entry.entry.block,
+                heading,
+                text,
+                next.is_some(),
+                view.width,
+            )?;
+            intent.insert(block_id.0.clone(), true);
+            if next.is_some() {
+                continuation = Some(text.to_owned());
+            }
+        } else if let Some(fold) = fold
+            && !fold.0.starts_with("history-tools:")
+            && folds.insert(fold.clone())
+        {
+            let Some(expanded) = self.saved_target_entry(view, owner, &block_id, &folds)? else {
+                return Ok(SavedDetailRead::Missing(block_id));
+            };
+            entry = expanded;
+        }
+
+        self.load_commentary_steers(&mut entry, &block_id, view.width)?;
+        // The detail reply contains only the selected block and the selected fold's visible rows.
+        let target = entry_targets(
+            &self.connection,
+            view.session_id,
+            &entry,
+            Some((&block_id, &version)),
+        )?;
+        let continuation = continuation.map(|prefix| SavedTranscriptTarget {
+            block_id: block_id.clone(),
+            version,
+            address: DetailAddress::Body {
+                owner: owner.clone(),
+                next_offset: prefix.len(),
+                prefix,
+                thought_child,
+            },
+        });
+        Ok(SavedDetailRead::Loaded(SavedDetailSource {
+            entry: entry.entry,
+            block_id,
+            intent,
+            target,
+            continuation,
+        }))
+    }
+
+    /// Read the steer previews visible inside this commentary only.
+    fn load_commentary_steers(
+        &self,
+        entry: &mut ProjectedEntry,
+        id: &BlockId,
+        width: &WidthProfile,
+    ) -> Result<()> {
+        let mut blocks = entry.entry.block.iter_mut();
+        let Some(heading) = blocks.find(|block| block.id == *id) else {
+            return Ok(());
+        };
+        let Some(owner) = heading
+            .metadata
+            .node
+            .as_ref()
+            .filter(|node| node.kind == NodeKind::Thought)
+        else {
+            return Ok(());
+        };
+        let Some(fold) = heading
+            .metadata
+            .fold
+            .iter()
+            .find(|fold| fold.id == owner.id)
+        else {
+            return Ok(());
+        };
+        for child in blocks {
+            if child
+                .metadata
+                .node
+                .as_ref()
+                .and_then(|node| node.parent.as_ref())
+                == Some(&owner.id)
+                && let Some(body) = entry.text_body.get_mut(&child.id)
+            {
+                *body = body.load_next(&self.connection, 0, "")?;
+                *child = history::render_text(
+                    child,
+                    body.presentation_text()?,
+                    width,
+                    &ExcerptCache::default(),
+                )?
+                .block;
+            }
+            if child.id == fold.end.block {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn saved_target_entry(
+        &self,
+        view: display::DisplayView<'_>,
+        owner: &EntryOwner,
+        block_id: &BlockId,
+        folds: &HashSet<FoldId>,
+    ) -> Result<Option<ProjectedEntry>> {
+        let connection = &self.connection;
+        match owner {
+            EntryOwner::Exchange(exchange) => {
+                let Ok(exchange) = exchange.parse() else {
+                    return Ok(None);
+                };
+                display::expanded_saved_exchange(
+                    display::DisplayReader {
+                        connection,
+                        objects: &self.objects,
+                    },
+                    view,
+                    exchange,
+                    folds,
+                    None,
+                    Some(block_id),
+                )
+            }
+            EntryOwner::Notice(id) => {
+                let Ok(id) = id.parse() else { return Ok(None) };
+                if block_id.0 != format!("notice:{id}") {
+                    return Ok(None);
+                }
+                let Some(notice) = display::visible_notice(connection, view.session_id, id)? else {
+                    return Ok(None);
+                };
+                if notice.exchange_id.is_some() {
+                    return Ok(None);
+                }
+                let renderer = forge_transcript::transcript::TranscriptRenderer::new(view.width)?;
+                display::render_notice(view.width, &renderer, view.session_id, None, &notice)
+                    .map(Some)
+            }
+            EntryOwner::Compaction(id) => {
+                let Ok(id) = id.parse() else { return Ok(None) };
+                if block_id.0 != format!("compaction:{id}") {
+                    return Ok(None);
+                }
+                if !persisted::standalone_compaction(connection, view.session_id, id)? {
+                    return Ok(None);
+                }
+                let Some(compaction) =
+                    activity::visible_local_compaction_by_id(connection, view.session_id, id)?
+                else {
+                    return Ok(None);
+                };
+                display::activity_render::render_compaction(view.width, None, id, &compaction)
+            }
+        }
+    }
+}
+
+/// Identify nested check groups and command outputs assigned by the history display registry.
+fn check_member(exchange: &str, block: &BlockId) -> bool {
+    block
+        .0
+        .strip_prefix(exchange)
+        .is_some_and(|suffix| suffix.starts_with(":results:category:"))
+        || block.0.starts_with("display:history:")
+}
+
+/// Nested report sections use the immutable version of their owning notice.
+fn report_owner(block: &BlockId) -> Option<&str> {
+    block
+        .0
+        .split_once(":report:")
+        .map(|(owner, _)| owner)
+        .filter(|owner| owner.starts_with("notice:"))
+}
+
+fn entry_targets(
+    connection: &Connection,
+    session_id: &str,
+    entry: &ProjectedEntry,
+    expanded: Option<(&BlockId, &str)>,
+) -> Result<Vec<SavedTranscriptTarget>> {
+    let mut target = Vec::new();
+    let mut thought_nodes = HashSet::new();
+    for (index, block) in entry.entry.block.iter().enumerate() {
+        let node = block.metadata.node.as_ref();
+        let thought_child = node
+            .and_then(|node| node.parent.as_ref())
+            .is_some_and(|parent| thought_nodes.contains(parent));
+        if let Some(node) = node
+            && (thought_child || node.kind == NodeKind::Exchange)
+        {
+            thought_nodes.insert(&node.id);
+        }
+        if expanded.is_some_and(|(id, _)| id == &block.id) {
+            continue;
+        }
+        let owner = if let Some(exchange) = &block.metadata.transcript_exchange {
+            EntryOwner::Exchange(exchange.clone())
+        } else if let Some(id) = block.id.0.strip_prefix("notice:") {
+            EntryOwner::Notice(id.to_owned())
+        } else if let Some(id) = block.id.0.strip_prefix("compaction:") {
+            EntryOwner::Compaction(id.to_owned())
+        } else {
+            continue;
+        };
+        if let Some(body) = entry
+            .text_body
+            .get(&block.id)
+            .filter(|body| body.byte_end > 0)
+        {
+            let prefix = if body.has_more() {
+                body.text()?.to_owned()
+            } else {
+                String::new()
+            };
+            target.push(SavedTranscriptTarget {
+                block_id: block.id.clone(),
+                version: text_version(body)?,
+                address: DetailAddress::Body {
+                    owner,
+                    next_offset: prefix.len(),
+                    prefix,
+                    thought_child,
+                },
+            });
+        } else if let Some(fold) = block.metadata.fold.first() {
+            // Nested results share their owning artifact's version.
+            let version = match (&owner, expanded) {
+                (EntryOwner::Exchange(exchange), Some((_, version)))
+                    if check_member(exchange, &block.id) || report_owner(&block.id).is_some() =>
+                {
+                    version.to_owned()
+                }
+                _ => {
+                    let Some(version) =
+                        section_version(connection, session_id, &owner, entry, index)?
+                    else {
+                        continue;
+                    };
+                    version
+                }
+            };
+            target.push(SavedTranscriptTarget {
+                block_id: block.id.clone(),
+                version,
+                address: DetailAddress::Section {
+                    owner,
+                    fold_id: fold.id.clone(),
+                    thought_child,
+                },
+            });
+        }
+    }
+    Ok(target)
+}
+
+fn section_version(
+    connection: &Connection,
+    session_id: &str,
+    owner: &EntryOwner,
+    entry: &ProjectedEntry,
+    index: usize,
+) -> Result<Option<String>> {
+    let blocks = &entry.entry.block;
+    let block = &blocks[index];
+    let key = report_owner(&block.id).unwrap_or(&block.id.0);
+    if block.metadata.fold.is_empty() {
+        return Ok(None);
+    }
+    let exchange_id = match owner {
+        EntryOwner::Exchange(exchange) => Some(exchange.parse::<i64>()?),
+        EntryOwner::Notice(_) | EntryOwner::Compaction(_) => None,
+    };
+    if let Some(id) = key.strip_prefix("notice:").and_then(|id| id.parse().ok()) {
+        let notice = match exchange_id {
+            Some(exchange_id) => display::exchange_notice(connection, exchange_id, id)?,
+            None => display::visible_notice(connection, session_id, id)?,
+        };
+        return notice.map(|notice| fingerprint(&notice)).transpose();
+    }
+    if let Some(id) = key
+        .strip_prefix("compaction:")
+        .and_then(|id| id.parse().ok())
+    {
+        let compaction = match exchange_id {
+            Some(exchange_id) => display::exchange_compaction(connection, exchange_id, id)?,
+            None => activity::visible_local_compaction_by_id(connection, session_id, id)?,
+        };
+        return compaction
+            .map(|compaction| fingerprint(&compaction))
+            .transpose();
+    }
+    let (EntryOwner::Exchange(exchange), Some(exchange_id)) = (owner, exchange_id) else {
+        return Ok(None);
+    };
+    if let Some(group) = key
+        .strip_prefix(exchange)
+        .and_then(|key| key.strip_prefix(":activity-group:"))
+    {
+        let (kind, _) = group
+            .split_once(':')
+            .context("activity group identity has no first child")?;
+        let end = blocks
+            .iter()
+            .position(|member| member.id == block.metadata.fold[0].end.block)
+            .context("activity group end is missing from its projected entry")?;
+        let members = &blocks[index + 1..=end];
+        if matches!(kind, "spawned-agents" | "interacted-agents") {
+            let ids = members.iter().map(|member| &member.id).collect::<Vec<_>>();
+            return fingerprint(&(&entry.agent_summary_version, ids)).map(Some);
+        }
+        if matches!(kind, "skills" | "instructions") {
+            let prefix = if kind == "skills" {
+                "skill-read:"
+            } else {
+                "instruction-read:"
+            };
+            let ids = members
+                .iter()
+                .filter_map(|member| {
+                    member
+                        .id
+                        .0
+                        .strip_prefix(prefix)
+                        .and_then(|id| id.parse::<i64>().ok())
+                })
+                .collect::<HashSet<_>>();
+            let rows: Vec<_> = activity::exchange(connection, exchange_id)?
+                .into_iter()
+                .filter(|row| ids.contains(&row.id))
+                .collect();
+            return fingerprint(&rows).map(Some);
+        }
+    }
+    if key.starts_with("history-tools:") {
+        let end = &block.metadata.fold[0].end.block;
+        let mut inherited_tools = None;
+        let mut tools = Vec::new();
+        for member in &blocks[index + 1..] {
+            if let Some(id) = member
+                .id
+                .0
+                .strip_prefix("display:indexed:")
+                .and_then(|id| id.strip_suffix(":tool"))
+                .and_then(|id| id.parse().ok())
+            {
+                let tool = match activity::visible_local_tool_by_id(connection, session_id, id)? {
+                    Some(tool) => tool,
+                    None => {
+                        if inherited_tools.is_none() {
+                            inherited_tools = Some(
+                                activity::exchange(connection, exchange_id)?
+                                    .into_iter()
+                                    .filter_map(|row| match row.activity {
+                                        activity::Activity::Tool(tool) => Some((row.id, tool)),
+                                        _ => None,
+                                    })
+                                    .collect::<HashMap<_, _>>(),
+                            );
+                        }
+                        let Some(tool) =
+                            inherited_tools.as_mut().and_then(|tools| tools.remove(&id))
+                        else {
+                            return Ok(None);
+                        };
+                        tool
+                    }
+                };
+                tools.push((id, tool));
+            }
+            if &member.id == end {
+                break;
+            }
+        }
+        return fingerprint(&tools).map(Some);
+    }
+    if key.strip_prefix(exchange) == Some(":results:checks") || check_member(exchange, &block.id) {
+        let source_session_id = persisted::source_session(connection, exchange_id)?;
+        let runs = check::runs_in_order(
+            connection,
+            ExchangeOwner {
+                session_id: &source_session_id,
+                exchange_id: exchange,
+            },
+        )?;
+        return fingerprint(&runs).map(Some);
+    }
+    match key
+        .strip_prefix(exchange)
+        .and_then(|key| key.strip_prefix(':'))
+    {
+        Some("summary" | "initial") => {
+            let activity = activity::exchange(connection, exchange_id)?;
+            let mut notices = notice::current_for_exchanges(connection, &[exchange_id])?;
+            notices.retain(|notice| {
+                matches!(
+                    notice.kind,
+                    notice::NoticeKind::Status(
+                        notice::StatusNotice::ApprovalTimeout
+                            | notice::StatusNotice::AgentInteraction
+                    )
+                )
+            });
+            return fingerprint(&(activity, notices, &entry.agent_summary_version)).map(Some);
+        }
+        Some("agents") => {
+            if let Some(version) = &entry.agent_summary_version {
+                return Ok(Some(version.clone()));
+            }
+            return Ok(None);
+        }
+        Some("start" | "origin" | "prompt") => {
+            let source = persisted::opening_version(connection, exchange_id)?;
+            let questions = question::list(connection, &[exchange_id])?;
+            return fingerprint(&(source, questions)).map(Some);
+        }
+        Some("questions") => {
+            return fingerprint(&question::list(connection, &[exchange_id])?).map(Some);
+        }
+        Some(suffix) if suffix.starts_with("question-set:") => {
+            let set_id = suffix.trim_start_matches("question-set:");
+            let questions: Vec<_> = question::list(connection, &[exchange_id])?
+                .into_iter()
+                .filter(|question| question.question_set_id == set_id)
+                .collect();
+            let detail = questions
+                .iter()
+                .map(|question| question::detail_version(connection, question))
+                .collect::<forge_history::Result<Vec<_>>>()?;
+            return fingerprint(&(questions, detail)).map(Some);
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn text_version(body: &super::DocumentTextBody) -> Result<String> {
+    fingerprint(&(
+        &body.stream_id,
+        body.byte_end,
+        body.role,
+        &body.access_label,
+    ))
+}
+
+fn fingerprint(value: &impl Serialize) -> Result<String> {
+    Ok(forge_plan::digest_serialized(value)?)
+}
+
+impl super::DocumentTextBody {
+    fn load_next(&self, connection: &Connection, offset: usize, prefix: &str) -> Result<Self> {
+        let source = Body {
+            stream_id: &self.stream_id,
+            byte_end: Some(self.byte_end),
+        };
+        // The previous reply retained the prefix in the view. Fetch only the next range
+        // and render with that prefix so Markdown can cross page boundaries.
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.extend(
+            source
+                .read(connection, offset, sections::PAGE_BYTES)?
+                .content,
+        );
+        Ok(Self {
+            stream_id: self.stream_id.clone(),
+            byte_end: self.byte_end,
+            bytes: bytes.into(),
+            role: self.role,
+            access_label: self.access_label.clone(),
+        })
+    }
+}

@@ -8,7 +8,7 @@ pub use execution::{
     StreamingMessageFinish, TurnCompletion, TurnFinishUndo, TurnMetadataChange, TurnMetadataEdit,
 };
 pub use execution::{Turn, TurnOutcome, TurnState};
-pub use forge_stream::ToolOutputText;
+pub use forge_output::ToolOutputText;
 pub use identity::ToolAddress;
 pub use tool::{ToolCall, ToolExecution, ToolInstant, ToolState, ToolStore};
 pub use tool::{ToolEventUndo, ToolFinishUndo, ToolTurnFinish};

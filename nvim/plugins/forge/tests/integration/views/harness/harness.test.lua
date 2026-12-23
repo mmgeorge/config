@@ -1049,7 +1049,7 @@ T["editor prompt keeps the original session through tab changes"] = function()
   eq({ configured.session_id, configured.params.effort }, { "editor", "high" })
   local function attach_image(owner)
     vim.api.nvim_paste(image, false, -1)
-    wait_until(function() return #require("forge.views.harness.attachment").capture(owner.buffer).attachments == 1 end,
+    wait_until(function() return #require("forge.shared.prompt.attachment").capture(owner.buffer).attachments == 1 end,
       "image did not become an attachment")
   end
   attach_image(editor)
@@ -1077,7 +1077,7 @@ local function indexed_history_fixture()
   MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, state.composer_buf, { force = true }) end)
   session.select_harness(state)
   require("forge.infra.config").setup({})
-  require("forge.views.harness.attachment").attach(state.composer_buf, function() end)
+  require("forge.shared.prompt.attachment").attach(state.composer_buf, function() end)
   local history = require("forge.views.harness.prompt_history")
   history.attach(state.composer_buf)
   local response = { session = { id = "recall-session" }, runtime_epoch = "recall-owner", prompt_recall = true }
@@ -1092,7 +1092,7 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   host:defer(rpc.session.prompt_history_recall)
   local requests = host.requests
   local state, history, response = indexed_history_fixture()
-  local attachment = require("forge.views.harness.attachment")
+  local attachment = require("forge.shared.prompt.attachment")
   local draft = "Inspect Report"
   local newer = "C:/current/report.txt"
   local older = "C:/earlier/report.txt"
@@ -2590,7 +2590,7 @@ end
 T["detach_command_ignores_attached_labels"] = function()
   local state, controller = harness_controller.open()
   local picker = require("forge.views.picker")
-  local attachment = require("forge.views.harness.attachment")
+  local attachment = require("forge.shared.prompt.attachment")
   buffer.set(state.composer_buf, { "/detach", "" })
   attachment.restore(state.composer_buf, { "C:/photo.png" })
   controller.submit()
@@ -2601,7 +2601,7 @@ end
 
 T["composer_sends_mixed_attachments_in_text_order_after_deletion"] = function()
   local state, controller, mock = harness_controller.open()
-  local attachment = require("forge.views.harness.attachment")
+  local attachment = require("forge.shared.prompt.attachment")
   local composer = state.composer_buf
   local paths = { "C:/first.png", "C:/notes.txt", "C:/second.png" }
   buffer.set(composer, { "λ ", "Compare  against " })
@@ -2618,7 +2618,7 @@ end
 
 T["stop_restores_drafts_and_attachments_before_newer_typing"] = function()
   local state, _, mock = harness_controller.open()
-  local attachments = require("forge.views.harness.attachment")
+  local attachments = require("forge.shared.prompt.attachment")
   keymap.invoke("<C-c>", { window = state.composer_win })
   wait_until(function() return mock.cancellation ~= nil end, "Stop did not reach the host")
   buffer.set(state.composer_buf, { "typed later" })
@@ -5586,7 +5586,7 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
     { exchange_id = "11", prompt = "Same question", prompt_stream_id = "b", active_state = "running" },
   }, "thread")
   local selected
-  stub(require("forge.draft_comments"), "message_at_cursor", function() return selected end)
+  stub(require("forge.views.review.draft_comments"), "message_at_cursor", function() return selected end)
   local function jump(message, row)
     vim.api.nvim_set_current_win(source)
     selected = assert(message)
@@ -5619,7 +5619,7 @@ T["a streaming answer opens its live row without reading saved history"] = funct
   })
   local source = vim.api.nvim_get_current_win()
   local message = { session_id = "weather", exchange_id = "12", stream_id = "message:rain:message:1" }
-  stub(require("forge.draft_comments"), "message_at_cursor", function() return message end)
+  stub(require("forge.views.review.draft_comments"), "message_at_cursor", function() return message end)
   eq(require("forge.shared.inline_thread").jump(source), true)
   wait_until(function()
     return vim.api.nvim_get_current_line() == "Cloudy"
@@ -5633,7 +5633,7 @@ end
 T["a missing answer still opens the session and allows a second jump"] = function()
   local tabs = session_tabs()
   local source = vim.api.nvim_get_current_win()
-  stub(require("forge.draft_comments"), "message_at_cursor", function()
+  stub(require("forge.views.review.draft_comments"), "message_at_cursor", function()
     return { session_id = "garden", exchange_id = "8", stream_id = "message:seed:message:1" }
   end)
   for _ = 1, 2 do
@@ -5650,7 +5650,7 @@ end
 T["discussion navigation reuses a read-only tab while another editor holds the session"] = function()
   local tabs, rpc = session_tabs(), require("forge.rpc")
   local source = vim.api.nvim_get_current_win()
-  stub(require("forge.draft_comments"), "message_at_cursor", function()
+  stub(require("forge.views.review.draft_comments"), "message_at_cursor", function()
     return { session_id = "lake", exchange_id = "42", stream_id = "message:tide:message:1" }
   end)
   tabs.host:handle(rpc.session.resume, function(request)
@@ -5677,7 +5677,7 @@ T["a superseded discussion releases its provisional transcript"] = function()
   local tabs, rpc = session_tabs(), require("forge.rpc")
   local source = vim.api.nvim_get_current_win()
   local message = { session_id = "forest", exchange_id = "7", stream_id = "message:tree:message:1" }
-  stub(require("forge.draft_comments"), "message_at_cursor", function() return message end)
+  stub(require("forge.views.review.draft_comments"), "message_at_cursor", function() return message end)
   tabs.host:defer(rpc.session.resume)
   local discussion = require("forge.shared.inline_thread")
   discussion.jump(source)
@@ -5915,7 +5915,7 @@ T["debug captures the execution notice, user notes and screenshot before changin
   local tabs, source, rpc = debug_sessions()
   source.execution_notice = "Cannot publish the next update"
   buffer.set(source.composer_buf, { "/debug After Stop", "the status flickers" })
-  require("forge.views.harness.attachment").restore(source.composer_buf, { "screenshot.png" })
+  require("forge.shared.prompt.attachment").restore(source.composer_buf, { "screenshot.png" })
   tabs.controller.submit()
   local opening = tabs.host:take(rpc.session.new)
   source.execution_notice = nil
@@ -6201,7 +6201,7 @@ T["agent completion excludes manual assignment and hidden configuration"] = func
   complete("/agents edit ")
   eq(items, {})
   eq(#host.requests, 1)
-  eq(require("forge.views.harness.slash_command").parse("/agents spawn").kind, "invalid")
+  eq(require("forge.shared.prompt.slash_command").parse("/agents spawn").kind, "invalid")
 end
 
 T["agent name completion discards a previous binding and omits ambiguous names"] = function()
