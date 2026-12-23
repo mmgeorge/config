@@ -59,6 +59,7 @@ function M.open(options, callback)
       and (owner.runtime_epoch == nil or options.runtime_epoch() == owner.runtime_epoch)
   end
   local response_reveal = require("forge.views.harness.response_reveal").new(owner)
+  local view_change_epoch
   local exchange_preview_update
   local function exchange_row(exchange_id)
     local transcript = owner.transcript
@@ -205,6 +206,9 @@ function M.open(options, callback)
       perf.event("harness", "ui.request", { phase = "end", session_id = options.session_id,
         operation = current.params.operation, revision = current.params.revision,
         elapsed_ms = perf.elapsed_ms(started), status = failure and "error" or "ok" })
+      -- Requests run in order. The next sync includes this change even if a
+      -- streaming notification queued the sync before the action replied.
+      if not failure and (operation == "node" or operation == "diff_input") then view_change_epoch = current.epoch end
       local accepted, callback_error = pcall(perf.trace, "harness", "ui.response", {
         session_id = options.session_id, operation = current.params.operation,
         revision = current.params.revision }, function()
@@ -241,28 +245,18 @@ function M.open(options, callback)
   end
   -- Only an acknowledged profile can suppress a subsequent resize for that view.
   local acknowledged_width = {}
-  -- Neovim otherwise scrolls by the margin when new rows appear below the last-line cursor.
-  local function transcript_margin()
-    return owner.auto_scroll_timeline and 3 or 0
-  end
 
   ---Apply the display preference to current splits and subsequent attachments.
   ---@param enabled boolean
   function owner.set_auto_scroll(enabled)
-    if owner.auto_scroll_timeline == enabled then return end
     owner.auto_scroll_timeline = enabled
-    for window, view in pairs(owner.views) do
-      if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == owner.transcript.buffer then
-        input.set_scrolloff(view, transcript_margin())
-      end
-    end
   end
 
   local function view_for(window)
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= owner.transcript.buffer then return nil end
     local view = owner.views[window]
     if view then return view end
-    view = layout.open_transcript_view(owner.transcript, window, transcript_margin())
+    view = layout.open_transcript_view(owner.transcript, window)
     owner.views[window] = view
     local width = require("forge.width").capture(window)
     request({ operation = "open_view", document = identity, view = view.id, width = width }, function(_, failure)
@@ -391,7 +385,7 @@ function M.open(options, callback)
     callback(nil, message)
   end
   local transfer_timing
-  owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_view = true, preserve_topline = true, source_projected = true,
+  owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_screen_row = true, preserve_topline = true, source_projected = true,
     show_exchange_timestamps = options.show_exchange_timestamps,
     expected_changedtick = transcript_tick, filetype = "ForgeHarness", notice = notice,
     before_commit = function()
@@ -445,7 +439,7 @@ function M.open(options, callback)
   owner.selection = require("forge.document_commands").attach_selection(owner.transcript, { normalize = false })
   owner.transcript.fold_loading = {}
   owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window,
-    transcript_margin(), requested and requested.view_id)
+    requested and requested.view_id)
   owner.views[options.transcript_window] = owner.view
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
   owner.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(
@@ -771,6 +765,8 @@ function M.open(options, callback)
         owner.status_view:publish(next_status)
       end
       local function complete()
+        local view_changed = view_change_epoch == owner.epoch
+        view_change_epoch = nil
         owner.applying, owner.syncing = false, false
         owner.history_pending = result.history_pending == true
         if page then history_request = nil end
@@ -808,7 +804,7 @@ function M.open(options, callback)
         clamp_preview()
         owner.observe_sections()
         if options.on_update then options.on_update(speed_changed) end
-        response_reveal:publish(exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
+        response_reveal:publish(view_changed or exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
           owner.status_view:handoff())
         owner.sticky_prompt.refresh()
         for _, waiter in ipairs(waiters) do waiter() end
@@ -1266,7 +1262,7 @@ function M.open(options, callback)
   ---@return ForgeHarnessExchangePreview?
   function owner.exchange_preview(window)
     if owner.timeline_key ~= "main" then return nil end
-    local origin, scrolloff
+    local origin
     local exchange_id, visible_height, pending
     local opening_mark
     local epoch = owner.epoch
@@ -1285,11 +1281,8 @@ function M.open(options, callback)
       clear_opening_mark()
       if not origin then return end
       if vim.api.nvim_win_is_valid(window) then vim.w[window].forge_harness_preview_height = nil end
-      if owns_window() then
-        vim.wo[window].scrolloff = scrolloff
-        if owner.epoch == epoch and owner.timeline_key == "main" then
-          buffer_view.restore(owner.transcript, { origin })
-        end
+      if owns_window() and owner.epoch == epoch and owner.timeline_key == "main" then
+        buffer_view.restore(owner.transcript, { origin })
       end
       origin = nil
     end
@@ -1328,8 +1321,6 @@ function M.open(options, callback)
         for _, saved in ipairs(buffer_view.capture(owner.transcript, function() return true end)) do
           if saved.window == window then origin = saved break end
         end
-        scrolloff = vim.wo[window].scrolloff
-        vim.wo[window].scrolloff = 0
       end
       vim.w[window].forge_harness_preview_height = visible_height
       local bottom_topline = layout.maximum_content_topline(transcript.buffer, window, visible_height)

@@ -8,6 +8,8 @@ Each session has one presentation. Harness selects the entries to show, `forge-t
 
 Streaming text updates the active fragment under a stable identity. Root exchange updates project in O(1) without reprojecting the entire exchange. Starting a new turn updates the exchange incrementally, `refresh_tool_lifecycle` updates a completed tool's heading, tool-group heading, and exchange summary blocks in place, and `begin_visible_tool_group` opens the first visible tool group in place even on multi-turn exchanges. A change in role or visibility can still replace the containing entry. A client that falls behind the retained sequence of patches receives a snapshot. [Buffers and rendering](buffers-and-rendering.md) describes how the editor publishes either result.
 
+Expanding a section, loading another page and changing diff controls advance the same transcript revision as incoming output. Neovim serializes those requests with synchronization. After a successful view change, it preserves the reader's position through the next publication, even when that publication also carries live output. Later updates follow the tail again in windows that still show it.
+
 Each `TimelineEntry::Exchange` stores compact child headers in `agent_summaries: Vec<ChildSummary>`. The parent uses those headers for the `Agents` fold and spawn activity. Child transcripts load in their own views.
 
 `SessionPublications` buffers pending document wakes as a typed `DocumentChange` struct rather than pre-encoded JSON. Inside the 64 ms coalescing window, `DocumentChange::overlay` merges newer revisions and retains the newest status-bearing revision in memory, encoding `document_changed` to JSON once on flush.

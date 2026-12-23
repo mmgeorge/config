@@ -221,6 +221,7 @@ function M.new(origin, windows, cwd)
         request.document = delivery.snapshot.document
         request.replica = buffer.open(request.document, {
           filetype = item.kind == "issue" and "ForgeGithubIssuePreview" or "forge",
+          preserve_screen_row = item.kind == "pr",
           notice = request.notice,
           editable = item.kind == "pr" and { notice = request.notice } or nil,
         })

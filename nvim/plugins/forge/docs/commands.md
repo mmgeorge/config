@@ -741,6 +741,11 @@ normal session permission controls.
 Diff card headers show the filename and original line or range, such as
 `Diff • worker.rs:42-47`.
 
+When you expand a diff, Forge keeps the heading under your cursor on the same
+screen row where space allows. Loading more lines preserves your current
+position in each split. In a live timeline, expanding an edit takes priority
+over following output that arrives with it.
+
 File rows in ForgeStatus, Plan Review's Viewed and Unviewed Changes, and PR Review
 shorten long paths as you resize the window. They keep the filename and nearby
 directories, with room for change counts. In very narrow windows the decorations

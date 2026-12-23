@@ -45,7 +45,7 @@ local function show(preview)
     local window = preview.window
     if preview.view then input.close(preview.view) end
     layout.configure_transcript_window(window)
-    preview.view = layout.open_transcript_view(preview.replica, window, 0)
+    preview.view = layout.open_transcript_view(preview.replica, window)
     vim.wo[window].winhighlight = "NormalFloat:Normal,FloatBorder:Normal"
     layout.attach_scroll_boundary(preview.buffer, window)
   end

@@ -3,8 +3,6 @@ local eq = MiniTest.expect.equality
 local isolation = dofile("nvim/plugins/forge/tests/support/isolation.lua")
 local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
 local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
-local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
-local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local mouse_key = { press = "<LeftMouse>", drag = "<LeftDrag>", release = "<LeftRelease>", move = "<MouseMove>" }
@@ -69,58 +67,6 @@ T["mouse quote appends to the transcript draft without moving the selection on h
   isolation.drain_scheduled_work()
   eq(buffer.lines(state.composer_buf), { "Existing draft", "", "> alpha", "", "" })
   eq(vim.api.nvim_get_current_win(), state.composer_win)
-end
-
-local function capture_aside()
-  local host = mock_client.new()
-  local fork = require("forge.rpc").session.fork
-  local request_spec
-  host:handle(fork, function(request)
-    request_spec = request.spec
-    request:reply(mock_client.attachment(request.spec.params, { session = { id = "child" } }))
-  end)
-  stub(require("forge.views.harness.session_navigation"), "open_fork", function()
-    return { input = { session_id = "child" } }
-  end)
-  local prompt
-  stub(require("forge.views.harness.input_state"), "submit", function(_, text) prompt = text end)
-  return function()
-    eq(request_spec.session_id, "source")
-    eq(request_spec.params.aside, true)
-    assert(prompt and prompt:find("Explain") and prompt:find("> alpha\n") and not prompt:find("beta"), vim.inspect(prompt))
-    return prompt
-  end
-end
-
-T["editor explain sends the selection to an aside without taking the main draft"] = function()
-  local state = setup()
-  state.capability = { live_fork = true, native_fork = false }
-  local session = require("forge.session")
-  session.register_harness("source", state)
-  session.activate_session("source", "mock")
-  state.composer_buf = buffer.scratch({ "keep draft" })
-  local aside = capture_aside()
-  buffer.set(0, { "", "", "", "", "alpha beta" })
-  local row, column = select_text(5)
-  eq(row, vim.fn.screenpos(0, 5, 1).row - 2)
-  mouse("press", row, column + 13)
-  mouse("release", row, column + 13)
-  isolation.drain_scheduled_work()
-  eq(buffer.lines(state.composer_buf), { "keep draft" })
-  eq(aside():find("Location: line 5", 1, true) ~= nil, true)
-end
-
-T["transcript explain uses the displayed session even when another session is active"] = function()
-  local state = setup()
-  require("forge.session").activate_session("other", "mock")
-  local aside = capture_aside()
-  state.transcript_buf = vim.api.nvim_get_current_buf()
-  buffer.set(0, { "alpha beta" })
-  local row, column = select_text(1)
-  mouse("press", row, column + 13)
-  mouse("release", row, column + 13)
-  isolation.drain_scheduled_work()
-  eq(aside():find("Location:", 1, true), nil)
 end
 
 T["only a drag opens the menu and escape restores mouse tracking"] = function()

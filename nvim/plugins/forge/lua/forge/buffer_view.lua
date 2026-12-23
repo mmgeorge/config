@@ -152,6 +152,7 @@ end
 ---@field window integer
 ---@field view table Native winsaveview state.
 ---@field placement? table Logical position held for this publication.
+---@field screen? integer Window-relative cursor row before the commit.
 ---@field top? ForgeRetainedPosition Top row retained independently of the cursor.
 ---@field selection? {mode: string, anchor: ForgeRetainedPosition}
 
@@ -173,7 +174,10 @@ function M.capture(session, retained, cache)
       window = window,
       view = vim.api.nvim_win_call(window, vim.fn.winsaveview),
     })
-    if session.preserve_topline then
+    if session.preserve_screen_row then
+      saved.screen = M.screen_row(window, saved.original_row, saved.view.col)
+    end
+    if session.preserve_topline and not saved.screen then
       saved.top = capture_position(session, { saved.view.topline, 0 }, retained, true)
     end
     if window == active_window and selecting then
@@ -384,17 +388,17 @@ function M.restore(session, retained)
           view.coladd = placement.offset or 0
           if view.coladd > 0 and active_window == saved.window then require("forge.gutter").hold_blank(session) end
           M.place(saved.window, view, placement.anchor)
-          if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
-          return
-        end
-        view.topline = math.max(1, math.min(row_count,
-          saved.view.topline + row - saved.original_row))
-        if saved.top then
+        elseif saved.screen then
+          M.place(saved.window, view, { row = row, column = column, original = saved.original_row, screen = saved.screen })
+        elseif saved.top then
           local top_row = resolve_position(session, saved.top, false)
           view.topline = top_row + 1
           if saved.top.markdown_anchor and top_row ~= saved.top.original_row then view.skipcol = 0 end
+          vim.fn.winrestview(view)
+        else
+          view.topline = math.max(1, math.min(row_count, saved.view.topline + row - saved.original_row))
+          vim.fn.winrestview(view)
         end
-        vim.fn.winrestview(view)
         if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
       end)
     end

@@ -4,11 +4,11 @@ command = { type = "custom", run = { select = [{ type = "all", argv = ["nu", "--
 
 [[checks]]
 name = "lua-host-test"
-command = { type = "test", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host"] }, { type = "file", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "{path}"] }] } }
+command = { type = "test", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host"] }, { type = "file", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "file", "{path}"] }, { type = "package", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "package", "{package}"] }, { type = "case", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "case", "{ids}"] }, { type = "filter", description = "Match a case-sensitive regular expression against the repository-relative test file path followed by :: and the collected case name. Use | for alternatives. Run each match once.", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "host", "filter", "{filter}"] }] } }
 
 [[checks]]
 name = "lua-test"
-command = { type = "test", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host"] }, { type = "file", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "{path}"] }] } }
+command = { type = "test", run = { select = [{ type = "all", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host"] }, { type = "file", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "file", "{path}"] }, { type = "package", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "package", "{package}"] }, { type = "case", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "case", "{ids}"] }, { type = "filter", description = "Match a case-sensitive regular expression against the repository-relative test file path followed by :: and the collected case name. Use | for alternatives. Run each match once.", argv = ["nu", "--no-config-file", ".forge/checks/cli.nu", "lua-partition", "non-host", "filter", "{filter}"] }] } }
 
 [[checks]]
 name = "lua-language-check"

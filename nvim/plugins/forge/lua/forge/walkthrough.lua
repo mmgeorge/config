@@ -261,7 +261,7 @@ function M.open_change(state)
       if not owner.active or not current(state, view, captured) then return end
       if review ~= true then owner.close() state.notice("Missing Walkthrough review projection") return end
       owner.diff_view = diff_view and diff_view ~= vim.NIL and diff_view or { presentation = "full", visibility = "all" }
-      owner.annotation = buffer.open(annotation_id, { preserve_view = true, notice = state.notice, recover = function()
+      owner.annotation = buffer.open(annotation_id, { preserve_screen_row = true, notice = state.notice, recover = function()
         request(state, { operation = "annotation_snapshot", document = state.document, annotation = annotation_id }, function(snapshot, failure)
           if failure then state.notice(failure)
           elseif owner.active and snapshot then

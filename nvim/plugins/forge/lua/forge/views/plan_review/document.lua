@@ -694,7 +694,7 @@ function M.attach(options, callback)
       phase = "end", elapsed_ms = perf.elapsed_ms(update_started), revision = owner.version })
     return true
   end
-  owner.replica = buffer.open(owner.document, { buffer = options.buffer, filetype = "ForgePlan", generated = true, preserve_view = true, source_projected = true,
+  owner.replica = buffer.open(owner.document, { buffer = options.buffer, filetype = "ForgePlan", generated = true, preserve_screen_row = true, source_projected = true,
     expected_changedtick = vim.api.nvim_buf_get_changedtick(options.buffer), notice = options.notice })
   owner.replica.projection_owns_row_marks = true
   local function demand_file(id, command)

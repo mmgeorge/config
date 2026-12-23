@@ -1919,7 +1919,7 @@ function M.rebind(state, callback)
           if state.pending_operation and state.pending_operation.params then
             state.pending_operation.params.document = state.document
           end
-          state.replica = buffer.open(state.document, { buffer = retained_buffer, generated = true, source_projected = delivery.comment ~= nil,
+          state.replica = buffer.open(state.document, { buffer = retained_buffer, generated = true, preserve_screen_row = true, source_projected = delivery.comment ~= nil,
             expected_changedtick = vim.api.nvim_buf_get_changedtick(retained_buffer), editable = { notice = state.notice } })
           assert(buffer.apply_snapshot(state.replica, delivery.snapshot).kind == "Applied")
           vim.bo[retained_buffer].buftype = "acwrite"
@@ -2203,7 +2203,7 @@ function M.open(options)
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
   local function initialize_editor()
     state.replica = state.replica or buffer.open(state.document, {
-      filetype = "forge", notice = state.notice, source_projected = true,
+      filetype = "forge", notice = state.notice, source_projected = true, preserve_screen_row = true,
       recover = function() failed(state, "Review presentation requires explicit recovery") end,
       editable = { notice = state.notice },
     })

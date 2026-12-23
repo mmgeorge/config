@@ -72,7 +72,7 @@ fn definition_edit() -> ControlToolDefinition {
                 check_definition_list for expected_revision and check_definition_details for definitions to \
                 preserve, then supply the complete config list and optional captured helpers. Each definition \
                 declares exactly one command or builtin. Get the new revision, changed check/helper names, and \
-                checks_executed:false. Every submission requires review outside YOLO. Does not run commands or \
+                checks_executed:false. Ask requires review, Allow skips it, and Deny blocks publication. Does not run commands or \
                 validate helper syntax. Use check_run separately for execution.",
         input_schema: schemars::schema_for!(forge_checks::request::ConfigureChecks),
     }

@@ -78,7 +78,7 @@ function Reveal:position(window, target)
     local height = vim.api.nvim_win_get_height(window) - (vim.wo[window].winbar ~= "" and 1 or 0)
     local measured = vim.api.nvim_win_text_height(window, { start_row = target.first_row, end_row = target.last_row })
     if measured.all > height then
-      layout.position_prompt(window, target.first_row + 1, target.prompt_fill, height)
+      layout.position_prompt(window, target.first_row + 1, target.prompt_fill)
       return
     end
   end

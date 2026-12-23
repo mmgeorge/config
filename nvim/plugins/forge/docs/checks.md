@@ -35,7 +35,7 @@ Start one invocation with:
 When the catalog lists the same selector twice, each entry describes an
 alternative. Supply either `path` or `paths` for files and either `filter`
 or `filters` for names. Lists must contain at least one value. Custom
-commands retain their single `{path}` and `{filter}` arguments. Before
+commands accept one file and declare which filter form they support. Before
 using `filter`, look up the check with `check_definition_list` or
 `check_definition_details` and read its `operations.run` filter description.
 One check might match paths while another matches test names. Forge rejects an
@@ -199,7 +199,7 @@ requires `file` for each operation. `package` is optional. Only `test` can
 declare `case` or `filter`. Both are optional.
 
 The executable is fixed. Bind a whole argv element to `{path}`, `{package}`,
-`{ids}`, `{filter}`, or the pair `{path}` and `{name}` for a case identified by file and
+`{ids}`, `{filter}`, `{filters}`, or the pair `{path}` and `{name}` for a case identified by file and
 exact name. Forge resolves a file from the workspace before setting the check
 directory. A filename containing spaces remains one argument. To inspect or fix
 several files, send separate calls. Unknown selectors do not select the whole
@@ -208,8 +208,9 @@ project.
 `case.ids` is a nonempty array. A command mapping uses `{ids}` where it wants
 one argument per ID, preserving spaces inside each ID. Replace an old `{id}`
 mapping only if the command accepts multiple exact IDs. A filter mapping needs
-a `description` of what it matches and a `{filter}` argument. Forge passes the
-nonblank filter string as one argument. The command must report its own
+a `description` of what it matches. Use `{filter}` for one pattern or `{filters}`
+for a nonempty list. Forge passes each pattern as a separate argument in
+request order, preserving spaces. The command must report its own
 no-match failures. A CLI-only check's exit code does not establish case counts.
 
 ### Rust builtins
@@ -378,3 +379,8 @@ Enable check editing before using `check_definition_edit`. Submit the complete
 new `config` list and the revision returned by `check_definition_list`. Preserve
 unrelated visible definitions. Forge preserves ignored definitions automatically
 and reserves their names. Editing does not execute a check.
+
+Harness checks write access to the configuration and helper files. With check
+editing enabled, `/allow` skips the proposal review, `/ask` requires it and
+`/deny` blocks publication. The mode in effect when Harness requests review
+applies even if you changed it during the turn.

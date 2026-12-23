@@ -965,6 +965,7 @@ impl Mapping {
                     "filter description",
                 )?;
                 placeholders == BTreeSet::from(["{filter}"])
+                    || placeholders == BTreeSet::from(["{filters}"])
             }
             SelectorType::Case => {
                 ensure!(

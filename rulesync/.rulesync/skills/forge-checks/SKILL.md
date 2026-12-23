@@ -11,7 +11,7 @@ targets:
 
 # Forge Checks
 
-Configure checks through `check_definition_edit` when check editing is enabled. Preserve unrelated definitions and settings. Every submission requires review outside YOLO. Configuration publication does not execute checks or validate helper-language syntax.
+Configure checks through `check_definition_edit` when check editing is enabled. Preserve unrelated definitions and settings. Batch definition and helper changes into one submission. Ask requires review, Allow skips it and Deny blocks publication. Write permissions still apply. Configuration publication does not execute checks or validate helper-language syntax.
 
 1. Read `check_definition_list` for the revision and capabilities. Inspect existing definitions by passing `check` to `check_definition_details`.
 2. Choose `command` with literal argv templates, or `builtin: "rust-nextest"`. Set the working directory explicitly for nested projects. A command receives ordinary argv, not Forge JSON on stdin.

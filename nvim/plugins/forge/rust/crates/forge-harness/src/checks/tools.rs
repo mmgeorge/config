@@ -482,13 +482,14 @@ impl CheckToolScope {
                         },
                     )
                     .collect();
-                self.authorize(self.permission, target_list, &self.authorization)
+                self.authorize(self.approval_mode()?, target_list, &self.authorization)
                     .await?;
+                let mode = self.approval_mode()?;
                 ensure!(
-                    self.permission != ApprovalMode::Deny,
+                    mode != ApprovalMode::Deny,
                     "check configuration review is denied by the selected approval policy"
                 );
-                if self.permission == ApprovalMode::Ask {
+                if mode == ApprovalMode::Ask {
                     let resolution = self
                         .permissions
                         .review(

@@ -756,7 +756,7 @@ end
 ---@return ForgeStatusReplica
 function M.open(document, options)
   local session = buffer.open(document, vim.tbl_extend("force", options or {}, {
-    preserve_view = true, retain_removed_position = true,
+    preserve_view = true, preserve_screen_row = true, retain_removed_position = true,
   }))
   session.file, session.body_owner, session.root, session.commit = {}, {}, Sequence.new(), {}
   session.inline_removals = true

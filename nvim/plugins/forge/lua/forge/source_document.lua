@@ -378,6 +378,7 @@ function M.open(options)
     state.display_revision = display_revision
     state.title, state.more = opened.title, opened.more == true
     state.diff_view = opened.diff_view ~= vim.NIL and opened.diff_view or nil
+    state.replica.preserve_screen_row = state.diff_view ~= nil
     local first = opened.snapshot.block[1]
     state.native_sections = first and #(first.metadata.section or {}) > 0 or false
     if display_revision ~= revision then

@@ -249,7 +249,7 @@ function M.capture(session, saved, cache)
     local stop = math.min(saved.view.topline + height, vim.api.nvim_buf_line_count(session.buffer))
     for row = saved.view.topline - 1, stop - 1 do screen[row] = windows.screen_row(window, row, 0) end
   end
-  screen[saved.original_row] = windows.screen_row(window, saved.original_row, saved.column) or screen[saved.original_row]
+  screen[saved.original_row] = saved.screen or screen[saved.original_row]
   local keep_start = command and command.action == "unstage" and not command.lines and command.last.kind == "file"
     and saved.view.topline == 1 and saved.view.skipcol == 0
   return { current = current or last, first = first, last = last, command = command,
@@ -379,7 +379,7 @@ function M.leave(session, window)
   if not cache then return end
   local cursor = vim.api.nvim_win_get_cursor(window)
   local saved = M.capture(session, { window = window, original_row = cursor[1] - 1,
-    column = cursor[2], view = vim.fn.winsaveview() }, cache)
+    column = cursor[2], screen = windows.screen_row(window, cursor[1] - 1, cursor[2]), view = vim.fn.winsaveview() }, cache)
   if saved then saved.tick = vim.api.nvim_buf_get_changedtick(session.buffer) end
   session.reading[window] = saved
 end

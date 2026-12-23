@@ -1,10 +1,16 @@
 # Exercise the same parser and single-writer scheduler used by the configured adapter.
-source lua-tests.nu
+source cli.nu
 use std/assert
 
 # Run with: nu --no-config-file -c 'source .forge/checks/lua-adapter.test.nu; run_adapter_tests'
 def run_adapter_tests [] {
   cd $repository_root
+  let cases = [{id: 'birds.test.lua::nest count'} {id: 'birds.test.lua::nest size'} {id: 'plants.test.lua::leaf size'}]
+  assert equal (lua_selection $cases filter ['nest' 'nest count$']) ['birds.test.lua::nest count' 'birds.test.lua::nest size']
+  assert equal (lua_selection $cases case ['plants.test.lua::leaf size']) ['plants.test.lua::leaf size']
+  assert error { lua_selection $cases filter ['nest' 'missing'] }
+  assert error { lua_selection $cases case ['plants.test.lua::leaf size' 'birds.test.lua::nest'] }
+
   let scratch = mktemp -d
   let started = '2026-01-01T00:00:00Z' | into datetime
   assert equal (fixture_expired $started $started ($started + 4999ms)) false

@@ -36,7 +36,9 @@ Collapsing a section removes its descendants from the visible buffer. Expansion 
 
 ## Views
 
-The editor restores the cursor and viewport relative to surviving content after publication. A buffer wipe revokes the replica so pending callbacks cannot act on a replacement. Opening a repository view does not require a Harness session.
+The editor restores the cursor and viewport relative to surviving content after publication. Diff views capture each visible cursor's screen row just before changing the buffer. After resolving the new position, the shared buffer code corrects for changes in display height from wrapping and virtual rows. Status supplies a different anchor when a Git action removes or moves the selected change.
+
+A buffer wipe revokes the replica so pending callbacks cannot act on a replacement. Opening a repository view does not require a Harness session.
 
 ## Conventions
 

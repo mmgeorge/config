@@ -151,14 +151,14 @@ end
 ---Attach native transcript presentation to a window displaying the document.
 ---@param document table
 ---@param window integer
----@param scrolloff? integer
 ---@param view_id? string
 ---@return ForgeInputView
-function M.open_transcript_view(document, window, scrolloff, view_id)
+function M.open_transcript_view(document, window, view_id)
   return require("forge.input").open(document, window, {
     view_id = view_id,
     margin = 0,
-    scrolloff = scrolloff or 3,
+    -- A margin would push a last-row heading upward when its body opens.
+    scrolloff = 0,
     fold_markers = true,
     conceal = { level = 3, cursor = "nvic" },
     columns = { signcolumn = "yes:1", statuscolumn = "%s" },
@@ -359,19 +359,13 @@ function M.position_tail(transcript_buf, transcript_win, visible_height)
   end)
 end
 
----Show a long response from its prompt, allowing room for the cursor's scroll margin.
+---Show a long response from its prompt.
 ---@param window integer
 ---@param line integer One-based prompt line.
 ---@param fill integer Timestamp rows above the prompt.
----@param height integer Available text rows.
-function M.position_prompt(window, line, fill, height)
-  vim.api.nvim_win_set_cursor(window, { line, 0 })
+function M.position_prompt(window, line, fill)
   vim.api.nvim_win_call(window, function()
-    local scrolloff = vim.wo[window].scrolloff
-    if scrolloff < 0 then scrolloff = vim.o.scrolloff end
-    local margin = math.min(scrolloff, math.floor((height - 1) / 2))
-    if margin > 0 then vim.cmd("normal! " .. margin .. "gj") end
-    vim.fn.winrestview({ topline = line, skipcol = 0, topfill = fill, leftcol = 0 })
+    vim.fn.winrestview({ lnum = line, col = 0, topline = line, skipcol = 0, topfill = fill, leftcol = 0 })
   end)
 end
 

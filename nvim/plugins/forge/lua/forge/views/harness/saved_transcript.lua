@@ -101,7 +101,7 @@ function M.prepare(result, current, done)
   local document = "harness:saved:" .. result.session.id .. ":" .. tostring(vim.uv.hrtime())
   local transcript = replica.open(document, {
     show_exchange_timestamps = result.show_exchange_timestamps,
-    filetype = "ForgeHarness", source_projected = true, preserve_view = true, preserve_topline = true,
+    filetype = "ForgeHarness", source_projected = true, preserve_screen_row = true, preserve_topline = true,
   })
   layout.configure_transcript_buffer(transcript.buffer)
   vim.b[transcript.buffer].forge_transcript_guides = result.show_transcript_guides

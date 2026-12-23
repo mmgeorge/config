@@ -226,7 +226,7 @@ local function timeline_scene()
     local operation = request.spec.params.operation
     if operation == "background_terminals" then
       request:reply({ supported = false })
-    elseif operation ~= "open" and operation ~= "sync" and operation ~= "diff_input" then
+    elseif operation ~= "open" and operation ~= "sync" and operation ~= "diff_input" and operation ~= "node" then
       assert(operation == "open_view" or operation == "close_view" or operation == "resize" or operation == "close",
         "unexpected transcript operation " .. tostring(operation))
       request:reply({})
@@ -311,6 +311,90 @@ T["signed response rows show literal signs in folded and expanded transcripts"] 
       end
     end
   end
+end
+
+local function edit_timeline(lifecycle, fill)
+  local owner, window, _, take, reply = timeline_scene()
+  local function publish(revision, rows)
+    local function heading(id, kind, display)
+      return { id = id, text = { id }, metadata = { target = {}, decoration = {}, editable_region = {},
+        node = { id = id, kind = kind, lifecycle = lifecycle, display = display, default_display = display,
+          generation = 1, content_revision = revision, loaded_rows = 1, loaded_bytes = #id, order = 0, more = false } } }
+    end
+    local blocks = { heading("Harvest", "exchange", "full"), heading("Orchard", "tool", rows > 0 and "full" or "heading") }
+    if fill then blocks[1].text = vim.fn["repeat"]({ "Harvest" }, vim.api.nvim_win_get_height(window)) end
+    if rows > 0 then
+      blocks[3] = { id = "fruit", text = vim.fn["repeat"]({ "+ pear" }, rows),
+        metadata = { target = {}, decoration = {}, editable_region = {} } }
+    end
+    reply(take(revision == 1 and "open" or "sync"), {
+      [revision == 1 and "transcript" or "snapshot"] = { document = owner.document, revision = revision, block = blocks },
+    })
+    wait_until(function() return owner.ready and owner.transcript.revision == revision and not owner.applying end,
+      "edit did not publish")
+  end
+  publish(1, 0)
+  vim.api.nvim_set_current_win(window)
+  vim.api.nvim_win_set_cursor(window, { vim.api.nvim_buf_line_count(owner.transcript.buffer), 2 })
+  return owner, window, take, publish
+end
+
+T["expanding a timeline edit keeps the heading in place"] = MiniTest.new_set({
+  parametrize = { { "live", -1 }, { "live", 0 }, { "live", 1 }, { "settled", 1 } },
+})
+T["expanding a timeline edit keeps the heading in place"]["across the window boundary"] = function(lifecycle, overflow)
+  local owner, window, take, publish = edit_timeline(lifecycle)
+  local height = vim.api.nvim_win_get_height(window) - (vim.wo[window].winbar == "" and 0 or 1)
+  local screen = vim.fn.winline()
+  eq(owner.toggle_heading(window), true)
+  take("node"):reply({})
+  publish(2, height - 2 + overflow)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "Orchard", 3, screen })
+end
+
+T["paging and collapsing a live edit keep the heading under the cursor"] = function()
+  local owner, window, take, publish = edit_timeline("live")
+  local screen = vim.fn.winline()
+  eq(owner.toggle_heading(window), true)
+  take("node"):reply({})
+  publish(2, 1)
+  owner.set_section("Orchard", true, true)
+  local page = take("node")
+  eq(page.spec.params.action, "load_more")
+  page:reply({})
+  publish(3, vim.api.nvim_win_get_height(window) * 2)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "Orchard", 3, screen })
+  eq(owner.toggle_heading(window), true)
+  take("node"):reply({})
+  publish(4, 0)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "Orchard", 3, screen })
+end
+
+T["a heading on the last screen row stays there when its body opens"] = function()
+  local owner, window, take, publish = edit_timeline("settled", true)
+  vim.cmd("normal! zb")
+  local screen = vim.fn.winline()
+  eq(owner.toggle_heading(window), true)
+  take("node"):reply({})
+  publish(2, vim.api.nvim_win_get_height(window))
+  vim.cmd("redraw")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.winline() }, { "Orchard", screen })
+end
+
+T["a delayed expansion respects cursor movement and resumes following new output at the tail"] = function()
+  local owner, window, take, publish = edit_timeline("live")
+  eq(owner.toggle_heading(window), true)
+  local request = take("node")
+  vim.api.nvim_win_set_cursor(window, { 1, 3 })
+  owner.sync()
+  request:reply({})
+  local height = vim.api.nvim_win_get_height(window)
+  publish(2, height * 2)
+  eq(vim.api.nvim_win_get_cursor(window), { 1, 3 })
+  vim.cmd("normal! Gzb")
+  -- The node reply requested another sync after the queued streaming update.
+  publish(3, height * 3)
+  eq(vim.api.nvim_win_get_cursor(window)[1], vim.api.nvim_buf_line_count(owner.transcript.buffer))
 end
 
 local function survey_timeline()

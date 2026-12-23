@@ -158,6 +158,53 @@ async fn check_editing_refreshes_the_active_turn() -> Result<()> {
 }
 
 #[tokio::test]
+async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
+    use forge_harness::protocol::configuration::PermissionCommand;
+    use forge_harness::session::ApprovalMode;
+
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        revision: String,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Edit {
+        expected_revision: String,
+        config: Vec<forge_checks::explicit::Definition>,
+    }
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(descriptor());
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    test.client.rpc(Some(&test.session), SetCheckEditing { enabled: true }).await?;
+    test.submit("Configure the garden checks").await?;
+    let turn = turns.recv().await.context("missing turn")?;
+    let catalog: Catalog = forge_test::provider::query_tool(
+        &turn.request,
+        "check_definition_list",
+        forge_test::provider::empty_arguments(),
+    ).await?;
+    test.client.rpc(
+        Some(&test.session),
+        PermissionCommand::identified("allow", PermissionChange::SetApproval {
+            mode: ApprovalMode::Allow,
+        }),
+    ).await?;
+    let edit = Edit {
+        expected_revision: catalog.revision,
+        config: vec![forge_checks::explicit::Definition::build("garden", vec!["garden".into()])?],
+    };
+    let reply = tokio::time::timeout(
+        Duration::from_millis(500),
+        call_tool(&turn.request, "check_definition_edit", edit),
+    ).await.context("check edit still requested review")??;
+    assert!(!reply.is_failure(), "{}", reply.text);
+    turn.finish(normal_completion())?;
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;

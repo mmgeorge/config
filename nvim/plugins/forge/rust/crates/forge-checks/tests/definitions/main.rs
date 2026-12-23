@@ -550,6 +550,27 @@ fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
 }
 
 #[test]
+fn custom_filter_batches_preserve_argument_boundaries() -> Result<()> {
+    let definition = tests(vec![
+        mapping(SelectorType::All, &["tool"]),
+        mapping(SelectorType::File, &["tool", "{path}"]),
+        Mapping {
+            description: Some("Match test names.".into()),
+            ..mapping(SelectorType::Filter, &["tool", "match", "{filters}"])
+        },
+    ])?;
+    assert_eq!(definition.capabilities()[&Operation::Run][2].fields, ["filters"]);
+    let request = Invocation {
+        check: "tests".into(),
+        operation: Operation::Run,
+        select: serde_json::from_str(r#"{"type":"filter","filters":["two words","a|b"]}"#)?,
+    };
+    let command = definition.bind(Path::new("."), &request)?.unwrap();
+    assert_eq!(command.args.unwrap(), ["match", "two words", "a|b"]);
+    Ok(())
+}
+
+#[test]
 fn script_launchers_reject_empty_programs_and_nul_arguments() {
     for command in [
         vec![],

@@ -11,6 +11,35 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["diff refresh keeps a surviving cursor on its screen row when context wraps"] = function()
+  local replica = require("forge.buffer")
+  local owner = replica.open("garden-comparison", { preserve_screen_row = true })
+  MiniTest.finally(function() pcall(replica.close, owner) end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local window = vim.api.nvim_get_current_win()
+  vim.wo[window].wrap, vim.wo[window].linebreak, vim.wo[window].scrolloff = true, false, 0
+  local metadata = { target = {}, decoration = {}, editable_region = {} }
+  local function refresh(revision, context)
+    eq(replica.apply_snapshot(owner, { document = owner.document, revision = revision, block = {
+      { id = "garden-context", text = { "Garden", context }, metadata = metadata },
+      { id = "garden-edit", text = { "+ Plant thyme", "Water herbs" }, metadata = metadata },
+    } }).kind, "Applied")
+  end
+  refresh(1, "Prepare the bed")
+  vim.cmd("normal! ggzt")
+  vim.api.nvim_win_set_cursor(0, { 3, 2 })
+  vim.cmd("normal! v2l")
+  MiniTest.finally(function() vim.cmd("normal! \27") end)
+  vim.cmd("redraw")
+  local screen_row = vim.fn.winline()
+
+  refresh(2, string.rep("x", vim.api.nvim_win_get_width(0) + 1))
+  vim.cmd("redraw")
+  eq({ vim.fn.mode(), vim.fn.line("v"), vim.fn.col("v") }, { "v", 3, 3 })
+  eq(vim.api.nvim_win_get_cursor(0), { 3, 4 })
+  eq(vim.fn.winline(), screen_row)
+end
+
 T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
   local rpc = require("forge.rpc")
   local source = require("forge.source_document")

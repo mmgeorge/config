@@ -311,7 +311,7 @@ end
 --- after preparation. after_commit runs after view restoration. Both callbacks run without yielding
 --- inside the same publication and must not schedule work.
 ---@param document string
----@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_topline?: boolean, show_exchange_timestamps?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
+---@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_screen_row?: boolean, preserve_topline?: boolean, show_exchange_timestamps?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
 function M.open(document, options)
   options = options or {}
   identity(document)
@@ -337,7 +337,8 @@ function M.open(document, options)
   local session = {
     source_projected = options.source_projected == true,
     physical = physical, generated = generated, previous_native = previous_native,
-    preserve_view = options.preserve_view == true,
+    preserve_view = options.preserve_view == true or options.preserve_screen_row == true,
+    preserve_screen_row = options.preserve_screen_row,
     preserve_topline = options.preserve_topline == true,
     show_exchange_timestamps = options.show_exchange_timestamps ~= false,
     retain_removed_position = options.retain_removed_position == true,
