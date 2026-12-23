@@ -65,16 +65,6 @@ impl MarkdownCodeSource {
 }
 
 /// Append language captures at the byte positions of rendered Markdown code rows.
-pub async fn markdown_code_decorate(
-    block: &mut BufferBlock,
-    code_blocks: &[MarkdownCode],
-    engine: &Arc<SourceAnalysis>,
-    deadline: Instant,
-) -> std::result::Result<(), CodeDecorationError> {
-    analyze_code(block, code_blocks, engine, deadline).await?;
-    Ok(())
-}
-
 pub async fn analyze_code(
     block: &mut BufferBlock,
     code_blocks: &[MarkdownCode],

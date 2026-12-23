@@ -113,6 +113,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::with_locations(Default::default())
+    }
+
+    fn with_locations(locations: crate::broker::SourceLocations) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let session = session("current", workspace.path());
@@ -137,6 +141,7 @@ impl Fixture {
             Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(crate::trace::open(root.path())?),
+            locations,
         )?;
         Ok(Self {
             root,
@@ -159,6 +164,30 @@ impl Fixture {
         let page: Page<T> = crate::codec::from_str(&self.scope.read(name, request)?.message)?;
         Ok(page.items)
     }
+}
+
+#[tokio::test]
+async fn inspection_uses_only_supplied_source_locations() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Config {
+        locations: serde_json::Value,
+    }
+    let installation = tempfile::tempdir()?;
+    let supplied = crate::broker::SourceLocations {
+        editor_source: Some(installation.path().join("client")),
+        forge_rust: Some(installation.path().join("engine")),
+        documentation: Some(installation.path().join("guide.md")),
+    };
+    for locations in [crate::broker::SourceLocations::default(), supplied] {
+        let fixture = Fixture::with_locations(locations.clone())?;
+        let rows: Vec<Config> = fixture.invoke("harness_config", ListExchanges {})?;
+        let [config] = rows.as_slice() else { panic!("expected one configuration") };
+        assert_eq!(config.locations["config_directory"], serde_json::json!(fixture.workspace.path()));
+        for (name, expected) in serde_json::json!(locations).as_object().unwrap() {
+            assert_eq!(config.locations.get(name), Some(expected));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

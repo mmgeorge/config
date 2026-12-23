@@ -418,10 +418,8 @@ impl Session {
             }
             super::task_state::apply_command(
                 self,
-                self.observer.session_id(),
                 &command,
                 None,
-                self.goal_max_turns,
                 sink,
             )
             .await?;

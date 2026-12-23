@@ -1,29 +1,16 @@
-// Match Harness's trait recursion budget when proving its session futures are Send.
-#![recursion_limit = "256"]
-
-mod error;
-pub use error::HostError;
-mod host;
 mod plan_flow_image;
-mod protocol_version;
-mod router;
-pub mod rpc;
-pub use runtime::repository_write::{WriteAction, WriteRequest, WriteResponse};
-mod runtime;
-mod shutdown;
 
-pub use protocol_version::WIRE_VERSION;
-
-use crate::error::Result;
+pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, WriteResponse, rpc};
+use forge_host::Result;
 use clap::Subcommand;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 #[derive(Subcommand)]
 /// Selects the process-owned standard-input service.
 pub enum Command {
-    /// Run the Neovim host over standard input and output.
-    Nvim,
+    /// Serve an editor over standard input and output.
+    #[command(alias = "nvim")]
+    Editor,
     /// Run the plan and goal control-tool MCP server.
     Mcp,
     /// Read one Mermaid plan flow from stdin and write its PNG to stdout.
@@ -56,7 +43,7 @@ pub enum Command {
 #[inline(never)]
 /// Runs the selected service and shuts down its executor before returning.
 ///
-/// The diagnostic flag skips repository line statistics in Neovim mode.
+/// The diagnostic flag skips repository line statistics in editor mode.
 /// Returns service, initialization, or shutdown errors to the process entry point.
 pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
     if let Command::RenderPlanFlow {
@@ -70,59 +57,39 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 Some(plan_flow_image::InlineGrid::new(width, height, columns)?)
             }
             (None, None, None) => None,
-            _ => crate::error::bail!(
-                "An inline diagram requires cell width, cell height, and columns"
-            ),
+            _ => {
+                return Err(HostError::Rejected(
+                    "An inline diagram requires cell width, cell height, and columns".into(),
+                ));
+            }
         };
         return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
     }
     forge_trace::install()?;
-    shutdown::run(async {
+    forge_host::run_executor(async {
         match command {
             Command::RenderPlanFlow { .. } => unreachable!("rendering does not start a Forge host"),
             Command::HistoryClear { data_root } => {
                 let report = forge_harness::storage::state::clear(&data_root)?;
                 println!("{}", serde_json::to_string(&report)?);
                 if !report.retained.is_empty() {
-                    crate::error::bail!("Some Forge state versions could not be cleared");
+                    return Err(HostError::Rejected(
+                        "Some Forge state versions could not be cleared".into(),
+                    ));
                 }
                 Ok(())
             }
             Command::Prune { data_root } => {
                 let Some(removed) = forge_harness::storage::prune_history(&data_root)? else {
-                    crate::error::bail!(
-                        "Forge state is in use. Close editors using Harness and run prune again."
-                    );
+                    return Err(HostError::Rejected(
+                        "Forge state is in use. Close editors using Harness and run prune again.".into(),
+                    ));
                 };
                 println!("{}", serde_json::json!({ "removed_objects": removed }));
                 Ok(())
             }
             Command::Mcp => Ok(forge_harness::tools::run_stdio().await?),
-            Command::Nvim => {
-                let host = Arc::new(runtime::ForgeRuntime::new()?);
-                host.repositories.diagnostic_skip_line_stats.store(
-                    diagnostic_skip_line_stats,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                let outcome = host::run_nvim(Arc::clone(&host)).await;
-                let result = outcome.result;
-                let shutdown = if outcome.shutdown_owned {
-                    Ok(())
-                } else {
-                    tokio::time::timeout(runtime::SHUTDOWN_DEADLINE, host.shutdown())
-                        .await
-                        .map_err(|error| {
-                            crate::HostError::from(error)
-                                .context("Forge runtime shutdown deadline expired")
-                        })
-                        .and_then(|result| result)
-                };
-                match (result, shutdown) {
-                    (Err(error), Err(shutdown)) => Err(crate::HostError::combine(error, shutdown)),
-                    (Err(error), _) | (_, Err(error)) => Err(error),
-                    _ => Ok(()),
-                }
-            }
+            Command::Editor => forge_host::serve(diagnostic_skip_line_stats).await,
         }
     })
 }

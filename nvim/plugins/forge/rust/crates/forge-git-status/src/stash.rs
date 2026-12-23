@@ -158,9 +158,7 @@ impl StatusService {
         if let Some((head, observation)) = expected {
             intent.validate_observed_sources(&head, observation)?;
         }
-        let ticket = self.writer.submit(intent)?;
-        let outcome = ticket.finish().await?;
-        self.writer.acknowledge(outcome.operation);
+        let outcome = self.writer.execute(intent).await?;
         let diagnostic = outcome
             .target
             .iter()

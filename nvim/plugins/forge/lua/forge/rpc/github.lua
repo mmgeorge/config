@@ -233,6 +233,7 @@ local M = {}
 ---@field columns integer
 ---@field tabstop integer
 ---@field variable_tabstop? integer[]
+---@field minimum_wrapped_text_width? integer Minimum text width after continuation indentation.
 ---@field ambiguous? ForgeGithubAmbiguousWidth
 ---@field cell_width? ForgeGithubCellWidthRange[]
 

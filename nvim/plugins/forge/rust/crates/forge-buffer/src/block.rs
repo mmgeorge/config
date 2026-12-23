@@ -156,6 +156,32 @@ pub struct FoldRange {
     pub heading_marker: bool,
 }
 
+impl FoldRange {
+    /// Fold from a caller-selected boundary to the exclusive end of the same block.
+    pub fn within_block(block: &BufferBlock, id: FoldId, start: TextPosition, closed: bool) -> Self {
+        Self {
+            collapsed_suffix: None,
+            heading_start: Some(BlockAnchor {
+                block: block.id.clone(),
+                position: TextPosition { row: 0, column: 0 },
+            }),
+            id,
+            start,
+            end: BlockAnchor {
+                block: block.id.clone(),
+                position: TextPosition {
+                    row: block.text.row_count(),
+                    column: 0,
+                },
+            },
+            closed,
+            collapse_children: false,
+            expand_children: false,
+            heading_marker: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextChunk {
     pub text: String,

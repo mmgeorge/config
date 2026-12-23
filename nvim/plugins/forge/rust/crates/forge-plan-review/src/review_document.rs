@@ -2383,7 +2383,7 @@ impl ReadOnlyPlanReview {
             digest: baseline.source_digest.clone(),
             line: position.line,
             column: position.column,
-            filetype: DeclarationOverview::filetype(path).into(),
+            language: DeclarationOverview::language_id(path).into(),
         }))
     }
 

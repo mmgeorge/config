@@ -89,7 +89,7 @@ pub(crate) fn rows(
             if stats.file_count > 0 {
                 let heading = if suffix.is_empty() && reported && comparison == Some(EditComparison::Matches) {
                     let mut heading = renderer.literal(id, "▸ Checkpoint · matches edits", 2)?;
-                    TranscriptRenderer::heading_marker(&mut heading, "Normal");
+                    TranscriptRenderer::heading_marker(&mut heading, "ForgeText");
                     heading
                 } else {
                     changes::summary_heading(renderer, id, "Checkpoint ·", "file", suffix, stats)?

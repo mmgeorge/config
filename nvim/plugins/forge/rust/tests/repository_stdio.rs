@@ -547,8 +547,8 @@ impl CommitEditorExecutable {
         let source = directory.path().join("commit_editor.rs");
         std::fs::write(&source, include_str!("fixtures/commit_editor.rs")).unwrap();
         let editor = Self { directory };
-        let compiled = std::process::Command::new("rustup")
-            .args(["run", "1.94.0", "rustc", "--edition=2024"])
+        let compiled = std::process::Command::new("rustc")
+            .arg("--edition=2024")
             .arg(source)
             .arg("-o")
             .arg(editor.path())
@@ -576,7 +576,7 @@ impl CommitEditorExecutable {
 /// Quote one executable path as a POSIX shell word so Windows separators and spaces reach it.
 fn git_editor_command(path: &std::path::Path) -> String {
     let path = path.to_string_lossy();
-    format!("'{}'", path.replace('\'', "'\"'\"'"))
+    format!("'{}' 'test endpoint'", path.replace('\'', "'\"'\"'"))
 }
 
 async fn commit_with_editor(
@@ -584,14 +584,12 @@ async fn commit_with_editor(
     id: u64,
     root: &std::path::Path,
     editor: &str,
-    nvim_server: &str,
     amend: bool,
 ) -> u64 {
     let prepare = WriteRequest::Prepare {
         workspace: root.into(),
         action: WriteAction::CommitEditor {
             command: editor.into(),
-            nvim_server: nvim_server.into(),
             amend,
         },
     };
@@ -658,12 +656,11 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
 
     let editor_executable = CommitEditorExecutable::compile();
     let editor = git_editor_command(&editor_executable.path());
-    let nvim_server = "fixture-nvim-server";
     let mut host = Host::start().await;
-    let operation_id = commit_with_editor(&mut host, 2, root, &editor, nvim_server, false).await;
+    let operation_id = commit_with_editor(&mut host, 2, root, &editor, false).await;
     assert_eq!(
-        std::fs::read_to_string(root.join("commit-editor-nvim")).unwrap(),
-        nvim_server
+        std::fs::read_to_string(root.join("commit-editor-argument")).unwrap(),
+        "test endpoint"
     );
     let target = std::fs::read_to_string(root.join("commit-editor-target")).unwrap();
     assert!(target.ends_with("COMMIT_EDITMSG"), "{target}");
@@ -686,7 +683,7 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
     )
     .unwrap();
     git(root, &["add", "commit.txt"]);
-    commit_with_editor(&mut host, 5, root, &editor, nvim_server, true).await;
+    commit_with_editor(&mut host, 5, root, &editor, true).await;
     assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"]), original_tree);
     assert_eq!(
         git(root, &["diff", "--cached", "--name-only"]),

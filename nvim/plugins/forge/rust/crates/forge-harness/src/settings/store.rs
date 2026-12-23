@@ -1286,7 +1286,6 @@ impl SettingsStore {
     /// Resolve imported catalog definitions and their enablement settings.
     pub(crate) fn catalog(
         &self,
-        _providers: forge_provider_api::registry::ProviderCatalog,
         workspace: &str,
         session: &str,
         provider: &str,
@@ -1344,7 +1343,7 @@ impl SettingsStore {
                     catalog.skill.push(resource);
                 }
                 resource => {
-                    if let Some(mut resource) = resource.server()? {
+                    if let Some(mut resource) = resource.into_server() {
                         resource.scope = Some(scope);
                         catalog.server.push(resource);
                     }
@@ -1362,54 +1361,22 @@ impl SettingsStore {
         })
     }
 
-    /// Resolve explicitly imported skills for one workspace.
-    pub(crate) fn skills(
-        &self,
-        _providers: forge_provider_api::registry::ProviderCatalog,
-        workspace: &str,
-        _provider: &str,
-    ) -> Result<Vec<super::SkillResource>> {
-        let mut skill = Vec::new();
-        for (scope, resource) in self.imported(workspace)? {
-            if let super::ImportedResource::Skill { mut resource } = resource {
-                resource.scope = Some(scope);
-                skill.push(resource);
-            }
+    /// Check a saved import in its effective scope without constructing launch settings.
+    pub(crate) fn contains_import(&self, workspace: &str, kind: &str, id: &str, name: &str) -> Result<bool> {
+        let records = Records::load(self.connection.data_root())?;
+        let mut found = false;
+        for (scope, _, payload) in records.resources.into_values().filter(|(scope, identity, _)| {
+            matches!(scope.as_str(), "global" | "user") || identity == workspace
+        }) {
+            let (_, resource) = decode_resource(&scope, &payload)?;
+            found |= resource.kind() == kind && resource.id() == id && resource.name() == name;
         }
-        Ok(skill)
-    }
-
-    /// Resolve explicitly imported MCP definitions without credential values.
-    pub(crate) fn servers(
-        &self,
-        _providers: forge_provider_api::registry::ProviderCatalog,
-        workspace: &str,
-        _provider: &str,
-    ) -> Result<Vec<super::catalog::ServerResource>> {
-        let mut server = Vec::new();
-        for (scope, resource) in self.imported(workspace)? {
-            if let Some(mut resource) = resource.server()? {
-                resource.scope = Some(scope);
-                server.push(resource);
-            }
-        }
-        Ok(server)
-    }
-
-    fn imported(
-        &self,
-        workspace: &str,
-    ) -> Result<Vec<(crate::provider::ResourceScope, super::ImportedResource)>> {
-        Records::load(self.connection.data_root())?.resources.into_values()
-            .filter(|(scope, identity, _)| matches!(scope.as_str(), "global" | "user") || identity == workspace)
-            .map(|(scope, _, payload)| decode_resource(&scope, &payload))
-            .collect()
+        Ok(found)
     }
 
     /// Preview native definitions and report collisions against the current effective selection.
     pub(crate) fn preview_import(
         &self,
-        providers: forge_provider_api::registry::ProviderCatalog,
         kind: super::ImportKind,
         source: &Path,
         scope: SettingScope,
@@ -1427,7 +1394,7 @@ impl SettingsStore {
         };
         let mut preview =
             super::NativeImport::read(kind, source, &namespace, Path::new(workspace))?;
-        let catalog = self.catalog(providers, workspace, session, provider)?;
+        let catalog = self.catalog(workspace, session, provider)?;
         preview.revision = catalog.settings.revision;
         let desired = catalog.settings.desired;
         for candidate in &mut preview.candidate {

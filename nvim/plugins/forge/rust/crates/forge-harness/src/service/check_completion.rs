@@ -8,7 +8,6 @@ pub(super) async fn drive(
     broker: MutexGuard<'_, HarnessBroker>,
     request: Request,
     sink: crate::broker::publication::SessionUpdateSink,
-    _messages: &MessageSender,
 ) -> crate::broker::DispatchResult {
     let sender = controller.observer.check_owner_sender();
     drop(broker);
@@ -21,7 +20,6 @@ pub(super) async fn drive(
         })
     }
     .await;
-    let _ = controller;
     result.unwrap_or_else(|error| crate::broker::DispatchResult {
         response: Response::failure(
             request.id,

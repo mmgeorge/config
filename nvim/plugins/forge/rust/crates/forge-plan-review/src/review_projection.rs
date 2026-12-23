@@ -856,7 +856,7 @@ pub(super) fn append_semantic_style(
                 metadata,
                 text.len() - text.trim_start().len(),
                 text.len(),
-                if *offset == 0 { "Normal" } else { "@comment" },
+                if *offset == 0 { "ForgeText" } else { "@comment" },
             );
         }
         PlanReviewTarget::Call { name, .. } => {
@@ -1423,7 +1423,7 @@ pub(super) fn annotation_block(
                 ("  │ ".len(), text.len().saturating_sub(" │".len()))
             };
             if row + 1 == rows.len() {
-                decoration[row].capture = "FloatBorder".into();
+                decoration[row].capture = "ForgeBorder".into();
                 continue;
             }
             let end = if row == 0 {
@@ -1434,7 +1434,7 @@ pub(super) fn annotation_block(
             } else {
                 end
             };
-            decoration[row].capture = "FloatBorder".into();
+            decoration[row].capture = "ForgeBorder".into();
             decoration.push(Decoration {
                 range: TextRange {
                     start: TextPosition { row, column: start },

@@ -9,14 +9,13 @@ pub mod projection;
 mod question;
 pub mod session;
 mod source_excerpt;
-pub use source_excerpt::suggestion_source;
+pub use source_excerpt::resolve_suggestion;
 mod status;
 mod syntax;
 pub use forge_transcript::tool;
 pub(crate) mod tool_outcome;
 pub use forge_transcript::transcript;
 
-pub use forge_diff_view::code::markdown_code_decorate;
 pub use forge_session_view::{TranscriptProjectionFailure, document, identity, output, sections};
 
 pub(crate) mod saved_diff;

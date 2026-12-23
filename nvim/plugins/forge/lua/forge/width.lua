@@ -23,7 +23,16 @@ function M.capture(window)
     variable_tabstop = variable,
     ambiguous = vim.o.ambiwidth,
     cell_width = custom,
+    minimum_wrapped_text_width = M.minimum_wrapped_text_width(options),
   }
+end
+
+---Read the minimum remaining width for indented continuation lines.
+---@param options table Window options.
+---@return integer? minimum Absent when indentation is disabled.
+function M.minimum_wrapped_text_width(options)
+  if not options.breakindent then return nil end
+  return tonumber(options.breakindentopt:match("min:(%d+)")) or 20
 end
 
 return M

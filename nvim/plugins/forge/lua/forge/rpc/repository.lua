@@ -96,7 +96,7 @@ local M = {}
 
 ---@alias ForgeRepoWriteAction
 ---| {kind:"create_branch", name:string}
----| {kind:"commit_editor", command:string, nvim_server:string, amend?:boolean}
+---| {kind:"commit_editor", command:string, amend?:boolean}
 ---| {kind:"push"|"pull"}
 ---| {kind:"publish_branch", name:string, head?:string}
 

@@ -5,7 +5,7 @@ local M = {}
 ---@field digest string
 ---@field line integer
 ---@field column integer
----@field filetype string
+---@field language string
 
 ---@class ForgeDefinitionLocation
 ---@field path string
@@ -50,9 +50,10 @@ function M.request(source, current, receive)
     if not valid() then finish(nil, nil, "cancelled") return end
     if failure then finish(nil, failure) return end
     if vim.fn.sha256(contents) ~= source.digest then finish(nil, nil, "Source changed since this plan was captured") return end
+    local filetype = source.language == "tsx" and "typescriptreact" or source.language
     local path = canonical(source.path)
     buffer = named(path)
-    client, failure = select_client(path, source.filetype, buffer, "textDocument/definition")
+    client, failure = select_client(path, filetype, buffer, "textDocument/definition")
     if not client then finish(nil, nil, failure) return end
     local source_rows = rows(contents)
     if buffer and vim.api.nvim_buf_is_loaded(buffer) then
@@ -63,7 +64,7 @@ function M.request(source, current, receive)
       end
     else
       local open_error
-      buffer, owned, open_error = source_buffer.open(source.path, contents, source.filetype)
+      buffer, owned, open_error = source_buffer.open(source.path, contents, filetype)
       if not buffer then finish(nil, open_error) return end
     end
     source_buffer.retain(buffer, owned)

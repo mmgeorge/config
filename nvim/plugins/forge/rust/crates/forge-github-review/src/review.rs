@@ -462,7 +462,7 @@ impl ReviewDocument {
                 let region = RegionId(name.into());
                 let field = self.edits.snapshot(&region)?;
                 if field.dirty {
-                    if crate::header::equivalent(name, field.text, field.baseline) {
+                    if matches!(forge_github::header::equivalent(name, field.text, field.baseline), Ok(true)) {
                         self.edits
                             .restore_confirmed_baseline(&region, field.text.to_owned())?;
                         continue;
@@ -607,7 +607,7 @@ impl ReviewDocument {
                 && !field.uncertain
                 && field.pending_saves == 0
                 && field.remote.is_none()
-                && !crate::header::equivalent(name, field.text, &value)
+                && !matches!(forge_github::header::equivalent(name, field.text, &value), Ok(true))
             {
                 self.edits.refresh(&region, field.revision, value)?;
             }

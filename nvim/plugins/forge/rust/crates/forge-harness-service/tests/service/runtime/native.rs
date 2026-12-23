@@ -470,7 +470,7 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
         let reply = test
             .client
             .service
-            .document(Some(test.session.clone()), request, &test.client.sink)
+            .document(Some(test.session.clone()), request)
             .await?;
         assert!(matches!(reply, DocumentReply::Generated { text } if text == "TabLabels"));
         let prompt = prompts.try_recv().context("missing Utility request")?;
@@ -587,7 +587,6 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
             purpose,
             "Staged diff",
             CancellationToken::new(),
-            None,
         )
         .await?;
     assert_eq!(text, "fix: retain edits");
@@ -651,7 +650,6 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
                 purpose,
                 "diff",
                 CancellationToken::new(),
-                None,
             )
             .await
             .expect_err("generation accepted unavailable settings");
@@ -664,7 +662,7 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
     let cancel = CancellationToken::new();
     let task =
         host.sessions
-            .generate_text(config, &workspace, purpose, "diff", cancel.clone(), None);
+            .generate_text(config, &workspace, purpose, "diff", cancel.clone());
     let (outcome, ()) = tokio::join!(task, async {
         prompts.recv().await.expect("generation submitted");
         cancel.cancel();

@@ -460,6 +460,7 @@ fn request(workspace: &Path, data: &Path) -> InitializeRequest {
         background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
+        source_locations: Default::default(),
         data_root: data.to_string_lossy().into_owned(),
         permission_file: None,
         workspace: workspace.to_string_lossy().into_owned(),

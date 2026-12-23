@@ -15,20 +15,15 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RevisionId(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RevisionProvider {
-    Gix,
-}
-
 /// Immutable, sorted raw revision arguments accepted for one repository generation.
 #[derive(Debug)]
 pub struct RevisionCandidates {
     pub revision: RevisionId,
     pub generation: RepositoryGeneration,
     pub storage: GitStorageId,
-    pub provider: RevisionProvider,
     pub reference_digest: String,
-    pub values: Vec<Vec<u8>>,
+    bytes: Vec<u8>,
+    pub count: usize,
     pub retained_bytes: usize,
 }
 
@@ -45,8 +40,27 @@ struct RevisionRequest {
 }
 
 struct CandidateValues {
-    values: Vec<Vec<u8>>,
-    retained_bytes: usize,
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl RevisionCandidates {
+    /// Borrow raw bytes from the current generation. A page may split an argument.
+    pub fn page(
+        &self,
+        repository: &RepositoryState,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(&[u8], usize)> {
+        ensure!(
+            repository.generation() == self.generation,
+            "revision candidate generation was invalidated"
+        );
+        let total = self.bytes.len();
+        ensure!(offset <= total, "revision page offset exceeds snapshot size");
+        let end = offset + limit.min(total - offset);
+        Ok((&self.bytes[offset..end], total))
+    }
 }
 
 impl RepositoryState {
@@ -87,10 +101,10 @@ impl RepositoryState {
                         revision: request.revision,
                         generation: request.generation,
                         storage: worker.identity.storage.clone(),
-                        provider: RevisionProvider::Gix,
                         reference_digest: format!("{:064x}", request.revision.0),
-                        values: candidates.values,
-                        retained_bytes: candidates.retained_bytes,
+                        retained_bytes: candidates.bytes.capacity(),
+                        bytes: candidates.bytes,
+                        count: candidates.count,
                     })
                 },
             )
@@ -245,7 +259,6 @@ fn build_candidates(bytes: &[u8], hash: gix::hash::Kind) -> Result<CandidateValu
     values
         .try_reserve_exact(record_count)
         .context("reserve revision candidate index")?;
-    let mut retained_bytes = values.capacity() * size_of::<Vec<u8>>();
     let mut previous: Option<&[u8]> = None;
     for record in bytes.split_inclusive(|byte| *byte == b'\n') {
         let mut field = record[..record.len() - 1].split(|byte| *byte == 0);
@@ -277,21 +290,71 @@ fn build_candidates(bytes: &[u8], hash: gix::hash::Kind) -> Result<CandidateValu
             gix::ObjectId::from_hex(object)?.kind() == hash,
             "revision object hash format mismatch"
         );
-        let mut value = Vec::new();
-        value
-            .try_reserve_exact(short.len())
-            .context("reserve revision argument")?;
-        value.extend_from_slice(short);
-        retained_bytes += value.capacity();
-        values.push(value);
+        values.push(short);
     }
     values.sort_unstable();
     ensure!(
         !values.windows(2).any(|pair| pair[0] == pair[1]),
         "revision enumeration returned duplicate arguments"
     );
-    Ok(CandidateValues {
-        values,
-        retained_bytes,
-    })
+    let count = values.len();
+    let length = values
+        .iter()
+        .try_fold(0usize, |length, value| {
+            length.checked_add(value.len())?.checked_add(1)
+        })
+        .context("revision arguments exceed available address space")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .context("reserve revision arguments")?;
+    for value in values {
+        bytes.extend_from_slice(value);
+        bytes.push(0);
+    }
+    Ok(CandidateValues { bytes, count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revision_pages_reassemble_raw_sorted_arguments() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        crate::test_support::init_repository(directory.path());
+        let repository = RepositoryStore::default()
+            .open(directory.path().to_owned())
+            .await?
+            .context("test repository is missing")?;
+        let oid = b"0000000000000000000000000000000000000000";
+        let raw = [
+            b"refs/heads/feature-\xff\0feature-\xff\0".as_slice(),
+            oid,
+            b"\0\nrefs/remotes/demo/alpha\0alpha\0",
+            oid,
+            b"\0\n",
+        ].concat();
+        let values = build_candidates(&raw, gix::hash::Kind::Sha1)?;
+        let snapshot = RevisionCandidates {
+            revision: RevisionId(1),
+            generation: repository.generation(),
+            storage: repository.identity.storage.clone(),
+            reference_digest: String::new(),
+            retained_bytes: values.bytes.capacity(),
+            bytes: values.bytes,
+            count: values.count,
+        };
+        let (_, total) = snapshot.page(&repository, 0, 3)?;
+        let mut combined = Vec::new();
+        for offset in (0..total).step_by(3) {
+            combined.extend_from_slice(snapshot.page(&repository, offset, 3)?.0);
+        }
+        assert_eq!(combined, b"alpha\0feature-\xff\0");
+        assert!(snapshot.page(&repository, total, 3)?.0.is_empty());
+        assert!(snapshot.page(&repository, total + 1, 3).is_err());
+        repository.invalidate()?;
+        assert!(snapshot.page(&repository, 0, 3).is_err());
+        Ok(())
+    }
 }

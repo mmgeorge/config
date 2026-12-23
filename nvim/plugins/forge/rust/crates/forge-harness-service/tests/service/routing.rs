@@ -108,7 +108,6 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
 /// Preserve the transport receipt identity on repeated normalization of an alias.
 #[tokio::test]
 async fn task_alias_reuses_the_command_identity() -> Result<()> {
-    let host = service();
     #[derive(Serialize)]
     struct PauseGoal {
         #[serde(rename = "_command")]
@@ -132,10 +131,10 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
         },
     }
     .into_request(7)?;
-    assert!(host.normalize_request(None, &mut request).await?.is_none());
+    assert!(forge_harness_service::HarnessService::normalize_request(&mut request)?.is_none());
     assert_eq!(request.method, "session.active.command.apply");
     let normalized = request.params.clone();
-    host.normalize_request(None, &mut request).await?;
+    forge_harness_service::HarnessService::normalize_request(&mut request)?;
     assert_eq!(request.params, normalized);
     let intent: Normalized = request.decode_params()?;
     assert_eq!(intent.operation_id, "pause-task");

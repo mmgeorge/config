@@ -98,7 +98,7 @@ fn append_section<'source>(
         if value.failed {
             decoration.push(Decoration {
                 range: row_range(start, rows.len()),
-                capture: "DiagnosticError".into(),
+                capture: "ForgeDiagnosticError".into(),
                 priority: 110,
             });
         }

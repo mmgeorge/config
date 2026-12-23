@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::error::Result;
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Conceal, ContentLayout, Decoration, FoldRange,
+    BlockMetadata, BufferBlock, Conceal, ContentLayout, Decoration, FoldRange,
     LiveClock, TargetRange, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
@@ -424,14 +424,14 @@ impl<'profile> TranscriptRenderer<'profile> {
             label
         };
         let mut block = self.literal(id, &line, 0)?;
-        append_decoration(&mut block, 0, 0, line.len(), "Comment");
+        append_decoration(&mut block, 0, 0, line.len(), "ForgeMuted");
         Ok(block)
     }
 
     /// Render the visible heading of a notice, with wrapped rows aligned under its label.
     pub fn notice_heading(&self, id: BlockId, label: &str) -> Result<BufferBlock> {
         let mut block = self.literal(id, &format!("◇ {label}"), 2)?;
-        Self::heading_marker(&mut block, "Normal");
+        Self::heading_marker(&mut block, "ForgeText");
         Ok(block)
     }
 
@@ -528,7 +528,7 @@ impl<'profile> TranscriptRenderer<'profile> {
         let capture = layout
             .marker
             .as_ref()
-            .map_or("Normal", |marker| marker.capture.as_str())
+            .map_or("ForgeText", |marker| marker.capture.as_str())
             .to_owned();
         layout.marker = Some(TextChunk {
             text: "▸".into(),
@@ -554,29 +554,12 @@ impl<'profile> TranscriptRenderer<'profile> {
             return;
         }
         let identity = FoldId(block.id.0.clone());
-        block.metadata.fold.push(FoldRange {
-            id: identity.clone(),
-            start: TextPosition {
-                row: heading_rows.max(1),
-                column: 0,
-            },
-            end: BlockAnchor {
-                block: block.id.clone(),
-                position: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-            closed: true,
-            heading_start: Some(BlockAnchor {
-                block: block.id.clone(),
-                position: TextPosition { row: 0, column: 0 },
-            }),
-            collapsed_suffix: None,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-        });
+        block.metadata.fold.push(FoldRange::within_block(
+            block,
+            identity.clone(),
+            TextPosition { row: heading_rows.max(1), column: 0 },
+            true,
+        ));
         block.metadata.node = Some(NodeState::new(
             identity,
             NodeKind::Group,
@@ -679,7 +662,7 @@ impl<'profile> TranscriptRenderer<'profile> {
                     prefix: " · ".into(),
                     suffix: String::new(),
                     width: None,
-                    capture: "Normal".into(),
+                    capture: "ForgeText".into(),
                 });
             } else if let Some(index) = first_row.find("• ") {
                 clocks.push(LiveClock {
@@ -691,7 +674,7 @@ impl<'profile> TranscriptRenderer<'profile> {
                     prefix: String::new(),
                     suffix: " ".into(),
                     width: Some(5),
-                    capture: "Normal".into(),
+                    capture: "ForgeText".into(),
                 });
             }
         }
@@ -705,7 +688,7 @@ impl<'profile> TranscriptRenderer<'profile> {
             },
         };
         decorate_tool_heading(&mut block, title_rows, kind, state, live_clock.is_some());
-        Self::heading_marker(&mut block, "Normal");
+        Self::heading_marker(&mut block, "ForgeText");
         if block.text.row_count() > title_rows {
             block.metadata.decoration.push(Decoration {
                 range: TextRange {

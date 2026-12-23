@@ -113,7 +113,6 @@ impl Review {
             .document(
                 Some(self.test.session.clone()),
                 request,
-                &self.test.client.sink,
             )
             .await?;
         response.into_review()
@@ -181,7 +180,6 @@ impl Review {
                 saved_source_digest: opened.saved_source_digest().into(),
                 annotation,
             },
-            &client.sink,
         ).await?;
         Ok(())
     }
@@ -643,7 +641,7 @@ async fn change_elisions_and_saved_prose_keep_their_own_styles() -> Result<()> {
         ),
     ] {
         assert!(row.metadata.visible_decoration.iter().any(|span| {
-            span.capture == "Comment"
+            span.capture == "ForgeMuted"
                 && span.range.start.column == start
                 && span.range.end.column == row.text.row(0).unwrap().len()
         }));

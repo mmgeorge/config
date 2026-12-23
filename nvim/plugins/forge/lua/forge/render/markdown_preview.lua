@@ -20,7 +20,7 @@ function M.marks(result, source_row, row, prefix, fragment)
       local mark, padding = project(decoration, source_row, row, #text, prefix, fragment, capture_table)
       if mark then
         marks[#marks + 1] = mark
-        local prio = type(decoration[1]) == "number" and decoration[6] or decoration.priority
+        local prio = mark.options.priority
         if mark.background and (not priority or prio > priority) then
           background, priority = mark.background, prio
         end

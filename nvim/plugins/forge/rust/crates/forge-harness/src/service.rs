@@ -76,21 +76,6 @@ pub fn identify_operation(request: &mut Request, id: &str) -> Result<()> {
     Ok(request.supply_operation_id(id)?)
 }
 
-/// A draft belongs to the open review document, never to the retained command intent.
-#[derive(Deserialize)]
-struct ReviewRequest {
-    #[serde(default, deserialize_with = "supplied")]
-    review: Option<forge_buffer::input::DocumentInput>,
-}
-
-#[derive(serde::Serialize)]
-struct ReviewedCommand<Review> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    review_document: Option<forge_buffer::identity::DocumentId>,
-    #[serde(flatten)]
-    selection: Review,
-}
-
 /// Bound the controller's own workers while stopping a failed owner.
 const FAILED_OWNER_STOP_BOUND: Duration = Duration::from_secs(10);
 
@@ -192,6 +177,7 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
     InitializeRequest {
         background: false,
         config_dir: None,
+        source_locations: Default::default(),
         permission_file: None,
         workspace: root.display().to_string(),
         data_root: root.join("data").display().to_string(),
@@ -211,6 +197,8 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
 
 mod cancellation;
 mod check_completion;
+/// Repository prompt previews and independent utility generation.
+pub mod commit_message;
 mod command;
 mod compaction;
 
@@ -406,6 +394,7 @@ pub struct HarnessHost {
     /// Independent owner for non-interactive persistent conversations.
     pub background: Arc<crate::generation::BackgroundManager>,
     generation: generation::GenerationRuntimes,
+    utility: commit_message::UtilityAdmission,
     accepting: AtomicBool,
     activity: RwLock<()>,
 }
@@ -455,7 +444,6 @@ impl HarnessHost {
         purpose: crate::provider::TextGeneration,
         input: &str,
         cancellation: crate::generation::CancellationToken,
-        request_id: Option<u64>,
     ) -> Result<String> {
         let _activity = self.admit().await?;
         let workspace = match crate::workspace::resolve(Path::new(workspace))? {
@@ -482,7 +470,7 @@ impl HarnessHost {
             features.apply(self.providers, &mut config.provider);
         }
         self.generation
-            .generate(&config, &workspace, purpose, input, cancellation, request_id)
+            .generate(&config, &workspace, purpose, input, Some(cancellation))
             .await
     }
 
@@ -608,6 +596,7 @@ impl HarnessHost {
             markdown_math: None,
             registry: Mutex::new(None),
             generation: generation::GenerationRuntimes::new(provider_instances),
+            utility: Default::default(),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
@@ -677,7 +666,7 @@ impl HarnessHost {
             let mut command = request.clone();
             command.take_command::<serde::de::IgnoredAny>()?;
             ensure!(
-                command::handles_owner_command(&controller, &command)?,
+                command::handles_owner_command(&command)?,
                 "unsupported owner task action"
             );
         }
@@ -730,7 +719,7 @@ impl HarnessHost {
                 "command belongs to a previous host lifetime"
             );
         }
-        if command::handles_owner_command(&controller, &request)? {
+        if command::handles_owner_command(&request)? {
             identify_operation(&mut request, &identity.id)?;
             return Box::pin(
                 self.dispatch_request(session_id, request, sink, owner, question, report),
@@ -867,68 +856,7 @@ impl HarnessHost {
                 .as_ref()
                 .context("plan review requires a local owner")?
                 .0;
-            if !task_state::normalize_review_retry(controller, &mut request).await? {
-                let ReviewRequest { review } = request
-                    .decode_params()
-                    .context("plan review submission requires an object")?;
-                request.detach_review();
-                if let Some(input) = review {
-                    #[derive(Deserialize)]
-                    struct Draft {
-                        #[serde(default, deserialize_with = "supplied")]
-                        draft_annotation: Option<Vec<crate::plan::ReviewAnnotation>>,
-                        #[serde(default, deserialize_with = "advisory")]
-                        draft_source_digest: Option<String>,
-                    }
-                    let draft: Draft = request.decode_params()?;
-                    if let Some(annotation) = draft.draft_annotation {
-                        let digest = draft
-                            .draft_source_digest
-                            .context("plan annotation capture requires its saved source digest")?;
-                        controller.plan_review.save_annotations(
-                            &input.document,
-                            &digest,
-                            annotation,
-                        )?;
-                        request.discard_review_draft();
-                    }
-                    let review_document = matches!(
-                        method,
-                        RuntimeMethod::SessionPlanEntityRename
-                            | RuntimeMethod::SessionPlanTestDelete
-                            | RuntimeMethod::SessionPlanCheckUpdate
-                    )
-                    .then(|| input.document.clone());
-                    let captured = controller.plan_review.submission(input)?;
-                    // Acceptance carries only the identity. Comments remain draft annotations.
-                    let source = forge_protocol::message::ReviewSource::Editor;
-                    if reviewed_execute {
-                        #[derive(serde::Serialize)]
-                        struct ReviewedPlan {
-                            plan_id: String,
-                            digest: String,
-                        }
-                        request.bind_review(
-                            ReviewedCommand {
-                                review_document,
-                                selection: ReviewedPlan {
-                                    plan_id: captured.plan_id,
-                                    digest: captured.digest,
-                                },
-                            },
-                            source,
-                        )?
-                    } else {
-                        request.bind_review(
-                            ReviewedCommand {
-                                review_document,
-                                selection: captured,
-                            },
-                            source,
-                        )?
-                    };
-                }
-            }
+            task_state::normalize_review(controller, &mut request, method, reviewed_execute).await?;
         }
         let request_id = request.id;
         let mut admission = None;
@@ -2506,7 +2434,7 @@ async fn dispatch_session(
             .map(|_| None);
     }
     let SessionHandle(controller) = owner.context("request requires a local owner")?;
-    if !command::handles_owner_command(&controller, &request)? {
+    if !command::handles_owner_command(&request)? {
         crate::admission::complete();
     }
     ensure!(
@@ -2910,7 +2838,7 @@ async fn dispatch_attached(
     // Release transport admission before the owner can collect the current exchange.
     if method == RuntimeMethod::SessionQuestionContinue
         || cancellation::handles(&request)
-        || task_state::handles(&controller, &request)?
+        || task_state::handles(&request)?
     {
         drop(admission.take());
         if task_state::apply_continuation(&controller, &request, message_sink).await? {
@@ -2922,14 +2850,7 @@ async fn dispatch_attached(
         if task_state::apply_plan_edit_review(&controller, &request, message_sink, syntax).await? {
             return Ok(());
         }
-        if task_state::apply(
-            &controller,
-            &session_id,
-            &request,
-            registry.initialize.goal_max_turns,
-            message_sink,
-        )
-        .await?
+        if task_state::apply(&controller, &request, message_sink).await?
         {
             return Ok(());
         }
@@ -2987,7 +2908,7 @@ async fn dispatch_attached(
         return Ok(());
     };
     let mut result = if method == RuntimeMethod::SessionCheckComplete {
-        check_completion::drive(&controller, broker, request, event_sink, message_sink).await
+        check_completion::drive(&controller, broker, request, event_sink).await
     } else {
         let result = Box::pin(broker.dispatch_stream(request, event_sink)).await;
         drop(broker);

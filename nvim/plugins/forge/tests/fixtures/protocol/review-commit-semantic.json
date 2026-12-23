@@ -338,7 +338,7 @@
                     "column": 11
                   }
                 },
-                "capture": "Normal",
+                "capture": "ForgeText",
                 "priority": 100
               }
             ],
@@ -447,7 +447,7 @@
                     "column": 19
                   }
                 },
-                "capture": "Normal",
+                "capture": "ForgeText",
                 "priority": 100
               }
             ],
@@ -542,7 +542,7 @@
                     "column": 16
                   }
                 },
-                "capture": "Normal",
+                "capture": "ForgeText",
                 "priority": 100
               }
             ],
@@ -6039,7 +6039,7 @@
                         "column": 11
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -6148,7 +6148,7 @@
                         "column": 19
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -6243,7 +6243,7 @@
                         "column": 16
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -9119,7 +9119,7 @@
                         "column": 11
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -9228,7 +9228,7 @@
                         "column": 19
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -9323,7 +9323,7 @@
                         "column": 16
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -12109,7 +12109,7 @@
                         "column": 11
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -12218,7 +12218,7 @@
                         "column": 19
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -12313,7 +12313,7 @@
                         "column": 16
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -16204,7 +16204,7 @@
                         "column": 11
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -16313,7 +16313,7 @@
                         "column": 19
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -16408,7 +16408,7 @@
                         "column": 16
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -20687,7 +20687,7 @@
                         "column": 11
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -20796,7 +20796,7 @@
                         "column": 19
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],
@@ -20891,7 +20891,7 @@
                         "column": 16
                       }
                     },
-                    "capture": "Normal",
+                    "capture": "ForgeText",
                     "priority": 100
                   }
                 ],

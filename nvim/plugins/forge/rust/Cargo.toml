@@ -23,6 +23,7 @@ members = [
   "crates/forge-harness",
   "crates/forge-harness-service",
   "crates/forge-harness-storage",
+  "crates/forge-host",
   "crates/forge-markdown",
   "crates/forge-permissions",
   "crates/forge-plan",
@@ -86,6 +87,7 @@ forge-github-review = { path = "crates/forge-github-review" }
 forge-harness = { path = "crates/forge-harness" }
 forge-harness-service = { path = "crates/forge-harness-service" }
 forge-harness-storage = { path = "crates/forge-harness-storage" }
+forge-host = { path = "crates/forge-host" }
 forge-markdown = { path = "crates/forge-markdown" }
 forge-permissions = { path = "crates/forge-permissions" }
 forge-plan = { path = "crates/forge-plan" }
@@ -214,40 +216,24 @@ process-wrap = { path = "vendor/process-wrap" }
 tree-sitter-powershell = { path = "vendor/tree-sitter-powershell" }
 
 [dependencies]
-forge-harness-service = { workspace = true }
+forge-host = { workspace = true }
 forge-trace = { workspace = true }
-thiserror = { workspace = true }
-base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-forge-buffer = { workspace = true }
-forge-diff = { workspace = true }
-forge-git = { workspace = true }
-forge-github = { workspace = true }
 forge-harness = { workspace = true }
-forge-protocol = { workspace = true }
-forge-providers = { workspace = true }
-forge-github-review = { workspace = true }
-forge-github-issues = { workspace = true }
-forge-walkthrough = { workspace = true }
-forge-source-view = { workspace = true }
-forge-syntax = { workspace = true }
-forge-diff-view = { workspace = true }
-forge-markdown = { workspace = true }
-forge-git-status = { workspace = true }
-forge-spelling = { workspace = true }
 merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tiny-skia = "0.12.0"
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tracing = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
+forge-buffer = { workspace = true }
+forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread", "io-util", "process", "time", "sync"] }
 toml = { workspace = true }
 
 [profile.dev]

@@ -195,9 +195,8 @@ impl Create {
     ///
     /// A failure after Git starts can leave a branch or checkout on disk.
     /// Inspect the destination before retrying.
-    pub async fn run(self, store: &RepositoryStore, writer: &GitWriteService) -> Result<Checkout> {
+    pub async fn run(self, writer: &GitWriteService) -> Result<Checkout> {
         write(
-            store,
             writer,
             &self.workspace,
             GitWriteAction::CreateWorktree(Box::new(self.clone())),
@@ -212,7 +211,7 @@ impl Create {
             commit: self.base.commit,
         };
         let destination = checkout.path.clone();
-        verify(store, self.workspace, self.root, self.source, checkout)
+        verify(&writer.store, self.workspace, self.root, self.source, checkout)
             .await
             .with_context(|| format!("created {} but verification failed", destination.display()))
     }
@@ -638,19 +637,17 @@ pub async fn verify(
 }
 
 async fn write(
-    store: &RepositoryStore,
     writer: &GitWriteService,
     workspace: &Path,
     action: GitWriteAction,
     diagnostic: impl FnOnce() -> String,
 ) -> Result<()> {
-    let repository = store
+    let repository = writer.store
         .open(workspace.to_owned())
         .await?
         .context("worktree repository disappeared")?;
     let intent = writer.reserve(repository, action)?;
-    let outcome = writer.submit(intent)?.finish().await?;
-    writer.acknowledge(outcome.operation);
+    let outcome = writer.execute(intent).await?;
     if let Some(failure) = outcome.failures.first() {
         return Err(GitError::external(diagnostic(), failure.clone()));
     }

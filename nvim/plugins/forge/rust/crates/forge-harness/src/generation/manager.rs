@@ -601,6 +601,7 @@ impl BackgroundManager {
             background: true,
             new_session_name: new_session_name.map(str::to_owned),
             config_dir: None,
+            source_locations: Default::default(),
             permission_file: None,
             provider_launch_by_provider: Default::default(),
             goal_max_turns: 20,

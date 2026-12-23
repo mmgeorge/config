@@ -20,7 +20,7 @@ mod watcher;
 
 pub use forge_buffer::delivery::BodyState;
 pub use service::{
-    BodyDelivery, NavigationDelivery, NavigationEffect, StatusAction, StatusOpenTarget,
+    BodyDelivery, DiscussionPlacement, DiscussionSource, NavigationDelivery, NavigationEffect, StatusAction, StatusOpenTarget,
     StatusService,
 };
 

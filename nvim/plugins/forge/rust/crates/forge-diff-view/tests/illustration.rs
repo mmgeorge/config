@@ -4,7 +4,7 @@ use std::{
 };
 
 use forge_buffer::{identity::BlockId, width::WidthProfile};
-use forge_diff_view::{code::markdown_code_decorate, view::illustration};
+use forge_diff_view::{code::analyze_code, view::illustration};
 use forge_markdown::markdown::{MarkdownRenderer, RenderedMarkdown};
 use forge_syntax::{
     syntax::SourceAnalysis,
@@ -49,7 +49,7 @@ async fn illustrative_typescript_highlights_merged_source_after_the_sign() {
         workers: 1,
         jobs: 2,
     })));
-    markdown_code_decorate(
+    analyze_code(
         &mut rendered.block,
         &rendered.code,
         &engine,

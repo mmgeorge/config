@@ -1,4 +1,4 @@
-//! Versioned generated text shared by Forge features and the Neovim replica.
+//! Versioned generated text shared by Forge features and editor replicas.
 //!
 //! Coordinates use zero-based rows and UTF-8 byte columns. Source-file newline
 //! metadata never enters this contract.

@@ -91,7 +91,7 @@ function M.project(source, selected)
           capture = group, priority = 100,
         }
       end
-      append(" Tests ", "RenderMarkdownH1")
+      append(" Tests ", "ForgeMarkdownH1")
       append("· ", "Comment")
       if #summary == 0 then append("None planned", "Comment") end
       for index, part in ipairs(summary) do

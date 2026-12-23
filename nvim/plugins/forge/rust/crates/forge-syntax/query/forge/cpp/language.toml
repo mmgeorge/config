@@ -1,4 +1,3 @@
-filetype = "cpp"
 rename_profile = "cpp"
 path_separator = "::"
 name_separator = ["::"]

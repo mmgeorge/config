@@ -75,10 +75,10 @@ end
 
 --- The GIT_EDITOR command: a headless nvim that runs M.client(). Mirrors
 --- Neogit's construction (shellescape per token) so git's shell can parse it.
-local function remote_editor_cmd()
+local function remote_editor_cmd(parent)
   local nvim = vim.fn.shellescape(vim.v.progpath)
   local rtp_cmd = vim.fn.shellescape(("set runtimepath^=%s"):format(vim.fn.fnameescape(runtimepath_root())))
-  local lua_cmd = vim.fn.shellescape("lua require('forge.integrations.commit').client()")
+  local lua_cmd = vim.fn.shellescape(("lua require('forge.integrations.commit').client(%q)"):format(parent))
   return table.concat({
     nvim, "--headless", "--clean", "--noplugin", "-n", "-R",
     "-c", rtp_cmd, "-c", lua_cmd,
@@ -91,14 +91,14 @@ end
 --- the message buffer, then keeps running (event loop) until the parent sends
 --- `qall` (commit) or `cq` (abort). On any failure, exits non-zero so git
 --- aborts instead of hanging on a child that never opened a buffer.
-function M.client()
+---@param parent string Parent editor server address.
+function M.client(parent)
   local ok, err = pcall(function()
     local target = vim.fn.argv()[1]
     assert(target and target ~= "", "no editor target")
     target = vim.fn.fnamemodify(target, ":p")
 
-    local parent = vim.env.NVIM
-    assert(parent and parent ~= "", "parent nvim ($NVIM) not set")
+    assert(parent and parent ~= "", "missing parent server")
 
     local client_addr = vim.fn.serverstart()
     -- Git passes this worktree's COMMIT_EDITMSG after prepare-commit-msg has run.
@@ -410,10 +410,10 @@ function M.commit(opts)
         local server = vim.v.servername
         if server == nil or server == "" then server = vim.fn.serverstart() end
 
-        local editor = remote_editor_cmd()
+        local editor = remote_editor_cmd(server)
         record(trace, "write.dispatch")
         local commit_ok, commit_process_or_error = pcall(git_write.execute, root, {
-          kind = "commit_editor", command = editor, nvim_server = server, amend = opts.amend == true,
+          kind = "commit_editor", command = editor, amend = opts.amend == true,
         }, function(commit_result)
           if not commit_result.ok and commit_result.output ~= "" then
             append_text(console, commit_result.output)

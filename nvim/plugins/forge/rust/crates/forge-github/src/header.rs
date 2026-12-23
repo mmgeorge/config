@@ -337,6 +337,20 @@ pub fn parse_assignees(text: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Compare header fields using GitHub membership and status semantics.
+pub fn equivalent(name: &str, left: &str, right: &str) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let parse = match name {
+        "status" => return Ok(left.eq_ignore_ascii_case(right)),
+        "assignees" => parse_assignees,
+        "labels" => parse_labels,
+        _ => return Ok(false),
+    };
+    Ok(keys(&parse(left)?) == keys(&parse(right)?))
+}
+
 fn keys(names: &[String]) -> BTreeSet<String> {
     names.iter().map(|name| name.to_lowercase()).collect()
 }

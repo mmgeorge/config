@@ -1,4 +1,5 @@
 local M = {}
+local decorations = require("forge.decorations")
 local show_imports = "forge:show-imports"
 
 function M.toggle_imports(choice)
@@ -15,13 +16,7 @@ local function comment_rows(entry)
   local rows = {}
   local capture_table = entry.metadata.capture_table
   for _, mark in ipairs(entry.metadata.visible_decoration or {}) do
-    local first_row, first_col, last_row, last_col, capture
-    if type(mark[1]) == "number" then
-      first_row, first_col, last_row, last_col, capture = mark[1], mark[2], mark[3], mark[4], capture_table[mark[5] + 1]
-    else
-      first_row, first_col = mark.range.start.row, mark.range.start.column
-      last_row, last_col, capture = mark.range["end"].row, mark.range["end"].column, mark.capture
-    end
+    local first_row, first_col, last_row, last_col, capture = decorations.span_fields(mark, capture_table)
     if capture and capture:match("^@comment[%.]?") then
       local text = entry.text[first_row + 1]
       if text and not text:sub(1, first_col):find("%S")
@@ -143,12 +138,7 @@ function M.collect(source, choice, hidden)
     if not (scope and scope.kind) then
       local capture_table = meta.capture_table
       for _, mark in ipairs(meta.visible_decoration or {}) do
-        local row, capture
-        if type(mark[1]) == "number" then
-          row, capture = mark[1], capture_table[mark[5] + 1]
-        else
-          row, capture = mark.range.start.row, mark.capture
-        end
+        local row, _, _, _, capture = decorations.span_fields(mark, capture_table)
         if capture == "ForgeInlineAddBg" then changed[row] = "adds" end
       end
       for _, gutter in ipairs(meta.gutter or {}) do

@@ -526,7 +526,6 @@ async fn resuming_a_failed_owner_invalidates_the_old_document() -> Result<()> {
                 view: ViewId("editor".into()),
                 width: Default::default(),
             },
-            &test.client.sink,
         )
         .await?;
     test.submit("This turn fails").await?;
@@ -541,7 +540,6 @@ async fn resuming_a_failed_owner_invalidates_the_old_document() -> Result<()> {
         .document(
             Some(test.session.clone()),
             PresentationRequest::Snapshot { document },
-            &test.client.sink,
         )
         .await
         .err()

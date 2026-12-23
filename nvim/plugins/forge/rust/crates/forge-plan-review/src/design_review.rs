@@ -1346,7 +1346,7 @@ fn rows(
                                 column: row_text.len(),
                             },
                         },
-                        capture: "Comment".into(),
+                        capture: "ForgeMuted".into(),
                         priority: 100,
                     });
                 }
@@ -1520,7 +1520,7 @@ fn rows(
                     "No declaration changes. Implementation bodies are outside this design view."
                         .into()
                 },
-                capture: "Comment".into(),
+                capture: "ForgeMuted".into(),
             }],
             0,
         )?);
@@ -2212,7 +2212,7 @@ fn section_header(id: BlockId, title: &str) -> Result<BufferBlock> {
         id,
         vec![TextChunk {
             text: format!(" {title} "),
-            capture: "RenderMarkdownH1".into(),
+            capture: "ForgeMarkdownH1".into(),
         }],
         0,
     )?)
@@ -2395,7 +2395,7 @@ pub(super) fn test_inventory(
                                 column: description.text.row(0).unwrap().len(),
                             },
                         },
-                        capture: "Comment".into(),
+                        capture: "ForgeMuted".into(),
                         priority: 100,
                     });
                 block.push(description);
@@ -2431,17 +2431,17 @@ fn test_section_heading(
     let mut heading = vec![
         TextChunk {
             text: " Tests ".into(),
-            capture: "RenderMarkdownH1".into(),
+            capture: "ForgeMarkdownH1".into(),
         },
         TextChunk {
             text: "· ".into(),
-            capture: "Comment".into(),
+            capture: "ForgeMuted".into(),
         },
     ];
     heading.extend(super::test_summary::summary(&design.document.tests));
     heading.push(TextChunk {
         text: " ".into(),
-        capture: "Normal".into(),
+        capture: "ForgeText".into(),
     });
     let mut block = vec![forge_diff_view::projection::header(
         BlockId("plan:section:tests".into()),
@@ -2924,7 +2924,7 @@ fn filtered_blocks(
                         "No visible changes."
                     }
                     .into(),
-                    capture: "Comment".into(),
+                    capture: "ForgeMuted".into(),
                 }],
                 0,
             )?,

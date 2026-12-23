@@ -1,4 +1,3 @@
-filetype = "lua"
 rename_profile = "lua"
 declaration_profile = "lua"
 path_separator = "."

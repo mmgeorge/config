@@ -10,7 +10,7 @@ use forge_buffer::{
 };
 use forge_github::{
     draft::{IssueDraft, IssueDraftField, IssueDraftSave},
-    header::{HeaderEdit, labels_text, parse_assignees, parse_labels},
+    header::{HeaderEdit, equivalent, labels_text},
     model::{GithubRepositoryId, IssueDetail},
     review_mutation::ReviewMutation,
 };
@@ -728,24 +728,4 @@ fn preserve_spelling(
         }
     }
     Ok(observed)
-}
-
-/// Compare memberships independent of order and spelling, retaining exact authored prose.
-fn equivalent(name: &str, left: &str, right: &str) -> Result<bool> {
-    if left == right {
-        return Ok(true);
-    }
-    let (left, right) = match name {
-        "status" => return Ok(left.eq_ignore_ascii_case(right)),
-        "assignees" => (parse_assignees(left)?, parse_assignees(right)?),
-        "labels" => (parse_labels(left)?, parse_labels(right)?),
-        _ => return Ok(false),
-    };
-    let members = |names: Vec<String>| {
-        names
-            .into_iter()
-            .map(|name| name.to_lowercase())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    Ok(members(left) == members(right))
 }

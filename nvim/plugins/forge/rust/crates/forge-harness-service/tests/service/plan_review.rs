@@ -306,7 +306,6 @@ pub(super) async fn save_comment(
                     anchor: None,
                 }],
             },
-            &test.client.sink,
         )
         .await?;
     Ok(())
@@ -341,7 +340,7 @@ async fn open_review(
     let client = &test.client;
     let opened = client
         .service
-        .document(Some(test.session.clone()), open, &client.sink)
+        .document(Some(test.session.clone()), open)
         .await?;
     opened
         .into_review()?
@@ -392,7 +391,6 @@ async fn mark_file(
                 input,
                 selected_blocks: None,
             },
-            &client.sink,
         )
         .await?;
     client
@@ -402,7 +400,6 @@ async fn mark_file(
             PresentationRequest::PlanClose {
                 document: snapshot.document.clone(),
             },
-            &client.sink,
         )
         .await?;
     Ok(())

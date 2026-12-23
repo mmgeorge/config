@@ -26,6 +26,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
             background: false,
             provider_launch_by_provider: Default::default(),
             config_dir: None,
+            source_locations: Default::default(),
             data_root: temporary.path().join("data").to_string_lossy().into_owned(),
             permission_file: Some(
                 temporary

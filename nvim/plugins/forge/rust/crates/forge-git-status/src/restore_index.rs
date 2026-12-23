@@ -58,8 +58,7 @@ pub(super) async fn restore(
         .prepare(Arc::clone(&document.repository), action)
         .await?;
     document._admission.check()?;
-    let outcome = service.writer.submit(intent)?.finish().await?;
-    service.writer.acknowledge(outcome.operation);
+    let outcome = service.writer.execute(intent).await?;
     if let Some(target) = outcome
         .target
         .iter()

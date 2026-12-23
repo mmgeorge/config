@@ -39,7 +39,7 @@ fn admission_and_projection_preserve_complete_configuration() {
         ),
     ] {
         assert!(DeclarationOverview::supports(path));
-        assert_eq!(DeclarationOverview::filetype(path), filetype);
+        assert_eq!(DeclarationOverview::language_id(path), filetype);
         assert_eq!(DeclarationOverview::language(path), language);
         assert_eq!(DeclarationOverview::extract(path, source).unwrap(), source);
     }
@@ -49,8 +49,8 @@ fn admission_and_projection_preserve_complete_configuration() {
     );
     assert!(DeclarationOverview::supports("component.tsx"));
     assert_eq!(
-        DeclarationOverview::filetype("component.tsx"),
-        "typescriptreact"
+        DeclarationOverview::language_id("component.tsx"),
+        "tsx"
     );
     assert!(!DeclarationOverview::supports("component.js"));
 }

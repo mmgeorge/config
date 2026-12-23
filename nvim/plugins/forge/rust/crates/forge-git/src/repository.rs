@@ -21,7 +21,6 @@ const OBSERVATION_ATTEMPTS: usize = 3;
 enum SnapshotKind {
     Display,
     Inventory,
-    Comparison,
 }
 
 /// Identifies concurrent repository changes that require collecting fresh read inputs.
@@ -350,17 +349,6 @@ impl RepositoryState {
             .await
     }
 
-    /// Collects a detached per-path comparison without rename coalescing or line statistics.
-    ///
-    /// Preserves the current display observation and rejects concurrent invalidation or
-    /// collection beyond the shared 30-second snapshot deadline.
-    pub async fn comparison_snapshot(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-    ) -> Result<RepositorySnapshot> {
-        self.snapshot_for(store, SnapshotKind::Comparison).await
-    }
-
     async fn snapshot_for(
         self: &Arc<Self>,
         store: &RepositoryStore,
@@ -391,21 +379,14 @@ impl RepositoryState {
                         );
                         Ok(())
                     };
-                    let mut collected = match kind {
-                        SnapshotKind::Display | SnapshotKind::Inventory => collect_observation(
-                            &local,
-                            &worker.identity,
-                            &analysis,
-                            &worker.line_stats,
-                            skip_line_stats || matches!(kind, SnapshotKind::Inventory),
-                            &mut check,
-                        )?,
-                        SnapshotKind::Comparison => crate::snapshot::collect_comparison(
-                            &local,
-                            &worker.identity,
-                            &mut check,
-                        )?,
-                    };
+                    let mut collected = collect_observation(
+                        &local,
+                        &worker.identity,
+                        &analysis,
+                        &worker.line_stats,
+                        skip_line_stats || matches!(kind, SnapshotKind::Inventory),
+                        &mut check,
+                    )?;
                     for path in &mut collected.path {
                         for prepared in path.analysis.iter_mut().flatten() {
                             prepared.generation = Some(generation);

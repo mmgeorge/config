@@ -1,13 +1,13 @@
 use forge_diff_view::cursor::{DisplayCursor};
 use forge_diff::source::DocumentPair;
 use super::*;
-use forge_buffer::block::{BlockMetadata, SourceAnchor};
+use forge_buffer::block::BlockMetadata;
 use forge_diff::{
     DisplayState,
     engine::DiffEngine,
 };
 use forge_diff_view::{
-    source_projection::{SourceDiffElement, SourceDiffProjection},
+    source_projection::{SourceDiffElement, SourceDiffProjection, hunk_anchor, row_anchor},
     view::{DiffViewAction, DiffViewOptions},
 };
 use forge_git::{
@@ -482,11 +482,7 @@ impl WalkthroughService {
             let mut cursor = DisplayCursor::at_source_line(analysis, 3, side, change.row);
             if let Some(group) = cursor.group(0) {
                 let mut heading = presenter.hunk(BlockId("review:hunk".into()), group.counts)?;
-                heading.metadata.source_anchor = Some(SourceAnchor {
-                    owner: navigation_scope.clone(),
-                    before: (!group.old_lines.is_empty()).then(|| group.old_lines.clone()),
-                    after: (!group.new_lines.is_empty()).then(|| group.new_lines.clone()),
-                });
+                heading.metadata.source_anchor = Some(hunk_anchor(&navigation_scope, group));
                 excerpt.block.push(heading);
             }
             let anchor_visible = cursor.group(0).is_some_and(|group| {
@@ -516,17 +512,7 @@ impl WalkthroughService {
                             old_syntax.as_ref(),
                             new_syntax.as_ref(),
                         )?;
-                        if !display.is_gap() {
-                            block.metadata.source_anchor = Some(SourceAnchor {
-                                owner: navigation_scope.clone(),
-                                before: display
-                                    .old_coordinate()
-                                    .map(|coordinate| coordinate.line..coordinate.line + 1),
-                                after: display
-                                    .new_coordinate()
-                                    .map(|coordinate| coordinate.line..coordinate.line + 1),
-                            });
-                        }
+                        block.metadata.source_anchor = row_anchor(&navigation_scope, display);
                         if let Some(coordinate) = if old_side {
                             display.old_coordinate()
                         } else {

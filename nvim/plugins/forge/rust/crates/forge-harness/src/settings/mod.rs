@@ -7,6 +7,8 @@ mod receipt;
 mod resolution;
 mod resources;
 mod store;
+/// Scoped utility generation preferences.
+pub mod utility;
 pub use ask_model::AskModel;
 pub(crate) use ask_model::AskModelError;
 pub(crate) use catalog::ServerResource;

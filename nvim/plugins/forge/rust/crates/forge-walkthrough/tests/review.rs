@@ -22,9 +22,10 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
     fs::create_dir(root.join("src"))?;
     fs::write(
         root.join("src/main.rs"),
-        "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n",
+        "one\r\ntwo\r\nthree\r\nfour\r\nnoon\r\nsix\r\n",
     )?;
     let commit = stage_and_commit(root, &["src/main.rs"], "Source for review");
+    fs::write(root.join("src/main.rs"), "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n")?;
     use forge_walkthrough::walkthrough::schema::{
         Action, Annotation, Artifact, Change, Flow, Kind, SourceLine, Subtask, Task,
     };
@@ -84,7 +85,27 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
     service.annotation_view(&parent, &annotation, view.clone(), Some(Default::default()))?;
     let excerpt = service.annotation_snapshot(&parent, &annotation)?;
     let input = open_target(&excerpt, &view, |line| line == "five")?;
-    assert_eq!(service.annotation_source(&parent, input)?, 4);
+    assert_eq!(service.annotation_source(&parent, input.clone())?, 4);
+
+    let original_anchor = excerpt.block.iter()
+        .find(|block| block.id == input.block)
+        .and_then(|block| block.metadata.source_anchor.as_ref())
+        .context("missing source anchor in initial excerpt")?;
+    let request = DocumentInput {
+        action: "toggle_context".to_owned(),
+        sequence: InputSequence(2),
+        ..input
+    };
+    service.review_input(&parent, request, &syntax).await?;
+    let updated = service.annotation_snapshot(&parent, &annotation)?;
+    let restored = open_target(&updated, &view, |line| line == "five")?;
+    let restored_anchor = updated.block.iter()
+        .find(|block| block.id == restored.block)
+        .and_then(|block| block.metadata.source_anchor.as_ref())
+        .context("missing source anchor after changing context")?;
+    assert_eq!(restored_anchor.owner, original_anchor.owner);
+    assert_eq!(restored_anchor.before, original_anchor.before);
+    assert_eq!(restored_anchor.after, original_anchor.after);
     Ok(())
 }
 

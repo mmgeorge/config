@@ -61,6 +61,7 @@ pub fn initialize(workspace: &Path, data_root: &Path, client_id: &str) -> Initia
             workspace: workspace.to_str().unwrap().into(),
             data_root: data_root.to_str().unwrap().into(),
             client_id: client_id.into(),
+            source_locations: Default::default(),
             provider: ProviderLaunch {
                 kind: ProviderId::new("mock").unwrap(),
                 command: vec!["mock".into()],

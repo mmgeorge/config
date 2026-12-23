@@ -21,7 +21,7 @@ impl PlanTestChange {
             Self::New => ("+ ", "ForgeStatusFileNew"),
             Self::Modified => ("~ ", "ForgeStatusFileModified"),
             Self::Removed => ("− ", "ForgeStatusFileDeleted"),
-            Self::Reused => ("", "Normal"),
+            Self::Reused => ("", "ForgeText"),
         }
     }
 }

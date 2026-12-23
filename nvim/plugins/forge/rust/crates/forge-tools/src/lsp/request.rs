@@ -59,7 +59,7 @@ enum WorkspaceLanguage {
 pub struct WorkspaceSelection {
     /// Project directory, relative to the repository until authorization.
     path: String,
-    /// Language family used to select an enabled Neovim configuration.
+    /// Language family used to select an enabled editor configuration.
     language: WorkspaceLanguage,
 }
 

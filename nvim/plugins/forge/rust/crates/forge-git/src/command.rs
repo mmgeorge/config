@@ -49,27 +49,6 @@ pub fn read_command(
     progress_command(command, limits, None, None, check)
 }
 
-/// Test seam: collects like [`read_command`] but expires the deadline when `deadline_expired`
-/// returns true instead of when `limits.timeout` elapses.
-///
-/// Tests use it to fire expiry at an exact point in the child's lifecycle without waiting on the
-/// wall clock. Expiry follows the production deadline path, including group termination and reaping.
-#[doc(hidden)]
-pub fn read_command_with_expiry(
-    command: &mut Command,
-    limits: CommandLimits,
-    mut deadline_expired: impl FnMut() -> bool,
-    check: impl FnMut() -> Result<()>,
-) -> Result<Output> {
-    collect_command(
-        command,
-        limits,
-        CommandStreams::default(),
-        |_| deadline_expired(),
-        check,
-    )
-}
-
 /// Collect two independent reads concurrently, retaining admission until both children exit.
 pub fn read_command_pair(
     first: Command,

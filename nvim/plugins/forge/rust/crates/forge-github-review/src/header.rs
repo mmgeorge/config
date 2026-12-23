@@ -7,7 +7,6 @@ use forge_buffer::block::{
 };
 use forge_buffer::identity::{BlockId, EditSequence, RegionId, RegionRevision};
 use forge_buffer::text::BufferText;
-use forge_github::header::{parse_assignees, parse_labels};
 
 /// Present generated information with its label outside the searchable value.
 pub fn label(block: &mut BufferBlock, name: &str) {
@@ -35,8 +34,8 @@ pub fn scalar(
         "title" => ("Title", "ForgeStatusPath"),
         "reviewers" => ("Reviewers", "ForgeReviewPending"),
         "status" => ("Status", status_capture(value)),
-        "assignees" => ("Assignees", "Normal"),
-        "labels" => ("Labels", "Normal"),
+        "assignees" => ("Assignees", "ForgeText"),
+        "labels" => ("Labels", "ForgeText"),
         "milestone" => ("Milestone", "ForgeStatusBranch"),
         "base" => ("Base", "ForgeStatusBranch"),
         _ => return Ok(None),
@@ -92,28 +91,6 @@ pub(crate) fn status_capture(value: &str) -> &'static str {
     } else {
         "ForgeStatusFetching"
     }
-}
-
-/// Compare captured text against GitHub's canonical ordering and spelling.
-pub(crate) fn equivalent(region: &str, submitted: &str, observed: &str) -> bool {
-    if submitted == observed {
-        return true;
-    }
-    let parse = match region {
-        "assignees" => parse_assignees,
-        "labels" => parse_labels,
-        "status" => return submitted.eq_ignore_ascii_case(observed),
-        _ => return false,
-    };
-    let names = |text: &str| {
-        parse(text).map(|tokens| {
-            tokens
-                .into_iter()
-                .map(|token| token.to_lowercase())
-                .collect::<std::collections::BTreeSet<_>>()
-        })
-    };
-    matches!((names(submitted), names(observed)), (Ok(left), Ok(right)) if left == right)
 }
 
 /// Align generated and picker values at the same column.

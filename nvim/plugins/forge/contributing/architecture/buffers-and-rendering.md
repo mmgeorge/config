@@ -10,6 +10,10 @@ Lua keeps a local replica with the applied revision, Neovim change counter and b
 
 Fragments index fold boundaries before visibility is known. After resolving folds, editable reviews prepare layout and highlight indexes on the visible entries in the active replica. A snapshot can replace these entries independently of the fragment cache. PlanReview reserves whitespace for gutter overlays before placing drafts. GitHub review uses inline gutters. Both map drafts against the current source rows after body updates.
 
+Rust emits Forge style roles and syntax captures. The Neovim adapter links roles such as `ForgeText` and `ForgeMarkdownH1Bg` to local highlight groups at setup and after colorscheme changes. Compact and expanded spans share the same capture lookup.
+
+The editor reports how many cells to leave for text after continuation indentation. Rust limits indentation to the remaining width after insets. Omitting the minimum disables continuation indentation. Neovim derives the minimum from each window's break indent options.
+
 ## Atomic publication
 
 A snapshot establishes a base. A patch describes changes relative to that base. To bound retained patch history without serializing each patch to JSON, `OpenPresentation::retain_patch` estimates wire size in O(1) per edit via `estimate_patch_bytes`, summing inserted text lengths and fixed per-edit overheads before evicting older patches or falling back to a snapshot.

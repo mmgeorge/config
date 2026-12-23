@@ -507,6 +507,7 @@ pub(crate) fn initialize_request(
         background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
+        source_locations: Default::default(),
         data_root: data_root.to_string_lossy().into_owned(),
         permission_file: None,
         workspace: workspace.to_string_lossy().into_owned(),

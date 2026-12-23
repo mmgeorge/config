@@ -1095,7 +1095,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
             objective: "Review the check result",
         },
     )?;
-    assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
+    assert!(super::task_state::apply(controller, &request, &fixture.sink).await?);
     fixture.wait(&initial).await?;
     let history = crate::storage::HistoryReader::current(&controller.data_root)?;
     let original = fixture.started_exchange(&history).await?;

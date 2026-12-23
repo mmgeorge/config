@@ -40,17 +40,7 @@ pub(crate) fn validate_raw(
     name: &str,
     raw: &serde_json::value::RawValue,
 ) -> Result<(), String> {
-    let events = match channel {
-        "session" => SESSION,
-        "provider" => PROVIDER,
-        "request" => REQUEST,
-        "document" => DOCUMENT,
-        _ => return Err(format!("unknown event channel: {channel}")),
-    };
-    let event = events
-        .iter()
-        .find(|event| event.name == name)
-        .ok_or_else(|| format!("unknown {channel} event: {name}"))?;
+    let event = lookup_event(channel, name)?;
     let trimmed = raw.get().trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err(format!("{channel} event {name} requires an object payload"));
@@ -60,10 +50,10 @@ pub(crate) fn validate_raw(
     }
     let payload: Value =
         serde_json::from_str(trimmed).map_err(|error| format!("invalid {channel} event {name} payload: {error}"))?;
-    validate_payload(channel, name, &payload)
+    validate_payload(channel, event, &payload)
 }
 
-pub(crate) fn validate_payload(channel: &str, name: &str, payload: &Value) -> Result<(), String> {
+fn lookup_event(channel: &str, name: &str) -> Result<&'static Event, String> {
     let events = match channel {
         "session" => SESSION,
         "provider" => PROVIDER,
@@ -71,10 +61,14 @@ pub(crate) fn validate_payload(channel: &str, name: &str, payload: &Value) -> Re
         "document" => DOCUMENT,
         _ => return Err(format!("unknown event channel: {channel}")),
     };
-    let event = events
+    events
         .iter()
         .find(|event| event.name == name)
-        .ok_or_else(|| format!("unknown {channel} event: {name}"))?;
+        .ok_or_else(|| format!("unknown {channel} event: {name}"))
+}
+
+fn validate_payload(channel: &str, event: &Event, payload: &Value) -> Result<(), String> {
+    let name = event.name;
     if !payload.is_object() {
         return Err(format!("{channel} event {name} requires an object payload"));
     }
@@ -94,7 +88,7 @@ pub(crate) fn validate_payload(channel: &str, name: &str, payload: &Value) -> Re
     if channel == "session" && name == "provider_event" {
         validate_payload(
             "provider",
-            payload["kind"].as_str().unwrap_or_default(),
+            lookup_event("provider", payload["kind"].as_str().unwrap_or_default())?,
             payload,
         )?;
     }

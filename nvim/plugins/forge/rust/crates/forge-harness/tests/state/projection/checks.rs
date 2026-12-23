@@ -349,7 +349,7 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
     for (index, marker, capture) in [
         (first, "✗", "ForgeDeleteRange"),
         (second, "✓", "ForgeAddRange"),
-        (first, " 3", "DiagnosticError"),
+        (first, " 3", "ForgeDiagnosticError"),
     ] {
         let block = &blocks[index];
         assert!(

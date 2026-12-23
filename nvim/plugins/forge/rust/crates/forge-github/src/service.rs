@@ -248,13 +248,7 @@ impl GithubService {
             let journal = store.resume(&resource, &operation_id)?;
             let record = journal.record();
             ensure!(
-                matches!(
-                    record.state,
-                    crate::recovery::RecoveryPhase::Confirmed { .. }
-                        | crate::recovery::RecoveryPhase::Rejected { .. }
-                        | crate::recovery::RecoveryPhase::UserLinked { .. }
-                        | crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
-                ),
+                record.state.is_terminal(),
                 "uncertain operation cannot settle a draft"
             );
             publication.settle(record, apply)?;

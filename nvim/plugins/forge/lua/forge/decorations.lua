@@ -1,5 +1,6 @@
 local M = {}
 local gutter = require("forge.gutter")
+local width = require("forge.width")
 local sessions = setmetatable({}, { __mode = "v" })
 local namespace = vim.api.nvim_create_namespace("forge.visible.decorations")
 local code_info = {}
@@ -8,7 +9,7 @@ local win_mode, win_mode_lower, win_breakindent, win_breakindent_max
 local win_conceallevel, win_concealcursor, win_cursor_row, win_is_current
 local buffer_mod, content_layout_mod, nodes_mod
 
-local function span_fields(span, capture_table)
+function M.span_fields(span, capture_table)
   if type(span[1]) == "number" then
     return span[1], span[2], span[3], span[4], capture_table[span[5] + 1], span[6]
   end
@@ -34,7 +35,7 @@ end
 ---@return boolean
 function M.full_width(capture)
   return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "ForgeDiffGap"
-    or capture == "RenderMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
+    or capture == "ForgeMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
 end
 
 ---Get the virtual space that extends a heading background past its text.
@@ -42,7 +43,7 @@ end
 ---@param priority integer
 ---@return vim.api.keyset.set_extmark?
 function M.heading_padding(capture, priority)
-  if capture:match("^RenderMarkdownH[1-6]Bg$") then
+  if capture:match("^ForgeMarkdownH[1-6]Bg$") then
     return { virt_text = { { " ", capture } }, virt_text_pos = "overlay", priority = priority }
   end
 end
@@ -68,7 +69,7 @@ function M.code_icon(capture, priority)
   if not language then return nil end
   local icon = language_icon(require("markdown_code").language(language))
   local text = linked_language and icon[1] .. " " or " " .. icon[1]
-  return { virt_text = { { text, { "RenderMarkdownCodeBorder", icon[2] or "RenderMarkdownCodeFallback" } } },
+  return { virt_text = { { text, { "ForgeMarkdownCodeBorder", icon[2] or "ForgeMarkdownCodeFallback" } } },
     virt_text_pos = "inline", hl_mode = "combine", priority = priority }, linked_language ~= nil
 end
 
@@ -114,7 +115,7 @@ end
 ---@return ForgeProjectedDecoration? # Nil when the source row does not intersect the span or clipping removes it.
 ---@return ForgeProjectedDecoration? padding
 function M.project_row(decoration, relative, row, length, prefix, fragment, capture_table)
-  local start_row, start_col, end_row, end_col, capture, priority = span_fields(decoration, capture_table)
+  local start_row, start_col, end_row, end_col, capture, priority = M.span_fields(decoration, capture_table)
   if relative < start_row or relative > end_row or (relative == end_row and end_col == 0) then return nil end
   local column = relative == start_row and start_col or 0
   prefix = prefix or 0
@@ -158,10 +159,10 @@ end
 ---@param overlay {text: string, capture: string}
 ---@return [string, string][]
 function M.overlay_chunks(overlay)
-  local language = overlay.capture:match("^RenderMarkdownCodeInfo:(.+)$")
+  local language = overlay.capture:match("^ForgeMarkdownCodeInfo:(.+)$")
   if not language then return { { overlay.text, overlay.capture } } end
   local icon = language_icon(language)
-  local capture = icon[2] or "RenderMarkdownCodeInfo"
+  local capture = icon[2] or "ForgeMarkdownCodeInfo"
   return { { icon[1] .. " ", capture }, { overlay.text, capture } }
 end
 
@@ -228,10 +229,10 @@ vim.api.nvim_set_decoration_provider(namespace, {
       visual_window, visual_first, visual_last = window, math.min(anchor, cursor), math.max(anchor, cursor)
     end
     local wo = vim.wo[window]
-    win_breakindent = wo.breakindent
-    if win_breakindent then
+    local minimum = width.minimum_wrapped_text_width(wo)
+    win_breakindent = minimum ~= nil
+    if minimum then
       local available = vim.api.nvim_win_get_width(window) - vim.fn.getwininfo(window)[1].textoff
-      local minimum = tonumber(wo.breakindentopt:match("min:(%d+)")) or 20
       win_breakindent_max = math.max(0, available - minimum)
     else
       win_breakindent_max = 0
@@ -395,7 +396,7 @@ function M.prepare_structure(entry)
   end
   local capture_table = entry.metadata.capture_table
   for _, span in ipairs(entry.metadata.visible_decoration or {}) do
-    local row, _, _, _, capture = span_fields(span, capture_table)
+    local row, _, _, _, capture = M.span_fields(span, capture_table)
     if capture == "ForgeHunkBoundary" then
       entry.hunk_gap = entry.hunk_gap or {}
       entry.hunk_gap[row] = true

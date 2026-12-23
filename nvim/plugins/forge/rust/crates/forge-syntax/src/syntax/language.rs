@@ -127,8 +127,6 @@ pub struct LanguageSpec {
     module_resolution: ModuleResolution,
     /// Select the lexical binding rules used for rename evidence, if supported.
     pub(super) rename_profile: Option<BindingProfile>,
-    /// Neovim filetype for inspecting projected source.
-    pub filetype: String,
     /// Separator used to join qualified declaration names.
     pub path_separator: String,
     /// Separators between segments of names captured from source.

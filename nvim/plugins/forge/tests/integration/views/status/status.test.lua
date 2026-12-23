@@ -1898,6 +1898,27 @@ T["reference_rows_fit_the_window_and_expand_again"] = function()
   expect_rows("91dfedf main 界abc")
 end
 
+T["commit command carries the parent socket without a server field"] = function()
+  local commit = require("forge.integrations.commit")
+  local parent = [[\\.\pipe\studio name's "inbox"]]
+  stub(vim, "v", setmetatable({ servername = parent }, { __index = vim.v }))
+  local action
+  stub(require("forge.git.write"), "execute", function(_, received) action = received end)
+  MiniTest.finally(function()
+    if commit._active then
+      commit._active.aborted = true
+      pcall(commit._finish, 1)
+    end
+  end)
+  commit.commit({ win = vim.api.nvim_get_current_win(), workspace = temp.directory("commit-socket") })
+  wait_until(function() return action ~= nil end, "missing Git editor action")
+  local keys = vim.tbl_keys(action)
+  table.sort(keys)
+  eq(keys, { "amend", "command", "kind" })
+  local expected = vim.fn.shellescape(("lua require('forge.integrations.commit').client(%q)"):format(parent))
+  assert(action.command:find(expected, 1, true))
+end
+
 T["merge_about_and_commit_editor_use_git_message"] = function()
   local ai = require("forge.integrations.ai_commit")
   local context = require("forge.views.status.status_context")
@@ -4957,10 +4978,15 @@ end
 local function rapid_index_moves(section, key)
   local state, take, go = review_status(section)
   go("B.txt", 9)
+  require("forge.status").refresh(state)
+  local refresh = take("refresh")
   keymap.invoke(key)
-  local first = take("input")
   eq(vim.api.nvim_get_current_line(), "Modified B.txt")
   keymap.invoke(key)
+  refresh:reply(vim.NIL)
+  local first = take("input")
+  eq(first.spec.params.input.location.id, 2)
+  eq(require("forge.status_render").locate(state.replica, vim.fn.line(".") - 1, 9).location.id, 2)
   local update = move_file(state, first, section, 2, 0)
   first:reply({ operation_id = update.operation_id, update = update })
   local second = take("input")

@@ -99,7 +99,6 @@ enum SingleWrite<'action> {
     },
     CommitWithEditor {
         command: &'action str,
-        nvim_server: &'action str,
         amend: bool,
     },
     UpdateRepositoryConfig {
@@ -265,7 +264,6 @@ pub enum GitWriteAction {
     },
     CommitWithEditor {
         command: String,
-        nvim_server: String,
         amend: bool,
     },
     UpdateRepositoryConfig {
@@ -373,7 +371,7 @@ pub struct GitWriteTicket {
 
 /// Shares the repository store's mutation coordinator with checkpoint and other Git producers.
 pub struct GitWriteService {
-    store: Arc<RepositoryStore>,
+    pub(crate) store: Arc<RepositoryStore>,
     outcome: Arc<Mutex<BTreeMap<OperationId, Arc<WriteOutcome>>>>,
 }
 
@@ -580,6 +578,13 @@ impl GitWriteService {
             completion,
             collected: false,
         })
+    }
+
+    /// Finish an immediate write and acknowledge its receipt.
+    pub async fn execute(&self, intent: GitWriteIntent) -> Result<Arc<WriteOutcome>> {
+        let outcome = self.submit(intent)?.finish().await?;
+        self.acknowledge(outcome.operation);
+        Ok(outcome)
     }
 
     pub fn acknowledge(&self, operation: OperationId) -> Option<OperationCompletion> {
@@ -946,11 +951,9 @@ impl GitWriteAction {
                 Self::Commit { message } => SingleWrite::Commit { message },
                 Self::CommitWithEditor {
                     command,
-                    nvim_server,
                     amend,
                 } => SingleWrite::CommitWithEditor {
                     command,
-                    nvim_server,
                     amend: *amend,
                 },
                 Self::UpdateRepositoryConfig {
@@ -1019,17 +1022,9 @@ impl GitWriteAction {
                 "invalid branch name"
             );
         }
-        if let Self::CommitWithEditor {
-            command,
-            nvim_server,
-            ..
-        } = self
-        {
+        if let Self::CommitWithEditor { command, .. } = self {
             ensure!(
-                !command.is_empty()
-                    && !command.contains('\0')
-                    && !nvim_server.is_empty()
-                    && !nvim_server.contains('\0'),
+                !command.is_empty() && !command.contains('\0'),
                 "invalid commit editor bridge"
             );
         }
@@ -1108,11 +1103,7 @@ impl GitWriteAction {
                 replacement,
             } => expected.as_ref().map_or(0, Vec::capacity) + replacement.capacity(),
             Self::Commit { message } => message.capacity(),
-            Self::CommitWithEditor {
-                command,
-                nvim_server,
-                ..
-            } => command.capacity() + nvim_server.capacity(),
+            Self::CommitWithEditor { command, .. } => command.capacity(),
             _ => 0,
         })
     }
@@ -1771,7 +1762,6 @@ fn run_single_write(
         }
         SingleWrite::CommitWithEditor {
             command: editor,
-            nvim_server,
             amend,
         } => {
             command.arg("commit");
@@ -1780,8 +1770,7 @@ fn run_single_write(
             }
             command
                 .env("GIT_EDITOR", editor)
-                .env("GIT_SEQUENCE_EDITOR", editor)
-                .env("NVIM", nvim_server);
+                .env("GIT_SEQUENCE_EDITOR", editor);
         }
         SingleWrite::Push => {
             command.args(["push", "--progress"]);

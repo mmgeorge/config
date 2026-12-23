@@ -12,7 +12,7 @@ pub use collect::{
     HeadState, IndexFileStamp, IndexStamp, MetadataStamp, ObservedPath, WorktreeStamp, read_worktree_stamp,
 };
 pub(crate) use collect::{
-    SettlementScope, collect_affected, collect_comparison, collect_observation, metadata_stamp,
+    SettlementScope, collect_affected, collect_observation, metadata_stamp,
     read_head, read_index_stamp, read_path_stamps,
 };
 pub(crate) use count_cache::LineStatsCache;

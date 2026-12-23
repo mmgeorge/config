@@ -426,7 +426,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
     let call = |request| {
         client
             .service
-            .document(Some(session.clone()), request, &client.sink)
+            .document(Some(session.clone()), request)
     };
     let open = |name, revision| review(&plan, name, revision);
     let first = call(open("original", None))
@@ -718,7 +718,6 @@ async fn request_revision(
         .document(
             Some(session.clone()),
             review(plan, "thread", None),
-            &client.sink,
         )
         .await?;
     let opened = opened

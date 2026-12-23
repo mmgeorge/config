@@ -17,7 +17,7 @@ use forge_buffer::{
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
-use forge_diff::engine::DiffEngine;
+use forge_diff::{engine::DiffEngine, line_mapping::LineMapping};
 use forge_diff_view::{
     projection::optional_syntax_pair, source_filter::SourceFilters,
 };
@@ -29,6 +29,7 @@ use forge_git::{
     },
 };
 use forge_syntax::{
+    source::{SourceSide, SourceVersion},
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis},
     workers::{WorkBudget, WorkPriority},
 };
@@ -56,6 +57,46 @@ pub(crate) enum LoadedBody {
         Option<String>,
     ),
     Summary(String),
+}
+
+/// Loaded source from the displayed side of a Status file.
+pub struct DiscussionSource {
+    /// Selected side after applying the empty-source fallback.
+    pub side: SourceSide,
+    /// Immutable bytes from the loaded comparison.
+    pub version: SourceVersion,
+}
+
+/// Original discussion ranges translated to the current source.
+#[derive(Debug, Serialize)]
+pub struct DiscussionPlacement {
+    pub side: SourceSide,
+    pub unchanged: bool,
+    pub ranges: Vec<Option<[u64; 2]>>,
+}
+
+impl DiscussionSource {
+    /// Translate one-based original ranges and omit ranges without a valid placement.
+    pub fn translate(&self, original: &[u8], ranges: Vec<[u64; 2]>) -> Result<DiscussionPlacement> {
+        let unchanged = original == self.version.bytes();
+        let ranges = if unchanged {
+            let lines = self.version.newline().line_count as u64;
+            ranges
+                .into_iter()
+                .map(|[first, last]| {
+                    (first > 0 && first <= last && last <= lines).then_some([first, last])
+                })
+                .collect()
+        } else {
+            let mapping = LineMapping::new(std::str::from_utf8(original)?, self.version.text());
+            ranges.into_iter().map(|range| mapping.translate(range)).collect()
+        };
+        Ok(DiscussionPlacement {
+            side: self.side,
+            unchanged,
+            ranges,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -427,7 +468,8 @@ impl StatusService {
         checkout: Option<&str>,
         file: u64,
         generation: u64,
-    ) -> Result<(PathBuf, DocumentPair<forge_syntax::source::SourceVersion>)> {
+        side: SourceSide,
+    ) -> Result<(PathBuf, DiscussionSource)> {
         let owner = self.get(id)?;
         let document = owner.lock().await;
         ensure!(
@@ -453,7 +495,20 @@ impl StatusService {
             .filter(|target| target.generation == generation)
             .and_then(|target| target.projection.analysis())
             .context("Status source changed or is no longer loaded")?;
-        Ok((root, source.source().clone()))
+        let pair = source.source();
+        let (side, version) = match side {
+            SourceSide::Old if !pair.old().bytes().is_empty() => (SourceSide::Old, pair.old()),
+            SourceSide::New if !pair.new_side().bytes().is_empty() => (SourceSide::New, pair.new_side()),
+            SourceSide::Old => (SourceSide::New, pair.new_side()),
+            SourceSide::New => (SourceSide::Old, pair.old()),
+        };
+        Ok((
+            root,
+            DiscussionSource {
+                side,
+                version: version.clone(),
+            },
+        ))
     }
 
     /// Read counts for live file handles without publishing a new inventory or loading bodies.
@@ -1351,20 +1406,6 @@ impl StatusService {
         }
     }
 
-    pub async fn input_selection(
-        &self,
-        input: StatusInput,
-        selection: StatusSelection,
-    ) -> Result<crate::StatusOperationTicket> {
-        match self.act(input, Some(selection)).await? {
-            StatusAction::Write(ticket) => Ok(crate::StatusOperationTicket::Write(ticket)),
-            StatusAction::Accepted(_, ticket) => Ok(ticket),
-            StatusAction::Projection(_) => {
-                crate::error::bail!("status selection completed without a Git operation")
-            }
-        }
-    }
-
     pub async fn act(
         &self,
         mut input: StatusInput,
@@ -1933,7 +1974,7 @@ impl StatusService {
                         let block = label(
                             BlockId(document.next_id("notice")?),
                             &diagnostic.replace(['\n', '\r'], " "),
-                            "Comment",
+                            "ForgeMuted",
                             Some(target.clone()),
                         )?;
                         let body = file.body_mut()?;

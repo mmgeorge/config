@@ -63,7 +63,7 @@ T["plan_optimistic_edit"] = function()
   local heading = projected[2]
   for _, span in ipairs(heading.metadata.decoration) do
     local text = heading.text:sub(span.range.start.column + 1, span.range["end"].column)
-    if span.capture == "RenderMarkdownH1" then assert(text == " Tests ", "counts retained the section background") end
+    if span.capture == "ForgeMarkdownH1" then assert(text == " Tests ", "counts retained the section background") end
     if text == "1 new" then assert(span.capture == "ForgeAddRange", "new count lost its foreground color") end
   end
   assert(projected[3].hidden and not projected[1].hidden, "empty file removal hid unrelated text")
@@ -952,6 +952,34 @@ T["a delayed plan jump records the cursor position at departure"] = function()
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 3, 0 })
   keymap.feed("<C-o>")
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win), { 2, 1 })
+end
+
+T["workspace definition maps tsx to the native client filetype"] = function()
+  local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
+  local workspace = temp.directory("garden")
+  local path = vim.fs.joinpath(workspace, "flower.tsx")
+  local text = "export const flower = <span />"
+  vim.fn.writefile({ text }, path, "b")
+  local server = { id = 19, root_dir = workspace, config = { filetypes = { "typescriptreact" } } }
+  function server:is_stopped() return false end
+  function server:supports_method(method) return method == "textDocument/definition" end
+  function server:request(_, _, reply)
+    vim.schedule(function() reply(nil, nil) end)
+    return true, 1
+  end
+  local attached, done, failure
+  stub(vim.lsp, "get_clients", function() return { server } end)
+  stub(vim.lsp, "buf_is_attached", function() return false end)
+  stub(vim.lsp, "buf_attach_client", function(buf, id)
+    attached = { id, vim.bo[buf].filetype }
+    return true
+  end)
+  require("forge.views.plan_review.workspace_definition").request({
+    path = path, digest = vim.fn.sha256(text), language = "tsx", line = 1, column = 13,
+  }, function() return true end, function(_, err) done, failure = true, err end)
+  wait_until(function() return done end, "definition did not finish")
+  MiniTest.expect.equality(failure, nil)
+  MiniTest.expect.equality(attached, { server.id, "typescriptreact" })
 end
 
 T["workspace symbol definition opens the file at the symbol and supports jump back"] = function()

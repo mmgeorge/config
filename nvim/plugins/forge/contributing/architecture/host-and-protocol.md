@@ -1,18 +1,26 @@
 # Host and protocol
 
-Neovim runs one local Rust host per editor process. The editor owns windows, input and rendering. The host owns native work, persistent state and the lifetime of each request. The [host API](../api/host.md) describes the wire contract.
+Neovim runs one local Rust host per editor process. The editor owns windows, input and rendering. The host schedules requests and connects each one to the service that owns its state. The [host API](../api/host.md) describes the wire contract.
 
 ## Executable
+
+The [executable](../../rust/src/lib.rs) selects the command and sets up tracing. Its default command, `forge editor`, calls [forge_host::serve](../../rust/crates/forge-host/src/host.rs) to serve one connection over standard input and output. The CLI also accepts `forge nvim`. History maintenance, diagram rendering and MCP run independently of the editor connection.
 
 Neovim launches a built executable. On Windows it runs an immutable cached copy so Cargo can replace the build output. A running host retains its executable and a lease on its versioned state directory. Settings and permissions live outside that directory.
 
 ## Handshake and validation
 
-The host embeds [the wire version](../../forge/protocol-version.txt) at compile time. Lua reads it from the same runtime tree as the editor protocol contract. A mismatch ends initialization with `protocol_mismatch` before any feature opens.
+The host embeds [the wire version](../../forge/protocol-version.txt) at compile time. Lua reads it from the same runtime tree as the [shared method and event contract](../../forge/protocol_contract.json). A mismatch ends initialization with `protocol_mismatch` before any feature opens.
 
 The handshake includes the registered providers and the default provider. Neovim merges these descriptors with its configuration and retains the registry for the host process. Harness initialization resolves the saved provider preference when the editor requests it, so the first attachment needs no separate provider lookup.
 
 The router validates the method and envelope and retains the request ID for the response. Ordinary document requests can run without initializing [Harness](harness.md). Harness adds session ownership and command admission when a request needs those services.
+
+Harness classifies requests that require ordered preparation. The host queues them by session, then Harness normalizes each command and selects its owner before execution. This keeps a later command from overtaking an earlier decision while unrelated reads continue.
+
+Clients initiate operations and send approvals and answers. Forge sends documents, progress and state changes. Harness's [LSP service](lsp.md) is the only service that requests work from the editor over this connection. It matches replies with pending requests and releases them on cancellation.
+
+Git's interactive commit uses a separate process. The editor supplies a quoted command that includes its connection details. Git supplies the message path. The host forwards progress and receipts while Git owns the prepared operation until submission, cancellation or shutdown.
 
 ## Wire records
 
@@ -31,6 +39,8 @@ Large responses, events and snapshots travel in parts. Only a completed snapshot
 The owning service classifies each failure. The protocol maps that classification to a stable error code and safe details, so recovery does not depend on message wording. If an operation and its cleanup both fail, the operation remains the primary cause and the cleanup failure identifies which resource may still be held. A child that fails to shut down retains its slot until collection completes.
 
 ## Request tasks and shutdown
+
+Before the writer starts, the host flushes any handshake rejection and shuts down the runtime under a deadline. A failure to open input or decode initialization follows the same cleanup path. After startup the connection owns shutdown.
 
 Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.
 

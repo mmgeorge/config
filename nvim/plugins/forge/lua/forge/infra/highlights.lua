@@ -6,6 +6,23 @@ local M = {}
 
 local progress_steps = 20
 
+local style_links = {
+  ForgeText = "Normal",
+  ForgeMuted = "Comment",
+  ForgeBorder = "FloatBorder",
+  ForgeDiagnosticError = "DiagnosticError",
+  ForgeDiagnosticWarning = "DiagnosticWarn",
+  ForgeDiagnosticInfo = "DiagnosticInfo",
+  ForgeDiagnosticHint = "DiagnosticHint",
+  ForgeWarning = "WarningMsg",
+  ForgeSyntaxString = "String",
+  ForgeSyntaxIdentifier = "Identifier",
+  ForgeSyntaxNumber = "Number",
+  ForgeSyntaxKeyword = "Keyword",
+  ForgeSyntaxDelimiter = "Delimiter",
+  ForgeSyntaxOperator = "Operator",
+}
+
 ---Get the brightness step for a 1.6 second pulse.
 ---@param elapsed integer
 ---@return integer
@@ -38,11 +55,18 @@ function M.setup()
   local statement_hl = vim.api.nvim_get_hl(0, { name = "Statement", link = false })
   local variable_hl = vim.api.nvim_get_hl(0, { name = "@variable", link = false })
 
+  for group, link in pairs(style_links) do
+    vim.api.nvim_set_hl(0, group, { default = true, link = link })
+  end
+
   local heading_backgrounds = { "DiffText", "DiffAdd", "DiffChange", "DiffDelete", "Visual", "CursorColumn" }
   for level, background in ipairs(heading_backgrounds) do
     vim.api.nvim_set_hl(0, "RenderMarkdownH" .. level, { default = true, link = "@markup.heading." .. level .. ".markdown" })
     vim.api.nvim_set_hl(0, "RenderMarkdownH" .. level .. "Bg", { default = true, link = background })
     vim.api.nvim_set_hl(0, "RenderMarkdownQuote" .. level, { default = true, link = "RenderMarkdownQuote" })
+    for _, suffix in ipairs({ "H" .. level, "H" .. level .. "Bg", "Quote" .. level }) do
+      vim.api.nvim_set_hl(0, "ForgeMarkdown" .. suffix, { default = true, link = "RenderMarkdown" .. suffix })
+    end
   end
   for group, link in pairs({
     RenderMarkdownBullet = "Normal",
@@ -62,6 +86,8 @@ function M.setup()
     RenderMarkdownUnchecked = "@markup.list.unchecked",
   }) do
     vim.api.nvim_set_hl(0, group, { default = true, link = link })
+    local role = group:gsub("^RenderMarkdown", "ForgeMarkdown")
+    vim.api.nvim_set_hl(0, role, { default = true, link = group })
   end
 
   vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = add_bg })

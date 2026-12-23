@@ -14,6 +14,10 @@ The syntax layer translates grammar-specific nodes into common roles such as own
 
 The [diff engine](diff-presentation.md) compares those units across snapshots. The syntax layer describes each side independently. When a query is missing or a damaged part of the tree makes a match uncertain, the engine can still compare the original lines and tokens.
 
+## Definition lookup
+
+Plan review sends the source digest, location and canonical language identifier to the editor. The editor checks the captured source before asking a live client for a definition. Neovim maps `tsx` to `typescriptreact` both when choosing a client and when setting up a temporary buffer. The syntax registry stays independent of editor filetypes.
+
 ## Declarations and coordinates
 
 Hunk context has its own query pack. An edit deep inside a method can bring the unchanged method and class headers into view. A configuration edit can bring in an enclosing mapping key. The syntax layer finds the innermost captured scope and up to two ancestors in the same parse tree. The presenter includes unchanged boundary rows with their original coordinates. These rows provide context without extending the raw edit or requiring a declaration outline.

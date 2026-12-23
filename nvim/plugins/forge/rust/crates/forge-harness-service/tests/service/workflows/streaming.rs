@@ -74,7 +74,6 @@ async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Trans
             document: snapshot.document.clone(),
             revision: snapshot.revision,
         },
-        &test.client.sink,
     ))
     .await?;
     reply.into_sync()

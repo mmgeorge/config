@@ -122,7 +122,7 @@ fn node_enum_spelling_matches_the_editor_contract() {
         display: Vec<NodeDisplay>,
     }
     let contract: EditorContract = serde_json::from_str(include_str!(
-        "../../../../lua/forge/protocol_contract.json"
+        "../../../../forge/protocol_contract.json"
     ))
     .unwrap();
     let kind = [

@@ -133,6 +133,7 @@ local M = {}
 ---@field columns integer
 ---@field tabstop integer
 ---@field variable_tabstop? integer[]
+---@field minimum_wrapped_text_width? integer Minimum text width after continuation indentation.
 ---@field ambiguous? "single"|"double"
 ---@field cell_width? {first:integer, last:integer, cells:integer}[]
 

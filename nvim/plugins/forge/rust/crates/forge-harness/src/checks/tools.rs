@@ -167,7 +167,7 @@ pub(crate) struct CheckToolScope {
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     scope: crate::provider::InvocationScope,
     editing: Arc<AtomicBool>,
-    operations: CheckToolOperations,
+    check_setup_active: bool,
     cancelled: tokio::sync::watch::Receiver<bool>,
     authorization: HarnessEventSink,
     delivery: Arc<Mutex<Option<CheckDelivery>>>,
@@ -190,34 +190,14 @@ pub(crate) struct CheckAuthority {
     pub scope: crate::provider::InvocationScope,
     pub authorization_sink: HarnessEventSink,
     pub editing: Arc<AtomicBool>,
-    pub operations: CheckToolOperations,
+    pub check_setup_active: bool,
     pub cancelled: tokio::sync::watch::Receiver<bool>,
     pub sink: Option<crate::broker::publication::SessionUpdateSink>,
 }
 
-/// Decide whether a foreground model may start `check_run` itself.
-///
-/// Verify permits read-only checks, Resolve permits explicit fixes, and ordinary chat permits
-/// both. Check setup excludes model-owned check operations.
-pub(crate) fn model_check_operations(check_setup_active: bool) -> CheckToolOperations {
-    if check_setup_active {
-        return CheckToolOperations::Unavailable;
-    }
-    CheckToolOperations::Both
-}
-
-/// Restrict verification and source-changing operations independently by execution phase.
-#[derive(Clone, Copy)]
-pub(crate) enum CheckToolOperations {
-    Unavailable,
-    Both,
-}
-
-impl CheckToolOperations {
-    /// Check the requested command purpose without granting another operation's authority.
-    fn allows(self, _purpose: super::CheckPurpose) -> bool {
-        matches!(self, Self::Both)
-    }
+/// Allow model-owned checks outside check setup and planning modes.
+fn permits_model_run(mode: &PromptMode, check_setup_active: bool) -> bool {
+    !check_setup_active && !matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
 }
 
 pub(crate) struct CheckToolLease(Arc<CheckToolScope>);
@@ -278,7 +258,7 @@ impl CheckToolScope {
             permissions: Arc::clone(&self.permissions),
             scope,
             editing: Arc::clone(&self.editing),
-            operations: self.operations,
+            check_setup_active: self.check_setup_active,
             cancelled: self.cancelled.clone(),
             authorization,
             delivery: Arc::clone(&self.delivery),
@@ -324,7 +304,7 @@ impl CheckToolScope {
             scope,
             authorization_sink,
             editing,
-            operations,
+            check_setup_active,
             cancelled,
             sink,
         } = authority;
@@ -337,7 +317,7 @@ impl CheckToolScope {
             permissions,
             scope,
             editing,
-            operations,
+            check_setup_active,
             cancelled,
             authorization: authorization_sink,
             delivery: Arc::new(Mutex::new(Some(CheckDelivery { lifecycle: sink }))),
@@ -557,10 +537,8 @@ impl CheckToolScope {
                     operation,
                     select,
                 };
-                let request = RunRequest::from(invocation.clone());
                 ensure!(
-                    self.operations.allows(request.purpose)
-                        && !matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion),
+                    permits_model_run(&self.mode, self.check_setup_active),
                     "this check operation is unavailable during check setup or plan execution"
                 );
                 let call_id = identity
@@ -582,6 +560,7 @@ impl CheckToolScope {
                     )
                     .await?;
                 }
+                let request = RunRequest::from(invocation);
                 let retained_request = request.clone();
                 let run = self.runner.prepare_request_at(
                     self.runner
@@ -1506,20 +1485,17 @@ impl CheckSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::model_check_operations;
-    use crate::checks::CheckPurpose;
+    use super::{PromptMode, permits_model_run};
 
     #[test]
     fn model_check_access_is_not_frozen_by_agents_active_at_turn_start() {
-        let operations = model_check_operations(false);
-        assert!(operations.allows(CheckPurpose::Verify));
-        assert!(operations.allows(CheckPurpose::Prepare));
+        assert!(permits_model_run(&PromptMode::Chat, false));
     }
 
     #[test]
     fn check_setup_still_blocks_model_owned_check_operations() {
-        let operations = model_check_operations(true);
-        assert!(!operations.allows(CheckPurpose::Verify));
-        assert!(!operations.allows(CheckPurpose::Prepare));
+        assert!(!permits_model_run(&PromptMode::Chat, true));
+        assert!(!permits_model_run(&PromptMode::Plan, false));
+        assert!(!permits_model_run(&PromptMode::PlanDiscussion, false));
     }
 }

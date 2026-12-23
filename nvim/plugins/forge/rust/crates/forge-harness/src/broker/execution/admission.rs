@@ -1113,6 +1113,7 @@ impl HarnessBroker {
             self.turn_cancellation.requested_flag(),
             Some(self.presentation.clone()),
             self.trace.clone(),
+            self.source_locations.clone(),
         )?;
         let (lsp, lsp_lease) = self.lsp.scope(
             self.session.id.clone(),
@@ -2287,9 +2288,7 @@ impl HarnessBroker {
                 } else {
                     self.observer.check_editing.clone()
                 },
-                operations: crate::checks::model_check_operations(
-                    staged.exchange.check_setup.is_some(),
-                ),
+                check_setup_active: staged.exchange.check_setup.is_some(),
                 cancelled: self.turn_cancellation.subscribe(),
                 sink: self.event_sink.clone(),
             },

@@ -14,7 +14,7 @@ struct Argument {
 fn main() -> Result<(), forge::HostError> {
     let argument = Argument::parse();
     forge::run(
-        argument.command.unwrap_or(Command::Nvim),
+        argument.command.unwrap_or(Command::Editor),
         argument.diagnostic_skip_line_stats,
     )
 }

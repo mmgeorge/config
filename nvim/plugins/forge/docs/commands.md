@@ -5,6 +5,12 @@ describes the current local plugin configuration. The source registration define
 argument parsing and completion. Contributor documentation starts at
 [Contributing to Forge](../contributing/README.md).
 
+## Editor host
+
+Run `forge editor` to serve one editor over standard input and output. Running `forge` without a command does the same thing. Existing launchers can still use `forge nvim`.
+
+When inspecting the installation with `harness_config`, read `locations.editor_source` in place of `locations.forge_lua`. This field is null when the client supplies no editor source path. Reporting a path does not grant access to it.
+
 ## Keyboard help
 
 Press `?` in Normal mode for [Keyhelp](../../keyhelp/README.md). It shows the current

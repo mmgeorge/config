@@ -38,7 +38,7 @@ fn markdown_headings_use_their_theme_groups_on_each_rendered_row() -> Result<(),
         assert_eq!(rendered.block.text.row(row), Some(heading));
         for (suffix, priority) in [("", 110), ("Bg", 90)] {
             assert!(rendered.block.metadata.decoration.iter().any(|span| {
-                span.capture == format!("RenderMarkdownH{level}{suffix}")
+                span.capture == format!("ForgeMarkdownH{level}{suffix}")
                     && span.range == row_range(row, 0, heading.len())
                     && span.priority == priority
             }));
@@ -109,7 +109,7 @@ fn formatted_projection_preserves_nested_styles_and_literal_stars() -> Result<()
         MarkdownRenderer::render(BlockId("inline".into()), source, &WidthProfile::default())?;
     let block = rendered.block;
     assert_eq!(block.text.row(0), Some("the diff * 3 * 5 and x*y"));
-    for capture in ["@markup.strong.markdown_inline", "RenderMarkdownLink"] {
+    for capture in ["@markup.strong.markdown_inline", "ForgeMarkdownLink"] {
         assert!(
             block.metadata.decoration.iter().any(|span| {
                 span.capture == capture && span.range == row_range(0, 0, "the diff".len())

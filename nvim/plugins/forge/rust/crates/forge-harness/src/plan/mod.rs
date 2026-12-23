@@ -1399,7 +1399,7 @@ impl PlanFileStore {
         Ok(())
     }
 
-    /// Resolve the physical editable path for Neovim PlanReview.
+    /// Resolve the physical editable path for plan review.
     pub fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.plan_dir(session_id, plan_id).join("working.md")
     }

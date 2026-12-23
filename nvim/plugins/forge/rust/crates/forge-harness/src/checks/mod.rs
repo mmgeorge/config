@@ -32,7 +32,6 @@ mod supervisor;
 #[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod tools;
-pub(crate) use tools::model_check_operations;
 
 pub use activity::{CheckActivity, CheckCommandActivity, CheckStatus};
 pub(crate) use automatic::AutomaticChecks;

@@ -15,6 +15,7 @@ pub mod stash;
 pub mod store;
 /// Linked checkouts beside a shared bare Git store.
 pub mod worktree;
+pub mod prepared;
 pub mod writer;
 
 pub use identity::{

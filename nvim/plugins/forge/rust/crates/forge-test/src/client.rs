@@ -327,7 +327,7 @@ impl Client {
         let width = WidthProfile::default();
         let call = |request| {
             self.service
-                .document(Some(session.to_owned()), request, &self.sink)
+                .document(Some(session.to_owned()), request)
         };
         call(PresentationRequest::Open {
             document: document.clone(),

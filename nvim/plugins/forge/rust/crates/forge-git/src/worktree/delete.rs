@@ -6,7 +6,6 @@ use super::{Base, Layout, Removal, write};
 use crate::{
     error::{Context, Result, ensure},
     repository::RepositoryState,
-    store::RepositoryStore,
     writer::{GitWriteAction, GitWriteService},
 };
 
@@ -26,7 +25,8 @@ pub struct DeleteBranch {
 
 impl DeleteBranch {
     /// Ask before deleting a tip not reachable from any remote-tracking branch.
-    pub async fn run(self, store: &RepositoryStore, writer: &GitWriteService) -> Result<Removal> {
+    pub async fn run(self, writer: &GitWriteService) -> Result<Removal> {
+        let store = &writer.store;
         let source = self.source.clone();
         if self.confirmation.is_none() {
             let repository = store.open(source.clone()).await?.context("missing checkout")?;
@@ -44,7 +44,6 @@ impl DeleteBranch {
             });
         }
         write(
-            store,
             writer,
             &source,
             GitWriteAction::DeleteBranch(Box::new(self)),

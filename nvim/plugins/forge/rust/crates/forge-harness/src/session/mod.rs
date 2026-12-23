@@ -27,7 +27,7 @@ pub enum SessionOwnerUnavailable {
     Closing,
 }
 
-/// Represents an active session lease held by another Neovim client.
+/// Represents an active session lease held by another editor client.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionLeaseConflict {
     /// Identity of the session held by the other owner.
@@ -36,7 +36,7 @@ pub struct SessionLeaseConflict {
 
 impl fmt::Display for SessionLeaseConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("session is controlled by another Neovim instance")
+        formatter.write_str("session is controlled by another editor instance")
     }
 }
 

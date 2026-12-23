@@ -1307,7 +1307,7 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
     let line = divider.text.row(0).context("missing row")?;
     assert!(line.starts_with('─') && line.ends_with('─'));
     assert!(line.contains("Forked from Renamed garden · "));
-    assert_eq!(divider.metadata.decoration[0].capture, "Comment");
+    assert_eq!(divider.metadata.decoration[0].capture, "ForgeMuted");
     store.connection.execute(
         "UPDATE session SET name = ? WHERE id = 'fork-full'",
         ["界".repeat(60)],

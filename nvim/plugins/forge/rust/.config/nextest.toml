@@ -25,7 +25,22 @@ test-threads = 8
 # and capture checkpoints. Limit concurrent Windows fixture I/O while leaving
 # other tests free to use all eight workers and keeping the same deadlines.
 [test-groups]
-session-storage = { max-threads = 3 }
+session-storage = { max-threads = 2 }
+
+# These Windows round trips repeatedly launch Git or its LFS filter. Reserve
+# the worker pool so their subprocesses do not starve concurrent checkpoints.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = """(package(=forge-git) & binary(=writer) & test(=directory_replacement_round_trips_through_selected_and_section_writes)) | \
+    (package(=forge-git-status) & binary(=status) & (test(=mixed_lfs_section_unstages_and_stages_whole_files) | \
+        test(=displayed_group_selects_the_same_edits_from_each_row)))"""
+threads-required = "num-test-threads"
+
+# Recovery captures multiple worktree checkpoints per case and replays them on disk.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(=forge-harness-service) & binary(=service) & test(/^workflows::recovery::/)'
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'

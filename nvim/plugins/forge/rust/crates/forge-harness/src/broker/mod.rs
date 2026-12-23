@@ -139,7 +139,19 @@ impl Clock for SystemClock {
     }
 }
 
-/// Represents initialization state supplied by the Neovim client.
+/// Installation paths reported by the connected client for configuration inspection.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLocations {
+    /// Shared Rust workspace.
+    pub forge_rust: Option<PathBuf>,
+    /// Editor integration source directory.
+    pub editor_source: Option<PathBuf>,
+    /// Contributor documentation entry point.
+    pub documentation: Option<PathBuf>,
+}
+
+/// Initialization state supplied by the editor.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitializeRequest {
@@ -149,6 +161,9 @@ pub struct InitializeRequest {
     #[serde(default)]
     /// Locates the Forge configuration directory independently of the workspace.
     pub config_dir: Option<String>,
+    /// Informational paths independent of storage and access policy.
+    #[serde(default)]
+    pub source_locations: SourceLocations,
     pub data_root: String,
     #[serde(default)]
     pub permission_file: Option<String>,
@@ -2392,6 +2407,7 @@ struct ProvisionalFork {
 
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
 pub struct HarnessBroker {
+    source_locations: SourceLocations,
     runtime: Arc<BrokerRuntime>,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     question_model: Option<crate::settings::AskModel>,
@@ -3321,6 +3337,7 @@ impl HarnessBroker {
             store.event_is_continuation(&session.id)?
         };
         let mut broker = Self {
+            source_locations: request.source_locations,
             runtime: runtime.clone(),
             providers: runtime.providers,
             provider_fork,

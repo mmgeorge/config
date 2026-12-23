@@ -18,7 +18,7 @@ pub(super) fn summary(files: &[PlanTestFile]) -> Vec<forge_buffer::block::TextCh
             "ForgeAddRange",
             "ForgeModifyRange",
             "ForgeDeleteRange",
-            "Comment",
+            "ForgeMuted",
         ])
     {
         if count == 0 {
@@ -27,7 +27,7 @@ pub(super) fn summary(files: &[PlanTestFile]) -> Vec<forge_buffer::block::TextCh
         if !chunks.is_empty() {
             chunks.push(forge_buffer::block::TextChunk {
                 text: " · ".into(),
-                capture: "Comment".into(),
+                capture: "ForgeMuted".into(),
             });
         }
         chunks.push(forge_buffer::block::TextChunk {
@@ -38,7 +38,7 @@ pub(super) fn summary(files: &[PlanTestFile]) -> Vec<forge_buffer::block::TextCh
     if chunks.is_empty() {
         chunks.push(forge_buffer::block::TextChunk {
             text: "None planned".into(),
-            capture: "Comment".into(),
+            capture: "ForgeMuted".into(),
         });
     }
     chunks

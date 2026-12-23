@@ -117,7 +117,6 @@ enum CollectionMode<'cache> {
     ),
     Verified,
     IndexConfirmation,
-    Comparison,
 }
 
 pub(crate) fn collect_observation(
@@ -137,20 +136,6 @@ pub(crate) fn collect_observation(
     )
 }
 
-pub(crate) fn collect_comparison(
-    repository: &gix::Repository,
-    identity: &RepositoryIdentity,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<CollectedObservation> {
-    collect_with(
-        repository,
-        identity,
-        CollectionMode::Comparison,
-        check,
-        |check| StatusReader::status_comparison(repository, check),
-    )
-}
-
 fn collect_with(
     repository: &gix::Repository,
     identity: &RepositoryIdentity,
@@ -159,12 +144,11 @@ fn collect_with(
     mut status: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<StatusEnumeration>,
 ) -> Result<CollectedObservation> {
     let collection_started = Instant::now();
-    let verify_metadata = matches!(mode, CollectionMode::Verified | CollectionMode::Comparison);
+    let verify_metadata = matches!(mode, CollectionMode::Verified);
     let sample_metadata = verify_metadata || matches!(mode, CollectionMode::IndexConfirmation);
     let (analysis, counts, skip_line_stats) = match mode {
         CollectionMode::Display(analysis, counts, skip) => (Some(analysis), Some(counts), skip),
         CollectionMode::Verified
-        | CollectionMode::Comparison
         | CollectionMode::IndexConfirmation => (None, None, true),
     };
     check()?;

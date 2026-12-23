@@ -193,12 +193,6 @@ pub enum ContentResult {
     Failed(crate::GitError),
 }
 
-#[derive(Debug)]
-pub struct ContentAcquisition {
-    pub content: ContentResult,
-    pub identity: Option<SourceIdentity>,
-}
-
 impl RepositoryState {
     /// Acquire complete source bytes on the shared read pool and reject invalidation.
     ///
@@ -211,29 +205,6 @@ impl RepositoryState {
         store: &RepositoryStore,
         request: ContentRequest,
     ) -> Result<RepositoryRead<ContentResult>> {
-        let result = self.acquire_content(store, request, false).await?;
-        Ok(RepositoryRead {
-            generation: result.generation,
-            value: result.value.content,
-        })
-    }
-
-    /// Retains the canonical byte identity before text classification, including binary sources.
-    /// Sources unavailable before acquisition have no identity.
-    pub async fn content_with_identity(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-        request: ContentRequest,
-    ) -> Result<RepositoryRead<ContentAcquisition>> {
-        self.acquire_content(store, request, true).await
-    }
-
-    async fn acquire_content(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-        request: ContentRequest,
-        retain_identity: bool,
-    ) -> Result<RepositoryRead<ContentAcquisition>> {
         let input_bytes = request
             .source
             .retained_bytes()
@@ -260,23 +231,10 @@ impl RepositoryState {
                         Ok(())
                     };
                     check()?;
-                    let mut identity = None;
-                    let result = acquire_with_identity(
-                        &mut local,
-                        &worker,
-                        request,
-                        retain_identity.then_some(&mut identity),
-                        &mut check,
-                    )
-                    .unwrap_or_else(ContentResult::Failed);
+                    let result = acquire(&mut local, &worker, request, &mut check)
+                        .unwrap_or_else(ContentResult::Failed);
                     check()?;
-                    if matches!(result, ContentResult::Failed(_)) {
-                        identity = None;
-                    }
-                    Ok(ContentAcquisition {
-                        content: result,
-                        identity,
-                    })
+                    Ok(result)
                 },
             )
             .await
@@ -289,7 +247,7 @@ pub(crate) fn acquire(
     request: ContentRequest,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
-    acquire_inner(local, repository, request, None, None, check)
+    acquire_inner(local, repository, request, None, check)
 }
 
 fn acquire_with_session(
@@ -299,25 +257,13 @@ fn acquire_with_session(
     session: Option<&mut conversion::ConversionSession>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
-    acquire_inner(local, repository, request, None, session, check)
-}
-
-/// Acquire a source and optionally retain its identity even when it is not renderable text.
-pub(crate) fn acquire_with_identity(
-    local: &mut gix::Repository,
-    repository: &RepositoryState,
-    request: ContentRequest,
-    identity: Option<&mut Option<SourceIdentity>>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<ContentResult> {
-    acquire_inner(local, repository, request, identity, None, check)
+    acquire_inner(local, repository, request, session, check)
 }
 
 fn acquire_inner(
     local: &mut gix::Repository,
     repository: &RepositoryState,
     request: ContentRequest,
-    identity: Option<&mut Option<SourceIdentity>>,
     session: Option<&mut conversion::ConversionSession>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
@@ -327,13 +273,9 @@ fn acquire_inner(
             object,
             request.expected,
             ContentOrigin::Object(object),
-            identity,
             check,
         ),
         ContentSource::Supplied(source) => {
-            if let Some(identity) = identity {
-                *identity = Some(source.identity());
-            }
             finish_source(source, ContentOrigin::Supplied, request.expected)
         }
         ContentSource::Worktree { path, conversion } => read_worktree(
@@ -345,7 +287,6 @@ fn acquire_inner(
                 expected: request.expected,
                 session,
             },
-            identity,
             check,
         ),
         ContentSource::IndexStage { path, stage } => {
@@ -370,14 +311,7 @@ fn acquire_inner(
                 stage,
                 state: state.clone(),
             };
-            let result = read_object(
-                local,
-                state.object,
-                request.expected,
-                origin,
-                identity,
-                check,
-            )?;
+            let result = read_object(local, state.object, request.expected, origin, check)?;
             ensure!(
                 Some(state) == read_index_stage(local, &path, stage, check)?,
                 "index stage changed during content acquisition"
@@ -392,7 +326,6 @@ fn read_object(
     object: gix::ObjectId,
     expected: Option<SourceIdentity>,
     origin: ContentOrigin,
-    identity: Option<&mut Option<SourceIdentity>>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
     check()?;
@@ -425,7 +358,6 @@ fn read_object(
         Representation::GitCanonical,
         origin,
         expected,
-        identity,
     )
 }
 
@@ -433,13 +365,12 @@ fn read_worktree(
     local: &mut gix::Repository,
     repository: &RepositoryIdentity,
     request: WorktreeRead<'_>,
-    identity: Option<&mut Option<SourceIdentity>>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
     let expected = request.expected;
     match worktree_bytes(local, repository, request, check)? {
         SavedContent::Bytes(bytes, representation, origin) =>
-            finish_bytes(bytes, representation, origin, expected, identity),
+            finish_bytes(bytes, representation, origin, expected),
         SavedContent::Missing => Ok(ContentResult::Missing),
         SavedContent::Unavailable(reason) => Ok(ContentResult::Unavailable(reason)),
     }
@@ -627,21 +558,10 @@ fn finish_bytes(
     representation: Representation,
     origin: ContentOrigin,
     expected: Option<SourceIdentity>,
-    identity: Option<&mut Option<SourceIdentity>>,
 ) -> Result<ContentResult> {
     let bytes = match String::from_utf8(bytes) {
         Ok(text) => Arc::new(text),
         Err(failure) => {
-            if let Some(identity) = identity {
-                *identity = Some(SourceIdentity::from_bytes(
-                    failure.as_bytes(),
-                    representation,
-                ));
-                ensure!(
-                    expected.is_none_or(|expected| Some(expected) == *identity),
-                    "content identity differs from the requested source"
-                );
-            }
             return Ok(if failure.as_bytes().contains(&0) {
                 ContentResult::Binary(failure.as_bytes().len())
             } else {
@@ -652,16 +572,6 @@ fn finish_bytes(
         }
     };
     let source = SourceVersion::from_shared(Arc::clone(&bytes), representation);
-    if let Some(identity) = identity {
-        *identity = Some(match &source {
-            Ok(source) => source.identity(),
-            Err(_) => SourceIdentity::from_bytes(bytes.as_bytes(), representation),
-        });
-        ensure!(
-            expected.is_none_or(|expected| Some(expected) == *identity),
-            "content identity differs from the requested source"
-        );
-    }
     let source = match source {
         Ok(source) => source,
         Err(SourceError::Binary) => return Ok(ContentResult::Binary(bytes.len())),

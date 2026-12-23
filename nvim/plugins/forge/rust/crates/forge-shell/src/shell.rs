@@ -125,7 +125,7 @@ pub fn highlights(command: &str, shell: CommandShell) -> Vec<CommandHighlight> {
     let mut pending = vec![(tree.root_node(), 0)];
     while let Some((node, depth)) = pending.pop() {
         let group = match node.kind() {
-            "comment" | "line_comment" | "block_comment" => Some("Comment"),
+            "comment" | "line_comment" | "block_comment" => Some("ForgeMuted"),
             "command_parameter" | "long_flag" | "short_flag" => Some("ForgeHarnessOption"),
             "string_literal"
             | "string"
@@ -133,19 +133,19 @@ pub fn highlights(command: &str, shell: CommandShell) -> Vec<CommandHighlight> {
             | "ansi_c_string"
             | "val_string"
             | "val_interpolated"
-            | "here_string_literal" => Some("String"),
+            | "here_string_literal" => Some("ForgeSyntaxString"),
             "variable" | "braced_variable" | "val_variable" | "variable_name"
-            | "simple_expansion" | "variable_ref" => Some("Identifier"),
+            | "simple_expansion" | "variable_ref" => Some("ForgeSyntaxIdentifier"),
             "integer_literal" | "real_literal" | "number" | "val_number" | "val_int"
-            | "val_float" => Some("Number"),
+            | "val_float" => Some("ForgeSyntaxNumber"),
             "word" if text(node, command).starts_with('-') => Some("ForgeHarnessOption"),
             _ if !node.is_named() => match text(node, command) {
                 "if" | "else" | "elseif" | "elif" | "then" | "fi" | "for" | "foreach" | "while"
                 | "until" | "do" | "done" | "switch" | "case" | "esac" | "try" | "catch"
                 | "finally" | "match" | "loop" | "in" | "break" | "continue" | "return" | "let"
-                | "mut" | "repeat" | "always" => Some("Keyword"),
-                "{" | "}" | "(" | ")" | "[" | "]" => Some("Delimiter"),
-                "|" | "||" | "&&" | ";" | "=" | "=>" | "!" => Some("Operator"),
+                | "mut" | "repeat" | "always" => Some("ForgeSyntaxKeyword"),
+                "{" | "}" | "(" | ")" | "[" | "]" => Some("ForgeSyntaxDelimiter"),
+                "|" | "||" | "&&" | ";" | "=" | "=>" | "!" => Some("ForgeSyntaxOperator"),
                 _ => None,
             },
             _ => None,

@@ -170,13 +170,13 @@ impl ServerResource {
         name: String,
         source: String,
         definition: ImportedServer,
-    ) -> Result<Self> {
+    ) -> Self {
         let transport = match definition.transport {
             ImportedTransport::Stdio { .. } => ServerTransport::Stdio,
             ImportedTransport::Http { .. } => ServerTransport::Http,
             ImportedTransport::Sse { .. } => ServerTransport::Sse,
         };
-        Ok(Self {
+        Self {
             id,
             name,
             source,
@@ -184,7 +184,7 @@ impl ServerResource {
             transport,
             enabled: true,
             definition,
-        })
+        }
     }
 
     /// Only manually added servers require Harness to resolve a launch.

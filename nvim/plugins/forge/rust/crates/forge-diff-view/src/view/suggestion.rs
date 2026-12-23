@@ -1,7 +1,8 @@
 //! Compare a verified selection against its proposed replacement without granting Git actions.
 use forge_diff::engine::DiffEngine;
 use forge_diff::source::DocumentPair;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use forge_buffer::ContractError;
 use forge_buffer::block::{BlockAnchor, BufferBlock, FoldRange, TextPosition};
@@ -28,7 +29,6 @@ impl Preview {
         edit: &SuggestionEdit,
         id: &TargetId,
         text: &str,
-        language: Option<SyntaxLanguage>,
         syntax: &Arc<SourceAnalysis>,
         diff: &Arc<DiffEngine>,
     ) -> Result<Self, ContractError> {
@@ -84,7 +84,7 @@ impl Preview {
         );
         let priority = WorkPriority::Visible;
         let mut roots = [None, None];
-        if let Some(language) = language {
+        if let Some(language) = SyntaxLanguage::for_path(&edit.path) {
             for (slot, source) in roots.iter_mut().zip([pair.old(), pair.new_side()]) {
                 let request = ParseRequest {
                     source: source.clone(),
@@ -308,6 +308,42 @@ impl SuggestionPages {
             }
         }
         Ok(())
+    }
+}
+
+/// Retain partial comparisons by block and generation until their next page or release.
+#[derive(Default)]
+pub struct SuggestionStore(Mutex<HashMap<(BlockId, u64), SuggestionPages>>);
+
+impl SuggestionStore {
+    /// Clone the page state for rendering without holding the map lock across asynchronous work.
+    pub fn snapshot(&self, id: &BlockId, base: u64) -> Option<SuggestionPages> {
+        self.0.lock().expect("suggestion pages").get(&(id.clone(), base)).cloned()
+    }
+
+    /// Consume the parent once and publish any remaining pages under the new generation.
+    pub fn publish(
+        &self,
+        id: BlockId,
+        base: Option<u64>,
+        generation: u64,
+        stream: Option<SuggestionPages>,
+    ) -> Result<(), ContractError> {
+        let mut state = self.0.lock().expect("suggestion pages");
+        if let Some(previous) = base
+            && state.remove(&(id.clone(), previous)).is_none()
+        {
+            return Err(ContractError("suggestion generation retired during render"));
+        }
+        if let Some(pages) = stream {
+            state.insert((id, generation), pages);
+        }
+        Ok(())
+    }
+
+    /// Retire retained pages for a released generation.
+    pub fn release(&self, id: BlockId, generation: u64) {
+        self.0.lock().expect("suggestion pages").remove(&(id, generation));
     }
 }
 

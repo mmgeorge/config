@@ -7,6 +7,25 @@ use forge_buffer::width::{AmbiguousWidth, CellWidthRange, LayoutWidth, WidthProf
 use forge_buffer::{identity::DocumentId, text::BufferText};
 
 #[test]
+fn continuation_width_controls_preview_indentation() -> Result<(), ContractError> {
+    let row = "    one two three four five six";
+    let text = BufferText::from_rows([row])?;
+    for (minimum_wrapped_text_width, indent) in [(None, 0), (Some(3), 4), (Some(20), 0)] {
+        let profile = WidthProfile {
+            columns: 10,
+            minimum_wrapped_text_width,
+            ..Default::default()
+        };
+        let preview = profile.wrapped_row_preview(&text, 0, 0, 2)?;
+        assert_eq!(
+            (preview.end, preview.rows),
+            profile.wrapped_prefix(row, 2, indent)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn clip_path_tail_keeps_nearest_directories() -> Result<(), ContractError> {
     let path = "library/main/src/studio/ConcertScore.spec.ts";
     for (columns, input, expected) in [

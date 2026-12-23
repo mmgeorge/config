@@ -55,8 +55,32 @@ async fn workspace_source(workspace: &Path, path: &str) -> crate::error::Result<
     local_source(workspace, decoded).await
 }
 
+/// Resolve a verified edit against live text or a regular file within the workspace.
+pub async fn resolve_suggestion(
+    edit: &forge_markdown::suggestion::SuggestionEdit,
+    id: &forge_buffer::identity::TargetId,
+    workspace: Option<&Path>,
+    buffer: Option<&str>,
+    applied: bool,
+    syntax: &Arc<SourceAnalysis>,
+    diff: &Arc<forge_diff::engine::DiffEngine>,
+) -> crate::error::Result<forge_diff_view::view::suggestion::Preview> {
+    use forge_diff_view::view::suggestion::Preview;
+    if applied {
+        return Ok(Preview::Applied);
+    }
+    let file = match (buffer, workspace) {
+        (None, Some(root)) => suggestion_source(root, &edit.path).await?,
+        _ => None,
+    };
+    let Some(text) = buffer.or(file.as_deref()) else {
+        return Ok(Preview::Outdated);
+    };
+    Ok(Preview::resolve(edit, id, text, syntax, diff).await?)
+}
+
 /// Read only a regular file under the current workspace. Suggestion paths are already decoded.
-pub async fn suggestion_source(workspace: &Path, path: &str) -> crate::error::Result<Option<String>> {
+async fn suggestion_source(workspace: &Path, path: &str) -> crate::error::Result<Option<String>> {
     let Some(file) = local_source(workspace, path.as_bytes().to_vec()).await? else {
         return Ok(None);
     };

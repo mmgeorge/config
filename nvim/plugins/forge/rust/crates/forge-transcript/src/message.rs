@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use crate::error::{Context, Result};
 use crate::transcript::TranscriptRenderer;
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
+    BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
     TextPosition, TextRange,
 };
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle};
@@ -78,7 +78,7 @@ pub fn assign_role(rendered: &mut RenderedMarkdown, id: &str, role: MarkdownRole
             indent: 4,
             marker: Some(TextChunk {
                 text: "◦".into(),
-                capture: "Normal".into(),
+                capture: "ForgeText".into(),
             }),
             source_indent: 0,
         });
@@ -425,29 +425,15 @@ pub fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
             block.text = BufferText::from_rows([""])?;
         }
         let rows = block.text.row_count();
-        block.metadata.fold.push(FoldRange {
-            id: node.id.clone(),
-            start: TextPosition {
+        block.metadata.fold.push(FoldRange::within_block(
+            block,
+            node.id.clone(),
+            TextPosition {
                 row: rows - 1,
                 column: block.text.row(rows - 1).unwrap_or_default().len(),
             },
-            end: BlockAnchor {
-                block: block.id.clone(),
-                position: TextPosition {
-                    row: rows,
-                    column: 0,
-                },
-            },
-            closed: node.default_display == NodeDisplay::Preview,
-            heading_start: Some(BlockAnchor {
-                block: block.id.clone(),
-                position: TextPosition { row: 0, column: 0 },
-            }),
-            collapsed_suffix: None,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-        });
+            node.default_display == NodeDisplay::Preview,
+        ));
         super::transcript::TranscriptRenderer::fold_marker(block);
     }
     Ok(())
@@ -598,26 +584,7 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
             .unwrap_or(start);
         block.metadata.fold.insert(
             0,
-            FoldRange {
-                id: identity,
-                start,
-                end: BlockAnchor {
-                    block: block.id.clone(),
-                    position: TextPosition {
-                        row: block.text.row_count(),
-                        column: 0,
-                    },
-                },
-                closed,
-                heading_start: Some(BlockAnchor {
-                    block: block.id.clone(),
-                    position: TextPosition { row: 0, column: 0 },
-                }),
-                collapsed_suffix: None,
-                collapse_children: false,
-                expand_children: false,
-                heading_marker: false,
-            },
+            FoldRange::within_block(block, identity, start, closed),
         );
         super::transcript::TranscriptRenderer::fold_marker(block);
         return Ok(stable.then_some(start));

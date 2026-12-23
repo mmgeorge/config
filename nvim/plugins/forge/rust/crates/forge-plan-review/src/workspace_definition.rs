@@ -13,11 +13,11 @@ pub struct WorkspaceDefinition {
     pub line: u32,
     /// Zero-based byte column of the referenced identifier.
     pub column: u32,
-    /// Neovim filetype used to select an already-running client.
-    pub filetype: String,
+    /// Canonical language identifier used to select an already-running client.
+    pub language: String,
 }
 
-/// A definition location normalized by Neovim into UTF-8 byte coordinates.
+/// A definition location normalized by the editor into UTF-8 byte coordinates.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DefinitionLocation {
     /// Absolute file path returned by the project language server.

@@ -226,11 +226,6 @@ impl Serialize for Message {
     }
 }
 
-pub enum ReviewSource {
-    Editor,
-    Retained,
-}
-
 impl Request {
     /// Strip routing metadata before the method owner validates its arguments.
     pub fn take_command<T: serde::de::DeserializeOwned>(
@@ -249,47 +244,6 @@ impl Request {
             <serde_json::Error as serde::de::Error>::custom("command parameters must be an object")
         })?;
         fields.entry("operation_id").or_insert_with(|| id.into());
-        Ok(())
-    }
-
-    /// Open editor state never belongs to the normalized command.
-    pub fn detach_review(&mut self) {
-        if let Some(fields) = self.params.as_object_mut() {
-            fields.remove("review");
-            fields.remove("review_document");
-        }
-    }
-
-    /// Discard annotations only after saving them or finding an existing admission.
-    pub fn discard_review_draft(&mut self) {
-        if let Some(fields) = self.params.as_object_mut() {
-            fields.remove("draft_annotation");
-            fields.remove("draft_source_digest");
-        }
-    }
-
-    /// A fresh editor selection supersedes caller hints. On retry explicit arguments
-    /// take precedence so the owner can reject conflicts with the retained selection.
-    pub fn bind_review(
-        &mut self,
-        selection: impl Serialize,
-        source: ReviewSource,
-    ) -> serde_json::Result<()> {
-        let Value::Object(mut captured) = serde_json::to_value(selection)? else {
-            return Err(serde::de::Error::custom(
-                "review selection must be an object",
-            ));
-        };
-        let fields = self.params.as_object_mut().ok_or_else(|| {
-            <serde_json::Error as serde::de::Error>::custom("review request requires an object")
-        })?;
-        match source {
-            ReviewSource::Editor => fields.append(&mut captured),
-            ReviewSource::Retained => {
-                captured.append(fields);
-                *fields = captured;
-            }
-        }
         Ok(())
     }
 

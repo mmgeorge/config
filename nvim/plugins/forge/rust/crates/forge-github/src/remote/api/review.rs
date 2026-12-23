@@ -10,42 +10,6 @@ use crate::review_api::{
 };
 
 impl GithubReviewRemote for GithubClient {
-    fn read_commit_detail(
-        &self,
-        request: crate::review_source::ReviewCommitDetailRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<crate::review_source::ReviewCommitDetail, RemoteFailure>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(self.read_commit_detail_at(request))
-    }
-    fn read_source(
-        &self,
-        request: crate::review_source::ReviewSourceRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<crate::review_source::ReviewSource, RemoteFailure>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(self.read_source_at(request))
-    }
-    fn read_comparison(
-        &self,
-        request: crate::review_source::ReviewComparisonRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<crate::review_source::ReviewComparison, RemoteFailure>>
-                + Send
-                + '_,
-        >,
-    > {
-        Box::pin(self.read_comparison_at(request))
-    }
     fn read_review(
         &self,
         request: ReviewReadRequest,

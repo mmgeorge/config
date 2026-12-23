@@ -12,7 +12,6 @@ use crate::{
     RepositoryIdentity, RepositoryPath,
     error::{Context, Result, ensure},
     resolve_argument,
-    store::RepositoryStore,
     writer::{GitWriteAction, GitWriteService},
 };
 
@@ -30,12 +29,12 @@ pub struct CopyPaths {
 
 impl CopyPaths {
     /// Reserve the destination worktree and verify it again before setup continues.
-    pub async fn run(self, store: &RepositoryStore, writer: &GitWriteService) -> Result<Checkout> {
+    pub async fn run(self, writer: &GitWriteService) -> Result<Checkout> {
+        let store = &writer.store;
         let destination = self.checkout.path.clone();
         let checkout = self.checkout.clone();
         let root = self.root.clone();
         write(
-            store,
             writer,
             &destination,
             GitWriteAction::CopyWorktreePaths(Box::new(self)),

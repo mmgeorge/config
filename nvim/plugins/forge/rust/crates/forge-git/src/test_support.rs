@@ -437,11 +437,6 @@ pub fn create_branch(root: &Path, name: &str) {
     set_reference(root, &format!("refs/heads/{name}"), head_commit(root));
 }
 
-/// Creates lightweight tag `name` at `HEAD`, like `git tag name`.
-pub fn create_tag(root: &Path, name: &str) {
-    set_reference(root, &format!("refs/tags/{name}"), head_commit(root));
-}
-
 /// Writes `content` as a loose blob and returns its object id, like `git hash-object -w`.
 pub fn write_blob(root: &Path, content: &[u8]) -> ObjectId {
     gix::open(root)

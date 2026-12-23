@@ -184,7 +184,7 @@ impl IssueDocumentService {
             "invalid issue number"
         );
         let admission = Arc::new(self.admission.admit(id.clone())?);
-        let job = self.admit_job(4096)?;
+        let job = self.admit_job()?;
         let key = (repository.clone(), number);
         {
             let mut state = self.state.lock().expect("issue registry");
@@ -345,7 +345,7 @@ impl IssueDocumentService {
             number > 0 && number <= i32::MAX as u64,
             "invalid issue number"
         );
-        let job = self.admit_job(4096)?;
+        let job = self.admit_job()?;
         let repository = request.repository.clone();
         let detail = match fallback {
             Some(item) => item,
@@ -383,7 +383,7 @@ impl IssueDocumentService {
     pub async fn edit(&self, edit: RegionEdit) -> Result<IssueEditResult> {
         let owner = self.get(&edit.document)?;
         owner.admission.check()?;
-        let job = self.admit_job(edit.text.len().saturating_add(4096))?;
+        let job = self.admit_job()?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
@@ -431,15 +431,9 @@ impl IssueDocumentService {
             capture.iter().all(|field| &field.document == id),
             "capture belongs to another issue"
         );
-        let bytes = capture
-            .iter()
-            .try_fold(4096usize, |bytes, field| {
-                bytes.checked_add(field.text.len())
-            })
-            .context("issue capture byte count overflow")?;
         let owner = self.get(id)?;
         let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job(bytes)?;
+        let job = self.admit_job()?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
@@ -473,7 +467,7 @@ impl IssueDocumentService {
     ) -> Result<IssueReply> {
         let owner = self.get(id)?;
         let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job(body.len())?;
+        let job = self.admit_job()?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
@@ -704,7 +698,7 @@ impl IssueDocumentService {
     pub async fn refresh(&self, id: &DocumentId) -> Result<IssueUpdate> {
         let owner = self.get(id)?;
         let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job(4096)?;
+        let job = self.admit_job()?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
@@ -769,7 +763,7 @@ impl IssueDocumentService {
         use forge_github::review_mutation::RecoveryResolution;
         let owner = self.get(id)?;
         let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job(4096)?;
+        let job = self.admit_job()?;
         let reply = {
             let document = owner.document.lock().await;
             let reply = document.pending_operation().is_none()
@@ -995,7 +989,7 @@ impl IssueDocumentService {
             .cloned()
             .context("unknown issue document")
     }
-    fn admit_job(&self, _bytes: usize) -> Result<OwnedSemaphorePermit> {
+    fn admit_job(&self) -> Result<OwnedSemaphorePermit> {
         self.jobs
             .clone()
             .try_acquire_owned()

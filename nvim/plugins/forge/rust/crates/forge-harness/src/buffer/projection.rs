@@ -325,7 +325,7 @@ impl ProjectedEntry {
                     2,
                 )?;
                 block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-                TranscriptRenderer::heading_marker(&mut block, "Normal");
+                TranscriptRenderer::heading_marker(&mut block, "ForgeText");
                 let range = super::changes::whole_block(&block);
                 block.metadata.target.push(TargetRange {
                     id: target.clone(),
@@ -988,7 +988,7 @@ pub(super) fn file_change_blocks(
             if block.text.row_count() != 1 {
                 return Ok(None);
             }
-            TranscriptRenderer::heading_marker(&mut block, "Normal");
+            TranscriptRenderer::heading_marker(&mut block, "ForgeText");
             block.metadata.content_node = previous.metadata.content_node.clone();
             super::changes::ChangeTree {
                 block: vec![block],
@@ -3363,7 +3363,7 @@ pub(crate) fn activity_literal(
     text: &str,
 ) -> Result<BufferBlock> {
     let mut block = renderer.literal(id, text, 2)?;
-    TranscriptRenderer::heading_marker(&mut block, "Normal");
+    TranscriptRenderer::heading_marker(&mut block, "ForgeText");
     Ok(block)
 }
 

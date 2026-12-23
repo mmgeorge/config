@@ -17,6 +17,5 @@ pub mod recovery;
 pub mod remote;
 pub mod review_api;
 pub mod review_mutation;
-pub mod review_source;
 pub mod service;
 pub mod sync;

@@ -64,6 +64,7 @@ pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
         },
         background: false,
         config_dir: None,
+        source_locations: Default::default(),
         permission_file: None,
         provider_launch_by_provider: Default::default(),
         model: "default".into(),

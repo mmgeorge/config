@@ -1,4 +1,3 @@
-filetype = "go"
 rename_profile = "go"
 path_separator = "."
 name_separator = ["."]

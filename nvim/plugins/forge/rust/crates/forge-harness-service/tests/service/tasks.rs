@@ -754,11 +754,12 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
     test.client
         .wait(&test.session, "after-live-thought")
         .await?;
-    // Document and state snapshots travel through independent publications.
-    // Wait for both before inspecting the child's isolated exchange.
+    // The parent can reach its barrier before the transcript publishes child completion.
     let (live, state) = loop {
         let frame = transcript.snapshot().await?;
-        if text(&frame).contains("Another progress update") {
+        assert_no_private_thought(&frame);
+        let visible = text(&frame);
+        if visible.contains("Another progress update") && visible.contains("Agents · ✓ 1/1") {
             let state = test.client.state(&test.session).await?;
             if state.observed_agents.iter().any(|child| {
                 matches!(
@@ -774,8 +775,6 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         }
         tokio::task::yield_now().await;
     };
-    assert_no_private_thought(&live);
-    assert!(text(&live).contains("Agents · ✓ 1/1"));
     assert!(text(&live).contains("1/1 tools"));
     let [child] = state.observed_agents.as_slice() else {
         forge_harness::error::bail!("expected one native child under the current root");

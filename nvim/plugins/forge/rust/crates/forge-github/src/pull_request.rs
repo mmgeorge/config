@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
-use crate::error::{Result, ensure};
+use forge_git::store::RepositoryStore;
+
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;
@@ -76,6 +78,53 @@ pub struct PullRequestEdit {
 }
 
 impl PullRequestEdit {
+    /// Prepare the title and optional template for a new pull request.
+    pub async fn prepare(
+        repositories: &RepositoryStore,
+        directory: PathBuf,
+        base_commit: String,
+        head_commit: String,
+    ) -> Result<Self> {
+        let repository = repositories
+            .open(directory)
+            .await?
+            .context("PR preparation requires a Git worktree")?;
+        let template = repository
+            .identity
+            .worktree_root
+            .as_ref()
+            .context("PR preparation requires a Git worktree")?
+            .join(".forge/templates/pr.md");
+        let title = forge_git::revision::comparison::pull_request_title(
+            repositories,
+            repository,
+            base_commit,
+            head_commit,
+        )
+        .await?;
+        Self::prepare_fields(title, template).await
+    }
+
+    async fn prepare_fields(
+        title: String,
+        template: PathBuf,
+    ) -> Result<Self> {
+        let body = match tokio::fs::read_to_string(&template).await {
+            Ok(body) => body,
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(failure) => {
+                return Err(failure)
+                    .with_context(|| format!("Read PR template {}", template.display()));
+            }
+        };
+        let fields = Self {
+            title: Some(title),
+            body: Some(body),
+        };
+        fields.validate()?;
+        Ok(fields)
+    }
+
     /// Validate submitted PR fields without changing their text.
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -367,5 +416,99 @@ fn uncertain(message: String) -> PullRequestResult {
         message: Some(message),
         matches_submission: None,
         text: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_git::test_support::{
+        init_repository, stage_and_commit, write_commit, write_index_tree,
+    };
+
+    #[tokio::test]
+    async fn draft_preparation_reads_first_commit_line_and_optional_template() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_repository(root);
+        let file = root.join("file.txt");
+        std::fs::write(&file, "base")?;
+        let base = stage_and_commit(root, &["file.txt"], "Base");
+        std::fs::write(&file, "first")?;
+        stage_and_commit(root, &["file.txt"], "First line\nContinuation\n\nBody");
+        std::fs::write(&file, "second")?;
+        let head = stage_and_commit(root, &["file.txt"], "Second commit");
+        let templates = root.join(".forge/templates");
+        std::fs::create_dir_all(&templates)?;
+        let template = templates.join("pr.md");
+        let body = "## Testing\n\n- [ ] Manual\n";
+        std::fs::write(&template, body)?;
+        assert_eq!(
+            PullRequestEdit::prepare(
+                &forge_git::store::RepositoryStore::default(),
+                root.to_owned(),
+                base.to_string(),
+                head.to_string(),
+            )
+            .await?,
+            PullRequestEdit {
+                title: Some("First line".into()),
+                body: Some(body.into())
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_template_leaves_body_empty_but_invalid_utf8_fails() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let template = directory.path().join("pr.md");
+        let fields = PullRequestEdit::prepare_fields("First line".into(), template.clone()).await?;
+        assert_eq!(fields.body.as_deref(), Some(""));
+        std::fs::write(&template, [0xff])?;
+        let failure = PullRequestEdit::prepare_fields("First line".into(), template)
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("Read PR template"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draft_preparation_rejects_unchanged_and_conflicting_comparisons() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_repository(root);
+        let file = root.join("file.txt");
+        std::fs::write(&file, "base")?;
+        let base = stage_and_commit(root, &["file.txt"], "Base");
+        std::fs::write(&file, "head")?;
+        let head = stage_and_commit(root, &["file.txt"], "Head");
+        let repositories = forge_git::store::RepositoryStore::default();
+        let prepare = |base, head| {
+            PullRequestEdit::prepare(
+                &repositories,
+                root.to_owned(),
+                base,
+                head,
+            )
+        };
+        let failure = prepare(base.to_string(), base.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "No changes between the selected base and head"
+        );
+        std::fs::write(&file, "conflict")?;
+        stage_and_commit(root, &["file.txt"], "Conflicting change");
+        let divergent = write_commit(root, write_index_tree(root), &[base], "Divergent base");
+        let failure = prepare(divergent.to_string(), head.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "Merge conflicts. Resolve them before creating the PR."
+        );
+        Ok(())
     }
 }

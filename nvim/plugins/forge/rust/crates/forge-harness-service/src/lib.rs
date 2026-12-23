@@ -29,11 +29,11 @@ enum ShutdownReply {
     Stopped(bool),
 }
 
-/// Carry the validated question payload through transport admission.
-pub struct PreparedQuestionRequest(SessionQuestion);
-
-/// Hold the exact session owner selected before transport dispatch.
-pub struct PreparedOwner(SessionHandle);
+/// Hold the owner and question selected during transport admission.
+pub struct PreparedRequest {
+    owner: Option<SessionHandle>,
+    question: Option<SessionQuestion>,
+}
 
 /// Translate host requests while Harness owns session state and execution.
 pub struct HarnessService {
@@ -122,7 +122,6 @@ impl HarnessService {
         &self,
         session_id: Option<String>,
         request: PresentationRequest,
-        _sink: &MessageSender,
     ) -> Result<DocumentReply> {
         let document = self.sessions.document(session_id).await?;
         if let Some(result) = document.update_diff(&request).await? {
@@ -156,40 +155,29 @@ impl HarnessService {
         })
     }
 
-    /// Select the local controller before admitting provider execution.
-    pub async fn prepare_owner(
+    /// Normalize the request and select its owner before scheduling.
+    pub async fn prepare(
         &self,
         session_id: Option<&str>,
-        request: &Request,
-    ) -> Result<Option<PreparedOwner>> {
-        Ok(self
-            .sessions
-            .prepare_owner(session_id, request)
-            .await?
-            .map(PreparedOwner))
+        request: &mut Request,
+    ) -> Result<PreparedRequest> {
+        let question = Self::normalize_request(request)?;
+        let owner = self.sessions.prepare_owner(session_id, request).await?;
+        Ok(PreparedRequest { owner, question })
     }
 
-    /// Resolve task commands before choosing provider execution admission.
-    ///
-    /// Preserves command identity across repeated normalization and resolves
-    /// acceptance replay from its receipt before consulting the current task.
-    pub async fn normalize_request(
-        &self,
-        _session_id: Option<&str>,
-        request: &mut Request,
-    ) -> Result<Option<PreparedQuestionRequest>> {
+    /// Resolve aliases and prepare a question payload without selecting a session.
+    pub fn normalize_request(request: &mut Request) -> Result<Option<SessionQuestion>> {
         let method = RuntimeMethod::decode(&request.method)?;
         if method == RuntimeMethod::SessionQuestionAnswerBatch {
-            return Ok(Some(PreparedQuestionRequest(
-                SessionQuestion::prepare_batch(request)?,
-            )));
+            return Ok(Some(SessionQuestion::prepare_batch(request)?));
         }
         if matches!(
             method,
             RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
         ) {
             if let Some(command) = SessionQuestion::prepare_command(request)? {
-                return Ok(Some(PreparedQuestionRequest(command)));
+                return Ok(Some(command));
             }
             normalize_operation_id(request)?;
             return Ok(None);
@@ -208,46 +196,22 @@ impl HarnessService {
     pub async fn dispatch(
         &self,
         session_id: Option<String>,
-        request: Request,
+        mut request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        // Callers can combine requests without putting each admitted future in their frame.
-        Box::pin(self.dispatch_admitted(session_id, request, sink, None, None)).await
+        let prepared = self.prepare(session_id.as_deref(), &mut request).await?;
+        Box::pin(self.dispatch_admitted(session_id, request, sink, prepared)).await
     }
 
     /// Dispatch against the admitted controller and release execution before publishing completion.
     pub async fn dispatch_admitted(
         &self,
         session_id: Option<String>,
-        mut request: Request,
-        sink: &MessageSender,
-        owner: Option<PreparedOwner>,
-        question: Option<PreparedQuestionRequest>,
-    ) -> Result<()> {
-        let question = match question {
-            Some(question) => Some(question),
-            None => {
-                self.normalize_request(session_id.as_deref(), &mut request)
-                    .await?
-            }
-        };
-        let owner = match owner {
-            Some(owner) => Some(owner),
-            None => self.prepare_owner(session_id.as_deref(), &request).await?,
-        };
-        self.route_request(session_id, request, sink, owner, question)
-            .await
-    }
-
-    /// Resolve transport-only requests before entering the controller's admission lane.
-    async fn route_request(
-        &self,
-        session_id: Option<String>,
         request: Request,
         sink: &MessageSender,
-        owner: Option<PreparedOwner>,
-        question: Option<PreparedQuestionRequest>,
+        prepared: PreparedRequest,
     ) -> Result<()> {
+        let PreparedRequest { owner, question } = prepared;
         let method = RuntimeMethod::decode(&request.method)?;
         // Commands must pass through the coordinator even when their method is host-scoped.
         if CommandPresence::deserialize(&request.params)
@@ -304,8 +268,8 @@ impl HarnessService {
                 session_id,
                 request,
                 sink,
-                owner.map(|owner| owner.0),
-                question.map(|question| question.0),
+                owner,
+                question,
                 report_response,
             )
             .await?
@@ -430,7 +394,7 @@ fn initialize_failure(request_id: u64, error: &forge_harness::HarnessError) -> R
 }
 
 /// Encode a lease failure with the exact requested or selected session identity.
-pub fn session_lease_conflict_response(
+fn session_lease_conflict_response(
     request_id: u64,
     error: &forge_harness::HarnessError,
 ) -> Option<Response> {
@@ -446,4 +410,17 @@ pub fn session_lease_conflict_response(
         )
         .expect("session lease conflicts contain a single identity"),
     )
+}
+
+
+/// Encode session recovery details or the application error code.
+pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessError) -> Response {
+    if let Some(response) = session_lease_conflict_response(request_id, error) {
+        return response;
+    }
+    let code = match error.kind() {
+        forge_harness::HarnessError::TranscriptProjectionFailure(_) => "invalid_state",
+        _ => forge_harness::broker::request_failure_code(error),
+    };
+    Response::failure(request_id, code, forge_harness::storage::error_message(error))
 }

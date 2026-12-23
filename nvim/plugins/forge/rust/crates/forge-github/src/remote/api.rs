@@ -33,7 +33,6 @@ mod pull_request;
 mod review;
 mod review_mutation;
 pub use review_mutation::ReviewReceipt;
-mod source;
 mod submission;
 pub use submission::{PendingReviewExpected, ReviewSubmissionContext};
 mod token;

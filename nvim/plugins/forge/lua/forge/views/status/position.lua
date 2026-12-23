@@ -97,7 +97,7 @@ function M.reserve_file(state, window, input)
     if pending[id].window ~= window or pending[id].action ~= input.action then return false end
     id = rows.next_file(session, id, pending)
     if not id then return false end
-    input.location.id = id
+    input.location = { kind = "file", id = id }
   end
   pending[id] = { window = window, action = input.action }
   return true, function() pending[id] = nil end

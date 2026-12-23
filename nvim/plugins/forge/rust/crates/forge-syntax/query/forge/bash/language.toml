@@ -1,4 +1,3 @@
-filetype = "bash"
 rename_profile = "bash"
 path_separator = "."
 name_separator = ["."]

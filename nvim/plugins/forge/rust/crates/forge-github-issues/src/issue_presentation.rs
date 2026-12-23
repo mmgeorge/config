@@ -50,7 +50,7 @@ pub fn project(
     } else {
         format!("@{}", detail.author.trim_start_matches('@'))
     };
-    block.push(metadata("issue:author", "Author", &author, "Normal")?);
+    block.push(metadata("issue:author", "Author", &author, "ForgeText")?);
     for name in ["status", "assignees", "labels", "milestone"] {
         block.push(take(name)?);
     }

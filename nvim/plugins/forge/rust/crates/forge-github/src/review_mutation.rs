@@ -647,16 +647,10 @@ impl GithubService {
     ) -> Result<RecoveryRecord> {
         let store = self.recovery_store()?;
         resource.validate()?;
-        let queue_resource = if resource.kind == RecoveryResourceKind::Repository {
-            RemoteResource::repository(resource.repository.clone())
-        } else if resource.kind == RecoveryResourceKind::Notification {
-            RemoteResource::notification(resource.repository.clone(), resource.number)?
-        } else {
-            RemoteResource::new(resource.repository.clone(), resource.number)?
-        };
+        let queue = queue_resource(&resource)?;
         let service = self.clone();
         self.run_mutation(
-            queue_resource,
+            queue,
             RemoteScope::PullRequest,
             RemoteIntent::Reconcile,
             4096,
@@ -709,16 +703,7 @@ impl GithubService {
     ) -> Result<RecoveryRecord> {
         request.validate()?;
         self.recovery_store()?;
-        let resource = if request.resource.kind == RecoveryResourceKind::Repository {
-            RemoteResource::repository(request.resource.repository.clone())
-        } else if request.resource.kind == RecoveryResourceKind::Notification {
-            RemoteResource::notification(
-                request.resource.repository.clone(),
-                request.resource.number,
-            )?
-        } else {
-            RemoteResource::new(request.resource.repository.clone(), request.resource.number)?
-        };
+        let resource = queue_resource(&request.resource)?;
         let retained_bytes = serde_json::to_vec(&request)?.len();
         let service = self.clone();
         self.run_mutation(
@@ -901,4 +886,13 @@ fn bounded_diagnostic(mut diagnostic: String) -> String {
     }
     diagnostic.truncate(end);
     diagnostic
+}
+
+fn queue_resource(resource: &RecoveryResource) -> Result<RemoteResource> {
+    let repository = resource.repository.clone();
+    Ok(match resource.kind {
+        RecoveryResourceKind::Repository => RemoteResource::repository(repository),
+        RecoveryResourceKind::Notification => RemoteResource::notification(repository, resource.number)?,
+        _ => RemoteResource::new(repository, resource.number)?,
+    })
 }

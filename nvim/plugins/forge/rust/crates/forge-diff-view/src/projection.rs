@@ -252,7 +252,7 @@ pub fn header(
             position: TextPosition { row: 0, column: 0 },
             chunk: vec![TextChunk {
                 text: " ".repeat(indent),
-                capture: "Normal".into(),
+                capture: "ForgeText".into(),
             }],
             priority: 100,
         });
@@ -302,6 +302,22 @@ pub fn append_source_syntax_row(
     append_markdown_render_row(metadata, syntax, source_row, row, text)
 }
 
+/// Preserve authored Markdown rows and attach rendered-mode decorations at source coordinates.
+pub fn markdown_source_block(
+    id: BlockId,
+    source: &str,
+    syntax: &HighlightedSource,
+) -> Result<BufferBlock, ContractError> {
+    let text = BufferText::from_rows(source.split('\n'))?;
+    let mut metadata = BlockMetadata::default();
+    for row in 0..text.row_count() {
+        append_markdown_render_row(&mut metadata, syntax, row, row, text.row(row).expect("styled source row"))?;
+    }
+    let block = BufferBlock { id, text, metadata };
+    block.validate()?;
+    Ok(block)
+}
+
 /// Append the marks that make one Markdown source row read as rendered text.
 ///
 /// The marks are `source_highlight` backgrounds for headings, fenced code, and
@@ -310,7 +326,7 @@ pub fn append_source_syntax_row(
 /// destinations, and `source_overlay` text for bullets, heading padding, and
 /// fence language labels. Every mark keeps source byte columns, so a viewer can
 /// drop the marks on any row it wants to show as raw source.
-pub fn append_markdown_render_row(
+fn append_markdown_render_row(
     metadata: &mut BlockMetadata,
     syntax: &HighlightedSource,
     source_row: usize,
@@ -343,7 +359,7 @@ pub fn append_markdown_render_row(
                     column: 0,
                 },
             },
-            capture: "RenderMarkdownCode".to_owned(),
+            capture: "ForgeMarkdownCode".to_owned(),
             priority: 4096,
         });
     }
@@ -375,8 +391,8 @@ pub fn append_markdown_render_row(
                     .split_whitespace()
                     .next()
                     .filter(|language| !language.is_empty())
-                    .map(|language| format!("RenderMarkdownCodeInfo:{language}"))
-                    .unwrap_or_else(|| "RenderMarkdownCodeInfo".to_owned()),
+                    .map(|language| format!("ForgeMarkdownCodeInfo:{language}"))
+                    .unwrap_or_else(|| "ForgeMarkdownCodeInfo".to_owned()),
                 priority: 4097,
             });
     }
@@ -392,7 +408,7 @@ pub fn append_markdown_render_row(
         {
             metadata.source_highlight.push(Decoration {
                 range: range.clone(),
-                capture: "RenderMarkdownCodeInline".to_owned(),
+                capture: "ForgeMarkdownCodeInline".to_owned(),
                 priority: 4096,
             });
         }
@@ -414,7 +430,7 @@ pub fn append_markdown_render_row(
                             },
                         },
                         text: "●".to_owned(),
-                        capture: "RenderMarkdownBullet".to_owned(),
+                        capture: "ForgeMarkdownBullet".to_owned(),
                         priority: 120,
                     });
             }
@@ -426,7 +442,7 @@ pub fn append_markdown_render_row(
         {
             let marker = text.bytes().take_while(|byte| *byte == b'#').count();
             if (1..=6).contains(&marker) && text.as_bytes().get(marker) == Some(&b' ') {
-                let background = format!("RenderMarkdownH{marker}Bg");
+                let background = format!("ForgeMarkdownH{marker}Bg");
                 metadata.source_highlight.push(Decoration {
                     range: range.clone(),
                     capture: background.clone(),
@@ -542,7 +558,7 @@ pub(crate) fn append_change_row(
             0,
             TextChunk {
                 text: " ".repeat(indent),
-                capture: "Normal".into(),
+                capture: "ForgeText".into(),
             },
         );
     }

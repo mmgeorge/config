@@ -362,12 +362,12 @@ fn row_range(row: usize, start: usize, end: usize) -> TextRange {
 
 fn heading_highlights(level: HeadingLevel) -> (&'static str, &'static str) {
     match level {
-        HeadingLevel::H1 => ("RenderMarkdownH1", "RenderMarkdownH1Bg"),
-        HeadingLevel::H2 => ("RenderMarkdownH2", "RenderMarkdownH2Bg"),
-        HeadingLevel::H3 => ("RenderMarkdownH3", "RenderMarkdownH3Bg"),
-        HeadingLevel::H4 => ("RenderMarkdownH4", "RenderMarkdownH4Bg"),
-        HeadingLevel::H5 => ("RenderMarkdownH5", "RenderMarkdownH5Bg"),
-        HeadingLevel::H6 => ("RenderMarkdownH6", "RenderMarkdownH6Bg"),
+        HeadingLevel::H1 => ("ForgeMarkdownH1", "ForgeMarkdownH1Bg"),
+        HeadingLevel::H2 => ("ForgeMarkdownH2", "ForgeMarkdownH2Bg"),
+        HeadingLevel::H3 => ("ForgeMarkdownH3", "ForgeMarkdownH3Bg"),
+        HeadingLevel::H4 => ("ForgeMarkdownH4", "ForgeMarkdownH4Bg"),
+        HeadingLevel::H5 => ("ForgeMarkdownH5", "ForgeMarkdownH5Bg"),
+        HeadingLevel::H6 => ("ForgeMarkdownH6", "ForgeMarkdownH6Bg"),
     }
 }
 
@@ -479,8 +479,8 @@ fn record_span(
                 range: range.clone(),
                 capture: capture.to_owned(),
                 priority: match capture {
-                    "RenderMarkdownCode" => 90,
-                    "RenderMarkdownLink" => 120,
+                    "ForgeMarkdownCode" => 90,
+                    "ForgeMarkdownLink" => 120,
                     _ => 110,
                 },
             });
@@ -994,24 +994,24 @@ impl MarkdownRenderer {
                             text: String::new(),
                         });
                     }
-                    "RenderMarkdownCode"
+                    "ForgeMarkdownCode"
                 }
-                Event::Code(_) => "RenderMarkdownCodeInline",
-                Event::InlineMath(_) | Event::DisplayMath(_) => "RenderMarkdownMath",
+                Event::Code(_) => "ForgeMarkdownCodeInline",
+                Event::InlineMath(_) | Event::DisplayMath(_) => "ForgeMarkdownMath",
                 Event::Html(text) | Event::InlineHtml(text)
                     if text.trim_start().starts_with("<!--") =>
                 {
-                    "RenderMarkdownHtmlComment"
+                    "ForgeMarkdownHtmlComment"
                 }
-                Event::Rule => "RenderMarkdownDash",
-                Event::TaskListMarker(true) => "RenderMarkdownChecked",
-                Event::TaskListMarker(false) => "RenderMarkdownUnchecked",
+                Event::Rule => "ForgeMarkdownDash",
+                Event::TaskListMarker(true) => "ForgeMarkdownChecked",
+                Event::TaskListMarker(false) => "ForgeMarkdownUnchecked",
                 Event::Start(Tag::Link { dest_url, .. }) => {
                     if labels {
                         labelled_link = Some((range.clone(), None));
                     }
                     add_link(&range, dest_url.into_string(), MarkdownLinkKind::Inline);
-                    "RenderMarkdownLink"
+                    "ForgeMarkdownLink"
                 }
                 _ => continue,
             };
@@ -1354,7 +1354,7 @@ impl MarkdownRenderer {
                                                 )
                                             }
                                         };
-                                        state.capture.push("RenderMarkdownCodeInfo");
+                                        state.capture.push("ForgeMarkdownCodeInfo");
                                         state.append_span(
                                             header,
                                             Some(SourceExtent::of(
@@ -1366,7 +1366,7 @@ impl MarkdownRenderer {
                                         state.capture.pop();
                                         let row = state.row.len() - 1;
                                         diff_open = LinkedDiffFence::parse(&info, row);
-                                        state.decorate_row(row, "RenderMarkdownCodeBorder", 90);
+                                        state.decorate_row(row, "ForgeMarkdownCodeBorder", 90);
                                         let start = state.row[row].len() - header.len();
                                         state.metadata.decoration.push(Decoration {
                                             range: row_range(
@@ -1407,7 +1407,7 @@ impl MarkdownRenderer {
                                 language,
                                 row: Vec::new(),
                             });
-                            state.capture.push("RenderMarkdownCode");
+                            state.capture.push("ForgeMarkdownCode");
                         }
                         Tag::List(start) => {
                             state.break_row(false)?;
@@ -1423,7 +1423,7 @@ impl MarkdownRenderer {
                                 }
                                 _ => "• ".to_owned(),
                             };
-                            state.capture.push("RenderMarkdownBullet");
+                            state.capture.push("ForgeMarkdownBullet");
                             state.append(
                                 &format!(
                                     "{}{prefix}",
@@ -1446,7 +1446,7 @@ impl MarkdownRenderer {
                                 kind: MarkdownLinkKind::Inline,
                             });
                             state.active_link.push(target);
-                            state.capture.push("RenderMarkdownLink");
+                            state.capture.push("ForgeMarkdownLink");
                         }
                         Tag::Table(alignment) => {
                             state.table = Some(table::Table {
@@ -1559,7 +1559,7 @@ impl MarkdownRenderer {
                 Event::Html(text) | Event::InlineHtml(text)
                     if text.trim_start().starts_with("<!--") =>
                 {
-                    state.capture.push("RenderMarkdownHtmlComment");
+                    state.capture.push("ForgeMarkdownHtmlComment");
                     let extent = SourceExtent::of(source, source_range, &text);
                     state.append(&text, !soft_wrap, Some(extent))?;
                     state.capture.pop();
@@ -1575,7 +1575,7 @@ impl MarkdownRenderer {
                     state.append(&text, !state.code && !soft_wrap, Some(extent))?
                 }
                 Event::Code(text) => {
-                    state.capture.push("RenderMarkdownCodeInline");
+                    state.capture.push("ForgeMarkdownCodeInline");
                     let extent = SourceExtent::of(source, source_range, &text);
                     state.append(&text, !soft_wrap, Some(extent))?;
                     state.capture.pop();
@@ -1600,7 +1600,7 @@ impl MarkdownRenderer {
                 Event::HardBreak => state.break_row(true)?,
                 Event::Rule => {
                     state.break_row(false)?;
-                    state.capture.push("RenderMarkdownDash");
+                    state.capture.push("ForgeMarkdownDash");
                     state.append(
                         &"─".repeat(
                             profile
@@ -1620,9 +1620,9 @@ impl MarkdownRenderer {
                         identity: false,
                     };
                     state.capture.push(if checked {
-                        "RenderMarkdownChecked"
+                        "ForgeMarkdownChecked"
                     } else {
-                        "RenderMarkdownUnchecked"
+                        "ForgeMarkdownUnchecked"
                     });
                     state.append(if checked { "[✓] " } else { "[ ] " }, false, Some(extent))?;
                     state.capture.pop();
@@ -2255,7 +2255,7 @@ impl RenderState<'_> {
         if display {
             self.break_row(false)?;
         }
-        self.capture.push("RenderMarkdownMath");
+        self.capture.push("ForgeMarkdownMath");
         let extent = SourceExtent {
             bytes: formula.source.clone(),
             identity: false,
@@ -2441,12 +2441,12 @@ impl RenderState<'_> {
         let output = self.row.last_mut().unwrap();
         if output.is_empty() {
             const QUOTE_HIGHLIGHTS: [&str; 6] = [
-                "RenderMarkdownQuote1",
-                "RenderMarkdownQuote2",
-                "RenderMarkdownQuote3",
-                "RenderMarkdownQuote4",
-                "RenderMarkdownQuote5",
-                "RenderMarkdownQuote6",
+                "ForgeMarkdownQuote1",
+                "ForgeMarkdownQuote2",
+                "ForgeMarkdownQuote3",
+                "ForgeMarkdownQuote4",
+                "ForgeMarkdownQuote5",
+                "ForgeMarkdownQuote6",
             ];
             for depth in 0..self.quote_depth {
                 let start = output.len();

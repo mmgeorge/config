@@ -23,6 +23,3 @@ tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 junction = { workspace = true }
-
-[dev-dependencies]
-forge-test-support = { workspace = true }

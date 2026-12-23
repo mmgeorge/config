@@ -61,7 +61,6 @@ impl ContentBatch {
                 object,
                 None,
                 ContentOrigin::Object(object),
-                None,
                 check,
             ),
             ContentSource::Worktree { path, conversion } => {
@@ -77,7 +76,6 @@ impl ContentBatch {
                         expected: None,
                         session: self.session.as_mut(),
                     },
-                    None,
                     check,
                 )?;
                 if matches!(result, ContentResult::Missing) {

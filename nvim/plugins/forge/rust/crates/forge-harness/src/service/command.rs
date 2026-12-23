@@ -394,16 +394,13 @@ pub(super) async fn respond_status(
 }
 
 /// Recognize all caller command aliases before the transport coordinator can create a second owner.
-pub(super) fn handles_owner_command(
-    controller: &Session,
-    request: &Request,
-) -> Result<bool> {
+pub(super) fn handles_owner_command(request: &Request) -> Result<bool> {
     if cancellation::handles(request)
         || native_settings::handles(request)
         || native_permission::handles(request)
         || compaction::handles(request)
         || local_configuration::handles(request)
-        || task_state::handles(controller, request)?
+        || task_state::handles(request)?
     {
         return Ok(true);
     }

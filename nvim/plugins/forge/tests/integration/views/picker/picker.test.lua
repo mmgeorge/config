@@ -2230,7 +2230,7 @@ local function mock_issue_markdown()
     end
     if source == "# Heading\n\nParagraph" then
       receive({ generation = 1, block = { id = id, text = { "Heading", "", "Paragraph" }, metadata = {
-        decoration = { { capture = "RenderMarkdownH1Bg", priority = 100,
+        decoration = { { capture = "ForgeMarkdownH1Bg", priority = 100,
           range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 7 } } } },
       } } })
       return
@@ -2679,7 +2679,7 @@ T["issue Markdown heading padding stays inside the card before resize"] = functi
   local marks = vim.api.nvim_buf_get_extmarks(issue, -1, { row, 0 }, { row + 1, -1 }, { details = true })
   for _, mark in ipairs(marks) do
     local chunks = mark[4].virt_text
-    if chunks and chunks[1][2] == "RenderMarkdownH1Bg" then
+    if chunks and chunks[1][2] == "ForgeMarkdownH1Bg" then
       eq({ mark[2], mark[4].virt_text_win_col }, { row, 2 + #"Heading" })
       return
     end

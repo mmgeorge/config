@@ -1,16 +1,16 @@
 # Forge architecture
 
-Forge separates the lifetime of a view from the work it displays. Neovim owns windows, buffers, drafts and input. A shared Rust host owns repository operations, source analysis and sessions. Closing a window can retire a view while a request is still running.
+Forge separates the lifetime of a view from the work it displays. Neovim owns windows, buffers, drafts and input. The Rust host connects those views to Git, syntax and Harness services. Each service owns the state and lifetime of its operations. Closing a window can retire a view while a request is still running.
 
 ## Request and publication lifecycle
 
-A Status action illustrates the boundary. Neovim sends the selected change and the revision the user saw. The host checks that the selection still identifies the intended edit before writing to Git. The resulting document reflects the repository state after the operation.
+A Status action illustrates the boundary. Neovim sends the selected change and the revision the user saw. The Status service checks that the selection still identifies the intended edit before writing to Git. The resulting document reflects the repository state after the operation.
 
 When a reply arrives, the editor checks whether it still belongs to the current view. A user who switched files during the operation can keep working without a late reply replacing the new buffer. The host remains responsible for finishing or cancelling the operation.
 
 ## Ownership boundaries
 
-The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/src/main.rs) through a typed protocol. Feature services in the [Rust workspace](../../rust/Cargo.toml) own their state and publish documents. The editor turns those documents into buffer text, highlights, folds and navigation targets.
+The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/crates/forge-host/src/lib.rs) through a typed protocol. Feature services in the [Rust workspace](../../rust/Cargo.toml) own their state and publish documents. The editor turns those documents into buffer text, highlights, folds and navigation targets.
 
 Harness coordinates conversations, permissions and tools. Providers own native delegation. Harness links child observations to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 

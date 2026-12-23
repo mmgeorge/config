@@ -34,7 +34,6 @@
       "source_indent": 0
     },
     "marker_highlight": "ForgeHarnessReadOnlyPrompt",
-    "target": [],
     "decoration": [
       {
         "range": {
@@ -68,7 +67,6 @@
         "priority": 100
       }
     ],
-    "editable_region": [],
     "fold": [
       {
         "heading_start": {

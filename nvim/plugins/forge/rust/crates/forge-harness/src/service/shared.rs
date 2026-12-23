@@ -722,7 +722,6 @@ async fn settings(
         RuntimeMethod::SettingsImportPreview => {
             let selection = PreviewImport::deserialize(&request.params)?;
             let (_, preview) = preview_native_import(
-                registry.runtime.providers,
                 settings,
                 selection,
                 &workspace,
@@ -772,7 +771,6 @@ async fn settings(
         );
         if let Edit::Import(apply) = edit {
             let (restored, preview) = preview_native_import(
-                registry.runtime.providers,
                 settings,
                 apply.preview,
                 &workspace,
@@ -858,17 +856,12 @@ async fn settings(
                         // Explicit import IDs refer to saved launch preferences, never to
                         // the set of resources the provider currently reports.
                         let id = requested_id.context("missing import identity")?;
-                        let present = if method == RuntimeMethod::SettingsSkillSetEnabled {
-                            settings
-                                .skills(registry.runtime.providers, &workspace, provider)?
-                                .iter()
-                                .any(|entry| entry.id == id && entry.name == name)
+                        let kind = if method == RuntimeMethod::SettingsSkillSetEnabled {
+                            "skill"
                         } else {
-                            settings
-                                .servers(registry.runtime.providers, &workspace, provider)?
-                                .iter()
-                                .any(|entry| entry.id == id && entry.name == name)
+                            "mcp"
                         };
+                        let present = settings.contains_import(&workspace, kind, id, name)?;
                         ensure!(
                             present,
                             "Select one resource from the current provider catalog"
@@ -1160,7 +1153,6 @@ async fn trace(
 }
 
 async fn preview_native_import(
-    providers: forge_provider_api::registry::ProviderCatalog,
     settings: crate::settings::SettingsStore,
     selection: crate::protocol::settings::PreviewImport,
     workspace: &str,
@@ -1181,7 +1173,6 @@ async fn preview_native_import(
     let provider = provider.to_owned();
     tokio::task::spawn_blocking(move || {
         let preview = settings.preview_import(
-            providers,
             kind,
             &source,
             scope,

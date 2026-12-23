@@ -13,13 +13,11 @@ use forge_harness::buffer::{
 };
 use forge_harness::error::{Context, Result};
 use forge_harness_service::{DocumentReply, HarnessService};
-use forge_protocol::outbound::MessageSender;
 use forge_test::Test;
 use std::sync::Arc;
 
 pub(crate) struct Transcript {
     host: Arc<HarnessService>,
-    sink: MessageSender,
     session: String,
     document: DocumentId,
     view: ViewId,
@@ -31,7 +29,6 @@ impl Transcript {
     pub async fn open(test: &Test, width: WidthProfile) -> Result<Self> {
         let transcript = Self {
             host: test.client.service.clone(),
-            sink: test.client.sink.clone(),
             session: test.session.clone(),
             document: DocumentId("transcript".into()),
             view: ViewId("transcript-view".into()),
@@ -44,7 +41,7 @@ impl Transcript {
 
     async fn call(&self, request: PresentationRequest) -> Result<DocumentReply> {
         self.host
-            .document(Some(self.session.clone()), request, &self.sink)
+            .document(Some(self.session.clone()), request)
             .await
     }
 

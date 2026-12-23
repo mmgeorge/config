@@ -1,5 +1,8 @@
 local M = {}
 
+-- Resolve relative loader paths before a workspace change can redirect them.
+local client_path, client_path_error = vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2))
+
 local builder = require("forge.builder")
 local config = require("forge.infra.config")
 local notifications = require("forge.infra.notifications")
@@ -929,6 +932,9 @@ end
 local function session_send_initialize(callback, initialize_options, startup)
   local client = host_state()
   local mode = initialize_options and initialize_options.services_only and "runtime" or "harness"
+  if not client_path then
+    return session_finish_initialize(mode, callback, nil, client_path_error)
+  end
   local harness_config = config.options.harness
   local descriptor = session_provider_descriptor()
   local function initialized(result, request_error, error_detail)
@@ -957,10 +963,15 @@ local function session_send_initialize(callback, initialize_options, startup)
   for kind, provider in pairs(harness_config.providers) do
     provider_launch_by_provider[kind] = { kind = kind, command = vim.deepcopy(provider.command or {}) }
   end
+  local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(client_path)))
   local params = {
     data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
-    config_dir = harness_config.config_dir or vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(
-      vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2)) or debug.getinfo(1, "S").source:sub(2))))),
+    source_locations = {
+      forge_rust = vim.fs.joinpath(root, "rust"),
+      editor_source = vim.fs.joinpath(root, "lua", "forge"),
+      documentation = vim.fs.joinpath(root, "contributing", "README.md"),
+    },
+    config_dir = harness_config.config_dir or vim.fs.dirname(root),
     permission_file = require("forge.infra.user_config").permission_file(),
     workspace = vim.fn.getcwd(),
     client_id = initialize_options and initialize_options.attachment and initialize_options.attachment.editor_instance_id
@@ -1369,6 +1380,7 @@ end
 ---@param selection? ForgeBackgroundSelection
 ---@return fun() cancel Cancels this generation without stopping the shared host.
 function M.generation_request(params, callback, on_model, selection)
+  local repositories = require("forge.rpc")
   local owner, finished, request_id = host_state(), false, nil
   M.generation_config(function(generation, failure)
     if finished then return end
@@ -1376,7 +1388,7 @@ function M.generation_request(params, callback, on_model, selection)
     local effort = generation.reasoning_effort and (" · thinking " .. generation.reasoning_effort) or ""
     local label = generation.model .. effort
     if on_model then on_model(label .. " (" .. generation.provider.kind .. ")") end
-    request_id = M.request({ method = "repository.generation", params = vim.tbl_extend("force", params, { generation = generation }) }, function(...)
+    request_id = repositories.repository_generation(vim.tbl_extend("force", params, { generation = generation }), function(...)
       finished = true
       callback(...)
     end, function(progress)
@@ -1405,7 +1417,7 @@ function M.generation_request(params, callback, on_model, selection)
       callback(nil, "Background generation cancelled")
       return
     end
-    M.request({ method = "repository.generation", params = { operation = "cancel", request_id = request_id } }, function(_, cancel_failure)
+    repositories.repository_generation({ operation = "cancel", request_id = request_id }, function(_, cancel_failure)
       if cancel_failure then notifications.error("Could not cancel Background generation: " .. cancel_failure) end
     end)
   end

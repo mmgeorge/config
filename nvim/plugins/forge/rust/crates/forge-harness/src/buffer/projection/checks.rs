@@ -124,10 +124,10 @@ impl CheckRows for TimelineRenderer<'_> {
             for (row, line) in block.text.wire_rows().into_iter().enumerate() {
                 for (column, marker) in line.char_indices() {
                     let capture = match marker {
-                        '' => "DiagnosticError",
-                        '' => "DiagnosticWarn",
-                        '' => "DiagnosticInfo",
-                        '󰌵' => "DiagnosticHint",
+                        '' => "ForgeDiagnosticError",
+                        '' => "ForgeDiagnosticWarning",
+                        '' => "ForgeDiagnosticInfo",
+                        '󰌵' => "ForgeDiagnosticHint",
                         _ => continue,
                     };
                     let after = column + marker.len_utf8();

@@ -111,7 +111,7 @@ impl Table {
             &widths,
             frame.horizontal,
             frame.top,
-            "RenderMarkdownTableHead",
+            "ForgeMarkdownTableHead",
         )?;
         for (index, row) in self.rows.iter().enumerate() {
             state.source_row = row.source.clone();
@@ -121,7 +121,7 @@ impl Table {
                     &widths,
                     frame.horizontal,
                     frame.divider,
-                    "RenderMarkdownTableHead",
+                    "ForgeMarkdownTableHead",
                 )?;
             }
             let lines = row
@@ -145,9 +145,9 @@ impl Table {
                     state.append_span(frame.vertical, None)?;
                 }
                 let capture = if index == 0 {
-                    "RenderMarkdownTableHead"
+                    "ForgeMarkdownTableHead"
                 } else {
-                    "RenderMarkdownTableRow"
+                    "ForgeMarkdownTableRow"
                 };
                 state.decorate_row(state.row.len() - 1, capture, 109);
                 state.break_row(true)?;
@@ -158,7 +158,7 @@ impl Table {
             &widths,
             frame.horizontal,
             frame.bottom,
-            "RenderMarkdownTableRow",
+            "ForgeMarkdownTableRow",
         )?;
         state.source_row = original_source;
         Ok(())

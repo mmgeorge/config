@@ -1,5 +1,5 @@
 use super::{
-    BlockAnchor, ContentLayout, FoldId, FoldRange, MarkdownRole, NodeDisplay, NodeKind, NodeState,
+    ContentLayout, FoldId, FoldRange, MarkdownRole, NodeDisplay, NodeKind, NodeState,
     Result, TextPosition, TimelineRenderer, TranscriptAction, message,
 };
 use forge_buffer::block::TextChunk;
@@ -66,29 +66,18 @@ impl TimelineRenderer<'_> {
             source_indent: 0,
             marker: Some(TextChunk {
                 text: if folded { "▸" } else { dot }.into(),
-                capture: if folded { "Normal" } else { capture }.into(),
+                capture: if folded { "ForgeText" } else { capture }.into(),
             }),
         });
         if folded {
             let fold = FoldId(id.to_owned());
             block.metadata.node = Some(NodeState::new(fold.clone(), NodeKind::Group, NodeDisplay::Heading));
-            block.metadata.fold.push(FoldRange {
-                id: fold,
-                start: TextPosition { row: 0, column: first.end },
-                heading_start: Some(BlockAnchor {
-                    block: block.id.clone(),
-                    position: TextPosition { row: 0, column: 0 },
-                }),
-                end: BlockAnchor {
-                    block: block.id.clone(),
-                    position: TextPosition { row: block.text.row_count(), column: 0 },
-                },
-                closed: true,
-                collapsed_suffix: None,
-                collapse_children: false,
-                expand_children: false,
-                heading_marker: false,
-            });
+            block.metadata.fold.push(FoldRange::within_block(
+                &block,
+                fold,
+                TextPosition { row: 0, column: first.end },
+                true,
+            ));
         }
         self.literal_action(&mut block, Some(action));
         self.push(block)

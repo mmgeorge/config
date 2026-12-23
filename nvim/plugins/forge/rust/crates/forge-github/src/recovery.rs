@@ -378,13 +378,7 @@ impl RecoveryLease {
             "stale recovery acknowledgement"
         );
         ensure!(
-            matches!(
-                self.record.state,
-                RecoveryPhase::Confirmed { .. }
-                    | RecoveryPhase::Rejected { .. }
-                    | RecoveryPhase::UserLinked { .. }
-                    | RecoveryPhase::UserClosedUnknown { .. }
-            ),
+            self.record.state.is_terminal(),
             "uncertain remote outcome cannot be acknowledged as saved"
         );
         let _admission = acquire(&self.store.directory.join(".admission.lock"))?;
@@ -533,6 +527,17 @@ pub struct ConfirmedComment {
 }
 
 impl RecoveryPhase {
+    /// Report whether a resolved operation can be acknowledged.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed { .. }
+                | Self::Rejected { .. }
+                | Self::UserLinked { .. }
+                | Self::UserClosedUnknown { .. }
+        )
+    }
+
     /// Interpret the retained remote body only for operations that return a comment.
     pub fn confirmed_comment(&self) -> Result<ConfirmedComment> {
         match self {

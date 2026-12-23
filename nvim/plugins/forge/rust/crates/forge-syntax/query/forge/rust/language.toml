@@ -1,4 +1,3 @@
-filetype = "rust"
 declaration_profile = "rust"
 module_resolution = "cargo"
 rename_profile = "rust"

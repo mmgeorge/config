@@ -59,8 +59,7 @@ impl GenerationRuntimes {
         workspace: &str,
         purpose: TextGeneration,
         input: &str,
-        cancellation: crate::generation::CancellationToken,
-        _request_id: Option<u64>,
+        cancellation: Option<crate::generation::CancellationToken>,
     ) -> Result<String> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let runtime = self
@@ -70,39 +69,15 @@ impl GenerationRuntimes {
             .runtime(self.providers.clone(), &selection.runtime)?;
         let prepared = runtime.prepare(&selection)?;
         prepared
-            .submit(purpose.input(input), Some(cancellation))
+            .submit(purpose.input(input), cancellation)
             .await
             .with_context(|| {
-                format!(
-                    "{} {} generation failed",
-                    runtime.provider.descriptor().label,
-                    purpose.name()
-                )
-            })
-    }
-
-    /// Open a naming conversation independently of an admitted repository draft.
-    pub(super) async fn session_name(
-        &self,
-        config: &TextGenerationConfig,
-        workspace: &str,
-        outline: &str,
-    ) -> Result<String> {
-        let selection = GenerationSelection::new(config, workspace, TextGeneration::SessionName)?;
-        let runtime = self
-            .state
-            .lock()
-            .await
-            .runtime(self.providers.clone(), &selection.runtime)?;
-        runtime
-            .prepare(&selection)?
-            .submit(selection.purpose.input(outline), None)
-            .await
-            .with_context(|| {
-                format!(
-                    "{} session naming failed",
-                    runtime.provider.descriptor().label
-                )
+                let provider = &runtime.provider.descriptor().label;
+                if matches!(purpose, TextGeneration::SessionName) {
+                    format!("{provider} session naming failed")
+                } else {
+                    format!("{provider} {} generation failed", purpose.name())
+                }
             })
     }
 

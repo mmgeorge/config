@@ -1,4 +1,3 @@
-filetype = "kotlin"
 rename_profile = "kotlin"
 path_separator = "."
 name_separator = ["."]

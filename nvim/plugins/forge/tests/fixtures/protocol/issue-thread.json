@@ -8,7 +8,6 @@
         "Title:       Original title"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -95,7 +94,6 @@
             "priority": 90
           }
         ],
-        "editable_region": [],
         "gutter": [
           {
             "placement": "inline",
@@ -120,7 +118,6 @@
         "@author"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -133,11 +130,10 @@
                 "column": 0
               }
             },
-            "capture": "Normal",
+            "capture": "ForgeText",
             "priority": 90
           }
         ],
-        "editable_region": [],
         "gutter": [
           {
             "placement": "inline",
@@ -162,7 +158,6 @@
         "Status:      Open"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -218,7 +213,6 @@
         "Assignees:   @keep, @remove"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -245,7 +239,7 @@
                 "column": 27
               }
             },
-            "capture": "Normal",
+            "capture": "ForgeText",
             "priority": 100
           }
         ],
@@ -274,7 +268,6 @@
         "Labels:      bug"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -301,7 +294,7 @@
                 "column": 16
               }
             },
-            "capture": "Normal",
+            "capture": "ForgeText",
             "priority": 100
           }
         ],
@@ -330,7 +323,6 @@
         "Milestone:   "
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -372,7 +364,6 @@
         "September 9, 2026"
       ],
       "metadata": {
-        "target": [],
         "decoration": [
           {
             "range": {
@@ -389,7 +380,6 @@
             "priority": 90
           }
         ],
-        "editable_region": [],
         "gutter": [
           {
             "placement": "inline",
@@ -413,22 +403,14 @@
       "text": [
         ""
       ],
-      "metadata": {
-        "target": [],
-        "decoration": [],
-        "editable_region": []
-      }
+      "metadata": {}
     },
     {
       "id": "issue:body-heading",
       "text": [
         "author · September 7, 2026"
       ],
-      "metadata": {
-        "target": [],
-        "decoration": [],
-        "editable_region": []
-      }
+      "metadata": {}
     },
     {
       "id": "region:body",
@@ -438,8 +420,6 @@
         ""
       ],
       "metadata": {
-        "target": [],
-        "decoration": [],
         "editable_region": [
           {
             "id": "body",
@@ -479,9 +459,7 @@
               }
             }
           }
-        ],
-        "decoration": [],
-        "editable_region": []
+        ]
       }
     },
     {
@@ -489,11 +467,7 @@
       "text": [
         "> See **the follow-up** for details about this change."
       ],
-      "metadata": {
-        "target": [],
-        "decoration": [],
-        "editable_region": []
-      }
+      "metadata": {}
     }
   ]
 }

@@ -95,7 +95,7 @@ fn skill_heading_uses_shared_marker_layout() -> Result<()> {
             "≡ Skill · technical-writing",
             2,
         )?;
-        TranscriptRenderer::heading_marker(&mut block, "Normal");
+        TranscriptRenderer::heading_marker(&mut block, "ForgeText");
         let layout = block.metadata.layout.as_ref().unwrap();
         assert_eq!(layout.indent, 2);
         assert_eq!(layout.marker.as_ref().unwrap().text, "≡");

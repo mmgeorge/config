@@ -5,7 +5,6 @@ use crate::{
     model::GithubRepositoryId,
     remote::{GithubRemote, RemoteFailure, RemoteFailureKind},
     review_mutation::PendingReviewMember,
-    review_source::valid_object_id,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -213,4 +212,8 @@ fn invalid(message: impl Into<String>) -> RemoteFailure {
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
     }
+}
+
+fn valid_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

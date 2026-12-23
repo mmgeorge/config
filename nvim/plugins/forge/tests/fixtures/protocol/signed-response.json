@@ -64,7 +64,6 @@
         "source_indent": 0
       },
       "markdown": true,
-      "target": [],
       "decoration": [
         {
           "range": {
@@ -77,7 +76,7 @@
               "column": 31
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -91,7 +90,7 @@
               "column": 17
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -123,37 +122,28 @@
           "priority": 91
         }
       ],
-      "visible_decoration": [
-        {
-          "range": {
-            "start": {
-              "row": 0,
-              "column": 0
-            },
-            "end": {
-              "row": 0,
-              "column": 1
-            }
-          },
-          "capture": "ForgeDeleteLineNr",
-          "priority": 110
-        },
-        {
-          "range": {
-            "start": {
-              "row": 1,
-              "column": 0
-            },
-            "end": {
-              "row": 1,
-              "column": 1
-            }
-          },
-          "capture": "ForgeAddLineNr",
-          "priority": 110
-        }
+      "capture_table": [
+        "ForgeDeleteLineNr",
+        "ForgeAddLineNr"
       ],
-      "editable_region": [],
+      "visible_decoration": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0,
+          110
+        ],
+        [
+          1,
+          0,
+          1,
+          1,
+          1,
+          110
+        ]
+      ],
       "fold": [
         {
           "id": "response",
@@ -309,7 +299,6 @@
         "source_indent": 0
       },
       "markdown": true,
-      "target": [],
       "decoration": [
         {
           "range": {
@@ -322,7 +311,7 @@
               "column": 4
             }
           },
-          "capture": "RenderMarkdownCodeInfo",
+          "capture": "ForgeMarkdownCodeInfo",
           "priority": 110
         },
         {
@@ -336,7 +325,7 @@
               "column": 4
             }
           },
-          "capture": "RenderMarkdownCodeBorder",
+          "capture": "ForgeMarkdownCodeBorder",
           "priority": 90
         },
         {
@@ -364,7 +353,7 @@
               "column": 10
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -378,7 +367,7 @@
               "column": 7
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -392,7 +381,7 @@
               "column": 31
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -406,7 +395,7 @@
               "column": 17
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -420,7 +409,7 @@
               "column": 8
             }
           },
-          "capture": "RenderMarkdownCode",
+          "capture": "ForgeMarkdownCode",
           "priority": 90
         },
         {
@@ -452,37 +441,28 @@
           "priority": 91
         }
       ],
-      "visible_decoration": [
-        {
-          "range": {
-            "start": {
-              "row": 4,
-              "column": 0
-            },
-            "end": {
-              "row": 4,
-              "column": 1
-            }
-          },
-          "capture": "ForgeDeleteLineNr",
-          "priority": 110
-        },
-        {
-          "range": {
-            "start": {
-              "row": 5,
-              "column": 0
-            },
-            "end": {
-              "row": 5,
-              "column": 1
-            }
-          },
-          "capture": "ForgeAddLineNr",
-          "priority": 110
-        }
+      "capture_table": [
+        "ForgeDeleteLineNr",
+        "ForgeAddLineNr"
       ],
-      "editable_region": [],
+      "visible_decoration": [
+        [
+          4,
+          0,
+          4,
+          1,
+          0,
+          110
+        ],
+        [
+          5,
+          0,
+          5,
+          1,
+          1,
+          110
+        ]
+      ],
       "fold": [
         {
           "heading_start": {

@@ -671,6 +671,35 @@ impl LspScope {
         Ok(())
     }
 
+    /// Register an authorized request and keep admission until its caller returns.
+    fn start_flight(
+        self: &Arc<Self>,
+        id: String,
+        result: PendingReply,
+    ) -> Result<(tokio::sync::SemaphorePermit<'_>, Flight)> {
+        let slot = self.service.slots.try_acquire()
+            .context("busy: All LSP request slots are occupied.")?;
+        let sender = self.service.sender.lock().unwrap().clone()
+            .context("disconnected: No editor connection.")?;
+        self.service.pending.lock().unwrap().insert(
+            id.clone(),
+            Pending {
+                session: self.session.clone(),
+                scope: self.clone(),
+                result,
+                lifetime: watch::channel(()).0,
+                upload: None,
+                response_upload: String::new(),
+            },
+        );
+        Ok((slot, Flight {
+            service: self.service.clone(),
+            session: self.session.clone(),
+            id,
+            sender,
+        }))
+    }
+
     /// Exchange one correlated mutation phase with the editor.
     pub(super) async fn mutation_request(
         self: &Arc<Self>,
@@ -678,38 +707,10 @@ impl LspScope {
         mutation: forge_tools::lsp::rename::Request,
     ) -> mutation_error::Result<Prepared> {
         self.check().map_err(MutationError::Service)?;
-        let _slot = self
-            .service
-            .slots
-            .try_acquire()
-            .context("busy: All LSP request slots are occupied.")
-            .map_err(MutationError::Service)?;
-        let sender = self
-            .service
-            .sender
-            .lock()
-            .unwrap()
-            .clone()
-            .context("disconnected: No editor connection.")
-            .map_err(MutationError::Service)?;
         let (complete, result) = oneshot::channel();
-        self.service.pending.lock().unwrap().insert(
-            id.into(),
-            Pending {
-                session: self.session.clone(),
-                scope: self.clone(),
-                result: PendingReply::Mutation(complete),
-                lifetime: watch::channel(()).0,
-                upload: None,
-                response_upload: String::new(),
-            },
-        );
-        let flight = Flight {
-            service: self.service.clone(),
-            session: self.session.clone(),
-            id: id.into(),
-            sender: sender.clone(),
-        };
+        let (_slot, flight) = self
+            .start_flight(id.into(), PendingReply::Mutation(complete))
+            .map_err(MutationError::Service)?;
         let event = SessionEvent::new(
             self.session.clone(),
             SessionEventName::LspMutation,
@@ -720,7 +721,7 @@ impl LspScope {
             },
         )?;
         let received = tokio::time::timeout(Duration::from_secs(335), async {
-            sender.send_event(event).await.map_err(|error| MutationError::Service(error.into()))?;
+            flight.sender.send_event(event).await.map_err(|error| MutationError::Service(error.into()))?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor closed during rename.").map_err(MutationError::Service)?,
                 failure = self.invalidated() => Err(MutationError::Service(failure)),
@@ -796,37 +797,9 @@ impl LspScope {
                     .replace('\\', "/");
             }
         }
-        let _slot = self
-            .service
-            .slots
-            .try_acquire()
-            .context("busy: All LSP request slots are occupied.")?;
-        let sender = self
-            .service
-            .sender
-            .lock()
-            .unwrap()
-            .clone()
-            .context("disconnected: No editor connection.")?;
         let id = uuid::Uuid::new_v4().to_string();
         let (complete, result) = oneshot::channel();
-        self.service.pending.lock().unwrap().insert(
-            id.clone(),
-            Pending {
-                session: self.session.clone(),
-                scope: self.clone(),
-                result: PendingReply::Query(complete),
-                lifetime: watch::channel(()).0,
-                upload: None,
-                response_upload: String::new(),
-            },
-        );
-        let flight = Flight {
-            service: self.service.clone(),
-            session: self.session.clone(),
-            id: id.clone(),
-            sender: sender.clone(),
-        };
+        let (_slot, flight) = self.start_flight(id.clone(), PendingReply::Query(complete))?;
         let mut paths = Vec::new();
         if arguments.operation == crate::tools::lsp::request::Operation::Diagnostics {
             for path in diagnostic_paths {
@@ -852,7 +825,7 @@ impl LspScope {
             335
         };
         let received = tokio::time::timeout(Duration::from_secs(timeout), async {
-            sender.send_event(event).await?;
+            flight.sender.send_event(event).await?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor connection closed during LSP request.")?,
                 failure = self.invalidated() => Err(failure),

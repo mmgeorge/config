@@ -185,7 +185,7 @@ impl MarkdownStream {
                 .decoration
                 .iter()
                 .rev()
-                .any(|span| span.range.end == start && span.capture == "RenderMarkdownCode")
+                .any(|span| span.range.end == start && span.capture == "ForgeMarkdownCode")
         {
             return Ok(None);
         }
@@ -205,7 +205,7 @@ impl MarkdownStream {
                 identity: true,
             }),
             None,
-            &["RenderMarkdownCode"],
+            &["ForgeMarkdownCode"],
             None,
         );
         Ok(Some((next, replacement)))

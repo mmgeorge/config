@@ -158,7 +158,7 @@ impl ChangeTree {
                     &format!("◇ {label}: preview unavailable ({error}){suffix}"),
                     2,
                 )?;
-                TranscriptRenderer::heading_marker(&mut block, "Normal");
+                TranscriptRenderer::heading_marker(&mut block, "ForgeText");
                 tree.push_action(
                     block,
                     TranscriptAction::Diff {
@@ -259,7 +259,7 @@ impl ChangeTree {
                     BlockId(format!("{file_id}:empty")),
                     vec![TextChunk {
                         text: label,
-                        capture: "Comment".into(),
+                        capture: "ForgeMuted".into(),
                     }],
                     0,
                 )?);
@@ -390,7 +390,7 @@ pub(super) fn summary_heading(
     let summary =
         format!("▸ {label} {file_count} {unit}{plural} +{additions} -{deletions}{suffix}");
     let mut heading = renderer.literal(id, &summary, 2)?;
-    TranscriptRenderer::heading_marker(&mut heading, "Normal");
+    TranscriptRenderer::heading_marker(&mut heading, "ForgeText");
     decorate_counts(&mut heading, additions, deletions);
     Ok(heading)
 }

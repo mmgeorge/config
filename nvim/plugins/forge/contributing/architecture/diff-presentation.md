@@ -12,6 +12,12 @@ Markdown queries distinguish prose, headings, table headers, rows and fenced cod
 
 Fenced code shares the ordinary comparison cache. Rust documentation uses Markdown syntax but interprets unlabeled examples as Rust, so its comparison cannot share the result for standalone Markdown with the same bytes. Unknown fence languages and incompatible boundaries leave the parent comparison in place.
 
+## Suggestion previews
+
+Markdown identifies the target. Harness resolves the original text from a live buffer or a file inside the workspace. Diff view derives the language from the edit path, compares the text and retains pages for partial previews. A continuation must match the previous generation, extent and edit. Publishing the next page consumes its parent so two requests cannot advance the same preview independently.
+
+Diff views and walkthroughs derive source anchors from the same hunk and row coordinates. A gap has no source anchor.
+
 ## Source alignment
 
 `forge-syntax` supplies syntax facts for both sides. The engine uses them when the parsed roots belong to the exact source versions, agree on a grammar and provide declaration or normalized unit queries. Display-only inputs use line matching.

@@ -8,7 +8,6 @@ use crate::{
     reader::StatusReader,
     repository::RepositoryState,
     snapshot::{ChangeKind, PathState, WorktreeStamp, read_index_stamp},
-    store::RepositoryStore,
     writer::{GitWriteAction, GitWriteService, fingerprint},
 };
 
@@ -43,7 +42,8 @@ pub enum Removal {
 
 impl Remove {
     /// Inspect the selected checkout and reserve its files, index and shared refs before removal.
-    pub async fn run(self, store: &RepositoryStore, writer: &GitWriteService) -> Result<Removal> {
+    pub async fn run(self, writer: &GitWriteService) -> Result<Removal> {
+        let store = &writer.store;
         let path = self.checkout.path.clone();
         if self.confirmation.is_none() {
             let repository = store
@@ -61,7 +61,6 @@ impl Remove {
             return Ok(preview);
         }
         write(
-            store,
             writer,
             &path,
             GitWriteAction::RemoveWorktree(Box::new(self)),

@@ -154,39 +154,29 @@ struct SubmissionOutcome {
 impl SubmissionOutcome {
     fn from_record(record: &forge_github::recovery::RecoveryRecord, journaled: bool) -> Self {
         use forge_github::recovery::RecoveryPhase;
-        let (name, confirmed, terminal, message) = match &record.state {
+        let (name, confirmed, message) = match &record.state {
             RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => {
-                ("confirmed", true, true, None)
+                ("confirmed", true, None)
             }
             RecoveryPhase::Rejected { diagnostic } => {
-                ("rejected", false, true, Some(diagnostic.clone()))
+                ("rejected", false, Some(diagnostic.clone()))
             }
             RecoveryPhase::UserClosedUnknown { diagnostic } => {
-                ("closed_unknown", false, true, Some(diagnostic.clone()))
+                ("closed_unknown", false, Some(diagnostic.clone()))
             }
             RecoveryPhase::OutcomeUnknown { diagnostic } => {
-                ("outcome_unknown", false, false, Some(diagnostic.clone()))
+                ("outcome_unknown", false, Some(diagnostic.clone()))
             }
-            _ => ("outcome_unknown", false, false, None),
+            _ => ("outcome_unknown", false, None),
         };
         Self {
             name,
             confirmed,
-            terminal,
+            terminal: record.state.is_terminal(),
             journaled,
             message,
         }
     }
-}
-
-fn journal_is_terminal(record: &forge_github::recovery::RecoveryRecord) -> bool {
-    matches!(
-        record.state,
-        forge_github::recovery::RecoveryPhase::Confirmed { .. }
-            | forge_github::recovery::RecoveryPhase::Rejected { .. }
-            | forge_github::recovery::RecoveryPhase::UserLinked { .. }
-            | forge_github::recovery::RecoveryPhase::UserClosedUnknown { .. }
-    )
 }
 
 #[derive(Debug, Default)]
@@ -444,7 +434,7 @@ impl ReviewService {
                     match self.github.recovery_inspect(resource).await? {
                         Some(record)
                             if record.capture.operation_id == operation_id
-                                && journal_is_terminal(&record) =>
+                                && record.state.is_terminal() =>
                         {
                             ReviewSubmissionPhase::SettlementPending
                         }
@@ -496,7 +486,7 @@ impl ReviewService {
         };
         if record.capture.operation != forge_github::recovery::RecoveryOperation::ReviewSubmit
             || record.capture.submitted.draft_target.as_deref() != Some("review:submission")
-            || !journal_is_terminal(&record)
+            || !record.state.is_terminal()
         {
             return Ok(());
         }
@@ -1709,13 +1699,7 @@ impl ReviewService {
                 let _publication = guard.owner.publication.lock().await;
                 let record = recovery.context("captured PR recovery record is unavailable")?;
                 ensure!(
-                    matches!(
-                        record.state,
-                        forge_github::recovery::RecoveryPhase::Confirmed { .. }
-                            | forge_github::recovery::RecoveryPhase::Rejected { .. }
-                            | forge_github::recovery::RecoveryPhase::UserLinked { .. }
-                            | forge_github::recovery::RecoveryPhase::UserClosedUnknown { .. }
-                    ),
+                    record.state.is_terminal(),
                     "captured PR operation has no verified terminal result"
                 );
                 let draft = guard
@@ -2050,14 +2034,7 @@ fn lifecycle_record(record: &forge_github::recovery::RecoveryRecord) -> bool {
 }
 
 fn lifecycle_record_is_terminal(record: &forge_github::recovery::RecoveryRecord) -> bool {
-    lifecycle_record(record)
-        && matches!(
-            record.state,
-            forge_github::recovery::RecoveryPhase::Confirmed { .. }
-                | forge_github::recovery::RecoveryPhase::Rejected { .. }
-                | forge_github::recovery::RecoveryPhase::UserLinked { .. }
-                | forge_github::recovery::RecoveryPhase::UserClosedUnknown { .. }
-        )
+    lifecycle_record(record) && record.state.is_terminal()
 }
 
 fn lifecycle_from_result(result: &PullRequestResult) -> Result<Option<ReviewLifecycle>> {

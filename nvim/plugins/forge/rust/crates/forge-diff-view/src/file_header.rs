@@ -16,7 +16,7 @@ impl FileSummary {
             Self::None => return Vec::new(),
             Self::Lines { added, deleted } => return line_count_suffix(added, deleted).into(),
             Self::New => (" new", "ForgeStatusPath"),
-            Self::Lfs => (" lfs", "Comment"),
+            Self::Lfs => (" lfs", "ForgeMuted"),
         };
         vec![TextChunk {
             text: text.into(),

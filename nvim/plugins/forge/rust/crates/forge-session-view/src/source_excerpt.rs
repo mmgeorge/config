@@ -395,7 +395,7 @@ fn append_context_line(
             start: TextPosition { row, column: 0 },
             end: TextPosition { row: row + 1, column: 0 },
         },
-        capture: "RenderMarkdownCode".into(),
+        capture: "ForgeMarkdownCode".into(),
         priority: 90,
     });
     if let Some(syntax) = &context.syntax {
@@ -418,7 +418,7 @@ fn append_line_number(
     width: usize,
 ) {
     let mut chunk: Vec<_> =
-        line_number(Some(source + 1), width, "ForgeContextLineNr", "RenderMarkdownCode").into();
+        line_number(Some(source + 1), width, "ForgeContextLineNr", "ForgeMarkdownCode").into();
     chunk[1].text.push_str("  ");
     metadata.gutter.push(Gutter {
         placement: Default::default(),
@@ -748,7 +748,7 @@ fn embed_comparisons(
                         .context("missing comparison heading")?,
                 },
             },
-            capture: "RenderMarkdownCodeInfo".into(),
+            capture: "ForgeMarkdownCodeInfo".into(),
             priority: 110,
         });
         if result.is_ok() {

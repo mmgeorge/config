@@ -1237,7 +1237,7 @@ fn check_block(
                     column: workflow_start,
                 },
             },
-            capture: "Comment".into(),
+            capture: "ForgeMuted".into(),
             priority: 100,
         });
         decoration.push(Decoration {
@@ -1853,13 +1853,13 @@ fn review_header(
         )?,
     ];
     if let Some(diagnostic) = overview.and_then(|section| section.diagnostic.as_deref()) {
-        rows.push(header_row("Overview", diagnostic, "WarningMsg")?);
+        rows.push(header_row("Overview", diagnostic, "ForgeWarning")?);
     }
     if draft.comment.iter().any(|comment| comment.stale) {
         rows.push(header_row(
             "Warning",
             "The PR head changed. Re-anchor stale comments before submitting.",
-            "WarningMsg",
+            "ForgeWarning",
         )?);
     }
     Ok(rows)
@@ -1916,7 +1916,7 @@ fn overview_blocks(
                 } else {
                     format!("@{login}")
                 };
-                header_row(name, &author, "Normal")?
+                header_row(name, &author, "ForgeText")?
             }
             "Status" => {
                 let mut row = header_row(name, state, crate::header::status_capture(state))?;
@@ -1944,7 +1944,7 @@ fn overview_blocks(
             "Base" | "Milestone" => header_row(name, detail(name), "ForgeStatusBranch")?,
             "Reviewers" => header_row(name, reviewer, "ForgeReviewPending")?,
             "Activity" => header_row(name, &activity, "ForgeStatusDate")?,
-            _ => header_row(name, "Unavailable", "Normal")?,
+            _ => header_row(name, "Unavailable", "ForgeText")?,
         };
         let action = match name {
             "Head" => {

@@ -142,15 +142,11 @@ impl DeclarationOverview {
         ConfigurationFormat::for_path(path).is_some() || Self::language(path).is_some()
     }
 
-    /// Return the inspection filetype, including configuration without a bundled grammar.
-    pub fn filetype(path: &str) -> &'static str {
+    /// Identify the language of a supported declaration or configuration path.
+    pub fn language_id(path: &str) -> &'static str {
         ConfigurationFormat::for_path(path)
             .map(ConfigurationFormat::name)
-            .or_else(|| {
-                Self::language(path)
-                    .and_then(LanguageSpec::of)
-                    .map(|spec| spec.filetype.as_str())
-            })
+            .or_else(|| Self::language(path).map(SyntaxLanguage::name))
             .unwrap_or("text")
     }
 

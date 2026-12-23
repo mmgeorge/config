@@ -21,15 +21,13 @@ pub(super) async fn respond_plan_freshness(
     Ok(())
 }
 
-pub(super) fn handles(_controller: &Session, request: &Request) -> Result<bool> {
+pub(super) fn handles(request: &Request) -> Result<bool> {
     Ok(is_plan_edit_method(&request.method) || SessionCommand::parse_request(request)?.is_some())
 }
 
 pub(super) async fn apply(
     controller: &Session,
-    session_id: &str,
     request: &Request,
-    goal_max_turns: u32,
     sink: &MessageSender,
 ) -> Result<bool> {
     if is_plan_edit_method(&request.method) {
@@ -41,10 +39,8 @@ pub(super) async fn apply(
     };
     apply_command(
         controller,
-        session_id,
         &command,
         Some(request.id),
-        goal_max_turns,
         sink,
     )
     .await?;
@@ -53,10 +49,8 @@ pub(super) async fn apply(
 
 pub(super) async fn apply_command(
     controller: &Session,
-    _session_id: &str,
     command: &SessionCommand,
     request_id: Option<u64>,
-    _goal_max_turns: u32,
     sink: &MessageSender,
 ) -> Result<()> {
     if matches!(
@@ -802,7 +796,7 @@ enum RetainedReview<'a> {
 }
 
 /// Rehydrate an identified review retry from its original intent before reading or saving UI documents.
-pub(super) async fn normalize_review_retry(
+async fn normalize_review_retry(
     controller: &Session,
     request: &mut Request,
 ) -> Result<bool> {
@@ -888,14 +882,14 @@ pub(super) async fn normalize_review_retry(
     let ReviewRequest { review } = request
         .decode_params()
         .context("review request requires an object")?;
-    request.detach_review();
-    request.discard_review_draft();
-    request.bind_review(
+    detach_review(request);
+    discard_review_draft(request);
+    bind_review(request,
         ReviewedCommand {
             selection: original,
             review_document: review.map(|presentation| presentation.document),
         },
-        forge_protocol::message::ReviewSource::Retained,
+        ReviewSource::Retained,
     )?;
     Ok(true)
 }
@@ -941,4 +935,136 @@ async fn refresh_edited_review(
         .plan_review
         .update(document, source, expected_version)
         .map_err(crate::HarnessError::from)
+}
+
+
+/// A draft belongs to the open review document, never to the retained command intent.
+#[derive(Deserialize)]
+struct ReviewRequest {
+    #[serde(default, deserialize_with = "supplied")]
+    review: Option<forge_buffer::input::DocumentInput>,
+}
+
+#[derive(serde::Serialize)]
+struct ReviewedCommand<Review> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_document: Option<forge_buffer::identity::DocumentId>,
+    #[serde(flatten)]
+    selection: Review,
+}
+
+/// Resolve retries before reading or saving an open review.
+pub(super) async fn normalize_review(
+    controller: &Session,
+    request: &mut Request,
+    method: RuntimeMethod,
+    reviewed_execute: bool,
+) -> Result<()> {
+    if normalize_review_retry(controller, request).await? {
+        return Ok(());
+    }
+    let ReviewRequest { review } = request
+        .decode_params()
+        .context("plan review submission requires an object")?;
+    detach_review(request);
+    let Some(input) = review else {
+        return Ok(());
+    };
+    save_review_draft(controller, request, &input.document)?;
+    let review_document = matches!(
+        method,
+        RuntimeMethod::SessionPlanEntityRename
+            | RuntimeMethod::SessionPlanTestDelete
+            | RuntimeMethod::SessionPlanCheckUpdate
+    )
+    .then(|| input.document.clone());
+    let captured = controller.plan_review.submission(input)?;
+    let source = ReviewSource::Editor;
+    if reviewed_execute {
+        #[derive(serde::Serialize)]
+        struct ReviewedPlan {
+            plan_id: String,
+            digest: String,
+        }
+        return bind_review(
+            request,
+            ReviewedCommand {
+                review_document,
+                selection: ReviewedPlan {
+                    plan_id: captured.plan_id,
+                    digest: captured.digest,
+                },
+            },
+            source,
+        );
+    }
+    bind_review(request, ReviewedCommand { review_document, selection: captured }, source)
+}
+
+fn save_review_draft(
+    controller: &Session,
+    request: &mut Request,
+    document: &forge_buffer::identity::DocumentId,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Draft {
+        #[serde(default, deserialize_with = "supplied")]
+        draft_annotation: Option<Vec<crate::plan::ReviewAnnotation>>,
+        #[serde(default, deserialize_with = "advisory")]
+        draft_source_digest: Option<String>,
+    }
+    let draft: Draft = request.decode_params()?;
+    let Some(annotation) = draft.draft_annotation else {
+        return Ok(());
+    };
+    let digest = draft.draft_source_digest
+        .context("plan annotation capture requires its saved source digest")?;
+    controller.plan_review.save_annotations(document, &digest, annotation)?;
+    discard_review_draft(request);
+    Ok(())
+}
+
+/// Choose precedence when combining captured review data with explicit arguments.
+enum ReviewSource {
+    Editor,
+    Retained,
+}
+
+/// Open editor state never belongs to the normalized command.
+fn detach_review(request: &mut Request) {
+    if let Some(fields) = request.params.as_object_mut() {
+        fields.remove("review");
+        fields.remove("review_document");
+    }
+}
+
+/// Discard annotations only after saving them or finding an existing admission.
+fn discard_review_draft(request: &mut Request) {
+    if let Some(fields) = request.params.as_object_mut() {
+        fields.remove("draft_annotation");
+        fields.remove("draft_source_digest");
+    }
+}
+
+/// A fresh editor selection supersedes caller hints. On retry explicit arguments
+/// take precedence so the owner can reject conflicts with the retained selection.
+fn bind_review(
+    request: &mut Request,
+    selection: impl serde::Serialize,
+    source: ReviewSource,
+) -> Result<()> {
+    let Value::Object(mut captured) = serde_json::to_value(selection)? else {
+        crate::error::bail!("review selection must be an object");
+    };
+    let fields = request.params.as_object_mut().ok_or_else(|| {
+        <serde_json::Error as serde::de::Error>::custom("review request requires an object")
+    })?;
+    match source {
+        ReviewSource::Editor => fields.append(&mut captured),
+        ReviewSource::Retained => {
+            captured.append(fields);
+            *fields = captured;
+        }
+    }
+    Ok(())
 }

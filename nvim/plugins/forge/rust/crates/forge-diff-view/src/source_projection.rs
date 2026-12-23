@@ -32,6 +32,27 @@ use forge_diff::DiffVisibility;
 use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::HighlightedSource;
 
+/// Anchor a hunk to each nonempty side of its file.
+pub fn hunk_anchor(owner: &str, group: &DisplayHunk) -> SourceAnchor {
+    SourceAnchor {
+        owner: owner.to_owned(),
+        before: (!group.old_lines.is_empty()).then(|| group.old_lines.clone()),
+        after: (!group.new_lines.is_empty()).then(|| group.new_lines.clone()),
+    }
+}
+
+/// Anchor a displayed row to the original half-open line ranges.
+pub fn row_anchor(owner: &str, row: &DisplayRow) -> Option<SourceAnchor> {
+    if row.is_gap() {
+        return None;
+    }
+    Some(SourceAnchor {
+        owner: owner.to_owned(),
+        before: row.old_coordinate().map(|coordinate| coordinate.line..coordinate.line + 1),
+        after: row.new_coordinate().map(|coordinate| coordinate.line..coordinate.line + 1),
+    })
+}
+
 /// Consumers attach their own actions to exact source rows and semantic headings.
 pub enum SourceDiffElement<'source> {
     Hunk(&'source DisplayHunk),
@@ -1530,11 +1551,7 @@ impl SourceDiffProjection {
                     close_source_hunk(&mut block, previous);
                 }
                 heading.metadata.content_node = owner.cloned();
-                heading.metadata.source_anchor = Some(SourceAnchor {
-                    owner: navigation_scope.clone(),
-                    before: (!group.old_lines.is_empty()).then(|| group.old_lines.clone()),
-                    after: (!group.new_lines.is_empty()).then(|| group.new_lines.clone()),
-                });
+                heading.metadata.source_anchor = Some(hunk_anchor(&navigation_scope, group));
                 decorate(SourceDiffElement::Hunk(group), &mut heading)?;
                 opening = Some(block.len());
                 block.push(heading);
@@ -1696,15 +1713,7 @@ impl SourceDiffProjection {
                         });
                     block.push(label);
                 }
-                rendered.metadata.source_anchor = Some(SourceAnchor {
-                    owner: navigation_scope.clone(),
-                    before: row
-                        .old_coordinate()
-                        .map(|coordinate| coordinate.line..coordinate.line + 1),
-                    after: row
-                        .new_coordinate()
-                        .map(|coordinate| coordinate.line..coordinate.line + 1),
-                });
+                rendered.metadata.source_anchor = row_anchor(&navigation_scope, row);
                 rendered
             };
             rendered.metadata.content_node = owner.cloned();

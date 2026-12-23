@@ -155,9 +155,8 @@ struct InputTimeouts {
 #[derive(Serialize)]
 struct Locations<'a> {
     config_directory: Option<PathBuf>,
-    forge_rust: Option<PathBuf>,
-    forge_lua: Option<PathBuf>,
-    documentation: Option<PathBuf>,
+    #[serde(flatten)]
+    source_locations: &'a crate::broker::SourceLocations,
     permissions: &'a str,
     sessions_database: PathBuf,
     project_checks: PathBuf,
@@ -183,6 +182,7 @@ fn removed_history(disposition: HistoryDisposition) -> Option<HistoryDisposition
 
 /// Owns authenticated history reads and immutable continuation files for one root turn.
 pub(crate) struct HarnessInspectionScope {
+    source_locations: crate::broker::SourceLocations,
     session: HarnessSession,
     data_root: PathBuf,
     permission_path: String,
@@ -230,9 +230,11 @@ impl HarnessInspectionScope {
         cancelled: Arc<AtomicBool>,
         presentation: Option<Arc<Mutex<crate::buffer::session::SessionPresentation>>>,
         trace: Arc<forge_trace::TraceStore>,
+        source_locations: crate::broker::SourceLocations,
     ) -> Result<(Arc<Self>, InspectionLease)> {
         let enabled = Self::session_tools_enabled(&session, &data_root)?;
         let scope = Arc::new(Self {
+            source_locations,
             session,
             data_root,
             permission_path,
@@ -707,7 +709,6 @@ impl HarnessInspectionScope {
         let settings = SettingsStore::read_only(&self.data_root)?;
         let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
         let root = settings.catalog_root()?;
-        let source = root.as_ref().map(|root| root.join("nvim/plugins/forge"));
         let mut settings = snapshot.desired;
         settings.session_tools.get_or_insert(true);
         settings.automatic_checks = Some(settings.automatic_checks_enabled());
@@ -721,11 +722,7 @@ impl HarnessInspectionScope {
         };
         let locations = Locations {
             config_directory: root,
-            forge_rust: source.as_ref().map(|root| root.join("rust")),
-            forge_lua: source.as_ref().map(|root| root.join("lua/forge")),
-            documentation: source
-                .as_ref()
-                .map(|root| root.join("contributing/README.md")),
+            source_locations: &self.source_locations,
             permissions: &self.permission_path,
             sessions_database: crate::storage::state::database(&self.data_root),
             project_checks: Path::new(&session.workspace).join(crate::checks::CHECK_CONFIG_PATH),

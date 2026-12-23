@@ -193,7 +193,7 @@ impl SessionDocument<'_> {
             .configured_provider_launch(generation.provider);
         self.runtime
             .generation
-            .session_name(&generation, &workspace, &outline)
+            .generate(&generation, &workspace, crate::provider::TextGeneration::SessionName, &outline, None)
             .await
     }
 

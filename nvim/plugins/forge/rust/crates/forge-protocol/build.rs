@@ -52,7 +52,7 @@ enum ExpectedType {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let source = PathBuf::from("../../../lua/forge/protocol_contract.json");
+    let source = PathBuf::from("../../../forge/protocol_contract.json");
     println!("cargo:rerun-if-changed={}", source.display());
     let contract: Contract = serde_json::from_slice(&fs::read(source)?)?;
     let NodeContract {

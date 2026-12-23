@@ -68,19 +68,15 @@ impl TranscriptSyntax {
             Self::Markdown { source, exchange } => {
                 let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
                 if let Some(proposal) = &source.suggestion {
-                    use forge_diff_view::view::suggestion::Preview;
-                    let edit = &proposal.edit;
-                    let file = match (source.buffer.as_deref(), workspace) {
-                        (None, Some(root)) if !source.applied => super::suggestion_source(root, &edit.path).await?,
-                        _ => None,
-                    };
-                    analysis.suggestion = Some(if source.applied {
-                        Preview::Applied
-                    } else if let Some(text) = source.buffer.as_deref().or(file.as_deref()) {
-                        Preview::resolve(edit, &proposal.target, text, SyntaxLanguage::for_path(&edit.path), engine, reader.engine).await?
-                    } else {
-                        Preview::Outdated
-                    });
+                    analysis.suggestion = Some(super::resolve_suggestion(
+                        &proposal.edit,
+                        &proposal.target,
+                        workspace,
+                        source.buffer.as_deref(),
+                        source.applied,
+                        engine,
+                        reader.engine,
+                    ).await?);
                 }
                 if let Some(exchange) = exchange {
                     analysis.linked_diff = reader

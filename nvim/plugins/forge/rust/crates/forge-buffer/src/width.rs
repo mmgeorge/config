@@ -26,6 +26,9 @@ pub struct WidthProfile {
     pub tabstop: usize,
     #[serde(default)]
     pub variable_tabstop: Vec<usize>,
+    /// Minimum available text width on an indented continuation row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_wrapped_text_width: Option<usize>,
     #[serde(default)]
     pub ambiguous: AmbiguousWidth,
     #[serde(default)]
@@ -57,6 +60,7 @@ impl Default for WidthProfile {
             columns: 80,
             tabstop: 8,
             variable_tabstop: Vec::new(),
+            minimum_wrapped_text_width: None,
             ambiguous: AmbiguousWidth::Single,
             cell_width: Vec::new(),
         }
@@ -249,12 +253,14 @@ impl LayoutWidth<'_> {
                 .expect("validated sample boundary");
             let prefix = &prefix[skip..];
             let indentation_end = prefix.len() - prefix.trim_start().len();
-            let indentation = self.cells(&prefix[..indentation_end], 0)?;
-            let (retained, used, sealed) = self.measure_wrapped_prefix(
-                prefix,
-                rows,
-                indentation.min(self.columns.saturating_sub(20)),
-            )?;
+            let indentation = match self.profile.minimum_wrapped_text_width {
+                Some(minimum) => self
+                    .cells(&prefix[..indentation_end], 0)?
+                    .min(self.columns.saturating_sub(minimum)),
+                None => 0,
+            };
+            let (retained, used, sealed) =
+                self.measure_wrapped_prefix(prefix, rows, indentation)?;
             let stable = sealed && indentation_end < prefix.len();
             if end == length || stable {
                 let end = skip + retained;

@@ -1369,7 +1369,7 @@ async fn lfs_count_page_keeps_both_sides_unknown() {
         assert_eq!(chunks.len(), 1);
         assert_eq!(
             (chunks[0].text.as_str(), chunks[0].capture.as_str()),
-            (" lfs", "Comment")
+            (" lfs", "ForgeMuted")
         );
     }
     assert_eq!(

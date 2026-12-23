@@ -43,6 +43,7 @@ pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> 
             background: false,
             provider_launch_by_provider: Default::default(),
             config_dir: None,
+            source_locations: Default::default(),
             data_root: data_root.to_string_lossy().into_owned(),
             permission_file: None,
             workspace: repository.to_string_lossy().into_owned(),

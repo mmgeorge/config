@@ -85,6 +85,7 @@ local function mock_host(on_request)
           host.emit({ id = request.id, result = { protocol_version = protocol_version,
             provider_registry = host.provider_registry } })
         elseif request.method == "session.initialize" then
+          host.initialize_params = request.params
           host.emit({ id = request.id, result = {} })
         elseif request.method == "host.shutdown" then
           if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
@@ -95,6 +96,30 @@ local function mock_host(on_request)
     }
   end)
   return host
+end
+
+T["session initialization reports plugin source locations"] = function()
+  local client = require("forge.client")
+  local config = require("forge.infra.config").options.harness
+  local catalog = vim.fs.joinpath(vim.fn.tempname(), "catalog")
+  stub(config, "config_dir", catalog)
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  local done, failure
+  client.session_initialize(function(_, err)
+    done, failure = true, err
+  end, { services_only = true })
+  wait_until(function() return done end, "session initialization did not finish")
+  eq(failure, nil)
+
+  local path = debug.getinfo(client.session_initialize, "S").source:sub(2)
+  local editor = vim.fs.dirname(vim.uv.fs_realpath(path) or path)
+  local root = vim.fs.dirname(vim.fs.dirname(editor))
+  eq(host.initialize_params.config_dir, catalog)
+  eq(host.initialize_params.source_locations, {
+    editor_source = editor,
+    forge_rust = vim.fs.joinpath(root, "rust"),
+    documentation = vim.fs.joinpath(root, "contributing", "README.md"),
+  })
 end
 
 T["host startup rejects a missing provider registry"] = function()

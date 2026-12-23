@@ -1055,7 +1055,6 @@ async fn main() -> Result<()> {
                 view,
                 width: WidthProfile::default(),
             },
-            &test.client.sink,
         )
         .await?
         .into_open()?;
@@ -1083,7 +1082,6 @@ async fn main() -> Result<()> {
     // 5. Interleave `session.active.document` (`Sync`) calls while the exchange runs.
     let sync_stop = stop_flag.clone();
     let sync_service = test.client.service.clone();
-    let sync_sink = test.client.sink.clone();
     let sync_session = session_id.clone();
     let sync_doc = document.clone();
     let sync_interval = Duration::from_millis(config.sync_interval_ms.max(1));
@@ -1099,7 +1097,6 @@ async fn main() -> Result<()> {
                         document: sync_doc.clone(),
                         revision,
                     },
-                    &sync_sink,
                 )
                 .await
             {
@@ -1179,7 +1176,6 @@ async fn main() -> Result<()> {
         .document(
             Some(session_id.clone()),
             PresentationRequest::Close { document },
-            &test.client.sink,
         )
         .await;
     test.shutdown().await?;

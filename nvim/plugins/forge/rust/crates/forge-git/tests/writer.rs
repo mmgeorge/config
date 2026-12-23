@@ -4,7 +4,8 @@ use forge_diff::{
 };
 use forge_git::{
     RepositoryPath,
-    mutation::{MutationScope, OperationCompletion},
+    mutation::{MutationScope, OperationCompletion, OperationId},
+    prepared::PreparedWrites,
     repository::RepositoryState,
     store::RepositoryStore,
     test_support::{
@@ -38,6 +39,26 @@ async fn fixture() -> (
         .unwrap();
     let service = GitWriteService::new(Arc::clone(&store));
     (directory, store, repository, service)
+}
+
+#[tokio::test]
+async fn prepared_writes_are_single_use_and_close_releases_reservations() {
+    let (directory, store, _, writer) = fixture().await;
+    let first = PreparedWrites::new("first".into());
+    let other = PreparedWrites::new("other".into());
+    let prepare = || GitWriteAction::CreateBranch { name: "topic".into() };
+    let prepared = first.prepare(&writer, directory.path().to_owned(), prepare()).await.unwrap();
+    assert!(other.take(&prepared.intent).is_none());
+    drop(first.take(&prepared.intent).unwrap());
+    assert!(first.take(&prepared.intent).is_none());
+
+    let pending = first.prepare(&writer, directory.path().to_owned(), prepare()).await.unwrap();
+    let operation = OperationId::from_value(pending.operation_id).unwrap();
+    assert!(store.writes.state(operation).is_some());
+    first.close();
+    assert!(first.take(&pending.intent).is_none());
+    assert!(first.prepare(&writer, directory.path().to_owned(), prepare()).await.is_err());
+    assert!(store.writes.state(operation).is_none());
 }
 
 fn path(name: &str) -> RepositoryPath {

@@ -9,7 +9,6 @@ license.workspace = true
 thiserror = { workspace = true }
 forge-buffer = { workspace = true }
 forge-checks = { workspace = true }
-forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-exchange = { workspace = true }
 forge-markdown = { workspace = true }
@@ -23,5 +22,4 @@ tree-sitter = { workspace = true }
 
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
-forge-plan = { workspace = true }
 forge-test-support = { workspace = true }

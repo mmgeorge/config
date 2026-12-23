@@ -30,7 +30,6 @@ async fn open_transcript(test: &Test) -> Result<DocumentId> {
                 view: ViewId("transcript".into()),
                 width: WidthProfile::default(),
             },
-            &test.client.sink,
         )
         .await?;
     Ok(document)
@@ -48,7 +47,6 @@ async fn transcript_snapshot(
             PresentationRequest::Snapshot {
                 document: document.clone(),
             },
-            &test.client.sink,
         )
         .await?;
     snapshot.into_snapshot()

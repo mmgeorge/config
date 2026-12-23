@@ -443,7 +443,7 @@ pub(crate) fn expand_text_prompt(
         "this destination has no native skill catalog"
     );
     let catalog = crate::settings::SettingsStore::read_only(data_root)?
-        .catalog(providers, workspace, session_id, provider)?;
+        .catalog(workspace, session_id, provider)?;
     expand_skill(
         &catalog.skill,
         &catalog.settings.desired,

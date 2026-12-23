@@ -19,10 +19,6 @@ pub use save::{CommentMutation, CommentSave, CommentSaveAction, CommentSaveOutco
 #[serde(transparent)]
 pub struct CommentId(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CommentOccurrenceId(pub u64);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommentSide {
@@ -74,36 +70,6 @@ pub struct RemoteComment {
     pub body: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OccurrenceKind {
-    Conversation,
-    Inline,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FocusReason {
-    Open,
-    Cursor,
-}
-
-#[derive(Debug)]
-pub struct CommentOccurrence {
-    pub comment: CommentId,
-    pub kind: OccurrenceKind,
-}
-
-#[derive(Debug)]
-pub enum CommentActionTarget {
-    Comment(CommentOccurrenceId),
-    Code(CommentAnchor),
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum CommentBrowserTarget<'store> {
-    Comment(&'store str),
-    Code(&'store CommentAnchor),
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommentRecord {
     pub region: RegionId,
@@ -114,33 +80,21 @@ pub struct CommentRecord {
     pub deleted: bool,
 }
 
-/// Owns comment identity and occurrence focus. Bodies live in the document's shared EditStore.
-/// One reply draft per parent survives occurrence changes and remote refreshes.
+/// Owns comment identity and edit ownership. Bodies live in the document's shared EditStore.
+/// One reply draft per parent survives remote refreshes.
 pub struct CommentStore {
     document: DocumentId,
     target: PullRequestTarget,
     mode: ReviewMode,
     next_comment: u64,
-    next_occurrence: u64,
     comment: BTreeMap<CommentId, CommentRecord>,
     remote: BTreeMap<String, CommentId>,
     region: BTreeMap<RegionId, CommentId>,
-    occurrence: BTreeMap<CommentOccurrenceId, CommentOccurrence>,
     reply: BTreeMap<CommentId, CommentId>,
-    focused: Option<CommentOccurrenceId>,
     pending: BTreeMap<CommentId, PendingCommentSave>,
 }
 
 impl CommentStore {
-    /// Resolves an accepted region to its document-owned numeric comment identity.
-    /// Unadmitted or retired regions return an error without allocating a comment.
-    pub fn identity_for_region(&self, region: &RegionId) -> Result<CommentId> {
-        self.region
-            .get(region)
-            .copied()
-            .context("unknown comment region")
-    }
-
     /// Admits captured bodies of existing published or conversation comments after all validation
     /// and text reservation. Capacity failures preserve existing fields. Draft comments are saved
     /// through draft operations and are never captured here.
@@ -363,13 +317,10 @@ impl CommentStore {
             target,
             mode,
             next_comment: 0,
-            next_occurrence: 0,
             comment: BTreeMap::new(),
             remote: BTreeMap::new(),
             region: BTreeMap::new(),
-            occurrence: BTreeMap::new(),
             reply: BTreeMap::new(),
-            focused: None,
             pending: BTreeMap::new(),
         })
     }
@@ -501,78 +452,6 @@ impl CommentStore {
             self.reply.remove(&parent);
         }
         Ok(())
-    }
-
-    pub fn add_occurrence(
-        &mut self,
-        comment: CommentId,
-        kind: OccurrenceKind,
-    ) -> Result<CommentOccurrenceId> {
-        self.record(comment)?;
-        ensure!(
-            self.next_occurrence < MAX_COUNTER,
-            "comment occurrence identity exhausted"
-        );
-        self.next_occurrence += 1;
-        let id = CommentOccurrenceId(self.next_occurrence);
-        self.occurrence
-            .insert(id, CommentOccurrence { comment, kind });
-        Ok(id)
-    }
-
-    /// Focuses exactly one occurrence. Conversation comments require the explicit open action.
-    pub fn focus(&mut self, occurrence: CommentOccurrenceId, reason: FocusReason) -> Result<()> {
-        let visible = self
-            .occurrence
-            .get(&occurrence)
-            .context("unknown comment occurrence")?;
-        if reason == FocusReason::Cursor {
-            ensure!(
-                visible.kind == OccurrenceKind::Inline
-                    && self.record(visible.comment)?.viewer_did_author,
-                "comment occurrence requires explicit open"
-            );
-        }
-        self.focused = Some(occurrence);
-        Ok(())
-    }
-
-    pub fn focused(&self) -> Option<CommentOccurrenceId> {
-        self.focused
-    }
-
-    pub fn remove_occurrence(&mut self, occurrence: CommentOccurrenceId) -> Result<()> {
-        self.occurrence
-            .remove(&occurrence)
-            .context("unknown comment occurrence")?;
-        if self.focused == Some(occurrence) {
-            self.focused = None;
-        }
-        Ok(())
-    }
-
-    /// Resolves an explicit semantic target. Adjacent source code never inherits a comment URL.
-    pub fn browser_target<'store>(
-        &'store self,
-        target: &'store CommentActionTarget,
-    ) -> Result<Option<CommentBrowserTarget<'store>>> {
-        match target {
-            CommentActionTarget::Code(anchor) => {
-                anchor.validate()?;
-                Ok(Some(CommentBrowserTarget::Code(anchor)))
-            }
-            CommentActionTarget::Comment(occurrence) => {
-                let visible = self
-                    .occurrence
-                    .get(occurrence)
-                    .context("unknown comment occurrence")?;
-                Ok(self
-                    .record(visible.comment)?
-                    .remote
-                    .as_ref()
-                    .map(|remote| CommentBrowserTarget::Comment(remote.url.as_str())))
-            }
-        }
     }
 
     pub(crate) fn recover_identity(

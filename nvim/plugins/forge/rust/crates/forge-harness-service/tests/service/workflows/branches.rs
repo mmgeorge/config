@@ -450,7 +450,6 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
                     document: id.clone(),
                     revision: document.transcript.revision,
                 },
-                &test.client.sink,
             )
             .await?;
         let snapshot = test
@@ -459,7 +458,6 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             .document(
                 Some(child.clone()),
                 PresentationRequest::Snapshot { document: id },
-                &test.client.sink,
             )
             .await?
             .into_snapshot()?;

@@ -169,7 +169,7 @@ pub fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u64)>) {
             prefix: " · ".into(),
             suffix: String::new(),
             width: None,
-            capture: "Normal".into(),
+            capture: "ForgeText".into(),
         });
     }
 }

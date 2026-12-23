@@ -50,6 +50,8 @@ It projects line numbers into the gutter so copying code omits the numbers.
 Excerpts share gap controls and highlighting with diffs. Expanding a gap reveals
 lines from the same source snapshot and preserves the authored message.
 
+The transcript and review renderers share one fold constructor for a single block. Each caller chooses the preview boundary and whether the fold starts closed. The editor applies the resulting range and preserves the reader's selection during deferred updates.
+
 ## Node state and paging
 
 The presentation tracks expansion by node identity. Reflow can change screen rows without losing the selected exchange. A page request addresses an existing node and revision. Obsolete replies cannot attach output to a replacement node. Closing a fold removes its visible descendants while keeping their expansion choices.

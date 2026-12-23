@@ -56,20 +56,15 @@ impl ImportedResource {
     }
 
     /// Reconstruct a provider-independent launch definition without reading native configuration.
-    pub(crate) fn server(&self) -> Result<Option<ServerResource>> {
+    pub(crate) fn into_server(self) -> Option<ServerResource> {
         match self {
             Self::Mcp {
                 id,
                 name,
                 source,
                 definition,
-            } => Ok(Some(ServerResource::imported(
-                id.clone(),
-                name.clone(),
-                source.clone(),
-                *definition.clone(),
-            )?)),
-            Self::Skill { .. } => Ok(None),
+            } => Some(ServerResource::imported(id, name, source, *definition)),
+            Self::Skill { .. } => None,
         }
     }
 }
@@ -679,7 +674,7 @@ mod tests {
         let file = directory.path().join("sources.toml");
         std::fs::write(&file, "[mcp_servers.labels]\ncommand = 'printer'\n")?;
         let preview = NativeImport::read(ImportKind::Mcp, &file, "workspace", directory.path())?;
-        let server = preview.resource[0].server()?.context("missing server")?;
+        let server = preview.resource.into_iter().next().and_then(ImportedResource::into_server).context("missing server")?;
         for (definition, reason) in [
             ("command = 'scanner'", "launch structure changed"),
             ("command = 'printer'\ndisabled_tools = ['stamp']", "disabled_tools"),

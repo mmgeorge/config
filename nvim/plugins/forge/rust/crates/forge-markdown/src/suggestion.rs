@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown, linked_source_fences};
 use forge_buffer::ContractError;
 use forge_buffer::block::{Decoration, TargetRange, TextPosition, TextRange};
-use forge_buffer::identity::TargetId;
+use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::text::BufferText;
 
 /// Fence language, `suggestion`, that introduces a proposed replacement in a
@@ -187,7 +187,7 @@ pub fn project(
                         column: 0,
                     },
                 },
-                capture: "Comment".into(),
+                capture: "ForgeMuted".into(),
                 priority: 80,
             });
             return Ok(());
@@ -208,7 +208,7 @@ pub fn project(
         })
         .unwrap_or("")
         .to_owned();
-    let id = TargetId(format!("{}:suggestion", rendered.block.id.0));
+    let id = target_id(&rendered.block.id);
     let mut region = forge_buffer::region::EmbeddedRegion::default();
     for block in project_edit(&edit, &id)? {
         region.append(block, fence.rows.start, &prefix);
@@ -365,6 +365,11 @@ pub fn remap_rows(
         fence.rows = map(fence.rows.start)..map(fence.rows.end);
     }
     rendered.block.text = rows;
+}
+
+/// Identify the suggestion target owned by a rendered Markdown block.
+pub fn target_id(block: &BlockId) -> TargetId {
+    TargetId(format!("{}:suggestion", block.0))
 }
 
 /// Read `START-END` from a `suggestion` info string.

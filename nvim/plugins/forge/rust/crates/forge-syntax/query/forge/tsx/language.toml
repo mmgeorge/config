@@ -1,4 +1,3 @@
-filetype = "typescriptreact"
 declaration_profile = "typescript"
 rename_profile = "typescript"
 path_separator = "."
