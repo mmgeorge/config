@@ -626,6 +626,9 @@ impl HostInvocation {
             });
         }
         let executor = match record.transport {
+            // Read the current draft under the parent's task permit without copying
+            // authoring authority into the child executor.
+            HostCallTransport::Child if record.call.name == forge_tools::plan::STATUS => &self.executor,
             HostCallTransport::Child => &self.child_executor,
             HostCallTransport::Direct | HostCallTransport::Http => &self.executor,
         };

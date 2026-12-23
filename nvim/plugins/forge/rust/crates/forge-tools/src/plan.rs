@@ -97,7 +97,7 @@ fn complete() -> ControlToolDefinition {
 fn status() -> ControlToolDefinition {
     ControlToolDefinition {
         name: STATUS,
-        description: "Show the plan ID, editable directory, and proposal inventory. Supply plan_id.",
+        description: "Show the plan ID, planning directory and proposal files. Supply plan_id. Children can inspect the plan with ordinary file reads under docs/ and files/.",
         input_schema: input_schema::<Status>(),
     }
 }

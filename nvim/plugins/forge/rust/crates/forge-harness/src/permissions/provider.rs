@@ -296,8 +296,7 @@ impl ProviderPermissionContext {
     }
 
     pub(crate) fn child_tool(&self, name: &str) -> bool {
-        self.host_tools.contains(&name)
-            && (forge_tools::lsp::is_tool(name) || forge_tools::repository::is_tool(name))
+        self.host_tools.contains(&name) && forge_tools::Catalog.allows_child(name)
     }
 
     pub(crate) fn child_sink(

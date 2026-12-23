@@ -95,12 +95,26 @@ fn child_catalog_excludes_mutations_and_parent_controls() {
             lsp: true,
             ..Default::default()
         },
-        |_| true,
+        |_| false,
     );
     assert!(child.iter().any(|tool| tool.name == "repository_status"));
     assert!(child.iter().any(|tool| tool.name == "lsp_definition"));
     assert!(child.iter().all(|tool| tool.name.starts_with("repository_")
         || (tool.name.starts_with("lsp_") && !tool.name.starts_with("lsp_rename_"))));
+}
+
+#[test]
+fn child_plan_access_follows_parent_status_availability() {
+    let registered = Catalog.registration_definitions(false);
+    assert!(registered.iter().any(|tool| tool.name == "plan_status"));
+    let child = Catalog.available(
+        Eligibility {
+            plan_authoring: true,
+            ..Default::default()
+        },
+        |_| true,
+    );
+    assert_eq!(child.iter().map(|tool| tool.name).collect::<Vec<_>>(), ["plan_status"]);
 }
 
 /// The root can only use task operations authorized for this turn.

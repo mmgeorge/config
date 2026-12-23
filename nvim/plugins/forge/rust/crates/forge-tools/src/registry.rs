@@ -53,13 +53,16 @@ pub fn is_read_only(name: &str) -> bool {
 pub struct Catalog;
 
 impl Catalog {
+    /// Identify tools a child can inherit when the parent turn enables them.
+    pub fn allows_child(&self, name: &str) -> bool {
+        name == super::plan::STATUS || super::repository::is_tool(name) || lsp::is_tool(name)
+    }
+
     /// Register a stable superset without granting invocation authority to disabled tools.
     pub fn registration_definitions(&self, root: bool) -> Vec<ControlToolDefinition> {
         Self::definitions(super::plan::Submission::Provider)
             .into_iter()
-            .filter(|definition| {
-                root || definition.name.starts_with("repository_") || lsp::is_tool(definition.name)
-            })
+            .filter(|definition| root || self.allows_child(definition.name))
             .map(super::toolsets::with_requirement)
             .collect()
     }
@@ -98,7 +101,7 @@ impl Catalog {
                 return false;
             }
             if super::plan::is_tool(name) || super::goals::is_tool(name) {
-                return eligibility.root && allows_task(name);
+                return (eligibility.root || self.allows_child(name)) && allows_task(name);
             }
             if session::is_tool(name) || name == super::config::NAME {
                 return eligibility.root && eligibility.session.is_some_and(|enabled| name == super::config::NAME || enabled);
@@ -115,7 +118,7 @@ impl Catalog {
             eligibility.root || (name.starts_with("repository_") && eligibility.repository)
         }).map(|mut definition| {
             if definition.name == super::plan::STATUS && eligibility.plan_authoring {
-                    definition.description = "Show the active plan ID, its planning directory, proposal inventory, and whether authored files differ from the saved submission. Supply plan_id. Read docs/ and files/ with your usual read tools and edit them with your file-editing tool, not virtual plan tools or shell commands.";
+                definition.description = "Show the active plan ID, planning directory, proposal files and changes since submission. Supply plan_id. Read docs/ and files/ with your usual read tools. Main edits them with a file-editing tool, never shell commands.";
             }
             super::toolsets::with_requirement(definition)
         }).collect()
@@ -133,7 +136,7 @@ impl Catalog {
                 if lsp::is_tool(definition.name) {
                     return lsp_tools;
                 }
-                root
+                root || definition.name == super::plan::STATUS
             })
             .map(super::toolsets::with_requirement)
             .collect()
