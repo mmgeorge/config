@@ -8,6 +8,11 @@ pub const COMPLETE: &str = "plan_complete";
 pub const STATUS: &str = "plan_status";
 pub const SUBMIT: &str = "plan_submit";
 
+/// Identify plan operations a child may perform within the parent turn.
+pub fn allows_child(name: &str) -> bool {
+    matches!(name, STATUS | CAPTURE)
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Capture {

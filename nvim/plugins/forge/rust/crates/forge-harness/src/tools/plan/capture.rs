@@ -21,6 +21,7 @@ pub(super) async fn execute(
     use forge_provider_api::permissions::PermissionTarget;
     authorize(
         runtime,
+        invocation.child.as_ref().map(|child| &child.address),
         vec![
             PermissionTarget::Read {
                 path: scope.source_path(path)?.to_string_lossy().into_owned(),
@@ -62,6 +63,7 @@ pub(super) async fn execute(
 /// Authorize the files a planning tool reads or writes under the active invocation.
 pub(super) async fn authorize(
     runtime: &ControlToolRuntime,
+    child: Option<&forge_provider_api::TurnAddress>,
     target_list: Vec<forge_provider_api::permissions::PermissionTarget>,
     reason: &str,
 ) -> ToolResult<()> {
@@ -80,7 +82,13 @@ pub(super) async fn authorize(
             reason: Some(reason.into()),
             target_list,
         };
-        match permissions.authorize(invocation_scope, request).await {
+        let response = match child {
+            Some(address) => permissions
+                .authorize_observed_child(invocation_scope, address, request)
+                .await,
+            None => permissions.authorize(invocation_scope, request).await,
+        };
+        match response {
             PermissionResponse::Allow => {}
             PermissionResponse::Deny { reason } => {
                 return Err(crate::tools::ToolError::Rejected(

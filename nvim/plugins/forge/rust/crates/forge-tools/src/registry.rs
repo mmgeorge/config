@@ -55,7 +55,7 @@ pub struct Catalog;
 impl Catalog {
     /// Identify tools a child can inherit when the parent turn enables them.
     pub fn allows_child(&self, name: &str) -> bool {
-        name == super::plan::STATUS || super::repository::is_tool(name) || lsp::is_tool(name)
+        super::plan::allows_child(name) || super::repository::is_tool(name) || lsp::is_tool(name)
     }
 
     /// Register a stable superset without granting invocation authority to disabled tools.
@@ -101,7 +101,8 @@ impl Catalog {
                 return false;
             }
             if super::plan::is_tool(name) || super::goals::is_tool(name) {
-                return (eligibility.root || self.allows_child(name)) && allows_task(name);
+                return (eligibility.root || (eligibility.plan_authoring && self.allows_child(name)))
+                    && allows_task(name);
             }
             if session::is_tool(name) || name == super::config::NAME {
                 return eligibility.root && eligibility.session.is_some_and(|enabled| name == super::config::NAME || enabled);
@@ -118,7 +119,7 @@ impl Catalog {
             eligibility.root || (name.starts_with("repository_") && eligibility.repository)
         }).map(|mut definition| {
             if definition.name == super::plan::STATUS && eligibility.plan_authoring {
-                definition.description = "Show the active plan ID, planning directory, proposal files and changes since submission. Supply plan_id. Read docs/ and files/ with your usual read tools. Main edits them with a file-editing tool, never shell commands.";
+                definition.description = "Show the active plan ID, planning directory, proposal files and changes since submission. Supply plan_id. Read docs/ and files/ with your usual read tools. For authorized edits, use your file-editing tool, never shell commands.";
             }
             super::toolsets::with_requirement(definition)
         }).collect()
@@ -136,7 +137,7 @@ impl Catalog {
                 if lsp::is_tool(definition.name) {
                     return lsp_tools;
                 }
-                root || definition.name == super::plan::STATUS
+                root || super::plan::allows_child(definition.name)
             })
             .map(super::toolsets::with_requirement)
             .collect()

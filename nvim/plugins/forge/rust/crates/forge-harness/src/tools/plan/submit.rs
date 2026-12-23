@@ -268,6 +268,7 @@ async fn refresh_baselines(
     let remaining = deadline.remaining()?;
     super::capture::authorize(
         runtime,
+        None,
         targets,
         "Show changed workspace sources in the plan submission",
     )

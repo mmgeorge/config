@@ -621,14 +621,16 @@ impl HostInvocation {
         let mut invocation = ControlToolInvocation::from(record.call.clone());
         if let Some(child) = child {
             invocation.child = Some(crate::tools::ChildPublication {
+                address: child.clone(),
                 binding: self.binding.clone(),
                 sink: self.permissions.child_sink(&self.scope, child).ok_or_else(rejected)?,
             });
         }
         let executor = match record.transport {
-            // Read the current draft under the parent's task permit without copying
-            // authoring authority into the child executor.
-            HostCallTransport::Child if record.call.name == forge_tools::plan::STATUS => &self.executor,
+            // Serialize draft operations with Main under the same task permit.
+            HostCallTransport::Child if forge_tools::plan::allows_child(&record.call.name) => {
+                &self.executor
+            }
             HostCallTransport::Child => &self.child_executor,
             HostCallTransport::Direct | HostCallTransport::Http => &self.executor,
         };

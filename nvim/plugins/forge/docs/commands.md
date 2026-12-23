@@ -1980,6 +1980,15 @@ for the selected scope. Main can start checks while children work. A queued or r
 never blocks a new child. If a child changes the files under test, ask Main
 to rerun the affected checks.
 
+During Plan or Implement, Main can give a reviewer the active plan ID.
+Children that inherit `plan_status` can use that ID to find the planning
+directory, check the submitted revision and see which proposals changed.
+They can read `docs/` and `files/` with their usual file tools, subject to
+their role and file permissions. When the turn allows capture, children
+can also use `plan_capture_file` to add an existing file to the draft.
+Forge checks the source read and proposal write and preserves existing
+proposal edits. Main retains submission and completion.
+
 In `/capabilities`, **Main tool isolation** reports who can keep
 tools such as `check_run` and `plan_complete` exclusive to Main. **Native**
 means the provider enforces the restriction. Forge can also enforce it when

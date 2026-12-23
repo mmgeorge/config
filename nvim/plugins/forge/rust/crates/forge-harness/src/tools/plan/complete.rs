@@ -22,6 +22,7 @@ pub(super) async fn execute(
         .join("implementation.md");
     super::capture::authorize(
         runtime,
+        None,
         vec![forge_provider_api::permissions::PermissionTarget::Read {
             path: path.display().to_string(),
         }],

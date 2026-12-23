@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Represents one provider callback into a Harness control tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ControlToolInvocation {
-    /// A native child publishes physical edits to its original binding, even
-    /// when the callback waiter has already gone away.
+    /// Authenticated child identity for file permissions and edit publication.
     #[serde(skip)]
     pub(crate) child: Option<ChildPublication>,
     /// Authenticated adapter identity; untrusted argument decoding cannot populate it.
@@ -24,6 +23,7 @@ pub struct ControlToolInvocation {
 
 #[derive(Clone)]
 pub(crate) struct ChildPublication {
+    pub address: forge_provider_api::TurnAddress,
     pub binding: forge_provider_api::BindingId,
     pub sink: crate::provider::HarnessEventSink,
 }

@@ -83,7 +83,7 @@ fn plan_completion_accepts_no_arguments() {
     assert_eq!(error.violation[0].path, "<arguments>");
 }
 
-/// Verify that every definition has one name and that read-only children see only their scoped tools.
+/// Without a plan, read-only children see only repository and LSP tools.
 #[test]
 fn child_catalog_excludes_mutations_and_parent_controls() {
     let all = Catalog.definition_list();
@@ -95,7 +95,7 @@ fn child_catalog_excludes_mutations_and_parent_controls() {
             lsp: true,
             ..Default::default()
         },
-        |_| false,
+        |_| true,
     );
     assert!(child.iter().any(|tool| tool.name == "repository_status"));
     assert!(child.iter().any(|tool| tool.name == "lsp_definition"));
@@ -104,9 +104,11 @@ fn child_catalog_excludes_mutations_and_parent_controls() {
 }
 
 #[test]
-fn child_plan_access_follows_parent_status_availability() {
+fn child_plan_access_follows_parent_draft_permissions() {
     let registered = Catalog.registration_definitions(false);
-    assert!(registered.iter().any(|tool| tool.name == "plan_status"));
+    for name in ["plan_status", "plan_capture_file"] {
+        assert!(registered.iter().any(|tool| tool.name == name));
+    }
     let child = Catalog.available(
         Eligibility {
             plan_authoring: true,
@@ -114,7 +116,22 @@ fn child_plan_access_follows_parent_status_availability() {
         },
         |_| true,
     );
-    assert_eq!(child.iter().map(|tool| tool.name).collect::<Vec<_>>(), ["plan_status"]);
+    assert_eq!(
+        child.iter().map(|tool| tool.name).collect::<Vec<_>>(),
+        ["plan_status", "plan_capture_file"]
+    );
+    let discussion = Catalog.available(
+        Eligibility {
+            discussion: true,
+            plan_authoring: true,
+            ..Default::default()
+        },
+        |_| true,
+    );
+    assert_eq!(
+        discussion.iter().map(|tool| tool.name).collect::<Vec<_>>(),
+        ["plan_status"]
+    );
 }
 
 /// The root can only use task operations authorized for this turn.

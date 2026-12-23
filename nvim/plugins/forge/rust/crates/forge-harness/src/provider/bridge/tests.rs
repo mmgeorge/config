@@ -763,7 +763,6 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 .before_observed_child(&original_scope, &child_address)
                 .await?;
             assert!(context.child_tool("lsp_references"));
-            assert!(context.child_tool("plan_status"));
             let request = |name: &str| PermissionRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 provider: provider.descriptor().kind.clone(),
@@ -771,7 +770,15 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 reason: None,
                 target_list: vec![PermissionTarget::HostTool { name: name.into() }],
             };
-            for name in ["check_run", "goal_complete", "plan_capture_file", "plan_submit", "plan_complete"] {
+            for name in ["plan_status", "plan_capture_file"] {
+                assert!(matches!(
+                    context
+                        .authorize_observed_child(&original_scope, &child_address, request(name))
+                        .await,
+                    PermissionResponse::Allow
+                ));
+            }
+            for name in ["check_run", "goal_complete", "plan_submit", "plan_complete"] {
                 assert!(matches!(
                     context
                         .authorize_observed_child(&original_scope, &child_address, request(name))
@@ -785,7 +792,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                     .authorize_observed_child(
                         &original_scope,
                         &child_address,
-                        request("lsp_references")
+                        request("plan_status")
                     )
                     .await,
                 PermissionResponse::Cancelled
