@@ -130,15 +130,6 @@ enum CatalogConfiguration {
     },
 }
 
-impl Catalog {
-    pub(crate) fn error(&self) -> Option<&str> {
-        match &self.configuration {
-            CatalogConfiguration::Ready { .. } => None,
-            CatalogConfiguration::Invalid { error, .. } => Some(error),
-        }
-    }
-}
-
 enum DefinitionEdit {
     Replace {
         request: ConfigureChecks,
@@ -562,25 +553,15 @@ impl CheckToolScope {
                     )
                     .await?;
                 }
-                let request = RunRequest::from(invocation);
-                let retained_request = request.clone();
-                let run = self.runner.prepare_request_at(
+                let retained_request = RunRequest::from(invocation.clone());
+                let run = self.runner.prepare_invocation(
+                    workspace.as_deref().unwrap_or(&self.runner.workspace),
                     self.runner.executor(self.scope.exchange_id.as_str())?,
-                    request,
+                    invocation,
                     self.task_id.clone(),
                     self.shell,
-                    "Agent requested".into(),
-                    workspace.as_deref(),
                 )?;
-                let run = self.runner.resolve(run).await?;
-                ensure!(
-                    run.commands
-                        .iter()
-                        .filter(|command| command.selected)
-                        .count()
-                        == 1,
-                    "an explicit invocation must select exactly one check"
-                );
+
                 if let Some(workspace) = &workspace {
                     self.review_external_run(workspace, &run).await?;
                 }
@@ -1140,72 +1121,6 @@ impl CheckSupervisor {
         self.catalog(task_id)
     }
 
-    pub(crate) fn prepare_request(
-        &self,
-        owner: crate::session::updates::TimelineOwner,
-        request: RunRequest,
-        task_id: Option<String>,
-        shell: CheckShell,
-        trigger: String,
-    ) -> Result<super::model::PreparedCheckRun> {
-        self.prepare_request_at(owner, request, task_id, shell, trigger, None)
-    }
-
-    /// Prepare a tool invocation against its target without rebinding the session owner.
-    fn prepare_request_at(
-        &self,
-        owner: crate::session::updates::TimelineOwner,
-        request: RunRequest,
-        task_id: Option<String>,
-        shell: CheckShell,
-        trigger: String,
-        workspace: Option<&Path>,
-    ) -> Result<super::model::PreparedCheckRun> {
-        let workspace = workspace.unwrap_or(&self.workspace);
-        let mut snapshot = super::load_effective(workspace, &self.data_root)?;
-        if snapshot.explicit.is_some() {
-            return self.prepare_selection(
-                workspace,
-                snapshot,
-                super::CheckAdmission {
-                    owner,
-                    request,
-                    overrides: BTreeMap::new(),
-                    task_overrides: CheckOverrides::default(),
-                    inventory: super::ChangeInventory::Untracked,
-                    shell,
-                    trigger,
-                    task_id,
-                    revision: 0,
-                },
-                false,
-            );
-        }
-        let overrides = self.overrides(task_id.as_deref())?;
-        for definition in &mut snapshot.config.definitions {
-            if let Some(auto) = overrides.auto.get(&definition.id) {
-                definition.auto = *auto;
-            }
-            if let Some(scope) = overrides.scopes.get(&definition.id) {
-                definition.scope = *scope;
-            }
-        }
-        self.prepare(
-            snapshot,
-            super::CheckAdmission {
-                owner,
-                request,
-                overrides: overrides.enabled.clone(),
-                task_overrides: overrides,
-                inventory: super::ChangeInventory::Untracked,
-                shell,
-                trigger,
-                task_id,
-                revision: 0,
-            },
-        )
-    }
-
     pub(super) async fn configure_with_authority(
         &self,
         owner: crate::session::updates::TimelineOwner,
@@ -1462,22 +1377,15 @@ impl CheckSupervisor {
         }
         drop(config_lock);
         let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
-        let mut run = self.prepare(
+        let mut run = self.new_run(
+            &self.workspace,
+            owner,
             snapshot,
-            super::CheckAdmission {
-                owner,
-                request: Default::default(),
-                overrides: BTreeMap::new(),
-                task_overrides: Default::default(),
-                inventory: super::ChangeInventory::Known(Vec::new()),
-                shell: CheckShell::default(),
-                trigger: "Configuration saved".into(),
-                task_id: None,
-                revision: 0,
-            },
+            None,
+            CheckShell::default(),
+            "Configuration saved".into(),
         )?;
-        run.commands.clear();
-        run.lifecycle.clear();
+
         run.state = super::CheckState::Skipped;
         run.completed_at_ms = Some(super::supervisor::now_ms());
         run.record(

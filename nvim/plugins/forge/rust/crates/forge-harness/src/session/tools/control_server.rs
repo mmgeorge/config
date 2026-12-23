@@ -1,5 +1,5 @@
 use super::ControlToolDefinition;
-use super::control_session::{ControlEndpoint, ControlReply};
+use super::control_endpoint::{ControlEndpoint, ControlReply};
 use crate::error::{Context, Result, ensure};
 use crate::session::tools::mcp::{CallResult, Empty, Initialization, RequestId, Response};
 use forge_provider_api::control::{ToolCall, ToolCallId, ToolOutcome};

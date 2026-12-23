@@ -82,7 +82,7 @@ impl ToolRequest {
         self.arguments.as_ref()
     }
 
-    /// Validate the advertised schema without applying legacy completion semantics.
+    /// Validate this call against its advertised schema.
     pub fn validate(&self) -> Result<(), ArgumentError> {
         let name = self.name();
         let arguments = self.arguments.as_ref();

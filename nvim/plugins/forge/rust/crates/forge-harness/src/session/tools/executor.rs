@@ -176,12 +176,6 @@ impl ControlToolExecutor {
         self.cancelled.send_replace(true);
     }
 
-    /// Cancels and collects all admitted calls before the provider releases its turn.
-    pub(crate) async fn close(&self) {
-        self.cancel();
-        self.finish().await;
-    }
-
     /// Close admission and collect published effects without cancelling admitted tool work.
     pub(crate) async fn finish(&self) {
         self.admission

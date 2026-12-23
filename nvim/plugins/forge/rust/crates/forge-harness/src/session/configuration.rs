@@ -166,21 +166,10 @@ fn commit_configuration(
                 .get(&session.workspace, &session.id, &session.provider)
                 .map_err(ConfigurationCommitError::Settings)?
                 .desired;
-            if !effective.automatic_checks_enabled() {
-                services
-                    .observer
-                    .completion_queue
-                    .finish()
-                    .map_err(ConfigurationCommitError::CheckPolicy)?;
-            }
             Ok(ConfigurationOutcome::CheckPreferences {
                 check_timing: effective.check_timing.unwrap_or_default(),
                 automatic_checks: effective.automatic_checks_enabled(),
-                checks_deferred: services
-                    .observer
-                    .completion_queue
-                    .deferred()
-                    .map_err(ConfigurationCommitError::CheckPolicy)?,
+                checks_deferred: false,
             })
         }
     }

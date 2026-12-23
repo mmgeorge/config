@@ -1,4 +1,4 @@
-use super::{ControlToolInvocation, apply_invocation};
+use super::ControlToolInvocation;
 use crate::session::planning::{PlanDocument, PlanState};
 use crate::session::provider::{PromptMode, ProviderCompletion};
 use crate::session::tools::ToolResult as Result;
@@ -364,13 +364,6 @@ impl ControlToolRuntime {
         mut invocation: ControlToolInvocation,
     ) -> Result<ControlToolResult> {
         self.ensure_submission_active()?;
-        if self.context.plan_authoring.is_some() {
-            crate::session::tools::error::ensure!(
-                !matches!(invocation.request.name(), "plan_read" | "plan_edit"),
-                "{}",
-                forge_tools::toolsets::unavailable_reason(invocation.request.name())
-            );
-        }
         self.context.task_permit = self.context.current_task_permit()?;
         if let Some(authority) = self.context.task_authority() {
             authority.validate_scope()?;
@@ -409,11 +402,9 @@ impl ControlToolRuntime {
                 authority.admit_mutation()?;
             }
             super::validate_arguments(&invocation)?;
-            return super::questions::execute(self, invocation, ProviderCompletion::default())
-                .await;
+            return super::questions::execute(self, invocation).await;
         }
-        let mut output = ProviderCompletion::default();
-        apply_invocation(&invocation, &mut output)?;
+        super::validate_arguments(&invocation)?;
         invocation.admit_turn_control(
             self.context.task_controller.as_deref(),
             self.context.task_permit.as_ref(),
@@ -459,17 +450,17 @@ impl ControlToolRuntime {
                     .plan_authoring
                     .as_ref()
                     .map(|scope| scope.analysis());
-                let work = super::plan::execute(self, invocation, output);
+                let work = super::plan::execute(self, invocation);
                 match cache {
                     Some(cache) => cache.scope(work).await,
                     None => work.await,
                 }
             }
             name if super::questions::is_tool(name) => {
-                super::questions::execute(self, invocation, output).await
+                super::questions::execute(self, invocation).await
             }
             name if super::goals::is_tool(name) => {
-                super::goals::execute(self, invocation, output).await
+                super::goals::execute(self, invocation).await
             }
             name if super::checks::is_tool(name) => super::checks::execute(self, invocation).await,
             name if super::lsp::is_tool(name) => super::lsp::execute(self, invocation).await,
@@ -477,9 +468,9 @@ impl ControlToolRuntime {
                 super::session::execute(self, invocation).await
             }
             name if super::origin::is_tool(name) => {
-                super::origin::execute(self, invocation, output).await
+                super::origin::execute(self, invocation).await
             }
-            super::config::NAME => super::config::execute(self, invocation, output).await,
+            super::config::NAME => super::config::execute(self, invocation).await,
             forge_tools::report::CREATE => super::report::execute(self, invocation).await,
             name => crate::session::tools::error::bail!("unknown Harness control tool: {name}"),
         }

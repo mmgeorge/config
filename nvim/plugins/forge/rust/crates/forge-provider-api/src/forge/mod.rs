@@ -30,7 +30,7 @@ pub use standing::{
     REJECT_ALL_GUIDANCE, ReadAccess, Task, Toolset, WriteAccess,
 };
 pub use turn::{
-    AgentMessage, AgentResult, AgentTask, AnswerValue, CheckFailure, CheckRepair, Notice,
+    AgentMessage, AgentResult, AgentTask, AnswerValue, Notice,
     PendingPlanReview, PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanFeedback,
     PlanReview, PlanTestScope, QuestionOption, RecordedAnswer, ResolvedQuestions, ReviewFeedback,
     SessionMessage, StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSide,

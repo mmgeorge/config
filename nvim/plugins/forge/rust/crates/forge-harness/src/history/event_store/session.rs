@@ -6,7 +6,7 @@ use crate::{
     session::provider::ServiceTier,
     session::tasks::Task,
     session::{
-        AccessPolicy, ApprovalMode, AutoCompaction, CheckShell, HarnessSession, InputTimeout,
+        AccessPolicy, ApprovalMode, CheckShell, HarnessSession, InputTimeout,
         PlanExecutor, SessionPurpose,
     },
     settings::{PortableSettings, SettingsApplication},
@@ -82,7 +82,6 @@ pub(crate) struct SessionSettings {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AppliedSessionSettings {
-    auto_compaction: AutoCompaction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     git_checkpoints_disabled: bool,
     model: String,
@@ -91,7 +90,6 @@ pub(crate) struct AppliedSessionSettings {
     resolved_model: Option<String>,
     effort: String,
     plan_executor: PlanExecutor,
-    plan_compact: bool,
     approval_timeout: InputTimeout,
     tool_timeout: InputTimeout,
     context_window: Option<String>,
@@ -116,7 +114,6 @@ impl From<&HarnessSession> for SessionSettings {
 impl From<&HarnessSession> for AppliedSessionSettings {
     fn from(session: &HarnessSession) -> Self {
         Self {
-            auto_compaction: session.auto_compaction.clone(),
             git_checkpoints_disabled: session.git_checkpoints_disabled,
             model: session.model.clone(),
             model_label: session.model_label.clone(),
@@ -124,7 +121,6 @@ impl From<&HarnessSession> for AppliedSessionSettings {
             resolved_model: session.resolved_model.clone(),
             effort: session.effort.clone(),
             plan_executor: session.plan_executor.clone(),
-            plan_compact: session.plan_compact,
             approval_timeout: session.approval_timeout,
             tool_timeout: session.tool_timeout,
             context_window: session.context_window.clone(),
@@ -168,7 +164,6 @@ impl SessionProjection for SessionRow {
             parent,
             source_turn_id,
             provider_resume_json: None,
-            auto_compaction_attempt_turn_id: None,
             task: session.active_task.clone(),
             provider: session.provider.clone(),
             provider_thread_id: session.provider_session_id.clone(),
@@ -192,7 +187,6 @@ impl SessionProjection for SessionRow {
         let aside = inherited.aside;
         let background = inherited.background;
         let AppliedSessionSettings {
-            auto_compaction,
             git_checkpoints_disabled,
             model,
             model_label,
@@ -200,7 +194,6 @@ impl SessionProjection for SessionRow {
             resolved_model,
             effort,
             plan_executor,
-            plan_compact,
             approval_timeout,
             tool_timeout,
             context_window,
@@ -214,7 +207,6 @@ impl SessionProjection for SessionRow {
         let SessionObservations {
             lease_owner,
             provider_checkpoint_id,
-            last_compaction_turn,
         } = observations;
         HarnessSession {
             aside,
@@ -228,14 +220,12 @@ impl SessionProjection for SessionRow {
             provider: self.provider,
             provider_session_id: self.provider_thread_id,
             provider_checkpoint_id,
-            auto_compaction,
             model,
             model_label,
             provider_label,
             resolved_model,
             effort,
             plan_executor,
-            plan_compact,
             approval_timeout,
             tool_timeout,
             context_window,
@@ -250,7 +240,6 @@ impl SessionProjection for SessionRow {
             updated_at_ms: self.updated_at_ms,
             lease_owner,
             context_usage: None,
-            last_compaction_turn,
         }
     }
 }

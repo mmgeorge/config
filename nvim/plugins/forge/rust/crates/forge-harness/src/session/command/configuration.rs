@@ -274,12 +274,6 @@ pub enum ConfigurationRejection {
     /// The normalized capability or selected model does not support the requested tier.
     #[error("the selected service tier is unavailable")]
     ServiceTierUnavailable,
-    /// Native compaction is absent from the normalized capability contract.
-    #[error("context compaction is unavailable for this session")]
-    CompactionUnavailable,
-    /// A threshold is incompatible with the currently reported context capacity.
-    #[error("the compaction policy is invalid for the current context capacity")]
-    CompactionPolicyInvalid,
     /// The requested plan executor cannot be resolved from supported execution choices.
     #[error("the selected plan executor configuration is unavailable")]
     PlanExecutorUnavailable,
@@ -363,8 +357,6 @@ impl ConfigurationRejection {
             Self::EffortUnavailable => "configuration_effort_unavailable",
             Self::ContextWindowUnavailable => "configuration_context_window_unavailable",
             Self::ServiceTierUnavailable => "configuration_service_tier_unavailable",
-            Self::CompactionUnavailable => "configuration_compaction_unavailable",
-            Self::CompactionPolicyInvalid => "configuration_compaction_policy_invalid",
             Self::PlanExecutorUnavailable => "configuration_plan_executor_unavailable",
             Self::SettingsChanged => "configuration_settings_changed",
             Self::AccessPolicyInvalid => "configuration_access_policy_invalid",

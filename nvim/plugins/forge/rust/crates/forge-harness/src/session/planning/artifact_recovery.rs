@@ -136,55 +136,6 @@ pub(crate) fn remove_unreachable_submitted_revision(
 }
 
 impl PlanFileStore {
-    /// Journal a live working edit until the matching plan metadata commits.
-    pub(crate) fn write_working_mutation_guarded(
-        &self,
-        prior: &PlanRecord,
-        expected: &PlanDocument,
-        target: &PlanDocument,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            expected.plan_id == prior.id && target.plan_id == prior.id,
-            "working document plan id mismatch"
-        );
-        crate::error::ensure!(
-            expected.version == prior.document_version,
-            "working document metadata changed before mutation"
-        );
-        self.review_cache.validate(target, false)?;
-        let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        self.reconcile_artifact_locked(prior)?;
-        crate::error::ensure!(
-            self.read_working_document(&prior.session_id, &prior.id)? == *expected,
-            WorkingDocumentChanged
-        );
-        // Working drafts may be incomplete; preserve the original JSON-only edit contract.
-        let directory = self.plan_dir(&prior.session_id, &prior.id);
-        let json_path = directory.join("working.json");
-        let journal = ArtifactJournal {
-            prior: prior.clone(),
-            target: None,
-            files: vec![ArtifactImage {
-                path: ArtifactPath::Working {
-                    extension: "json".into(),
-                },
-                prior: Some(fs::read(json_path)?),
-                target: crate::session::planning::codec::to_vec_pretty(target)?,
-            }],
-        };
-        let journal_path = directory.join("artifact-recovery.json");
-        write_json_atomically(&journal_path, &journal)?;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(journal_path)?
-            .sync_all()?;
-        self.apply_artifact_images(&directory, &journal, true)
-    }
-
     /// Restore a selected accepted revision while retaining rollback evidence until the domain commit.
     pub(crate) fn restore_revision_guarded(
         &self,

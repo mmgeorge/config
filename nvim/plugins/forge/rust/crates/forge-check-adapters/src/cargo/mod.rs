@@ -3,95 +3,37 @@
 pub(crate) mod message;
 
 use crate::{
-    AdapterContext, AdapterError, BuildAdapter, CargoOptions, CheckAdapter, LintAdapter,
-    OutputFormat, PathSelection, ProcessSpec, RunExit, TypeCheckAdapter,
-    events::{DiagnosticEvent, DiagnosticSink, TestPhase},
+    AdapterContext, AdapterError, CargoOptions, OutputFormat, ProcessSpec, RunExit,
+    events::{DiagnosticCategory, DiagnosticEvent, DiagnosticSink, TestPhase},
 };
 use forge_checks::explicit::Operation;
 use message::CargoMessage;
 use std::path::Path;
 
 /// Bind each Cargo command to its validated scope and policy.
-pub(super) enum CargoAdapter {
+pub enum CargoAdapter {
     Build(CargoOptions),
     Check(CargoOptions),
     Clippy(CargoOptions),
 }
 
-impl CheckAdapter for CargoAdapter {
-    /// Get the key used in the adapter catalog.
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Build(_) => "rust_build",
-            Self::Check(_) => "rust_check",
-            Self::Clippy(_) => "rust_clippy",
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl BuildAdapter for CargoAdapter {
-    /// Build the selected Cargo targets and retain their outputs.
-    async fn build(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut DiagnosticSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, Operation::Run).await
-    }
-}
-
-#[async_trait::async_trait]
-impl TypeCheckAdapter for CargoAdapter {
-    /// Check the selected crates without linking.
-    async fn typecheck(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut DiagnosticSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, Operation::Check).await
-    }
-}
-
-#[async_trait::async_trait]
-impl LintAdapter for CargoAdapter {
-    /// Run Clippy without applying fixes.
-    async fn lint(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut DiagnosticSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, Operation::Check).await
-    }
-
-    async fn fix(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut DiagnosticSink,
-    ) -> Result<RunExit, AdapterError> {
-        if !matches!(self, Self::Clippy(_)) {
-            return Err(AdapterError::Unsupported("fix requires Clippy".into()));
-        }
-        self.run(context, selection, events, Operation::Fix).await
-    }
-}
-
 impl CargoAdapter {
+    /// Get the diagnostic category that determines which records the runner can emit.
+    pub fn category(&self) -> DiagnosticCategory {
+        match self {
+            Self::Build(_) => DiagnosticCategory::Build,
+            Self::Check(_) => DiagnosticCategory::TypeCheck,
+            Self::Clippy(_) => DiagnosticCategory::Lint,
+        }
+    }
+
     /// Stream compilation progress and collect the process even on protocol failures.
-    async fn run(
+    pub async fn run(
         &self,
         context: &AdapterContext<'_>,
-        selection: &PathSelection,
         events: &mut DiagnosticSink,
         operation: Operation,
     ) -> Result<RunExit, AdapterError> {
-        if !selection.paths.is_empty() {
-            return Err(AdapterError::Unsupported("Cargo file selection".into()));
-        }
         let (command, options, phase) = match self {
             Self::Build(options) => ("build", options, TestPhase::Build),
             Self::Check(options) => ("check", options, TestPhase::Check),

@@ -2,19 +2,12 @@ use crate::error::{Context, Result};
 pub use forge_plan::audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use forge_plan::calls::{CallKind, FunctionBehavior, FunctionBody};
 pub use forge_plan::design::{CapturedSourceChanged, PlanSourceDrift};
-pub use forge_plan::design::{
-    DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations,
-};
+pub use forge_plan::design::{DeclarationDesign, DeclarationFile, ParsedDeclarations};
 pub use forge_plan::design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use forge_plan::design_document::DesignWalkthroughComment;
 pub use forge_plan::design_document::PlanTestScope;
 pub use forge_plan::deviation::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
 pub use forge_plan::document::*;
-pub use forge_plan::edit::{
-    PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
-    PlanResourceDelete, PlanResourceRename, PlanResourceSet, PlanSemanticRename, apply_plan_edit,
-    apply_plan_mutation,
-};
 pub use forge_plan::graph::{PlanGraph, ResolvedPlanEntity};
 pub use forge_plan::resolution::{
     PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
@@ -31,12 +24,11 @@ pub use forge_plan::{
     PlanQuestionResolution, PlanQuestionResolutionKind, PlanQuestionResponse, PlanQuestionSet,
     PlanQuestionWithdrawal, PlanReviewReferenceKind, PlanReviewTarget, PlanSection,
     ReviewDiffExcerpt, SubmissionWarnings, VerificationReport, VerificationStatus, calls,
-    conformance, design, design_artifact, digest, document, edit, references, resolution_deadline,
+    conformance, design, design_artifact, digest, document, references, resolution_deadline,
     test_selection,
 };
 pub use forge_plan::{PlanTestChange, PlanTestFile, PlanTestSelection, validate_plan_tests};
 use serde::{Deserialize, Serialize};
-pub(crate) use workspace_design::PlanWorkspace;
 pub use workspace_design::{validate_workspace_references, workspace_source};
 
 use forge_plan_review::review_annotation::AnnotationSession;
@@ -754,23 +746,6 @@ impl PlanFileStore {
         Ok(document)
     }
 
-    /// Apply one atomic semantic edit to the structurally valid working draft.
-    pub fn edit_working_document(
-        &self,
-        session_id: &str,
-        request: PlanEditRequest,
-    ) -> Result<PlanEditResult> {
-        let document = self.read_working_document(session_id, &request.plan_id)?;
-        let result = apply_plan_edit(&document, request)?;
-        self.write_working_document_if_unchanged(
-            session_id,
-            &result.plan_id,
-            &document,
-            &result.document,
-        )?;
-        Ok(result)
-    }
-
     /// Rename from the exact canonical document captured by the owner command.
     pub(crate) fn rename_symbol_from_document(
         &self,
@@ -798,17 +773,16 @@ impl PlanFileStore {
         session_id: &str,
         document: &PlanDocument,
         entity_name: &str,
-        new_name: String,
-    ) -> Result<PlanEditResult> {
+        new_name: &str,
+    ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let plan_id = &document.plan_id;
-        let result = edit::rename_added_entity(document, entity_name, new_name)?;
-        let rendered = self.render_review(&result.document)?;
+        let renamed = forge_plan::edit::rename_added_entity(document, entity_name, new_name)?;
+        let rendered = self.render_review(&renamed)?;
         self.persist_review_draft_if_unchanged(
             session_id,
             document,
-            PlanReviewRevision::new(plan_id, result.document.clone(), rendered)?,
-        )?;
-        Ok(result)
+            PlanReviewRevision::new(plan_id, renamed, rendered)?,
+        )
     }
 
     /// Freeze one submitted JSON revision together with its exact rendered projection.
@@ -827,27 +801,6 @@ impl PlanFileStore {
             expected_version,
             &document,
             document.clone(),
-        )
-    }
-
-    /// Freeze one externally validated document without re-reading stale derived state.
-    #[cfg(test)]
-    pub fn submit_validated_document_revision(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        expected_version: u64,
-        document: PlanDocument,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let current = self.read_working_document(session_id, plan_id)?;
-        self.submit_validated_document_revision_if_unchanged(
-            session_id,
-            plan_id,
-            revision,
-            expected_version,
-            &current,
-            document,
         )
     }
 

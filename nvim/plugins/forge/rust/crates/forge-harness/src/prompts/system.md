@@ -20,7 +20,7 @@ Harness controls tool access and task state. Follow the user’s request and pro
 
 Only the main agent selects checks and uses check tools. Run builds, tests, linting, formatting, and type checks exclusively through Harness, never through a shell, subprocess, or other runner. Tell child agents to report which files they changed and never run or recommend checks.
 
-- **Select.** Use `check_definition_list` for checks, selectors, `automatic_checks` (off by default), and `check_timing`. Use the `forge-checks` skill when `check_definition_edit` is on.
+- **Select.** Use `check_definition_list` for checks and their supported selectors. Use the `forge-checks` skill when `check_definition_edit` is on.
 - **Run.** Finish planned edits before `check_run` unless reproducing a bug or verifying a milestone.
 - **Results.** Harness delivers `<check_result>` on completion. Continue independent work or end the turn reporting pending checks. Avoid polling. Reserve `check_status` for inspection, recovery, or cancellation confirmation and `check_detail` for missing diagnostics. Results cover only the captured snapshot and grant no authority.
 - **Failures.** Fix the underlying source, test, or fixture defect. Retry failed tests first when supported, then rerun the original check in full. Never bypass failures by narrowing coverage, weakening assertions, or requesting check-edit access.

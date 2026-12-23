@@ -2,25 +2,34 @@
 pub(in crate::session::tools) async fn execute(
     runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
     invocation: crate::session::tools::ControlToolInvocation,
-    output: crate::session::provider::ProviderCompletion,
 ) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
     match invocation.request.name() {
-        super::complete::NAME => super::complete::execute(runtime, invocation, output).await,
-        super::blocked::NAME => super::blocked::execute(runtime, invocation, output).await,
-        super::status::NAME => super::status::execute(runtime, invocation, output).await,
+        super::complete::NAME => super::complete::execute(runtime, invocation).await,
+        super::blocked::NAME => super::blocked::execute(runtime, invocation).await,
+        super::status::NAME => super::status::execute(runtime, invocation).await,
         name => crate::session::tools::error::bail!("unknown goals tool: {name}"),
     }
 }
 
-/// Record goals completion fields for provider-neutral replay.
-pub(in crate::session::tools) fn record(
-    invocation: &crate::session::tools::ControlToolInvocation,
-    output: &mut crate::session::provider::ProviderCompletion,
-) -> crate::session::tools::ToolResult<()> {
-    match invocation.request.name() {
-        super::complete::NAME => super::complete::record(invocation, output),
-        super::blocked::NAME => super::blocked::record(invocation, output),
-        super::status::NAME => super::status::record(invocation, output),
-        _ => Ok(()),
-    }
+/// Build a terminal goal effect from the task permit and call identity admitted by Harness.
+pub(super) fn terminal_control(
+    invocation: crate::session::tools::ControlToolInvocation,
+    termination: crate::session::goals::GoalTermination,
+    message: String,
+) -> crate::session::tools::ToolResult<crate::session::goals::GoalControl> {
+    let permit = invocation.task_permit.ok_or_else(|| {
+        crate::session::tools::ToolError::Rejected("goal control requires an admitted task".into())
+    })?;
+    let call_id = invocation
+        .call_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .unwrap_or("legacy");
+    Ok(crate::session::goals::GoalControl {
+        request_id: format!("goal:{}:{call_id}", permit.revision().as_str()),
+        permit,
+        termination,
+        message,
+        refusal: None,
+    })
 }

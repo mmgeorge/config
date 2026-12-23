@@ -469,11 +469,6 @@ impl ExchangeMetrics {
         self.blocker.contains("agent_wait")
     }
 
-    /// Capture the predecessor of an addressed child-wait edit.
-    pub fn agent_wait_state(&self) -> WaitBlockerState {
-        self.wait_blocker_state("agent_wait")
-    }
-
     /// Capture the membership and scalar occupancy preceding one blocker edit.
     pub fn wait_blocker_state(&self, id: &str) -> WaitBlockerState {
         WaitBlockerState {

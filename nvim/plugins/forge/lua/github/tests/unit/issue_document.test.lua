@@ -10,8 +10,15 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-T["issue_document"] = function()
+local function issue_host()
   local host = mock_client.new()
+  host:defer("text.initialize")
+  host:defer("text.harper.settings")
+  return host
+end
+
+T["issue_document"] = function()
+  local host = issue_host()
   host:defer("markdown.source_style")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   stub(require("github.issue_index"), "after_save", function() end)
@@ -179,7 +186,7 @@ T["issue_document"] = function()
 end
 
 T["issue_rebind"] = function()
-  local host = mock_client.new()
+  local host = issue_host()
   host:defer("markdown.source_style")
   local adapter = require("github.issue_document")
   local editable = require("forge.editable")
@@ -328,7 +335,7 @@ end
 --- reveal, opens its window with `conceallevel=2` and an empty `concealcursor`,
 --- and releases the attachment on rebind and close.
 T["issue_description_renders_markdown_with_cursor_reveal"] = function()
-  local host = mock_client.new()
+  local host = issue_host()
   vim.o.columns = 120
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local markdown = require("forge.description_markdown")

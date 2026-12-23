@@ -122,8 +122,6 @@ pub enum HarnessError {
     TimelineError(#[source] Box<forge_timeline::TimelineError>),
     TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
     ForegroundFailureContext(#[source] Box<crate::session::state::ForegroundFailureContext>),
-    CheckFailure(#[from] crate::session::checks::failure::CheckFailure),
-    CommandTimeout(#[from] crate::session::checks::CommandTimeout),
     TuiTestDisabled(#[from] crate::session::provider::approval::TuiTestDisabled),
 }
 
@@ -225,8 +223,6 @@ impl std::fmt::Display for HarnessError {
             Self::TimelineError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::TranscriptError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ForegroundFailureContext(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CheckFailure(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::CommandTimeout(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::TuiTestDisabled(cause) => std::fmt::Display::fmt(cause, formatter),
         }
     }

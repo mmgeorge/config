@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use forge_protocol::outbound::MessageSender;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::super::command::{CommandId, InputId};
@@ -13,10 +13,9 @@ use super::super::rollback_run::RollbackRecovery;
 use super::super::shutdown::OwnerShutdown;
 use super::super::transition::RetainedTransition;
 use super::{
-    ActiveCommand, ActiveTurn, AutomaticPublication, CollectedCancellation, CollectedInput,
-    DeferredPublications, FailedForeground, QueuedTurn, Wake,
+    ActiveCommand, ActiveTurn, CollectedCancellation, CollectedInput, DeferredPublications,
+    FailedForeground, QueuedTurn, Wake,
 };
-use crate::session::state::ForegroundResult;
 
 /// Own every task, queue, and retained resource the driver loop keeps between update steps.
 pub(super) struct RunnerState {
@@ -54,7 +53,7 @@ pub(super) struct RunnerState {
     pub(super) pending_wake: Option<Wake>,
     /// Question revision changes from the session's question controller.
     pub(super) question_changes: watch::Receiver<u64>,
-    /// Requests from tool-started and automatic check owners.
+    /// Requests from check tools.
     pub(super) check_events:
         tokio::sync::mpsc::Receiver<crate::session::checks::owner::CheckOwnerEvent>,
     /// Check runs that tools started.
@@ -69,17 +68,6 @@ pub(super) struct RunnerState {
     pub(super) tool_check_sink: crate::session::state::publication::SessionUpdateSink,
     /// The stream that receives tool-started check output.
     pub(super) tool_check_updates: crate::session::state::publication::SessionUpdateStream,
-    /// Automatic check completions waiting to start.
-    pub(super) pending_automatic_checks:
-        VecDeque<crate::session::checks::owner::AutomaticCheckRequest>,
-    /// The automatic check completion the driver is running.
-    pub(super) automatic_checks: Option<crate::session::state::OwnedCheckCompletion>,
-    /// The next action the automatic check completion requested.
-    pub(super) automatic_action: Option<crate::session::state::OwnedCheckProgress>,
-    /// The publication stream of the running automatic check.
-    pub(super) automatic_publication: Option<AutomaticPublication>,
-    /// The response of a repair turn that automatic checks started.
-    pub(super) automatic_repair: Option<oneshot::Receiver<crate::error::Result<ForegroundResult>>>,
 }
 
 /// Own the background jobs whose results the driver must collect before it restarts the provider
@@ -159,11 +147,6 @@ impl RunnerState {
         }
     }
 
-    /// Keep queued source work behind verification through discovery, execution and publication.
-    pub(super) fn checks_pending(&self) -> bool {
-        self.automatic_checks.is_some() || !self.pending_automatic_checks.is_empty()
-    }
-
     /// Create empty loop state bound to the session's question and check owners.
     pub(super) fn new(
         services: &super::super::services::ExecutionServices,
@@ -195,11 +178,6 @@ impl RunnerState {
             pending_check_tools: VecDeque::new(),
             tool_check_sink,
             tool_check_updates,
-            pending_automatic_checks: VecDeque::new(),
-            automatic_checks: None,
-            automatic_action: None,
-            automatic_publication: None,
-            automatic_repair: None,
         }
     }
 }

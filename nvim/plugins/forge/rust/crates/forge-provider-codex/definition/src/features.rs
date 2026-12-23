@@ -4,7 +4,7 @@ pub(crate) const FEATURES: &[ProviderFeature] = &[
     ProviderFeature {
         id: "model_context_window",
         label: "Context window",
-        description: "Enter a positive token count or Auto to use Codex settings. This applies across models. It leaves the automatic compaction threshold unchanged.",
+        description: "Enter a positive token count or Auto to use Codex settings. This applies across models.",
         setting: LaunchSetting::ContextWindow(|command, tokens| {
             command.push("-c".into());
             command.push(format!("model_context_window={tokens}"));
@@ -13,7 +13,7 @@ pub(crate) const FEATURES: &[ProviderFeature] = &[
     ProviderFeature {
         id: "async_compaction",
         label: "Background compaction",
-        description: "Codex can summarize older context in the background while work continues. This experimental feature changes how Codex compacts context. The Compact switch and threshold in Models still control when Forge requests a summary.",
+        description: "Codex can summarize older context in the background while work continues.",
         setting: LaunchSetting::Switch { enabled: false, configure },
     },
     ProviderFeature {

@@ -98,7 +98,6 @@ impl SqliteStore {
             .map(CheckpointId::new)
             .transpose()?;
         observation::set_checkpoint(connection, &session.id, checkpoint, now)?;
-        observation::set_compaction_attempt(connection, &session.id, None)?;
         Ok(publication)
     }
 }

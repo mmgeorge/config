@@ -107,6 +107,10 @@ macro_rules! submitted_layer {
         #[derive(Deserialize, PartialEq, Serialize)]
         #[serde(deny_unknown_fields)]
         struct SubmittedLayer {
+            #[serde(default, skip_serializing, rename = "auto_compaction")]
+            _auto_compaction: serde::de::IgnoredAny,
+            #[serde(default, skip_serializing, rename = "plan_compact")]
+            _plan_compact: serde::de::IgnoredAny,
             $(
                 #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
                 $field: Option<Option<$kind>>,
@@ -123,7 +127,6 @@ submitted_layer! {
     hide_rename_references: bool,
     logging: forge_trace::LogLevel,
     approval_mode: session::ApprovalMode,
-    auto_compaction: session::AutoCompaction,
     access: SubmittedAccess,
     write_access: super::WriteRestriction,
     sandbox_override: bool,
@@ -133,7 +136,6 @@ submitted_layer! {
     automatic_checks: bool,
     check_editing: bool,
     tui_test: bool,
-    plan_compact: bool,
     approval_timeout: session::InputTimeout,
     tool_timeout: session::InputTimeout,
     subagent_tools: bool,

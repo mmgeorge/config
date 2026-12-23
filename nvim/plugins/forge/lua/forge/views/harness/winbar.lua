@@ -139,8 +139,7 @@ local function write_winbar(state)
   if not state.command_set then return end
   local active_session = not state.initial_snapshot_pending and state.session or nil
   tabline.refresh()
-  local policy = active_session and state.capability and state.capability.native_compact and active_session.auto_compaction
-  local right_status = context_status.segment(active_session and active_session.context_usage, policy or nil) or {}
+  local right_status = context_status.segment(active_session and active_session.context_usage) or {}
   local speed = active_session and state.presentation and state.presentation.exchange_speed
   if speed then
     if #right_status > 0 then table.insert(right_status, 1, winbar.separator) end

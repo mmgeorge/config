@@ -98,7 +98,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                 provider,
             ));
         }
-        let (discussion, _) = session_state
+        session_state
             .run_interaction(
                 "Explain the two formats without selecting one".into(),
                 PromptMode::Chat,
@@ -107,8 +107,8 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .await?;
         let waiting = session_state.owner_current_exchange()?.with_context(|| {
             format!(
-                "exchange {} lost its required question wait (answer_before_completion={answer_before_completion}, discussion={})",
-                original.id, discussion.exchange_id().unwrap_or("none"),
+                "exchange {} lost its required question wait (answer_before_completion={answer_before_completion})",
+                original.id,
             )
         })?;
         assert_eq!(waiting.id, original.id);

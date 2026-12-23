@@ -4,21 +4,8 @@ use super::*;
 pub(crate) struct StagedHostCompletion {
     pub(crate) output: crate::session::provider::ProviderCompletion,
     pub(crate) mode: PromptMode,
-    pub(crate) settlement: Option<Arc<crate::session::provider::session_execution::SettlementCell>>,
     pub(crate) batches: Option<Vec<crate::session::provider::HostEffectBatch>>,
     pub(crate) expected_effects: Vec<crate::session::provider::session_execution::HostEffectId>,
-    pub(crate) refresh_elicitation: bool,
-}
-
-pub(crate) struct AppliedQuestionEffect {
-    pub(crate) id: crate::session::provider::session_execution::HostEffectId,
-    pub(crate) events: Vec<SessionEvent>,
-    pub(crate) needs_publication: bool,
-}
-enum QuestionEffect {
-    Ask(crate::session::planning::PlanQuestionSet),
-    Answer(crate::session::planning::PlanQuestionAnswer),
-    Withdraw(crate::session::planning::PlanQuestionWithdrawal),
 }
 
 /// Apply rejected callback dispositions even to native snapshots captured before rejection.
@@ -79,68 +66,14 @@ fn applicable_host_effects(
     output: &crate::session::provider::ProviderCompletion,
     batches: &[crate::session::provider::HostEffectBatch],
     mode: PromptMode,
-    discarded_planning: bool,
 ) -> Result<Vec<crate::session::provider::session_execution::HostEffectId>> {
     use crate::session::provider::session_execution::{HostEffectId, HostEffectKind};
-    let crate::session::provider::ProviderCompletion {
-        native,
-        host_file_changes,
-        descendant_work_admitted,
-        plan_edit,
-        design_patch,
-        plan_submit,
-        plan_read,
-        plan_question,
-        question_answer,
-        question_withdrawal,
-        control_error,
-        goal_control,
-        dispatched_task_permit,
-        dispatched_execution_id,
-        dispatched_entry_id,
-        structured_plan,
-    } = output;
-    // Native metadata and authorization fields are consumed by the existing idempotent state path.
-    let _ = (
-        native,
-        descendant_work_admitted,
-        plan_read,
-        control_error,
-        dispatched_task_permit,
-        dispatched_execution_id,
-        dispatched_entry_id,
-        structured_plan,
-    );
     crate::error::ensure!(
         matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
-            || (plan_edit.is_empty() && design_patch.is_empty() && plan_submit.is_none()),
-        "planning effects are not authorized for this interaction"
-    );
-    crate::error::ensure!(
-        usize::from(plan_submit.is_some())
-            + usize::from(plan_question.is_some())
-            + usize::from(question_answer.is_some())
-            + usize::from(question_withdrawal.is_some())
-            <= 1,
-        "multiple terminal host controls cannot settle together"
+            || output.plan_submit.is_none(),
+        "plan submission is not authorized for this interaction"
     );
     let mut expected = Vec::new();
-    for batch in batches.iter().filter(|_| !discarded_planning) {
-        expected.extend(
-            (0..batch.completion.plan_edit.len()).map(|ordinal| HostEffectId {
-                batch_revision: batch.revision,
-                kind: HostEffectKind::PlanEdit,
-                ordinal,
-            }),
-        );
-        expected.extend(
-            (0..batch.completion.design_patch.len()).map(|ordinal| HostEffectId {
-                batch_revision: batch.revision,
-                kind: HostEffectKind::DesignPatch,
-                ordinal,
-            }),
-        );
-    }
     for batch in batches {
         expected.extend(
             (0..batch.completion.host_file_changes.len()).map(|ordinal| HostEffectId {
@@ -151,61 +84,22 @@ fn applicable_host_effects(
         );
     }
     crate::error::ensure!(
-        expected
-            .iter()
-            .filter(|id| id.kind == HostEffectKind::FileChange)
-            .count()
-            == host_file_changes.len(),
+        expected.len() == output.host_file_changes.len(),
         "host file effects do not match their retained batch provenance"
     );
-    crate::error::ensure!(
-        expected
-            .iter()
-            .filter(|id| id.kind == HostEffectKind::PlanEdit)
-            .count()
-            == plan_edit.len()
-            && expected
-                .iter()
-                .filter(|id| id.kind == HostEffectKind::DesignPatch)
-                .count()
-                == design_patch.len(),
-        "host effect batches do not match the cumulative completion"
-    );
-    let terminal = if plan_submit.is_some() {
-        Some(HostEffectKind::PlanSubmit)
-    } else if plan_question.is_some() {
-        Some(HostEffectKind::PlanQuestion)
-    } else if question_answer.is_some() {
-        Some(HostEffectKind::QuestionAnswer)
-    } else if question_withdrawal.is_some() {
-        Some(HostEffectKind::QuestionWithdrawal)
-    } else {
-        None
-    };
-    if let Some(kind) = terminal {
+    if output.plan_submit.is_some() {
         let batch = batches
             .iter()
             .rev()
-            .find(|batch| match kind {
-                HostEffectKind::PlanSubmit => batch.completion.plan_submit.is_some(),
-                HostEffectKind::PlanQuestion => batch.completion.plan_question.is_some(),
-                HostEffectKind::QuestionAnswer => batch.completion.question_answer.is_some(),
-                HostEffectKind::QuestionWithdrawal => {
-                    batch.completion.question_withdrawal.is_some()
-                }
-                HostEffectKind::PlanEdit
-                | HostEffectKind::DesignPatch
-                | HostEffectKind::GoalEvidence
-                | HostEffectKind::FileChange => false,
-            })
-            .context("terminal host effect has no batch provenance")?;
+            .find(|batch| batch.completion.plan_submit.is_some())
+            .context("plan submission has no batch provenance")?;
         expected.push(HostEffectId {
             batch_revision: batch.revision,
-            kind,
+            kind: HostEffectKind::PlanSubmit,
             ordinal: 0,
         });
     }
-    if goal_control.is_some() {
+    if output.goal_control.is_some() {
         let batch = batches
             .iter()
             .rev()
@@ -227,37 +121,19 @@ fn discard_published_terminal_effects(
     cell: &crate::session::provider::session_execution::SettlementCell,
 ) -> Result<()> {
     use crate::session::provider::session_execution::{HostEffectId, HostEffectKind};
-    let published = |kind| -> Result<bool> {
-        let batch = batches.iter().rev().find(|batch| match kind {
-            HostEffectKind::PlanSubmit => batch.completion.plan_submit.is_some(),
-            HostEffectKind::PlanQuestion => batch.completion.plan_question.is_some(),
-            HostEffectKind::QuestionAnswer => batch.completion.question_answer.is_some(),
-            HostEffectKind::QuestionWithdrawal => batch.completion.question_withdrawal.is_some(),
-            HostEffectKind::PlanEdit
-            | HostEffectKind::DesignPatch
-            | HostEffectKind::GoalEvidence
-            | HostEffectKind::FileChange => false,
-        });
-        match batch {
-            Some(batch) => Ok(cell.effect_published(HostEffectId {
-                batch_revision: batch.revision,
-                kind,
-                ordinal: 0,
-            })?),
-            None => Ok(false),
+    if let Some(batch) = batches
+        .iter()
+        .rev()
+        .find(|batch| batch.completion.plan_submit.is_some())
+    {
+        let id = HostEffectId {
+            batch_revision: batch.revision,
+            kind: HostEffectKind::PlanSubmit,
+            ordinal: 0,
+        };
+        if cell.effect_published(id)? {
+            output.plan_submit.take();
         }
-    };
-    if published(HostEffectKind::PlanSubmit)? {
-        output.plan_submit.take();
-    }
-    if published(HostEffectKind::PlanQuestion)? {
-        output.plan_question.take();
-    }
-    if published(HostEffectKind::QuestionAnswer)? {
-        output.question_answer.take();
-    }
-    if published(HostEffectKind::QuestionWithdrawal)? {
-        output.question_withdrawal.take();
     }
     if let Some(batch) = batches
         .iter()
@@ -302,153 +178,6 @@ pub(super) fn goal_evidence_id(
 }
 
 impl SessionState {
-    /// Apply a non-planning question control once and retain its exact presentation.
-    pub(crate) fn apply_owned_question_effect(
-        &mut self,
-        interaction: &mut Exchange,
-        staged: &mut StagedHostCompletion,
-    ) -> Result<Option<AppliedQuestionEffect>> {
-        use crate::session::provider::session_execution::{
-            HostEffectId, HostEffectKind, HostEffectOutput, ResultEffectAdmission,
-        };
-        let effect = if let Some(question) = staged.output.plan_question.take() {
-            Some(QuestionEffect::Ask(question.normalize()?))
-        } else if let Some(answer) = staged.output.question_answer.take() {
-            Some(QuestionEffect::Answer(answer))
-        } else {
-            staged
-                .output
-                .question_withdrawal
-                .take()
-                .map(QuestionEffect::Withdraw)
-        };
-        let Some(effect) = effect else {
-            return Ok(None);
-        };
-        let kind = match &effect {
-            QuestionEffect::Ask(_) => HostEffectKind::PlanQuestion,
-            QuestionEffect::Answer(_) => HostEffectKind::QuestionAnswer,
-            QuestionEffect::Withdraw(_) => HostEffectKind::QuestionWithdrawal,
-        };
-        let batch = staged
-            .batches
-            .as_ref()
-            .and_then(|batches| {
-                batches.iter().rev().find(|batch| match kind {
-                    HostEffectKind::PlanQuestion => batch.completion.plan_question.is_some(),
-                    HostEffectKind::QuestionAnswer => batch.completion.question_answer.is_some(),
-                    HostEffectKind::QuestionWithdrawal => {
-                        batch.completion.question_withdrawal.is_some()
-                    }
-                    HostEffectKind::PlanEdit
-                    | HostEffectKind::DesignPatch
-                    | HostEffectKind::PlanSubmit
-                    | HostEffectKind::GoalEvidence
-                    | HostEffectKind::FileChange => false,
-                })
-            })
-            .context("question effect has no batch provenance")?;
-        let id = HostEffectId {
-            batch_revision: batch.revision,
-            kind,
-            ordinal: 0,
-        };
-        let cell = staged
-            .settlement
-            .as_ref()
-            .context("question effect has no settlement owner")?;
-        let events = match cell.begin_result_effect(id)? {
-            ResultEffectAdmission::Applied(output) => {
-                for node in output.nodes {
-                    if !interaction
-                        .node_list
-                        .iter()
-                        .any(|existing| existing.id() == node.id())
-                    {
-                        interaction.append_content_node(node);
-                    }
-                }
-                if interaction.elicitation().is_none() && output.elicitation.is_some() {
-                    interaction.set_elicitation(output.elicitation);
-                    interaction.set_awaiting_input(output.awaiting_input);
-                }
-                if output.publication_drained {
-                    Vec::new()
-                } else {
-                    output.events
-                }
-            }
-            ResultEffectAdmission::Apply(mut guard) => {
-                let node_start = interaction.node_list.len();
-                let mut events = Vec::new();
-                match effect {
-                    QuestionEffect::Ask(question) => {
-                        let plan_waiting = self.active_plan_awaits_input()?;
-                        guard.begin_mutation();
-                        if !plan_waiting {
-                            interaction.append_content_node(ExchangeNode::QuestionPresented {
-                                id: format!("{}:question:{}", interaction.id, Uuid::new_v4()),
-                                question: question.clone().into(),
-                                answer: None,
-                            });
-                        }
-                        if !self.replace_active_elicitation(question.clone(), &mut events)? {
-                            interaction.set_awaiting_input(true);
-                            interaction.set_elicitation(Some(PlanElicitation::new(question)));
-                            self.store
-                                .save_interaction_question(interaction, self.clock.now_ms())?;
-                            events.push(self.event(
-                                forge_protocol::contract::SessionEventName::Question,
-                                QuestionEvent {
-                                    owner: "interaction",
-                                    plan_id: Some(self.current_plan_id()?),
-                                    exchange_id: &interaction.id,
-                                    elicitation: interaction.elicitation(),
-                                },
-                            )?);
-                        }
-                    }
-                    QuestionEffect::Answer(answer) => {
-                        guard.begin_mutation();
-                        self.answer_active_elicitation_from_model(answer, &mut events)?;
-                    }
-                    QuestionEffect::Withdraw(withdrawal) => {
-                        guard.begin_mutation();
-                        self.withdraw_active_elicitation(withdrawal, &mut events)?;
-                    }
-                }
-                guard.commit_output(HostEffectOutput {
-                    nodes: interaction
-                        .node_list
-                        .range(node_start..interaction.node_list.len())
-                        .cloned()
-                        .collect(),
-                    events: events.clone(),
-                    elicitation: interaction.elicitation().cloned(),
-                    awaiting_input: interaction.awaiting_input(),
-                    publication_drained: false,
-                    plan_document: None,
-                    plan_record: None,
-                })?;
-                events
-            }
-        };
-        if staged.refresh_elicitation {
-            let owner = self
-                .store
-                .load_exchange_metadata(&interaction.id)?
-                .context("question control lost its owning exchange")?;
-            interaction.set_elicitation(owner.elicitation().cloned());
-            interaction.set_awaiting_input(owner.awaiting_input());
-        }
-        let needs_publication = cell.pending_effect_publications()?.contains(&id);
-        Ok(Some(AppliedQuestionEffect {
-            id,
-            events,
-            needs_publication,
-        }))
-    }
-
     /// Read whether the current exchange must still receive its tool check results.
     pub(crate) fn exchange_waits_for_deliverables(&self) -> Result<bool> {
         Ok(self.exchange_waiting_for_deliverables()?.is_some())
@@ -492,7 +221,6 @@ impl SessionState {
         let input_message_id = submission_record.input_message_id.clone();
         let now_ms = self.clock.now_ms();
         let admitted_prompt = admission.map(|value| value.prompt.as_str()).unwrap_or(text);
-        let automatic_repair = admission.is_some_and(|value| value.automatic_owner.is_some());
         let delivers_result = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
@@ -509,7 +237,7 @@ impl SessionState {
         } else {
             self.stage_interaction_for_turn(
                 admitted_prompt,
-                admission.is_some() && !automatic_repair,
+                admission.is_some(),
                 now_ms,
                 selected,
             )?
@@ -560,7 +288,6 @@ impl SessionState {
                 || selected_result_resume
                 || question_discussion
                 || answer.is_some())
-            && !automatic_repair
             && admission.is_none_or(|admission| {
                 admission.plan_event_id.is_none() && admission.check_owner.is_none()
             }))
@@ -656,12 +383,6 @@ impl SessionState {
             crate::error::bail!("retained exchange admission has no recorded resume");
         }
         effects.push(self.prepare_prompt_admission(true)?);
-        if let Some(owner) = admission.and_then(|value| value.automatic_owner.as_deref()) {
-            let mut automatic =
-                crate::session::checks::AutomaticChecks::open(&self.check_runner.root, owner)?;
-            automatic.repair_exchange = Some(interaction.id.clone());
-            automatic.save()?;
-        }
         let ordinary_root = new_interaction
             && mode == PromptMode::Chat
             && selected.is_none()
@@ -679,7 +400,6 @@ impl SessionState {
                 admission,
                 Some(ExchangeAdmission {
                     check_owner: None,
-                    automatic_owner: None,
                     plan_event_id: None,
                     ..
                 })
@@ -845,21 +565,13 @@ impl SessionState {
             discard_rejected_host_effects(&mut output, batches);
         }
         let current = self.task_controller.current()?;
-        let mut discarded_planning = false;
         if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
             && output
                 .dispatched_task_permit
                 .as_ref()
                 .is_some_and(|permit| permit.validate(current.as_ref()).is_err())
         {
-            discarded_planning = true;
-            output.plan_edit.clear();
-            output.design_patch.clear();
-            output.plan_read = None;
             output.plan_submit = None;
-            output.plan_question = None;
-            output.question_answer = None;
-            output.question_withdrawal = None;
             output.control_error = None;
             mode = PromptMode::Chat;
         }
@@ -917,33 +629,15 @@ impl SessionState {
         if let (Some(cell), Some(batches)) = (&settlement, &batches) {
             discard_published_terminal_effects(&mut output, batches, cell)?;
         }
-        let elicitation_control_count = usize::from(output.plan_question.is_some())
-            + usize::from(output.question_answer.is_some())
-            + usize::from(output.question_withdrawal.is_some());
-        let refresh_elicitation =
-            interaction.elicitation().is_some() && elicitation_control_count > 0;
-        crate::error::ensure!(
-            elicitation_control_count <= 1,
-            "provider turn emitted multiple Harness question control actions"
-        );
-        if mode == PromptMode::Plan {
-            crate::error::ensure!(
-                output.question_answer.is_none() && output.question_withdrawal.is_none(),
-                "planning generation cannot answer or withdraw a pending question"
-            );
-        }
-
         let expected_effects = match &batches {
-            Some(batches) => applicable_host_effects(&output, batches, mode, discarded_planning)?,
+            Some(batches) => applicable_host_effects(&output, batches, mode)?,
             None => Vec::new(),
         };
         Ok(Box::new(StagedHostCompletion {
             output,
             mode,
-            settlement,
             batches,
             expected_effects,
-            refresh_elicitation,
         }))
     }
 }
@@ -1099,25 +793,8 @@ mod receipt_tests {
 
     #[test]
     fn rejected_callback_cannot_reappear_in_stale_terminal_effects() -> Result<()> {
-        let rejected = crate::session::provider::HostEffectBatch::new(
-            1,
-            ProviderCompletion {
-                plan_edit: vec![crate::session::planning::PlanEditRequest {
-                    plan_id: "plan".into(),
-                    expected_version: 1,
-                    mutation: crate::session::planning::PlanMutation {
-                        plan: Some(crate::session::planning::PlanFieldPatch {
-                            title: Some("must not apply".into()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                }],
-                ..Default::default()
-            },
-        );
         let retained = crate::session::provider::HostEffectBatch::new(
-            2,
+            1,
             ProviderCompletion {
                 plan_submit: Some(crate::session::provider::PlanSubmitRequest {
                     reason: None,
@@ -1129,16 +806,28 @@ mod receipt_tests {
                 ..Default::default()
             },
         );
-        let mut snapshot = vec![rejected.clone(), retained];
+        let rejected = crate::session::provider::HostEffectBatch::new(
+            2,
+            ProviderCompletion {
+                plan_submit: Some(crate::session::provider::PlanSubmitRequest {
+                    reason: None,
+                    plan_id: "plan".into(),
+                    expected_version: 2,
+                    authoring_snapshot: None,
+                    resolution_remaining: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let mut snapshot = vec![retained, rejected.clone()];
         let mut output =
             crate::session::provider::HostEffectBatch::active_completion(&snapshot).unwrap();
         rejected.reject();
         discard_rejected_host_effects(&mut output, &mut snapshot);
-        assert!(output.plan_edit.is_empty());
-        assert!(output.plan_submit.is_some());
-        let expected = applicable_host_effects(&output, &snapshot, PromptMode::Plan, false)?;
+        assert_eq!(output.plan_submit.as_ref().unwrap().expected_version, 1);
+        let expected = applicable_host_effects(&output, &snapshot, PromptMode::Plan)?;
         assert_eq!(expected.len(), 1);
-        assert_eq!(expected[0].batch_revision, 2);
+        assert_eq!(expected[0].batch_revision, 1);
         assert_eq!(
             expected[0].kind,
             crate::session::provider::session_execution::HostEffectKind::PlanSubmit

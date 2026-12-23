@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use crate::error::{Context, Result};
+use crate::error::Result;
 use forge_syntax::syntax::DeclarationOverview;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
 use serde_json::value::RawValue;
@@ -19,12 +19,9 @@ use crate::design::DeclarationDesign;
 use crate::design_document::{DesignDocument, DesignWalkthroughComment};
 use crate::test_selection::{PlanTestCase, PlanTestChange, PlanTestFile};
 
-/// Reserves the artifact namespace so it can never collide with a workspace path.
-pub const ARTIFACT_PREFIX: &str = "plan:";
-
 type ArtifactFlowBlock<'text> = (usize, &'text str, Vec<(usize, &'text str)>);
 
-/// Names one Harness-owned plan artifact addressed through the plan file tools.
+/// Names one Harness-owned plan artifact addressed by the planning directory.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PlanArtifact {
     /// Holds the title and the prose sections of the overview.
@@ -58,28 +55,6 @@ impl PlanArtifact {
             Self::Checks => "plan:checks.md",
             Self::Walkthrough => "plan:walkthrough.json",
         }
-    }
-
-    /// Resolve a reserved path, rejecting unknown names inside the artifact namespace.
-    pub fn from_path(path: &str) -> Result<Option<Self>> {
-        if !path.starts_with(ARTIFACT_PREFIX) {
-            return Ok(None);
-        }
-        Self::AUTHORED
-            .into_iter()
-            .find(|artifact| artifact.path() == path)
-            .map(Some)
-            .with_context(|| {
-                format!(
-                    "unknown plan artifact {path}; artifacts are {}",
-                    Self::AUTHORED.map(Self::path).join(", ")
-                )
-            })
-    }
-
-    /// Report whether planning edits may change this artifact.
-    pub fn authored(self) -> bool {
-        Self::AUTHORED.contains(&self)
     }
 }
 
@@ -174,33 +149,6 @@ fn render(artifact: PlanArtifact, title: &str, document: &DesignDocument) -> Res
 /// each row's byte length.
 pub fn lf_line_endings(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// Store an edited artifact verbatim apart from LF line endings, keeping the plan title in step
-/// with the overview heading.
-///
-/// Text identical to the document's rendering is dropped instead of stored, so an edit that
-/// restores the rendering leaves no trace.
-pub fn store_authored(
-    artifact: PlanArtifact,
-    text: String,
-    title: &mut String,
-    design: &mut DeclarationDesign,
-) -> Result<()> {
-    let text = lf_line_endings(&text);
-    if artifact == PlanArtifact::Overview
-        && let Some(heading) = overview_title(&text)
-    {
-        *title = heading.to_owned();
-    }
-    if render(artifact, title, &design.document)? == text {
-        design.artifact_text.remove(artifact.path());
-    } else {
-        design
-            .artifact_text
-            .insert(artifact.path().to_owned(), text);
-    }
-    Ok(())
 }
 
 /// Drop an artifact's stored text so it renders from the document again.
@@ -1424,37 +1372,6 @@ mod test {
                 .reason
                 .contains("configured checks are build, unit")
         );
-    }
-
-    /// An artifact written with CRLF or bare CR line endings is stored with LF, so the parsed
-    /// document and every projection of it agree on the bytes of each row.
-    #[test]
-    fn stored_artifacts_use_lf_line_endings() {
-        let mut design = DeclarationDesign::default();
-        let mut title = String::new();
-        store_authored(
-            PlanArtifact::Flows,
-            "## Flow\r\nRuns once.\r\n\r\n```mermaid\rflowchart TD\r\n  a --> b\r\n```\r\n".into(),
-            &mut title,
-            &mut design,
-        )
-        .unwrap();
-        assert_eq!(
-            design.artifact_text[PlanArtifact::Flows.path()],
-            "## Flow\nRuns once.\n\n```mermaid\nflowchart TD\n  a --> b\n```\n"
-        );
-    }
-
-    /// Reserved paths resolve exactly, and unknown names inside the namespace are rejected.
-    #[test]
-    fn artifact_paths_are_reserved() {
-        assert_eq!(
-            PlanArtifact::from_path("plan:flows.md").unwrap(),
-            Some(PlanArtifact::Flows)
-        );
-        assert!(PlanArtifact::from_path("plan:evidence.md").is_err());
-        assert_eq!(PlanArtifact::from_path("src/plan.rs").unwrap(), None);
-        assert!(PlanArtifact::from_path("plan:notes.md").is_err());
     }
 
     /// A test target names a configured test check by ID or label; submission refuses any other

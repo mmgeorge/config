@@ -47,9 +47,6 @@ pub enum PlanError {
     /// A declaration failed validation.
     #[error("{0}")]
     Declaration(#[from] crate::declaration::DeclarationValidationError),
-    /// A mutation of a plan document failed.
-    #[error("{0}")]
-    Mutation(#[source] Box<crate::edit::PlanMutationError>),
     /// A check selection or invocation was invalid.
     #[error("{0}")]
     Check(#[from] forge_checks::CheckError),
@@ -69,12 +66,6 @@ pub enum PlanError {
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = PlanError> = std::result::Result<T, E>;
-
-impl From<crate::edit::PlanMutationError> for PlanError {
-    fn from(error: crate::edit::PlanMutationError) -> Self {
-        Self::Mutation(Box::new(error))
-    }
-}
 
 impl PlanError {
     /// Attach diagnostic context without changing the recovery decision.

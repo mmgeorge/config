@@ -915,7 +915,7 @@ impl RetainedTransition {
     ) -> Result<Vec<crate::session::state::publication::SessionUpdate>, TransitionFailure> {
         let mut updates = Vec::new();
         while let Some(result) = self.compactions.last() {
-            let (delivery, _historical_failure, _provenance) = session_state
+            let (delivery, _historical_failure) = session_state
                 .commit_owned_compaction(result.clone())
                 .map_err(transition_failure)?;
             self.compactions.pop();

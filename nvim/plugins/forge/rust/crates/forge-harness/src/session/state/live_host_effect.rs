@@ -202,58 +202,29 @@ impl SessionState {
                 .store
                 .load_plan(&plan_id)?
                 .ok_or(LiveHostRejection::PlanMissing)?;
-            let kind = if completion.plan_submit.is_some() {
-                crate::session::provider::session_execution::HostEffectKind::PlanSubmit
-            } else if !completion.plan_edit.is_empty() {
-                crate::session::provider::session_execution::HostEffectKind::PlanEdit
-            } else if !completion.design_patch.is_empty() {
-                crate::session::provider::session_execution::HostEffectKind::DesignPatch
-            } else {
-                return Err(LiveHostRejection::Unsupported.into());
-            };
+            let submit = completion
+                .plan_submit
+                .clone()
+                .ok_or(LiveHostRejection::Unsupported)?;
             let id = crate::session::provider::session_execution::HostEffectId {
                 batch_revision: request.batch.revision,
-                kind,
+                kind: crate::session::provider::session_execution::HostEffectKind::PlanSubmit,
                 ordinal: 0,
             };
             let permit = task.permit();
-            let job = if let Some(submit) = completion.plan_submit.clone() {
-                ForegroundJob::LivePlanSubmission(Box::new(
-                    execution::plan_effect::PlanSubmissionJob {
-                        store: self.plan_file.clone(),
-                        session_id: self.session.id.clone(),
-                        workspace: PathBuf::from(&self.session.workspace),
-                        plan: plan.clone(),
-                        request: submit,
-                        id,
-                        cell: transaction.settlement.clone(),
-                        task_controller: self.task_controller.clone(),
-                        permit: permit.clone(),
-                    },
-                ))
-            } else {
-                crate::error::ensure!(
-                    completion.plan_edit.len() + completion.design_patch.len() == 1,
-                    LiveHostRejection::MultipleMutations
-                );
-                let mutation = if let Some(edit) = completion.plan_edit.first() {
-                    execution::plan_effect::PlanMutation::Edit(Box::new(edit.clone()))
-                } else {
-                    execution::plan_effect::PlanMutation::Design(completion.design_patch[0].clone())
-                };
-                ForegroundJob::LivePlanMutation(Box::new(execution::plan_effect::PlanMutationJob {
+            let job = ForegroundJob::LivePlanSubmission(Box::new(
+                execution::plan_effect::PlanSubmissionJob {
                     store: self.plan_file.clone(),
                     session_id: self.session.id.clone(),
                     workspace: PathBuf::from(&self.session.workspace),
                     plan: plan.clone(),
-                    mutation,
+                    request: submit,
                     id,
                     cell: transaction.settlement.clone(),
                     task_controller: self.task_controller.clone(),
                     permit: permit.clone(),
-                    now_ms: self.clock.now_ms(),
-                }))
-            };
+                },
+            ));
             Ok((job, plan, permit, id))
         })();
         match prepared {
@@ -365,57 +336,6 @@ impl SessionState {
                 id: live.id,
             },
         ))
-    }
-
-    pub(super) fn complete_live_plan_mutation(
-        &mut self,
-        dispatch: &mut TurnTransaction,
-        result: Result<execution::plan_effect::PlanMutationResult>,
-    ) -> Result<ForegroundAction> {
-        let (TurnTransaction::Running { transaction, .. }
-        | TurnTransaction::Finalizing { transaction, .. }) = dispatch
-        else {
-            crate::error::bail!("live mutation lost its foreground");
-        };
-        let live = transaction
-            .live_host
-            .as_mut()
-            .context("live mutation has no owner")?;
-        let permit = live
-            .permit
-            .clone()
-            .context("live plan mutation has no task authority")?;
-        self.commit_plan_mutation(
-            live.plan
-                .as_mut()
-                .context("live plan mutation has no plan")?,
-            &permit,
-            live.entry.as_ref(),
-            result?,
-        )?;
-        live.committed = true;
-        live.permit = None;
-        let task = self
-            .task_controller
-            .current()?
-            .context("live planning task disappeared")?;
-        permit.validate_observation(Some(&task))?;
-        transaction.dispatched_task_permit = Some(task.permit());
-        // Adopt the committed revision before this step ends, so a later owner step that seals
-        // this invocation, such as an acceptance of the revision just submitted, validates against
-        // the revision the invocation now owns. A user revocation that rejects the adoption keeps
-        // later callbacks stale; it cannot change the result committed here.
-        if let Some(authority) = &transaction.task_authority {
-            let _ = authority.advance(task.permit());
-        }
-        let mut live = transaction
-            .live_host
-            .take()
-            .expect("committed live mutation retains its reply");
-        if let Some(reply) = live.reply.take() {
-            let _ = reply.send(Ok(live.commit_result()));
-        }
-        Ok(ForegroundAction::Wait)
     }
 
     pub(super) fn complete_live_host_publication(

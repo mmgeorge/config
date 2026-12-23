@@ -276,7 +276,7 @@ impl Session {
                     .await;
                 self.checks_admit(&env, &mut state, step, closed, &mut waiting_for_state)
                     .await;
-                self.automatic_checks_advance(
+                self.approval_timeout_advance(
                     &env,
                     &mut state,
                     step,
@@ -624,9 +624,6 @@ enum Wake {
     ToolCheckUpdate(std::io::Result<Option<crate::session::state::publication::SessionUpdate>>),
     ShutdownRetry,
     Shutdown(super::shutdown::ShutdownEvent),
-    AutomaticCheck(Option<Result<crate::session::state::OwnedCheckResult>>),
-    AutomaticUpdate(std::io::Result<Option<crate::session::state::publication::SessionUpdate>>),
-    AutomaticRepair(Result<ForegroundResult>),
     CheckEvent(Option<crate::session::checks::owner::CheckOwnerEvent>),
     CheckCollected(Option<crate::session::checks::owner::CheckOwnerCompletion>),
     InputDelivery(InputDeliveryTarget, InputDeliveryEvent),
@@ -648,39 +645,6 @@ enum Wake {
     StopFinished(Option<Result<CollectedCancellation, tokio::task::JoinError>>),
     RollbackCollected(Option<Result<(CommandId, RollbackRecovery), tokio::task::JoinError>>),
     FailedForeground(Option<Result<FailedForeground, tokio::task::JoinError>>),
-}
-
-/// Own the automatic-check stream through producer completion and final draining.
-enum AutomaticPublication {
-    Open {
-        sink: crate::session::state::publication::SessionUpdateSink,
-        stream: crate::session::state::publication::SessionUpdateStream,
-    },
-    Draining(crate::session::state::publication::SessionUpdateStream),
-}
-
-impl AutomaticPublication {
-    /// Get the receiver retained until its producer has closed and all output is consumed.
-    fn stream(&mut self) -> &mut crate::session::state::publication::SessionUpdateStream {
-        match self {
-            Self::Open { stream, .. } | Self::Draining(stream) => stream,
-        }
-    }
-
-    /// Get a sender only while the check lifecycle can still request repair work.
-    fn sink(&self) -> Option<&crate::session::state::publication::SessionUpdateSink> {
-        match self {
-            Self::Open { sink, .. } => Some(sink),
-            Self::Draining(_) => None,
-        }
-    }
-
-    /// Release the producer while retaining its pending output for collection.
-    fn close(self) -> Self {
-        match self {
-            Self::Open { stream, .. } | Self::Draining(stream) => Self::Draining(stream),
-        }
-    }
 }
 
 /// Retain actual input cleanup work until its owner has applied collection evidence.
@@ -2126,8 +2090,6 @@ fn needs_forward(signal: &ForegroundSignal) -> bool {
             | ForegroundSignal::AdmissionEventsNeedForward { .. }
             | ForegroundSignal::FailureAdmissionEventsNeedForward { .. }
             | ForegroundSignal::FailurePublicationNeedsForward { .. }
-            | ForegroundSignal::AutoCompactionNeedsForward { .. }
-            | ForegroundSignal::CheckRepairNeedsForward { .. }
             | ForegroundSignal::ClarificationNeedsForward { .. }
             | ForegroundSignal::FinalResponseNeedsForward { .. }
             | ForegroundSignal::PlanTerminalNeedsForward { .. }

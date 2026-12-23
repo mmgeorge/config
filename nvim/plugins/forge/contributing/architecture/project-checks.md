@@ -1,6 +1,6 @@
 # Project checks
 
-A check belongs to the exchange that requested it. The supervisor owns admission, execution, cancellation and result collection. The exchange owner decides when the result can reach the provider and whether it satisfies a task obligation.
+A check belongs to the exchange that requested it. The supervisor owns admission, execution, cancellation and result collection. The exchange owner controls when the result reaches the provider.
 
 The session owns the relationship between a check run and its exchange. `forge-checks` defines selection and result records, `forge-check-adapters` interprets native runner output and `forge-output` provides captured output shared with exchange tools. The session sends the collected result through the same runner that handles other exchange events. [Supervisor](../../rust/crates/forge-harness/src/session/checks/supervisor.rs)
 
@@ -12,7 +12,7 @@ Configuration updates validate the saved revision under a workspace lock. This p
 
 ## Explicit selection and execution
 
-The selected operation and target determine what runs. Unsupported selections fail rather than expanding to a larger scope. A check in another workspace requires permission there and cannot satisfy verification for the requesting workspace.
+The `check_run` tool starts a check. The caller names the check and selects its operation and target. Unsupported selections fail rather than expanding to a larger scope. The tool is available in chat and during plan implementation, and check setup and planning modes disable it. Cross-workspace runs require permission in the target workspace and are available outside Harness tasks.
 
 Verification runs can share repository access. Preparation that edits sources requires exclusive access among checks. Serial groups coordinate checks that contend for the same resource, such as Rust compilation.
 
@@ -32,4 +32,4 @@ The live owner also serves captured output. Reopened history retains structured 
 
 A provider turn can end before its checks finish. The [exchange](harness.md#exchanges-and-cancellation) stays open for collection, delivery and any follow-up work. The owner can steer results into an active turn or start another turn in the same exchange. This keeps a check and the response to its findings together in the [timeline](timeline.md).
 
-Automatic verification considers saved results only when the captured inputs still match. An edit can invalidate earlier evidence even when the check name and selector are unchanged. Stop cancels outstanding work and prevents its late results from restarting the cancelled exchange.
+During plan implementation, the implementer requests checks and records their outcomes as evidence. Stop cancels outstanding work and prevents its late results from restarting the cancelled exchange.

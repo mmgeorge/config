@@ -12,7 +12,6 @@ local function create(purpose)
   ---@class ForgeBackgroundPreferences
   ---@field provider? string Background provider; the host fills in the registry default.
   ---@field models table<string, ForgeBackgroundModel>
-  ---@field auto_compaction {enabled: boolean, threshold_tokens: integer}
 
   ---@class ForgeBackgroundSettings
   ---@field revision integer
@@ -28,8 +27,7 @@ local function create(purpose)
     for provider, choice in pairs(choices) do
       models[provider] = { model = choice.model, thinking = choice.reasoning_effort, service_tier = choice.service_tier or "default" }
     end
-    return { provider = (purpose == "commit" and config.options.commit_provider or config.options.background_provider), models = models,
-      auto_compaction = { enabled = true, threshold_tokens = 128000 } }
+    return { provider = (purpose == "commit" and config.options.commit_provider or config.options.background_provider), models = models }
   end
 
   --- Read or save one revision of globally shared Background preferences.
@@ -82,8 +80,7 @@ local function create(purpose)
     local provider = M.provider(snapshot)
     local choice = M.model(snapshot, provider)
     return { provider = provider, model = choice.model, reasoning_effort = choice.thinking,
-      service_tier = choice.service_tier,
-      auto_compaction = purpose == "background" and snapshot.settings.auto_compaction or nil }, vim.deepcopy(choice)
+      service_tier = choice.service_tier }, vim.deepcopy(choice)
   end
 
   return M

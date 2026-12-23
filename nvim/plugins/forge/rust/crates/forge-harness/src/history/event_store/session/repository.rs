@@ -585,22 +585,6 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Commit this session's once-per-turn automatic compaction guard before dispatch.
-    pub(crate) fn save_auto_compaction_attempt(
-        &mut self,
-        id: &str,
-        client_id: &str,
-        turn_id: &str,
-    ) -> Result<()> {
-        self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        observation::set_compaction_attempt(&transaction, id, Some(turn_id))?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     /// Save a confirmed provider model without reloading the session or its history.
     pub(crate) fn save_resolved_session_model(
         &self,
@@ -935,7 +919,6 @@ fn project(
         &row.id,
         owner,
         row.provider_resume_json.as_deref(),
-        row.auto_compaction_attempt_turn_id.map(|id| id.to_string()),
     )?;
     let context = record::inherited_context(connection, &row.id, row.parent.clone())?;
     Ok(row.into_session(observations, context))

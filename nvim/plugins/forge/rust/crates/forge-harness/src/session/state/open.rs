@@ -210,9 +210,6 @@ pub(super) fn open(
                                     .map_or_else(Default::default, |value| {
                                         value.plan_executor.clone()
                                     }),
-                                plan_compact: preference
-                                    .as_ref()
-                                    .is_some_and(|value| value.plan_compact),
                                 approval_timeout: Default::default(),
                                 tool_timeout: Default::default(),
                                 context_window: selection.context_window,
@@ -230,8 +227,6 @@ pub(super) fn open(
                                 native_compact: provider_descriptor.capability.native_compact,
                                 context_usage: None,
                                 background: request.background,
-                                auto_compaction: Default::default(),
-                                last_compaction_turn: None,
                             };
                             session.acquire_lease(&request.client_id)?;
                             (session, None, continuation.is_none(), false, 0)
@@ -468,7 +463,6 @@ pub(super) fn open(
         check_editing: Arc::new(AtomicBool::new(
             shared.desired.check_editing.unwrap_or(false),
         )),
-        completion_queue: crate::session::checks::CompletionQueue::new(input),
         session_events: RwLock::new(
             provider_runtime
                 .execution
@@ -538,9 +532,7 @@ pub(super) fn open(
             observer.admission.clone(),
         )?),
         submission_store,
-        context_usage_fresh: false,
         context_growth: Default::default(),
-        automatic_compaction_source: store.indexed_automatic_compaction_source(&session.id)?,
         latest_standalone_compaction: None,
         resident_owned_compaction: None,
         lsp: runtime.lsp.clone(),

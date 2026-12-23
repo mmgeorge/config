@@ -4,7 +4,6 @@ pub(super) use forge_tools::questions::WITHDRAW as NAME;
 pub(super) async fn execute(
     runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
     invocation: crate::session::tools::ControlToolInvocation,
-    _output: crate::session::provider::ProviderCompletion,
 ) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
     if runtime.context.questions.is_none() {
         return Err(crate::session::tools::ToolError::MissingState(

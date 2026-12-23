@@ -1,6 +1,6 @@
 use crate::error::{Result, ensure};
 use crate::{
-    history::{AutomaticCompactionSource, RetainedCompaction, SqliteStore},
+    history::{RetainedCompaction, SqliteStore},
     session::provider::ThreadOwner,
     session::updates::SessionEventRecord,
     session::{Exchange, ExchangeState, HistoryDisposition},
@@ -184,15 +184,6 @@ impl SqliteStore {
             now,
         )
         .map_err(crate::HarnessError::from)
-    }
-
-    /// Load the newest exchange's started local turn and any retained native compaction.
-    pub(crate) fn indexed_automatic_compaction_source(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<AutomaticCompactionSource>> {
-        compaction::indexed_automatic_compaction_source(&self.connection, session_id)
-            .map_err(crate::HarnessError::from)
     }
 
     /// Load the original exchange by the native operation identity.

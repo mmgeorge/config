@@ -3,7 +3,6 @@ use forge_provider_api::forge::*;
 use forge_provider_api::input::{
     PromptInput, QuestionReply, QuestionReplyOption, QuestionReplyResponse,
 };
-
 #[test]
 fn opening_instructions_leave_child_addressing_to_the_provider() {
     for channel in [ContextChannel::DeveloperMessage, ContextChannel::UserMessage] {
@@ -199,15 +198,11 @@ fn reply(response: QuestionReplyResponse) -> QuestionReply {
 /// Render permissions first and the task last, and never show the record identity.
 #[test]
 fn user_channel_renders_one_block_with_the_task_last() {
-    let input = TurnInput::new(TurnKind::CheckRepair {
-        repair: CheckRepair::new(vec![CheckFailure {
-            check: "rust-test".into(),
-            state: "Failed".into(),
-            exit_code: Some(101),
-            error: Some("assertion failed: x < y".into()),
-            output_run_id: Some("run-1".into()),
-        }])
-        .unwrap(),
+    let input = TurnInput::new(TurnKind::QuestionResponse {
+        response: reply(QuestionReplyResponse::Answer {
+            answer: "Redis < Memcached".into(),
+            required_questions_remain: true,
+        }),
     });
     let blocks = render(&context(), &input, ContextChannel::UserMessage);
     assert!(blocks.user.is_empty());
@@ -215,7 +210,7 @@ fn user_channel_renders_one_block_with_the_task_last() {
     let order = [
         "<permissions>",
         "<instructions>",
-        "<check_failures>",
+        "<question_response ",
         "<task kind=\"goal\">",
     ]
     .map(|tag| {
@@ -225,8 +220,8 @@ fn user_channel_renders_one_block_with_the_task_last() {
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{lead}");
     assert!(lead.starts_with("<forge>\n") && lead.ends_with("\n</forge>"));
     assert!(
-        lead.contains("assertion failed: x < y"),
-        "code text keeps its bytes"
+        lead.contains("Redis < Memcached"),
+        "answer text keeps its bytes"
     );
     assert!(!lead.contains("k3f9"));
 }
@@ -864,30 +859,4 @@ fn question_batch_renders_all_answers_in_one_user_block() {
         assert!(blocks.user.contains(value));
     }
     assert!(!blocks.lead.contains("Other required questions remain"));
-}
-
-/// A repair failure whose command printed nothing says so beside its exit status, instead of
-/// naming an empty log the model would report as missing output.
-#[test]
-fn check_failure_without_output_says_the_command_printed_nothing() {
-    let input = TurnInput::new(TurnKind::CheckRepair {
-        repair: CheckRepair::new(vec![CheckFailure {
-            check: "prettier".into(),
-            state: "Failed".into(),
-            exit_code: Some(1),
-            error: Some("formatter exited unsuccessfully".into()),
-            output_run_id: None,
-        }])
-        .unwrap(),
-    });
-    let lead = render(&context(), &input, ContextChannel::UserMessage).lead;
-    assert!(lead.contains("exit_code=\"1\""), "{lead}");
-    assert!(!lead.contains("log="), "{lead}");
-    assert!(
-        lead.contains(
-            "formatter exited unsuccessfully
-The command printed nothing on standard output or standard error."
-        ),
-        "{lead}"
-    );
 }

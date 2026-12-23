@@ -35,7 +35,7 @@ pub(crate) struct ToolCheckRequest {
     pub(crate) reply: oneshot::Sender<Result<ToolCheckAdmission, CheckOwnerFailure>>,
 }
 
-/// Queue check execution and discovery through the same invocation admission boundary.
+/// Queue check execution and cancellation through the same invocation admission boundary.
 pub(crate) enum PendingCheckTool {
     Run(Box<ToolCheckRequest>),
     Cancel {
@@ -67,24 +67,7 @@ impl PendingCheckTool {
     }
 }
 
-/// Retain an automatic completion response independently of the transport request's lifetime.
-pub(crate) struct AutomaticCheckRequest {
-    pub(crate) reply: oneshot::Sender<Result<CheckCompletionOutcome, CheckOwnerFailure>>,
-}
-
-impl AutomaticCheckRequest {
-    pub(crate) fn reject(self) {
-        let _ = self.reply.send(Err(CheckOwnerFailure::Unavailable));
-    }
-}
-
-/// Preserve the existing completion projection while the owner retains its workflow transaction.
-pub(crate) struct CheckCompletionOutcome {
-    pub(crate) value: crate::session::state::CommandReply,
-    pub(crate) events: Vec<forge_protocol::message::SessionEvent>,
-}
-
-/// Distinguish scoped tool work from owner-controlled automatic workflow requests.
+/// Route scoped tool work to the exchange owner.
 pub(crate) enum CheckOwnerEvent {
     StartTool(Box<ToolCheckRequest>),
     CancelTool {
@@ -92,7 +75,6 @@ pub(crate) enum CheckOwnerEvent {
         run_id: String,
         reply: oneshot::Sender<Result<(), CheckOwnerFailure>>,
     },
-    CompleteAutomatic(AutomaticCheckRequest),
 }
 
 /// Submit internal work with bounded backpressure without retaining the receiving owner.
@@ -152,18 +134,6 @@ impl CheckOwnerSender {
             run_id,
             reply,
         })
-        .await?;
-        receiver
-            .await
-            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
-    }
-
-    /// Ask the owner to drive automatic completion checks and any resulting repair work.
-    pub(crate) async fn complete(&self) -> Result<CheckCompletionOutcome, CheckOwnerFailure> {
-        let (reply, receiver) = oneshot::channel();
-        self.send(CheckOwnerEvent::CompleteAutomatic(AutomaticCheckRequest {
-            reply,
-        }))
         .await?;
         receiver
             .await
@@ -717,9 +687,10 @@ mod tests {
                 ..Default::default()
             });
             let runner = session_state.checks();
-            let run = runner.prepare_request(
+            let run = runner.new_run(
+                &runner.workspace,
                 runner.session_owner(),
-                RunRequest::default(),
+                super::super::ConfigSnapshot::in_memory(&[])?,
                 None,
                 Default::default(),
                 "FIFO test".into(),
@@ -809,9 +780,10 @@ mod tests {
             crate::session::provider::ThreadOwner::root(&runner.session_id),
             "exchange",
         );
-        let run = runner.prepare_request(
+        let run = runner.new_run(
+            &runner.workspace,
             runner.session_owner(),
-            RunRequest::default(),
+            super::super::ConfigSnapshot::in_memory(&[])?,
             None,
             Default::default(),
             "Lost check".into(),

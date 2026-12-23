@@ -1,4 +1,3 @@
-use crate::session::provider::ProviderCompletion;
 use crate::session::tools::error::{ToolContext, ToolResult as Result};
 use forge_provider_api::control::ToolCall;
 use forge_tools::ToolRequest;
@@ -182,7 +181,7 @@ impl ControlToolInvocation {
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.
         let current = if kind == crate::session::tasks::TaskKind::Implement
-            && matches!(self.request.name(), "plan_read" | "plan_status")
+            && self.request.name() == forge_tools::plan::STATUS
         {
             captured.validate(controller.current()?.as_ref())?;
             captured.clone()
@@ -204,28 +203,7 @@ impl ControlToolInvocation {
     }
 }
 
-/// Apply one provider-neutral control invocation to the normalized turn result.
-pub fn apply_invocation(
-    invocation: &ControlToolInvocation,
-    output: &mut ProviderCompletion,
-) -> Result<()> {
-    validate_arguments(invocation)?;
-    match invocation.request.name() {
-        name if super::repository::is_tool(name) => {}
-        name if super::plan::is_tool(name) => super::plan::record(invocation, output)?,
-        name if super::questions::is_tool(name) => super::questions::record(invocation, output)?,
-        name if super::goals::is_tool(name) => super::goals::record(invocation, output)?,
-        name if super::checks::is_tool(name) => {}
-        name if super::lsp::is_tool(name) => {}
-        name if super::session::is_tool(name) => {}
-        name if super::origin::is_tool(name) => {}
-        super::config::NAME | forge_tools::report::CREATE => {}
-        name => crate::session::tools::error::bail!("unknown Harness control tool: {name}"),
-    }
-    Ok(())
-}
-
-/// Validate the advertised schema without applying legacy completion semantics.
+/// Validate the advertised tool schema.
 pub(crate) fn validate_arguments(invocation: &ControlToolInvocation) -> Result<()> {
     invocation.request.validate().map_err(Into::into)
 }

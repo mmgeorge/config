@@ -868,44 +868,6 @@ impl PlanDocument {
         Ok(self == reviewed || comparable(self) == comparable(reviewed))
     }
 
-    /// Apply one optimistic declaration patch without exposing the immutable baseline to edits.
-    pub fn patch_design(
-        &self,
-        workspace: &impl super::design::DesignSources,
-        request: super::DesignPatchRequest,
-    ) -> Result<Self> {
-        crate::error::ensure!(
-            request.plan_id == self.plan_id,
-            "design plan id does not match the active plan"
-        );
-        crate::error::ensure!(
-            request.expected_version == self.version,
-            "design version conflict: expected_version must be {}",
-            self.version
-        );
-        let mut candidate = self.clone();
-        let (design, title) = self
-            .design
-            .as_ref()
-            .context("obsolete plan format. Create a new declaration design.")?
-            .patch(
-                workspace,
-                &request.source_digests,
-                &request.patch,
-                &self.title,
-            )?;
-        candidate.design = Some(design);
-        candidate.title = title;
-        if candidate.design == self.design && candidate.title == self.title {
-            return Ok(self.clone());
-        }
-        candidate.version = self
-            .version
-            .checked_add(1)
-            .context("design version overflow")?;
-        candidate.validate()?;
-        Ok(candidate)
-    }
     /// Visit executable tasks in stage order.
     pub fn tasks(&self) -> impl Iterator<Item = &PlanTask> {
         self.stages.iter().flat_map(|stage| &stage.tasks)

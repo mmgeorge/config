@@ -69,22 +69,6 @@ pub(super) async fn forward_signal(
             .await;
             crate::session::state::ForegroundSignal::FailurePublicationCompleted(result)
         }
-        crate::session::state::ForegroundSignal::AutoCompactionNeedsForward { events } => {
-            let result = async {
-                publications.publish_batch(events)?;
-                Ok(Vec::new())
-            }
-            .await;
-            crate::session::state::ForegroundSignal::AutoCompactionPublished(result)
-        }
-        crate::session::state::ForegroundSignal::CheckRepairNeedsForward { events } => {
-            let result = async {
-                publications.publish_batch(events)?;
-                Ok(Vec::new())
-            }
-            .await;
-            crate::session::state::ForegroundSignal::CheckRepairPublished(result)
-        }
         crate::session::state::ForegroundSignal::ClarificationNeedsForward { events } => {
             let result = async {
                 publications.publish_batch(events)?;

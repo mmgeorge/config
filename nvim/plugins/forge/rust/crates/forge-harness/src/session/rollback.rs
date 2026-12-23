@@ -150,8 +150,8 @@ pub(crate) fn rewind_target(
 /// checkpoint.
 ///
 /// The checkpoint is the end of `kept`'s newest checkpointed turn, so a compaction that started
-/// after that turn ended replaced it: an idle `/compact`, an automatic compaction at the turn
-/// boundary, or one inside any later exchange. A compaction that stopped `kept` itself and after
+/// after that turn ended replaced it, whether it occurred between turns or inside a later
+/// exchange. A compaction that stopped `kept` itself and after
 /// which a turn ran again precedes the checkpoint and leaves it resumable. Every exchange counts
 /// whatever its disposition, because a Harness rollback does not undo a compaction.
 fn compacted_after(exchanges: &[Exchange], kept: &Exchange, provider: &RewindProvider<'_>) -> bool {

@@ -2,7 +2,6 @@ use super::*;
 use crate::error::Result;
 use crate::session::ApprovalMode;
 use crate::session::goals::TurnEvidence;
-use crate::session::planning::{PlanQuestionAnswer, PlanQuestionSet, PlanQuestionWithdrawal};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -163,15 +162,7 @@ pub struct ProviderCompletion {
     #[serde(flatten)]
     pub native: forge_provider_api::completion::ProviderCompletion,
 
-    #[serde(default)]
-    pub plan_edit: Vec<crate::session::planning::PlanEditRequest>,
-    #[serde(default)]
-    pub design_patch: Vec<crate::session::planning::DesignPatchRequest>,
     pub plan_submit: Option<PlanSubmitRequest>,
-    pub plan_read: Option<String>,
-    pub plan_question: Option<PlanQuestionSet>,
-    pub question_answer: Option<PlanQuestionAnswer>,
-    pub question_withdrawal: Option<PlanQuestionWithdrawal>,
     pub control_error: Option<String>,
     /// Prevent replay after independently owned native descendant work was admitted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -196,13 +187,7 @@ impl ProviderCompletion {
     pub(crate) fn merge_execution(&mut self, next: Self) {
         let Self {
             native,
-            mut plan_edit,
-            mut design_patch,
             plan_submit,
-            plan_read,
-            plan_question,
-            question_answer,
-            question_withdrawal,
             control_error,
             mut host_file_changes,
             descendant_work_admitted,
@@ -213,13 +198,7 @@ impl ProviderCompletion {
             structured_plan,
         } = next;
         self.merge_native(native);
-        self.plan_edit.append(&mut plan_edit);
-        self.design_patch.append(&mut design_patch);
         self.plan_submit = plan_submit.or(self.plan_submit.take());
-        self.plan_read = plan_read.or(self.plan_read.take());
-        self.plan_question = plan_question.or(self.plan_question.take());
-        self.question_answer = question_answer.or(self.question_answer.take());
-        self.question_withdrawal = question_withdrawal.or(self.question_withdrawal.take());
         self.control_error = control_error.or(self.control_error.take());
         self.host_file_changes.append(&mut host_file_changes);
         self.descendant_work_admitted |= descendant_work_admitted;

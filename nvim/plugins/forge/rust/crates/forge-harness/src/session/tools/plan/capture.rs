@@ -7,7 +7,6 @@ pub(super) use forge_tools::plan::CAPTURE as NAME;
 pub(super) async fn execute(
     runtime: &mut ControlToolRuntime,
     invocation: ControlToolInvocation,
-    _output: crate::session::provider::ProviderCompletion,
 ) -> ToolResult<ControlToolResult> {
     runtime.require_editable_plan()?;
     let input: forge_tools::plan::Capture =

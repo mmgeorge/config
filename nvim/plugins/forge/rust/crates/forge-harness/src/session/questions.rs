@@ -2381,7 +2381,6 @@ pub(crate) fn input_content(
         | TurnKind::PlanFeedback { .. }
         | TurnKind::WorkflowAnswers { .. }
         | TurnKind::PlanReview { .. }
-        | TurnKind::CheckRepair { .. }
         | TurnKind::ChildResults
         | TurnKind::AgentTask { .. }
         | TurnKind::AgentMessage { .. }

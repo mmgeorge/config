@@ -340,7 +340,7 @@ fn unavailable_command(payload: &McpLaunch, workspace: &Path) -> Option<String> 
     .map(|(_, value)| value.as_str())
     .map(std::ffi::OsStr::new)
     .unwrap_or(&inherited_path);
-    crate::process::executable_at(command, &directory, path)
+    forge_process::process::executable_at(command, &directory, path)
         .is_none()
         .then(|| command.to_owned())
 }

@@ -978,6 +978,8 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
 {
     use crate::session::approvals::document::{CATEGORY_TOOL, PermissionDecision};
     use crate::session::provider::approval_view::ApprovalAnswer;
+    use crate::session::tools::control_endpoint::{BindingControl, ControlEndpoint};
+    use forge_provider_api::control::ProviderTools;
 
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
@@ -1007,9 +1009,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     let scope = forge_provider_api::InvocationScope::new(owner.clone(), "settled-test-turn");
     let (sink, _control_stream) = crate::session::provider::events::channel(scope.clone());
     let definitions = forge_tools::Catalog.definition_list();
-    let endpoint = Arc::new(crate::session::tools::control_session::ControlSession::new(
-        definitions.clone(),
-    ));
+    let endpoint = Arc::new(BindingControl::new(definitions.clone(), false));
     let mut context =
         crate::session::tools::ControlTurnContext::inactive(super::super::PromptMode::Chat);
     let (_task_root, _task_store, task_controller) =
@@ -1027,9 +1027,8 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
         owner.clone(),
         crate::session::ApprovalMode::Ask,
         root.path().to_string_lossy().into_owned(),
-        Some(sink.clone()),
+        Some(sink),
     )?;
-    endpoint.begin(context.clone(), sink).await;
     let (_event_sink, event_stream) = crate::session::provider::events::channel(scope.clone());
     let relay = crate::session::provider::host_invocation::HostEventRelay::start(
         event_stream,
@@ -1047,28 +1046,20 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
                 provider_id: bridge.descriptor().kind.clone(),
                 permissions: permissions.clone(),
                 directories: None,
-                endpoint: endpoint.clone(),
-                binding_control: None,
+                binding_control: Some(endpoint.clone()),
                 relay,
                 skills: None,
             },
         ),
     );
-    let delegated: Arc<dyn forge_provider_api::control::ProviderTools> = invocation.clone();
-    endpoint.bind_host(scope.clone(), Arc::downgrade(&delegated));
-    let refused = crate::session::tools::control_session::ControlEndpoint::call(
-        endpoint.as_ref(),
-        forge_provider_api::control::ToolCall::new(
+    invocation.request_native_input()?;
+    let refused = endpoint
+        .call(forge_provider_api::control::ToolCall::new(
             forge_provider_api::control::ToolCallId::new("mcp-denied")?,
             "harness_config",
-            {
-                #[derive(serde::Serialize)]
-                struct NoArguments {}
-                NoArguments {}
-            },
-        )?,
-    )
-    .await?;
+            crate::session::tools::mcp::Empty {},
+        )?)
+        .await?;
     assert_eq!(
         refused.outcome,
         forge_provider_api::control::ToolOutcome::Failed
@@ -1082,29 +1073,13 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     let call = forge_provider_api::control::ToolCall::new(
         forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
         "goal_complete",
-        {
-            #[derive(serde::Serialize)]
-            struct GoalCompletion<'a> {
-                summary: &'a str,
-            }
-            GoalCompletion {
-                summary: "completed goal",
-            }
+        forge_tools::goals::Completion {
+            summary: "completed goal".into(),
         },
     )?;
-    let mut pending = Box::pin(
-        crate::session::tools::control_session::ControlEndpoint::call(
-            endpoint.as_ref(),
-            call.clone(),
-        ),
-    );
+    let mut pending = Box::pin(endpoint.call(call.clone()));
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
-    let mut concurrent = Box::pin(
-        crate::session::tools::control_session::ControlEndpoint::call(
-            endpoint.as_ref(),
-            call.clone(),
-        ),
-    );
+    let mut concurrent = Box::pin(endpoint.call(call.clone()));
     assert!(futures_util::poll!(concurrent.as_mut()).is_pending());
     let pending_approvals = bridge.permissions.pending_list()?;
     assert_eq!(
@@ -1149,12 +1124,10 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     let reply = pending.await?;
     assert_eq!(concurrent.await?.message, reply.message);
     invocation.cancel();
-    let replay =
-        crate::session::tools::control_session::ControlEndpoint::call(endpoint.as_ref(), call)
-            .await?;
-    assert_eq!(reply.message, replay.message);
+    assert!(endpoint.call(call.clone()).await.is_err());
+    let replay = invocation.call_http_reply(&scope, call).await?;
+    assert_eq!(reply.message, replay.text);
     assert!(live_receiver.try_recv().is_err());
-    invocation.cancel();
     let _ = bridge.shutdown().await;
     Ok(())
 }

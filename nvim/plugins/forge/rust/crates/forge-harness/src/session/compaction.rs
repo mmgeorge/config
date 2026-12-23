@@ -4,7 +4,7 @@ use super::command::{CommandFailure, ContextCompactionFailure, ContextCompaction
 use super::failure::OperationFailure;
 use super::transition::{CheckCollectionPolicy, RetainedTransition, TransitionFailure};
 use crate::session::state::publication::SessionUpdate;
-use crate::session::state::{CompactionProvenance, CompactionResult, SessionState};
+use crate::session::state::{CompactionResult, SessionState};
 
 /// Own one manual compaction's preflight, native work, and confirmed terminal history.
 pub(super) struct ContextCompactionRun {
@@ -125,7 +125,7 @@ impl ContextCompactionRun {
                 }
                 CompactionStage::Prepare => {
                     let (job, started) = session_state
-                        .prepare_owned_compaction(CompactionProvenance::Manual, interrupted)
+                        .prepare_owned_compaction(interrupted)
                         .map_err(OperationFailure::Domain)?;
                     let id = ContextCompactionId::new(job.id())
                         .expect("host compaction UUIDs are nonempty");
@@ -178,7 +178,7 @@ impl ContextCompactionRun {
                     }
                 };
                 let retained = result.clone();
-                let (delivery, error, provenance) =
+                let (delivery, error) =
                     match session_state.commit_owned_compaction(*result) {
                         Ok(committed) => committed,
                         Err(error) => {
@@ -189,7 +189,6 @@ impl ContextCompactionRun {
                             return Err(OperationFailure::Domain(error));
                         }
                     };
-                assert!(matches!(provenance, CompactionProvenance::Manual));
                 self.stage = match error {
                     Some(error) => {
                         let failure = ContextCompactionFailure::from_error(&error);

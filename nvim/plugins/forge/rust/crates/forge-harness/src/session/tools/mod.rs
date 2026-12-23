@@ -1,5 +1,5 @@
+pub(crate) mod control_endpoint;
 pub(crate) mod control_server;
-pub(crate) mod control_session;
 mod error;
 mod executor;
 mod failure;
@@ -23,7 +23,7 @@ pub(crate) use executor::ControlToolExecutor;
 pub(crate) use failure::control_tool_failure_text;
 pub use forge_tools::ControlToolDefinition;
 pub(crate) use invocation::ChildPublication;
-pub use invocation::{ControlToolInvocation, apply_invocation};
+pub use invocation::ControlToolInvocation;
 pub(crate) use invocation::{validate_arguments, waits_for_answer};
 pub use mcp::run_stdio;
 pub(crate) use origin::AsideToolScope;

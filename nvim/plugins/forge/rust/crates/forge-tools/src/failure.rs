@@ -217,64 +217,13 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Schema) -> ControlTool
             Some(Expectation::Keyword(error.kind().keyword().into())),
         ),
     };
-    let hint = plan_edit_schema_hint(&path, code, error.kind());
     ControlToolViolation {
         path,
         code: code.to_owned(),
         message,
         expected_shape,
-        hint,
+        hint: None,
     }
-}
-
-fn plan_edit_schema_hint(path: &str, code: &str, kind: &ValidationErrorKind) -> Option<String> {
-    let edit_path = path.strip_prefix("proposed_changes.").unwrap_or(path);
-    if ["tasks", "set.tasks", "rename.tasks", "delete.tasks"]
-        .iter()
-        .any(|prefix| edit_path == *prefix || edit_path.starts_with(&format!("{prefix}.")))
-    {
-        return Some("Replace the complete task tree under `stages`, with stable stage and task IDs, task `requires`, and each task's files and subtasks.".into());
-    }
-    let collection = ["entity_changes", "dependencies", "flows"]
-        .into_iter()
-        .find(|collection| {
-            edit_path == *collection
-                || edit_path.starts_with(&format!("rename.{collection}"))
-                || edit_path.starts_with(&format!("set.{collection}"))
-                || edit_path.starts_with(&format!("delete.{collection}"))
-        })?;
-    if edit_path == collection && code == "unknown_field" {
-        return Some(format!(
-            "Move complete resources directly under `set.{collection}`, rename current keys under `rename.{collection}`, or retract current keys under `delete.{collection}`."
-        ));
-    }
-    let uses_key_value_wrapper = match kind {
-        ValidationErrorKind::AdditionalProperties { unexpected }
-        | ValidationErrorKind::UnevaluatedProperties { unexpected } => unexpected
-            .iter()
-            .any(|field| field == "key" || field == "value"),
-        _ => false,
-    };
-    if edit_path.starts_with(&format!("set.{collection}"))
-        && (edit_path.ends_with(".operation")
-            || edit_path.ends_with(".target")
-            || edit_path.ends_with(".key")
-            || edit_path.ends_with(".value")
-            || uses_key_value_wrapper)
-    {
-        return Some(format!(
-            "Place each complete Plan Schema resource directly in `set.{collection}` without a key/value wrapper."
-        ));
-    }
-    if edit_path.starts_with(&format!("set.{collection}"))
-        && matches!(kind, ValidationErrorKind::Required { property } if property == "action")
-    {
-        return Some(
-            "Add the required implementation `action` to the complete resource or nested change."
-                .to_owned(),
-        );
-    }
-    None
 }
 
 fn schema_violation_path(error: &ValidationError<'_>) -> String {

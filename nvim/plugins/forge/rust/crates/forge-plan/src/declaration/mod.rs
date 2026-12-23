@@ -71,7 +71,7 @@ pub enum DeclarationDiagnosticKind {
     AlgorithmSyntax,
     /// A callable whose behavior section kind does not match whether it is new.
     BehaviorBlock,
-    /// A proposed file line whose function sections do not parse, stored as written by plan_edit.
+    /// A proposed file line whose function sections do not parse.
     DeclarationStructure,
     /// A plan documentation comment that breaks a planning comment rule.
     DeclarationComment,
@@ -104,11 +104,11 @@ impl DeclarationDiagnosticKind {
         }
     }
 
-    /// Correction the planning model applies before submitting the same version again.
+    /// Correction the planning model applies before retrying submission.
     pub fn hint(self) -> &'static str {
         match self {
             Self::Reference => {
-                "Patch the declaration or its import, then submit the current version again."
+                "Edit the declaration or its import in the planning directory, then call plan_submit again."
             }
             Self::AlgorithmSyntax => {
                 "Use assignments, calls, and control flow with explanations in # comments. In Change blocks, prefix removals with `- `, additions with `+ `, and context with two spaces. Separate hunks with `...`."
@@ -117,23 +117,23 @@ impl DeclarationDiagnosticKind {
                 "Use a nonempty Algorithm for new behavior or a nonempty elided Algorithm diff under Change for modified behavior. Leave unchanged callables without a behavior block."
             }
             Self::DeclarationStructure => {
-                "Patch the reported line: place the behavior block directly below its signature and give each callable at most one Algorithm or Change."
+                "Place the behavior block directly below its signature and give each callable at most one Algorithm or Change."
             }
             Self::DeclarationComment => {
-                "Rewrite the reported comment, then submit the current version again."
+                "Rewrite the reported comment, then call plan_submit again."
             }
             Self::MissingDocumentation => {
                 "Add a documentation comment directly above each reported declaration, including enum variants and fields."
             }
             Self::ArtifactSyntax => {
-                "Rewrite the reported line in its artifact's grammar, which the plan_edit description lists."
+                "Rewrite the reported line in the corresponding file under docs/ in the planning directory."
             }
             Self::ArtifactContent => "Fill in, complete, or deduplicate the reported entry.",
             Self::PlanCheck => {
-                "Mark only check IDs that plan:checks.md lists as configured, and also mark every prerequisite of a marked check."
+                "In docs/checks.md, mark only configured check IDs and mark every prerequisite of a selected check."
             }
             Self::VerificationReport => {
-                "Correct the reported line in plan:verification.md with plan_edit, then call plan_complete again."
+                "Correct the report in implementation.md, then call plan_complete again."
             }
         }
     }

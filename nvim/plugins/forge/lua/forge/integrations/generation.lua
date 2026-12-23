@@ -10,14 +10,12 @@ local M = {}
 ---@field model string
 ---@field reasoning_effort? string
 ---@field service_tier? 'default'|'fast'|'ultrafast'
----@field auto_compaction? {enabled: boolean, threshold_tokens: integer}
 
 ---@class ForgeTextGenerationConfig
 ---@field provider {kind: string, command: string[]}
 ---@field model string
 ---@field reasoning_effort? string
 ---@field service_tier? 'default'|'fast'|'ultrafast'
----@field auto_compaction? {enabled: boolean, threshold_tokens: integer}
 ---@field data_root string
 
 --- Resolve isolated generation launch settings from the loaded provider registry.
@@ -41,7 +39,6 @@ function M.get_config(selection)
       or (selected and selected.provider == provider and selected.model or harness_config.model),
     reasoning_effort = selection and selection.reasoning_effort,
     service_tier = selection and selection.service_tier or "default",
-    auto_compaction = selection and selection.auto_compaction,
     data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
   }
   return generation

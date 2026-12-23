@@ -3,7 +3,6 @@ local M = {}
 local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local duration = require("forge.views.harness.duration")
-local threshold = require("forge.views.harness.compaction_threshold")
 local model_options = require("forge.shared.prompt.model_options")
 local notifications = require("forge.infra.notifications")
 local log_buffer_by_path = {}
@@ -36,10 +35,6 @@ local configuration_field_description = {
   ["background-model"] = "Used for background requests.",
   ["background-thinking"] = "How much reasoning the background model uses.",
   ["background-speed"] = "Service tier for background-model requests.",
-  ["auto-compact"] = "Summarize older session context as the conversation grows.",
-  ["compact-threshold"] = "Context size in tokens that triggers automatic session compaction.",
-  ["background-compact"] = "Automatically compact context for background requests.",
-  ["background-threshold"] = "Context size in tokens that triggers automatic background compaction.",
   ["shell"] = "Shell used to run project checks.",
   ["readable-directories"] = "Edit additional readable directories, one directory per line.",
   ["writable-directories"] = "Edit additional writable directories, one directory per line.",
@@ -82,16 +77,11 @@ local function configuration_pages(row_list, provider_features)
     for _, source in ipairs(row.fields) do
       local field = vim.deepcopy(source)
       field.description = assert(field.description or configuration_field_description[field.id], "Configuration field requires a description: " .. field.id)
-      if field.id == "compact-threshold" or field.id == "background-threshold" then
-        local previous = assert(page.option_list[#page.option_list], "Compound setting requires a preceding field")
-        previous.fields[#previous.fields + 1] = field
-      else
-        local label = field.label and field.label ~= "Enabled" and field.label or row.label
-        field.label = nil
-        page.option_list[#page.option_list + 1] = {
-          id = field.id, section = row.section, label = label, fields = { field },
-        }
-      end
+      local label = field.label and field.label ~= "Enabled" and field.label or row.label
+      field.label = nil
+      page.option_list[#page.option_list + 1] = {
+        id = field.id, section = row.section, label = label, fields = { field },
+      }
     end
   end
   provider_features.populate(page_by_category.providers)
@@ -536,13 +526,6 @@ function M.open_scoped(state, host, resume_state, defaults)
       end
       if id:match("^commit%-") and commit_config and commit_config:change(id, direction or 1) then return end
       if id:match("^background%-") and background_config and background_config:change(id, direction or 1) then return end
-      if id == "auto-compact" then
-        local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })
-        if not (state.capability and state.capability.native_compact) then notifications.error("This provider does not support compaction", "Harness") return end
-        policy.enabled = not policy.enabled
-        configure({ auto_compaction = policy })
-        return
-      end
       if id == "approval_timeout" or id == "tool_timeout" then
         configure({ [id] = duration.change(active[id], direction or 1) })
         return
@@ -610,18 +593,6 @@ function M.open_scoped(state, host, resume_state, defaults)
       function() if not loading then picker.update(build_spec()) end end)
     local function activate(id)
       return_state = capture()
-      if id == "compact-threshold" then
-        local policy = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
-        threshold.open({ host = host, value = policy.threshold_tokens, on_close = reopen,
-          capacity = active.context_usage and active.context_usage.size,
-          on_select = function(value)
-            if not current() then return end
-            local updated = vim.deepcopy(active.auto_compaction or policy)
-            updated.threshold_tokens = value
-            configure({ auto_compaction = updated }, reopen)
-          end })
-        return
-      end
       if commit_config and id:match("^commit%-") and commit_config:open(id) then return end
       if background_config and id:match("^background%-") and background_config:open(id) then return end
       if id == "ask-model" then
@@ -681,12 +652,6 @@ function M.open_scoped(state, host, resume_state, defaults)
       local ask_selection = ask.model and ask or active
       local ask_fields = selection_fields("ask", ask_selection, ask_disabled)
       ask_fields[#ask_fields + 1] = field("ask-speed", "choice", ask_selection.service_tier or "default", "Speed", ask_disabled)
-      local main = {}
-      local compaction = active.auto_compaction or { enabled = false, threshold_tokens = 128000 }
-      main[#main + 1] = field("auto-compact", "toggle", compaction.enabled, "Compact",
-        not capability.native_compact and "Compaction is unavailable for this provider" or nil)
-      main[#main + 1] = field("compact-threshold", "choice", threshold.label(compaction.threshold_tokens), "Threshold", nil, not compaction.enabled)
-      vim.list_extend(background_fields, { background.compact, background.threshold })
       local sandbox_description = access.sandbox_description(policy, supported)
       local sandbox = {
         field("sandbox", "toggle", policy.sandbox, "Enabled",
@@ -712,7 +677,6 @@ function M.open_scoped(state, host, resume_state, defaults)
             row("worktree", "branch-prefix", "New worktrees", "Branch prefix", {
               field("branch-prefix", "input", active.branch_prefix or "", nil),
             }),
-            row("workflow", "auto-compact", "Compaction", "Automatic compaction", main),
             row("models", "ask-override", "Ask model", "Override", {
               field("ask-override", "toggle", ask.model ~= nil, "Enabled",
                 not ask.model and (not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled) or nil),
@@ -899,11 +863,6 @@ function M.open_scoped(state, host, resume_state, defaults)
               if current() and picker.is_open("harness-config") then provider_features.load() end
             end)
           elseif action == "activate" then activate(id)
-          elseif id == "compact-threshold" then
-            local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })
-            policy.threshold_tokens = threshold.change(policy.threshold_tokens, direction,
-              active.context_usage and active.context_usage.size)
-            configure({ auto_compaction = policy })
           else toggle({ option = { id = id } }, direction) end
         end,
       }

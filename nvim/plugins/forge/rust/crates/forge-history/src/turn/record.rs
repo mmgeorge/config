@@ -138,18 +138,6 @@ pub fn settle(
     Ok(changed == 1)
 }
 
-/// Get the native completion time independently of when Forge sealed the turn.
-pub fn native_completed_at(connection: &Connection, owner: TurnOwner<'_>) -> Result<Option<i64>> {
-    Ok(connection
-        .query_row(
-            "SELECT native_completed_at_ms FROM turn WHERE id = ?1 AND exchange_id = ?2",
-            params![row_id(owner.turn_id)?, row_id(owner.exchange_id)?],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 fn terminal_values(outcome: TurnOutcome) -> Result<(Lifecycle, Option<String>, Option<String>)> {
     Ok(match outcome {
         TurnOutcome::Completed { stop_reason } => (

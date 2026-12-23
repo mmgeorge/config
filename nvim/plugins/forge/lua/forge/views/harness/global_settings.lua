@@ -8,8 +8,6 @@ local scope_list = { "global", "user", "workspace" }
 local scope_label = { global = "Global", user = "User", workspace = "Workspace", default = "Default" }
 local field_paths = {
   ["codex.model_context_window"] = { "provider_settings", "codex", "model_context_window" },
-  ["auto-compact"] = { "auto_compaction", "enabled" },
-  ["compact-threshold"] = { "auto_compaction", "threshold_tokens" },
   ["readable-directories"] = { "access", "readable_directory" },
   ["writable-directories"] = { "access", "writable_directory" },
   ["sandbox"] = { "access", "sandbox" },
@@ -50,8 +48,8 @@ local function display(value)
 end
 
 local function inheritance_unit(path)
-  if path[1] == "access" or path[1] == "auto_compaction" then return { path[1] } end
-  if path[3] == "ask_model" or path[3] == "auto_compaction" then return vim.list_slice(path, 1, 3) end
+  if path[1] == "access" then return { path[1] } end
+  if path[3] == "ask_model" then return vim.list_slice(path, 1, 3) end
   if path[3] == "models" then return vim.list_slice(path, 1, 4) end
   return path
 end
@@ -68,9 +66,6 @@ local function field_path(id, provider, selected)
   if purpose == "commit" or purpose == "background" then
     local path = { "provider_settings", purpose }
     if field == "provider" then return { path[1], purpose, "provider" } end
-    if field == "compact" or field == "threshold" then
-      return { path[1], purpose, "auto_compaction", field == "compact" and "enabled" or "threshold_tokens" }
-    end
     local model_key = ({ model = "model", thinking = "thinking", speed = "service_tier" })[field]
     if selected and model_key then return { path[1], purpose, "models", selected, model_key } end
     return path
@@ -95,7 +90,6 @@ local function default_settings(provider, workspace, source)
     logging = config.options.log_level, shell = "system", approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
     access = require("forge.views.harness.access").policy({}), branch_prefix = config.options.branch_prefix or "",
     tree_sitter_diff = true, diff_delimiters = true, diff_extractions = true, hide_rename_references = false,
-    auto_compaction = { enabled = false, threshold_tokens = 128000 },
   }
 end
 

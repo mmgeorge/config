@@ -1,9 +1,8 @@
 use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::session::checks::{
     adapter::{
-        AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
-        DiagnosticAdapter, FormatAdapter, PathSelection, ProcessSpec, RunExit, RustNextestAdapter,
-        VitestAdapter,
+        AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult, CargoAdapter,
+        PathSelection, ProcessSpec, RunExit, RustFormatAdapter, RustNextestAdapter, VitestAdapter,
         events::{DiagnosticResult, DiagnosticSink, FormatOperation, FormatSink, TestEventSink},
     },
     invocation::CheckInvocation,
@@ -188,7 +187,7 @@ impl ExecutionContext<'_> {
 /// Keep file status and progress for an explicit check or fix.
 pub(in crate::session::checks) struct FormatCheck<'a>(
     pub &'a Definition,
-    pub Box<dyn FormatAdapter>,
+    pub RustFormatAdapter,
 );
 
 #[async_trait::async_trait]
@@ -216,10 +215,7 @@ impl CheckAdapter for FormatCheck<'_> {
         };
         let mut events = FormatSink::new(operation, selection.clone())?;
         let progress = events.progress_subscribe();
-        let run = match operation {
-            FormatOperation::Check => self.1.check(&context.adapter, &selection, &mut events),
-            FormatOperation::Apply => self.1.apply(&context.adapter, &selection, &mut events),
-        };
+        let run = self.1.run(&context.adapter, &selection, &mut events, operation);
         let result = context
             .observe(run, progress, AdapterProgress::Format)
             .await;
@@ -243,7 +239,7 @@ impl CheckAdapter for FormatCheck<'_> {
 /// Run a saved diagnostic check with its target selection already resolved by the catalog.
 pub(in crate::session::checks) struct DiagnosticCheck<'a>(
     pub &'a Definition,
-    pub DiagnosticAdapter,
+    pub CargoAdapter,
 );
 
 #[async_trait::async_trait]
@@ -257,18 +253,11 @@ impl CheckAdapter for DiagnosticCheck<'_> {
         context: &ExecutionContext<'_>,
         request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
-        let selection = PathSelection::default();
-        let mut events = DiagnosticSink::new(self.1.category(), selection.clone())?;
+        let mut events = DiagnosticSink::new(self.1.category(), PathSelection::default())?;
         let progress = events.progress_subscribe();
         let result = context
             .observe(
-                async {
-                    if request.operation == super::Operation::Fix {
-                        self.1.fix(&context.adapter, &selection, &mut events).await
-                    } else {
-                        self.1.run(&context.adapter, &selection, &mut events).await
-                    }
-                },
+                self.1.run(&context.adapter, &mut events, request.operation),
                 progress,
                 AdapterProgress::Diagnostics,
             )
@@ -283,7 +272,7 @@ impl CheckAdapter for DiagnosticCheck<'_> {
 }
 
 /// Retain partial findings and final counts even on cancellation or protocol failure.
-pub(in crate::session::checks) fn finish_diagnostics(
+fn finish_diagnostics(
     mut events: DiagnosticSink,
     result: &Result<RunExit, AdapterError>,
 ) -> (AdapterProgress, DiagnosticResult) {

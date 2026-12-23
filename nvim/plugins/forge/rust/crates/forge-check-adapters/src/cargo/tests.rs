@@ -1,5 +1,5 @@
 use super::*;
-use crate::events::DiagnosticCategory;
+use crate::PathSelection;
 
 /// Replay Cargo output rooted at a project below the repository root.
 fn stream() -> CargoStream<'static> {

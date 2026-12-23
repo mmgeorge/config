@@ -24,7 +24,6 @@ pub fn allows_discussion_tool(name: &str) -> bool {
             | "question_reply"
             | "question_revise"
             | "question_withdraw"
-            | "plan_read"
             | "plan_status"
     ) || super::session::is_tool(name)
         || matches!(name, super::config::NAME | super::report::CREATE)
@@ -37,8 +36,7 @@ pub fn is_read_only(name: &str) -> bool {
         || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
         || matches!(
             name,
-            "plan_read"
-                | "plan_status"
+            "plan_status"
                 | "harness_config"
                 | "check_status"
                 | "check_list"
@@ -60,7 +58,7 @@ impl Catalog {
 
     /// Register a stable superset without granting invocation authority to disabled tools.
     pub fn registration_definitions(&self, root: bool) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider)
+        Self::definitions()
             .into_iter()
             .filter(|definition| root || self.allows_child(definition.name))
             .map(super::toolsets::with_requirement)
@@ -69,13 +67,13 @@ impl Catalog {
 
     /// Build the complete provider-neutral control-tool definition list.
     pub fn definition_list(&self) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Replay)
+        Self::definitions()
     }
 
-    fn definitions(submission: super::plan::Submission) -> Vec<ControlToolDefinition> {
+    fn definitions() -> Vec<ControlToolDefinition> {
         [
             super::repository::definitions(),
-            super::plan::definitions(submission),
+            super::plan::definitions(),
             super::questions::definitions(),
             super::goals::definitions(),
             super::checks::definitions(),
@@ -95,7 +93,7 @@ impl Catalog {
         eligibility: Eligibility,
         allows_task: impl Fn(&str) -> bool,
     ) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider).into_iter().filter(|definition| {
+        Self::definitions().into_iter().filter(|definition| {
             let name = definition.name;
             if eligibility.discussion && !allows_discussion_tool(name) {
                 return false;
@@ -131,7 +129,7 @@ impl Catalog {
         root: bool,
         lsp_tools: bool,
     ) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider)
+        Self::definitions()
             .into_iter()
             .filter(|definition| {
                 if lsp::is_tool(definition.name) {
@@ -145,7 +143,7 @@ impl Catalog {
 
     /// Convert the canonical definitions into the MCP tool-list shape.
     pub fn mcp_tool_list(&self) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider)
+        Self::definitions()
             .into_iter()
             .map(super::toolsets::with_requirement)
             .collect()

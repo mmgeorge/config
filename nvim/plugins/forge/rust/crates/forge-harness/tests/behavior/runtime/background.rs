@@ -48,10 +48,6 @@ async fn background_request(
             model: "mock-model".into(),
             reasoning_effort: None,
             service_tier: Default::default(),
-            auto_compaction: forge_harness::session::AutoCompaction {
-                enabled: false,
-                threshold_tokens: 100000,
-            },
         },
         context: BackgroundContext::read(repositories, &workspace.to_string_lossy()).await?,
         input: "A test diff".into(),

@@ -1,9 +1,7 @@
 //! Store native lifecycle evidence under the original turn.
+use crate::Result;
 use crate::ensure;
-use crate::identity::row_id;
-use crate::{Context, Result};
 use forge_provider_api::{CheckpointId, turn::TurnOutcome};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 pub mod record;
@@ -34,43 +32,6 @@ pub struct TurnOwner<'turn> {
     pub session_id: &'turn str,
     pub exchange_id: &'turn str,
     pub turn_id: &'turn str,
-}
-
-/// Derive the renderer turn key from acknowledged turns under the addressed exchange.
-pub fn presentation_id(connection: &Connection, owner: TurnOwner<'_>) -> Result<String> {
-    let exchange_id = row_id(owner.exchange_id)?;
-    let turn_id = row_id(owner.turn_id)?;
-    let ordinal: Option<i64> = connection
-        .query_row(
-            "SELECT (SELECT count(*) FROM turn AS admitted
-                 WHERE admitted.exchange_id = turn.exchange_id AND admitted.agent_id IS turn.agent_id
-                   AND admitted.id <= turn.id AND admitted.started_at_ms IS NOT NULL)
-         FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE turn.exchange_id = ?1 AND turn.id = ?2 AND exchange.session_id = ?3
-           AND turn.started_at_ms IS NOT NULL",
-            params![exchange_id, turn_id, owner.session_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let ordinal = ordinal.context("tool turn has no acknowledged start")?;
-    Ok(format!("{}:turn:{ordinal}", owner.exchange_id))
-}
-
-impl TurnOwner<'_> {
-    pub fn retained_finish(self, connection: &Connection) -> Result<Option<TurnFinish>> {
-        Ok(record::retained_finish(connection, self)?.map(|(_, finish)| finish))
-    }
-
-    pub fn native_started_at(self, connection: &Connection) -> Result<Option<i64>> {
-        Ok(connection
-            .query_row(
-                "SELECT started_at_ms FROM turn WHERE id = ?1 AND exchange_id = ?2",
-                params![row_id(self.turn_id)?, row_id(self.exchange_id)?],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten())
-    }
 }
 
 pub fn addressed_owner<'turn>(

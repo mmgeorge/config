@@ -1,8 +1,5 @@
-use crate::session::planning::{
-    PlanDocument, PlanMutationError, PlanValidationError, PlanViolation,
-};
+use crate::session::planning::{PlanDocument, PlanValidationError, PlanViolation};
 use crate::session::tools::ToolError;
-use forge_tools::Expectation;
 use forge_tools::{ControlToolArgumentError, ControlToolViolation};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -31,25 +28,12 @@ pub(crate) fn control_tool_failure_text(
     {
         return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
     }
-    let mut mutation_expectation = None;
     let (phase, mut violation) = if let Some(argument_error) =
         find_error::<ControlToolArgumentError>(error)
     {
         (
             ControlToolFailurePhase::ArgumentValidation,
             argument_error.violation.clone(),
-        )
-    } else if let Some(mutation_error) = find_error::<PlanMutationError>(error) {
-        mutation_expectation = Some(&mutation_error.expected_shape);
-        (
-            failure_phase(tool),
-            vec![ControlToolViolation {
-                path: mutation_error.path.clone(),
-                code: mutation_error.code.clone(),
-                message: mutation_error.message.clone(),
-                expected_shape: None,
-                hint: Some(mutation_error.hint.clone()),
-            }],
         )
     } else if let Some(validation_error) = find_error::<PlanValidationError>(error) {
         (
@@ -137,17 +121,6 @@ pub(crate) fn control_tool_failure_text(
     let filesystem_planning = tool == "plan_submit" && filesystem_authoring;
     if filesystem_planning {
         for item in &mut violation {
-            if let Some(Expectation::AllowedFields(fields)) = &mut item.expected_shape {
-                fields.retain(|field| {
-                    !matches!(
-                        field.as_str(),
-                        "expected_version"
-                            | "authoring_snapshot"
-                            | "resolution_remaining"
-                            | "reason"
-                    )
-                });
-            }
             if let Some(artifact) = item.path.strip_prefix("plan:") {
                 item.path = format!("docs/{artifact}");
             } else if let Some(design) = document.and_then(|plan| plan.design.as_ref())
@@ -188,12 +161,7 @@ pub(crate) fn control_tool_failure_text(
         if let Some(hint) = &item.hint {
             let _ = writeln!(text, "  hint: {hint}");
         }
-        let expected = item
-            .expected_shape
-            .as_ref()
-            .map(crate::codec::to_string)
-            .or_else(|| mutation_expectation.map(crate::codec::to_string));
-        if let Some(Ok(shape)) = expected {
+        if let Some(Ok(shape)) = item.expected_shape.as_ref().map(crate::codec::to_string) {
             let _ = writeln!(text, "  expected: {shape}");
         }
     }
@@ -204,13 +172,8 @@ pub(crate) fn control_tool_failure_text(
         }
     }
     let retry = match tool {
-        // A patch is atomic, so saying so keeps the agent from patching text that a failed chunk
-        // never wrote.
-        "plan_edit" | "harness_plan_edit" => active_version.map(|version| {
-            format!("No changes were applied. Fix them and retry with expected_version {version}.")
-        }),
-        "plan_submit" if filesystem_planning => Some("Fix the reported files in the planning directory, then call plan_submit with the plan ID. No expected version is required.".into()),
-        "plan_submit" => Some("Fix them and call plan_submit again.".into()),
+        "plan_submit" if filesystem_planning => Some("Fix the reported files in the planning directory, then call plan_submit with the plan ID.".into()),
+        "plan_submit" => Some("Fix them and call plan_submit again."),
         _ => None,
     };
     if let Some(retry) = retry {

@@ -1,22 +1,26 @@
-//! Forward automatic completion-check intent to the session's exchange owner.
+//! Serve the check completion RPC with the current session snapshot.
 
 use super::*;
 
-/// Wait for owner-controlled completion checks without retaining the session state or transition authority.
+/// Read a settled snapshot using the existing execution gate.
 pub(super) async fn drive(
     controller: &SessionControl,
     id: u64,
 ) -> crate::session::state::DispatchResult {
     let result = async {
-        let outcome = controller.observer.check_owner_sender()?.complete().await?;
-        Ok::<_, crate::error::HarnessError>(crate::session::state::DispatchResult {
-            response: Response::success(id, outcome.value)?,
-            event: outcome.events,
-        })
+        let _execution = controller.execution.clone().acquire_owned().await.map_err(|_| {
+            crate::session::checks::owner::CheckOwnerFailure::Unavailable
+        })?;
+        let (session_state, _) =
+            lock_session_state(controller, RuntimeMethod::SessionCheckComplete).await?;
+        let snapshot = session_state.check_completion_snapshot()?;
+        Ok::<_, crate::error::HarnessError>(Response::success(id, snapshot)?)
     }
     .await;
-    result.unwrap_or_else(|error| crate::session::state::DispatchResult {
-        response: Response::failure(id, "request_failed", error.display_message()),
+    crate::session::state::DispatchResult {
+        response: result.unwrap_or_else(|error| {
+            Response::failure(id, "request_failed", error.display_message())
+        }),
         event: Vec::new(),
-    })
+    }
 }

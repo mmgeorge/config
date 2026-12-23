@@ -52,13 +52,15 @@ fn scope_precedence_and_unset_preserve_sibling_tables() -> Result<()> {
 }
 
 #[test]
-fn scoped_settings_drop_retired_check_preferences() -> Result<()> {
+fn scoped_settings_drop_retired_preferences_and_preserve_other_choices() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SettingsStore::open(root.path())?;
     let file = root.path().join("config.toml");
     std::fs::write(
         &file,
-        "[settings]\nautomatic_checks = true\ncheck_timing = 'between_work'\nstatus_thoughts = true\n",
+        "[settings]\nautomatic_checks = true\ncheck_timing = 'between_work'\n\
+         auto_compaction = { enabled = true, threshold_tokens = 24000 }\n\
+         plan_compact = true\nstatus_thoughts = true\n",
     )?;
     let mut layer = store.layer_settings(SettingScope::Global, "", "")?;
     assert_eq!(layer.automatic_checks, None);
@@ -69,6 +71,8 @@ fn scoped_settings_drop_retired_check_preferences() -> Result<()> {
     let saved = std::fs::read_to_string(file)?;
     assert!(!saved.contains("automatic_checks"));
     assert!(!saved.contains("check_timing"));
+    assert!(!saved.contains("auto_compaction"));
+    assert!(!saved.contains("plan_compact"));
     assert!(saved.contains("status_thoughts = false"));
     Ok(())
 }

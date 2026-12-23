@@ -1909,9 +1909,7 @@ impl SessionState {
                 .secondary
                 .push(error.context("collect failed host settlement"));
         }
-        if admission.automatic_check_owner.is_none() {
-            self.event_sink = None;
-        }
+        self.event_sink = None;
         // Positive owner collection makes admission cancellation, and the output-free
         // retraction it authorized, a settled result. Sending either through fatal recovery
         // would fence an already-quiescent session, so queued input could never dispatch again.

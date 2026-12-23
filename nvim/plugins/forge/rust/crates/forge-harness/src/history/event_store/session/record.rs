@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::{Result, ensure};
 use rusqlite::Connection;
 
-use crate::session::{AsideOrigin, AutoCompaction};
+use crate::session::AsideOrigin;
 
 pub(in crate::history) use forge_history::session::SessionParent;
 
@@ -27,7 +27,6 @@ pub(crate) struct BackgroundSession {
     pub(crate) name: String,
     pub(crate) provider: String,
     pub(crate) model: String,
-    pub(crate) auto_compaction: AutoCompaction,
     pub(crate) updated_at_ms: i64,
 }
 
@@ -94,7 +93,6 @@ pub(super) fn background_catalog(
             name: row.name,
             provider: row.provider,
             model: row.settings.applied.model,
-            auto_compaction: row.settings.applied.auto_compaction,
             updated_at_ms: row.updated_at_ms,
         })
         .collect(),

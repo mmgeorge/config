@@ -275,8 +275,7 @@ impl ConfigurationChange {
         if fields.session_policy {
             return Ok(Self::Session);
         }
-        let session = fields.auto_compaction.is_some()
-            || fields.sandbox_override.is_some()
+        let session = fields.sandbox_override.is_some()
             || fields.access.is_some()
             || fields.show_transcript_guides.is_some()
             || fields.show_exchange_timestamps.is_some()
@@ -289,7 +288,6 @@ impl ConfigurationChange {
             fields.shell.is_none()
                 && fields.check_timing.is_none()
                 && fields.automatic_checks.is_none()
-                && fields.plan_compact.is_none()
                 && fields.status_thoughts.is_none()
                 && fields.show_token_usage.is_none()
                 && fields.show_context_growth.is_none()
@@ -328,8 +326,6 @@ impl ValidatedSettings {
             shell: fields.shell,
             check_timing: fields.check_timing,
             automatic_checks: fields.automatic_checks,
-            auto_compaction: fields.auto_compaction.clone(),
-            plan_compact: fields.plan_compact.map(|_| self.configured.plan_compact),
             status_thoughts: fields.status_thoughts,
             show_token_usage: fields.show_token_usage,
             show_context_growth: fields.show_context_growth,
@@ -384,9 +380,7 @@ impl ValidatedSettings {
         rebased.service_tier = selected.service_tier;
         rebased.access = selected.access.clone();
         rebased.approval_mode = selected.approval_mode;
-        rebased.auto_compaction = selected.auto_compaction.clone();
         rebased.plan_executor = selected.plan_executor.clone();
-        rebased.plan_compact = selected.plan_compact;
         rebased.shell = selected.shell;
         rebased.approval_timeout = selected.approval_timeout;
         rebased.tool_timeout = selected.tool_timeout;
@@ -650,7 +644,6 @@ impl SessionState {
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        self.context_usage_fresh &= self.session.context_usage.is_some();
         Ok(selection)
     }
 
@@ -815,7 +808,6 @@ impl SessionState {
                 .load_session(&self.session.id)?
                 .context("recovered configuration session is missing")?;
             self.observer.record_context_usage(&self.session.id, None)?;
-            self.context_usage_fresh = false;
             self.context_growth.invalidate();
             self.permission_coordinator
                 .configure_timeout(&self.session.id, self.session.approval_timeout)?;
@@ -905,7 +897,6 @@ impl SessionState {
         }
         effective.access = Some(self.session.access.clone());
         effective.shell = Some(self.session.shell);
-        effective.plan_compact = Some(self.session.plan_compact);
         effective.approval_timeout = Some(self.session.approval_timeout);
         effective.tool_timeout = Some(self.session.tool_timeout);
         settings.confirm_application(&self.session.id, operation, revision, effective)
@@ -1052,7 +1043,7 @@ impl SessionState {
         if delegation_requires_startup(&self.capability, self.latest_manifest.as_ref()) {
             desired.subagent_tools = Some(self.resource_selection.native_agents);
         }
-        params.apply_defaults(&desired, self.capability.native_compact);
+        params.apply_defaults(&desired);
         params.access = Some(
             self.capability
                 .resolve_access(desired.session_access(&self.session)),
@@ -1075,16 +1066,6 @@ impl SessionState {
             defaults,
         } = *draft;
         let mut configured = Box::new(self.session.clone());
-        if let Some(policy) = params.auto_compaction.clone() {
-            policy
-                .validate(configured.context_usage.as_ref())
-                .context(ConfigurationRejection::CompactionPolicyInvalid)?;
-            crate::error::ensure!(
-                !policy.enabled || self.capability.native_compact,
-                ConfigurationRejection::CompactionUnavailable
-            );
-            configured.auto_compaction = policy;
-        }
         configured.approval_timeout = self
             .permission_coordinator
             .approval_timeout(&self.session.id)?;
@@ -1134,16 +1115,6 @@ impl SessionState {
             ConfigurationRejection::EffortUnavailable,
         );
         let mut plan_executor = self.session.plan_executor.clone();
-        let mut plan_compact = self.session.plan_compact;
-        if let Some(enabled) = params.plan_compact {
-            if enabled {
-                crate::error::ensure!(
-                    self.capability.native_compact,
-                    ConfigurationRejection::CompactionUnavailable
-                );
-            }
-            plan_compact = enabled;
-        }
         if let Some(enabled) = params.plan_executor_enabled {
             if enabled {
                 crate::error::ensure!(
@@ -1256,7 +1227,6 @@ impl SessionState {
             configured.service_tier = service_tier;
         }
         configured.plan_executor = plan_executor;
-        configured.plan_compact = plan_compact;
         let mut question_model = match &params.ask_model {
             SelectionChange::Keep => None,
             SelectionChange::Clear => Some(crate::settings::AskModel::default()),
@@ -1411,12 +1381,6 @@ impl SessionState {
                     .context("configuration has no binding receipt")?,
             )?;
         }
-        if validated.params.auto_compaction.is_some() {
-            validated
-                .configured
-                .auto_compaction
-                .validate(self.session.context_usage.as_ref())?;
-        }
         validated.rebase(&self.session);
         if let Some(crate::session::provider::ConfigureReceipt::Applied(receipt)) =
             &validated.receipt
@@ -1433,8 +1397,6 @@ impl SessionState {
                 }
                 crate::session::provider::ConfigureReceipt::Deferred => None,
             });
-        let refresh_check_policy = validated.params.automatic_checks.is_some()
-            || validated.authority.settings_revision.is_some();
         let resource_selection = validated
             .defaults
             .as_ref()
@@ -1622,14 +1584,6 @@ impl SessionState {
             }
             return Err(error.context(crate::session::provider::ProviderError::MutationUnconfirmed));
         }
-        if refresh_check_policy
-            && !settings
-                .get(&workspace, &session_id, &provider_id)?
-                .desired
-                .automatic_checks_enabled()
-        {
-            self.observer.completion_queue.finish()?;
-        }
         if let Some(guard) = uncertainty.as_mut() {
             guard.armed = false;
         }
@@ -1752,8 +1706,6 @@ impl SessionState {
                 && current.access == expected.access
                 && current.approval_mode == expected.approval_mode
                 && current.plan_executor == expected.plan_executor
-                && current.plan_compact == expected.plan_compact
-                && current.auto_compaction == expected.auto_compaction
                 && current.shell == expected.shell
                 && current.approval_timeout == expected.approval_timeout
                 && current.tool_timeout == expected.tool_timeout

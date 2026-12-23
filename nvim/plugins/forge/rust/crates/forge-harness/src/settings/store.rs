@@ -37,7 +37,6 @@ pub struct BackgroundModel {
 /// Preferences for background generation, stored under its purpose key.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct BackgroundPreferences {
-    pub auto_compaction: crate::session::AutoCompaction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     pub models: BTreeMap<String, BackgroundModel>,
@@ -90,8 +89,8 @@ pub struct ProviderPreferences {
     pub(super) features: Option<Option<BTreeMap<String, bool>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model_context_window: Option<crate::protocol::settings::ContextWindow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_compaction: Option<crate::session::AutoCompaction>,
+    #[serde(default, skip_serializing, rename = "auto_compaction")]
+    _auto_compaction: serde::de::IgnoredAny,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,9 +136,6 @@ impl ProviderPreferences {
         }
         if layer.plan_executor.is_some() {
             self.plan_executor = layer.plan_executor;
-        }
-        if layer.auto_compaction.is_some() {
-            self.auto_compaction = layer.auto_compaction;
         }
         if layer.provider.is_some() {
             self.provider = layer.provider;
@@ -189,9 +185,6 @@ impl ProviderPreferences {
                 .retain(|id, model| previous.models.get(id) != Some(model));
         }
         Self {
-            auto_compaction: previous
-                .is_none_or(|old| old.auto_compaction != settings.auto_compaction)
-                .then_some(settings.auto_compaction),
             provider: settings
                 .provider
                 .filter(|id| previous.is_none_or(|old| old.provider.as_ref() != Some(id))),
@@ -206,9 +199,6 @@ impl ProviderPreferences {
             self.extensions.is_empty(),
             "unrecognized background preference"
         );
-        if let Some(policy) = self.auto_compaction {
-            settings.auto_compaction = policy;
-        }
         if self.provider.is_some() {
             settings.provider = self.provider;
         }
@@ -248,9 +238,6 @@ impl ProviderPreferences {
             } else {
                 self.features = features.map(Some);
             }
-        }
-        if patch.auto_compaction.is_some() {
-            self.auto_compaction = patch.auto_compaction;
         }
         if patch.provider.is_some() {
             self.provider = patch.provider;
@@ -356,8 +343,8 @@ pub struct PortableSettings {
     pub logging: Option<forge_trace::LogLevel>,
     /// Session approval choice or a retained restrictive file default.
     pub approval_mode: Option<crate::session::ApprovalMode>,
-    /// Requests native compaction after completed turns reach this token threshold.
-    pub auto_compaction: Option<crate::session::AutoCompaction>,
+    #[serde(default, skip_serializing, rename = "auto_compaction")]
+    pub _auto_compaction: serde::de::IgnoredAny,
     /// Controls reported file authorization and requested OS isolation independently of approval mode.
     pub access: Option<crate::session::AccessPolicy>,
     /// Write restriction preserved across resets of the editable access group.
@@ -380,8 +367,8 @@ pub struct PortableSettings {
     /// Automatically allows reported tui-test commands unless a saved rule denies them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tui_test: Option<bool>,
-    /// Selects compaction before accepted plan execution.
-    pub plan_compact: Option<bool>,
+    #[serde(default, skip_serializing, rename = "plan_compact")]
+    pub _plan_compact: serde::de::IgnoredAny,
     /// Overrides the duration of future approval requests.
     pub approval_timeout: Option<crate::session::InputTimeout>,
     /// Limits each tool invocation and shell command; defaults to ten minutes.
@@ -477,10 +464,6 @@ impl PortableSettings {
                 self.approval_mode != previous.approval_mode,
             ),
             (
-                "auto_compaction",
-                self.auto_compaction != previous.auto_compaction,
-            ),
-            (
                 "access",
                 self.access != previous.access || self.write_access != previous.write_access,
             ),
@@ -502,7 +485,6 @@ impl PortableSettings {
                 "tui_test",
                 self.tui_test.is_some() && self.tui_test != previous.tui_test,
             ),
-            ("plan_compact", self.plan_compact != previous.plan_compact),
             (
                 "approval_timeout",
                 self.approval_timeout != previous.approval_timeout,
@@ -578,9 +560,6 @@ impl PortableSettings {
         if overriding.approval_mode.is_some() {
             self.approval_mode = overriding.approval_mode;
         }
-        if overriding.auto_compaction.is_some() {
-            self.auto_compaction = overriding.auto_compaction;
-        }
         if overriding.access.is_some() {
             self.access = overriding.access;
         }
@@ -604,9 +583,6 @@ impl PortableSettings {
         }
         if overriding.tui_test.is_some() {
             self.tui_test = overriding.tui_test;
-        }
-        if overriding.plan_compact.is_some() {
-            self.plan_compact = overriding.plan_compact;
         }
         if overriding.subagent_tools.is_some() {
             self.subagent_tools = overriding.subagent_tools;
@@ -674,9 +650,6 @@ impl PortableSettings {
 
     /// Validate settings before persisting a layer or replaying its mutation.
     pub(crate) fn validate_layer(&self) -> Result<()> {
-        if let Some(policy) = &self.auto_compaction {
-            policy.validate(None)?;
-        }
         if let Some(timeout) = self.approval_timeout {
             timeout.validate()?;
         }
@@ -734,16 +707,9 @@ impl PortableSettings {
         };
         session.approval_mode = permissions.approval_mode;
         session.access = capability.resolve_access(permissions.access.validate()?);
-        if let Some(policy) = &self.auto_compaction {
-            policy.validate(session.context_usage.as_ref())?;
-            session.auto_compaction = policy.clone();
-        }
         if let Some(shell) = self.shell {
             shell.executable()?;
             session.shell = shell;
-        }
-        if let Some(enabled) = self.plan_compact {
-            session.plan_compact = enabled && capability.native_compact;
         }
         session.approval_timeout = self.approval_timeout.unwrap_or_default().validate()?;
         session.tool_timeout = self.tool_timeout.unwrap_or_default().require_expiry()?;
@@ -1001,7 +967,6 @@ impl SettingsCache {
                             && current.approval_timeout == previous.approval_timeout
                             && current.tool_timeout == previous.tool_timeout
                             && current.plan_executor == previous.plan_executor
-                            && current.plan_compact == previous.plan_compact
                             && current.service_tier == previous.service_tier
                     }
                     (None, None) => true,

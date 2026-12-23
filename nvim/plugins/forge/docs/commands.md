@@ -1396,8 +1396,7 @@ workflows.
 `:ForgeDebugBackgroundTimeline [session_id]` opens a saved Background conversation in the
 current workspace without changing the active chat or sending model input. It opens the
 most recently active Background conversation by default. Supply a session ID or use **H**
-to select an earlier conversation. Use **Tab** to expand rows, **c** for its compaction
-configuration, and **q** to close.
+to select an earlier conversation. Use **Tab** to expand rows and **q** to close.
 
 `background_provider` sets the Background provider until `/config` saves another choice.
 
@@ -1572,12 +1571,6 @@ For Copilot models with two context tiers, the `/model` picker shows each tier's
 reported context limit without adding the model's output budget.
 When the provider reports live usage, the timeline winbar shows the percentage
 free and the reported window size on the right, for example `75% free · 272K`.
-If automatic compaction is enabled and its threshold is lower, the winbar measures
-free space against that threshold instead and marks it `(A)`, as in `32% free · 100K (A)`.
-The model picker still shows the provider's context size.
-Use `/autocompact N` to enable automatic compaction for the session's main model at
-`N` thousand tokens. For example, `/autocompact 100` sets a 100,000-token threshold.
-Use `/autocompact clear` to disable it without changing the saved threshold.
 The winbar shows the current exchange's output tokens per second immediately before
 the context meter when measured, normally completed turns have matching token
 counts. Forge estimates model-active time by removing inferred tool waits.
@@ -2586,7 +2579,8 @@ nonzero. Repeated successful edits to one file count once. Individual tool error
 and compaction details remain available in the expanded timeline.
 Press `<leader>c` in the timeline or submit `/compact` in the composer to compact the
 current session. The timeline shortcut keeps the composer draft. Configure or
-disable it through `keymaps.harness.compact`.
+disable it through `keymaps.harness.compact`. Providers can also compact context
+as part of their own execution.
 Manual compaction requires provider support, which Antigravity lacks. Forge asks the
 provider to compact the conversation's context and adds one
 `Context compacted` row with the context size before and after the compaction, as the
@@ -3002,8 +2996,8 @@ inheritance chain. Values inherited from another scope name that scope.
 `(overridden)` means a higher-priority scope
 supplies the effective value, even if both scopes specify the same value.
 Editing a field saves an explicit value in the current scope. Press `J` to
-remove it and restore inheritance. Some fields, such as access policy and
-compaction, inherit as a group. Press `?` for the picker’s key bindings.
+remove it and restore inheritance. Access policy inherits as a group.
+Press `?` for the picker’s key bindings.
 
 Inspect the current session in the **Capabilities** category or with
 `/capabilities`. Both views are read-only. The standalone `/capabilities`
@@ -3034,10 +3028,10 @@ refresh the current session’s capabilities.
 
 **Providers** shows settings for Codex CLI, Copilot CLI, Claude Code and
 Antigravity. Select a row marked `(managed)` to see why Forge controls it. Space and
-Enter leave that value unchanged. **Background compaction** lets Codex summarize
-older context while it continues working. This experimental switch is independent
-of the automatic compaction controls under **Workflow**. When a saved choice
-differs from the running provider configuration, a red reminder appears below the
+Enter leave that value unchanged. Codex’s experimental **Background compaction**
+switch (`async_compaction`) lets Codex summarize older context while it continues
+working. When a saved choice differs from the running provider configuration,
+a red reminder appears below the
 tabs. Restart the Forge host to apply the change, or restore the running value
 to undo it.
 
@@ -3046,8 +3040,8 @@ of **Providers**. Press Enter and enter a positive whole number of tokens or **A
 to let Codex resolve the window from its own configuration. The field follows
 the Global, User and Workspace scopes. Press `J` to remove the value in the
 current scope and restore inheritance. Forge passes a numeric value as
-`-c model_context_window=N` when it launches Codex. Compaction settings are
-independent of this override. Codex controls whether subagents inherit it.
+`-c model_context_window=N` when it launches Codex. Codex controls whether
+subagents inherit it.
 
 **Models** contains Ask, Utility and Background model settings. These inherit
 through the three configuration scopes. Use `/model` to change the main model,
@@ -3069,11 +3063,8 @@ and saved default. Forge also reports a failure to save the default if the chat
 opens successfully.
 
 Background’s **Provider** cycles among providers that support Background
-sessions. Its **Compact** setting and threshold apply to Background sessions.
-The main conversation’s compaction controls are under **Workflow**. Use the
-**Context** field in `/model` to choose a context window tier when the provider
-offers several. The context window and automatic compaction threshold are
-independent settings.
+sessions. Use the **Context** field in `/model` to choose a context window tier
+for the main conversation when the provider offers several.
 Inline discussion composers opened with `A` show **Read-only** on the left
 when writes are off and the selected model and thinking level on the right.
 The thread header identifies the source. Use `/model`, `/effort`, or `/skills`
@@ -3265,19 +3256,16 @@ skill supplies setup guidance. Bare `/checks edit` is not a command.
 The Harness winbar appends `ce` to the permissions code while editing is enabled.
 See [Project checks](checks.md) for publication approval, command templates, and explicit selectors.
 
-The winbar also shows the selected workflow and phase: `plan · draft`,
-`plan · review`, `exec · implement`, `exec · check`, `exec · resolve`,
-`exec · verify`, or `goal · work`. Pausing preserves that label, such as
-`exec · check · paused`. A planning turn may resubmit its plan before it ends,
-so the label changes to `plan · review` only once the submitting turn settles. A
-`/compact` while a plan waits in review runs no planning turn, so the label stays
-`plan · review` while it compacts. A
-revision whose acceptance is already decided, such as the one a saved comment
+The winbar shows the selected workflow and phase using `plan · draft`,
+`plan · review`, `exec · implement`, or `goal · work`. Pausing preserves that
+label and adds `paused`, as in `exec · implement · paused`. The label changes to
+`plan · review` once the submitting turn settles. If you use `/compact` while a plan
+waits in review, the label stays `plan · review` while the provider compacts.
+A revision whose acceptance is already decided, such as the one a saved comment
 produces under automatic acceptance, goes straight from `plan · draft` to
-`exec · implement`. Resuming Check runs Harness checks locally rather than
-starting a model response. Plan acceptance keeps the same task identity as it
-starts Implement. The implementer runs relevant checks, writes `implementation.md`
-and calls `plan_complete` once. Forge records differences from the accepted
+`exec · implement`. Plan acceptance keeps the same task identity as it
+starts Implement. The implementer requests relevant checks with `check_run`,
+writes `implementation.md` and calls `plan_complete` once. Forge records differences from the accepted
 plan automatically. These differences do not block completion.
 
 Expand **Execution report** in the timeline to see **Implementation** and

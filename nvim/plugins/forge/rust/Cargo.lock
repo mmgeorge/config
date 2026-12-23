@@ -1149,14 +1149,12 @@ dependencies = [
 name = "forge-check-adapters"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "dunce",
  "forge-checks",
  "forge-process",
  "futures-util",
  "nextest-metadata",
  "regex",
- "schemars 1.2.2",
  "semver",
  "serde",
  "serde_json",

@@ -3,7 +3,6 @@ BackgroundConfiguration.__index = BackgroundConfiguration
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 local model_options = require("forge.shared.prompt.model_options")
-local threshold = require("forge.views.harness.compaction_threshold")
 
 ---@class ForgeBackgroundConfigurationOptions
 ---@field purpose? "commit" Use isolated generation selections instead of Background settings.
@@ -119,7 +118,6 @@ function BackgroundConfiguration:fields()
   local disabled = self.pending and ("Saving " .. self.label .. " settings") or not self.snapshot and (self.failure or ("Loading " .. self.label .. " settings")) or nil
   local catalog_disabled = disabled or not self.catalog and (self.failure or ("Loading " .. self.label .. " models")) or nil
   if self.catalog and #self.catalog.models == 0 then catalog_disabled = "The provider advertised no concrete models." end
-  local policy = self.snapshot and self.snapshot.settings.auto_compaction
   local fields = {
     provider = { id = "background-provider", kind = "choice", label = "Provider",
       value = provider and model_options.provider_label(provider) or "Loading…", disabled_reason = disabled },
@@ -127,10 +125,6 @@ function BackgroundConfiguration:fields()
       value = self.catalog and #self.catalog.models == 0 and "No concrete model"
         or model_options.label(self:model_list(), selected and selected.model),
       disabled_reason = catalog_disabled },
-    compact = { id = "background-compact", kind = "toggle", label = "Compact", value = policy and policy.enabled == true,
-      disabled_reason = disabled },
-    threshold = { id = "background-threshold", kind = "choice", label = "Threshold", value = threshold.label(policy and policy.threshold_tokens or 128000),
-      disabled_reason = disabled, muted = not (policy and policy.enabled) },
   }
   local capability = self.catalog and self.catalog.capability or {}
   if selected and selected.thinking and capability.effort_selection ~= false
@@ -147,7 +141,6 @@ function BackgroundConfiguration:fields()
         and tier == "default" and "This model only supports default speed" or nil) }
   end
   if self.options.purpose == "commit" then
-    fields.compact, fields.threshold = nil, nil
     for _, field in pairs(fields) do field.id = field.id:gsub("^background%-", "commit-") end
   end
   return fields
@@ -290,14 +283,6 @@ function BackgroundConfiguration:change(id, direction)
   local model_list = self:model_list()
   if id == "background-provider" then
     self:change_provider(direction)
-  elseif id == "background-compact" then
-    local preferences = self:preferences()
-    preferences.auto_compaction.enabled = not preferences.auto_compaction.enabled
-    self:save(preferences)
-  elseif id == "background-threshold" then
-    local preferences = self:preferences()
-    preferences.auto_compaction.threshold_tokens = threshold.change(preferences.auto_compaction.threshold_tokens, direction)
-    self:save(preferences)
   elseif id == "background-model" and model_list and #model_list > 0 then
     local selected = self:model()
     local ids = vim.tbl_map(function(model) return model.id end, model_list)
@@ -346,17 +331,7 @@ function BackgroundConfiguration:open(id)
       end })
     return true
   end
-  if id == "background-compact" or id == "background-speed" then return self:change(id, 1) end
-  if id == "background-threshold" then
-    threshold.open({ host = self.options.host, value = self.snapshot.settings.auto_compaction.threshold_tokens,
-      on_close = self.options.reopen, on_select = function(value)
-        if not self.options.current() then return end
-        local preferences = self:preferences()
-        preferences.auto_compaction.threshold_tokens = value
-        self:save(preferences, true)
-      end })
-    return true
-  end
+  if id == "background-speed" then return self:change(id, 1) end
   local options = {}
   local model = self:descriptor()
   local selected = self:model()

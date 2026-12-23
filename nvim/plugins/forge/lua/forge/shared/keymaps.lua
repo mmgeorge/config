@@ -236,7 +236,7 @@ M.controls = {
   save = "s", discard = "d", cancel_review_start = "c", recover = "gB",
   link = "l", observe = "o", retry_review = "r", resolve = "c",
   open_closed = "o", create_draft = "c", fork = "f", stop = "S", copy_id = "l",
-  export = "E", retry = "r", history = "H", configure = "c", refresh_cache = "r",
+  export = "E", retry = "r", history = "H", refresh_cache = "r",
   refresh = "R", toggle = "<Tab>", toggle_source = "<Tab>", details = "<Tab>",
   enable = "<Space>", open_source = ".", pin = "p", delete_entry = "J", dismiss_question = "d",
 }

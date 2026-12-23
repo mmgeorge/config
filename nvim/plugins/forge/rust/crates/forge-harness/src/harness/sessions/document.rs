@@ -199,7 +199,6 @@ impl SessionDocument<'_> {
             model,
             reasoning_effort: None,
             service_tier: Default::default(),
-            auto_compaction: Default::default(),
             data_root: self.controller.data_root.clone(),
         };
         self.runtime

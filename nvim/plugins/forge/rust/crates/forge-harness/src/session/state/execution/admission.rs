@@ -13,9 +13,6 @@ pub(super) enum AdmissionPhase {
     TaskCatalog,
     PermissionPublishing,
     AdmissionForwarding,
-    CompactStart,
-    CompactRunning,
-    CompactFinish,
     Workspace,
     Prior,
     ProviderPrepare,
@@ -60,13 +57,7 @@ pub(crate) struct ForegroundAdmission {
     )>,
     task_model_selection: Option<crate::settings::ValidatedModelSelection>,
     task_configuration: Option<TaskInvocationConfiguration>,
-    task_compaction: Option<TaskCompaction>,
-    task_compaction_job: Option<TaskCompactionJob>,
-    task_compacted: bool,
-    task_compaction_failure: Option<crate::error::HarnessError>,
     pub(crate) workspace_prepared: bool,
-    pub(crate) automatic_check_owner: Option<String>,
-    pub(crate) completion_checks: Option<crate::session::checks::owner::AutomaticCheckRequest>,
     pub(crate) prior_finalization: Option<prior_finalization::PriorFinalization>,
     prior_checked: bool,
     pub(crate) question_catalog: Option<Vec<crate::session::provider::ProviderModel>>,
@@ -117,9 +108,6 @@ impl ForegroundAdmission {
             | AdmissionPhase::TaskCatalog
             | AdmissionPhase::PermissionPublishing
             | AdmissionPhase::AdmissionForwarding
-            | AdmissionPhase::CompactStart
-            | AdmissionPhase::CompactRunning
-            | AdmissionPhase::CompactFinish
             | AdmissionPhase::Workspace
             | AdmissionPhase::Prior
             | AdmissionPhase::ProviderPrepare
@@ -315,26 +303,6 @@ pub(crate) struct ForegroundProviderContext {
     pub(crate) entry_id: Option<crate::session::tasks::TaskInputId>,
 }
 
-/// Retain the durable compaction record and task authority while native work runs.
-pub(crate) struct TaskCompaction {
-    permit: crate::session::tasks::TaskPermit,
-    compaction: crate::session::provider::Compaction,
-    record: SessionEventRecord,
-}
-
-pub(crate) struct TaskCompactionJob {
-    provider: Arc<Provider>,
-    request: crate::session::provider::ProviderCompactionRequest,
-}
-
-impl TaskCompactionJob {
-    pub(crate) async fn run(
-        self,
-    ) -> Result<crate::session::provider::Compaction, crate::session::provider::ProviderError> {
-        self.provider.thread_compact(self.request).await
-    }
-}
-
 impl SessionState {
     /// Capture an owner's validated queued input without leaving mutable next-input state behind.
     pub(crate) fn begin_queued_input_dispatch(
@@ -406,9 +374,6 @@ impl SessionState {
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
             unreachable!()
         };
-        admission.automatic_check_owner = display
-            .as_ref()
-            .and_then(|display| display.automatic_owner.clone());
         admission.local_interaction = Some((mode, display, input));
         if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
             let task = self
@@ -816,25 +781,6 @@ impl SessionState {
                 admission.phase = AdmissionPhase::Prepared;
                 Ok(ForegroundAction::Wait)
             }
-            ForegroundSignal::PublicationDelivered(events)
-                if matches!(
-                    admission.phase,
-                    AdmissionPhase::CompactStart | AdmissionPhase::CompactFinish
-                ) =>
-            {
-                admission.events.extend(events);
-                if admission.failure.is_some() {
-                    return Ok(ForegroundAction::Wait);
-                }
-                if matches!(admission.phase, AdmissionPhase::CompactFinish) {
-                    if let Some(error) = admission.task_compaction_failure.take() {
-                        return Err(error);
-                    }
-                    admission.task_compacted = true;
-                }
-                admission.phase = AdmissionPhase::Prepared;
-                Ok(ForegroundAction::Wait)
-            }
             ForegroundSignal::PriorObservationReady(result) => {
                 crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Prior),
@@ -890,23 +836,6 @@ impl SessionState {
                 self.complete_foreground_workspace(admission, *result)?;
                 admission.phase = AdmissionPhase::Prepared;
                 Ok(ForegroundAction::Wait)
-            }
-            ForegroundSignal::TaskCompacted(result) => {
-                crate::error::ensure!(
-                    matches!(admission.phase, AdmissionPhase::CompactRunning),
-                    "unexpected task compaction result"
-                );
-                let state = admission
-                    .task_compaction
-                    .take()
-                    .context("task compaction state is missing")?;
-                let (delivery, failure) =
-                    self.apply_task_compaction(state, *result, admission.failure.is_none())?;
-                admission.task_compaction_failure = failure;
-                admission.phase = AdmissionPhase::CompactFinish;
-                Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    delivery,
-                )))
             }
             ForegroundSignal::CommandEventsForwarded(result) => {
                 crate::error::ensure!(
@@ -1033,10 +962,6 @@ impl SessionState {
             task_preparation: None,
             task_model_selection: None,
             task_configuration: None,
-            task_compaction: None,
-            task_compaction_job: None,
-            task_compacted: false,
-            task_compaction_failure: None,
             workspace_prepared: false,
             prior_finalization: None,
             prior_checked: false,
@@ -1045,8 +970,6 @@ impl SessionState {
             clarification: None,
             planning: None,
             reset_check_setup: false,
-            automatic_check_owner: None,
-            completion_checks: None,
             events: Vec::new(),
             staged_interaction: None,
             local_interaction: None,
@@ -1642,22 +1565,6 @@ impl SessionState {
                             Box::new(job),
                         )));
                     }
-                    if preparation.compact && !admission.task_compacted {
-                        if let Some(job) = admission.task_compaction_job.take() {
-                            admission.phase = AdmissionPhase::CompactRunning;
-                            return Ok(ForegroundAction::Effect(ForegroundJob::TaskCompaction(
-                                Box::new(job),
-                            )));
-                        }
-                        let (state, job, delivery) =
-                            self.prepare_task_compaction(permit.clone())?;
-                        admission.task_compaction = Some(state);
-                        admission.task_compaction_job = Some(job);
-                        admission.phase = AdmissionPhase::CompactStart;
-                        return Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                            delivery,
-                        )));
-                    }
                     // The review answer governs every invocation of the task, including
                     // continuations, Verify, and resumed phases, so it becomes the session's
                     // approval mode through the permission authority that `/allow` uses. A
@@ -1822,143 +1729,6 @@ impl SessionState {
             admission,
         };
         Ok(ForegroundAction::Wait)
-    }
-}
-
-impl SessionState {
-    /// Persist the start of task-entry compaction and return its unlocked native job.
-    pub(crate) fn prepare_task_compaction(
-        &mut self,
-        permit: crate::session::tasks::TaskPermit,
-    ) -> Result<(TaskCompaction, TaskCompactionJob, PendingUpdates)> {
-        permit.validate(self.task_controller.current()?.as_ref())?;
-        crate::error::ensure!(
-            self.capability.native_compact,
-            "current provider does not support context compaction"
-        );
-        let thread_id = self
-            .session
-            .provider_session_id
-            .clone()
-            .context("current session has no provider conversation to compact")?;
-        let now = self.clock.now_ms();
-        let compaction = crate::session::provider::Compaction {
-            id: Uuid::new_v4().to_string(),
-            thread_id,
-            state: crate::session::provider::CompactionState::Running,
-            manual: true,
-            started_at_ms: Some(now),
-            completed_at_ms: None,
-            result: crate::session::provider::CompactionResult {
-                context_tokens_before: self.session.context_usage.as_ref().map(|usage| usage.used),
-                ..Default::default()
-            },
-        };
-        let record = SessionEventRecord {
-            id: format!("{}:compaction:{}", self.session.id, compaction.id),
-            session_id: self.session.id.clone(),
-            owner: crate::session::updates::TimelineOwner::session(&self.session.id),
-            created_at_ms: now,
-            detail: SessionEventKind::Compaction {
-                compaction: compaction.clone().into(),
-            },
-        };
-        let request = crate::session::provider::ProviderCompactionRequest {
-            id: compaction.id.clone(),
-            request: self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
-        };
-        self.store.save_session_event(&record)?;
-        let patch = self.reconcile_timeline()?;
-        let delivery =
-            self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch.into_change()))?;
-        Ok((
-            TaskCompaction {
-                permit,
-                compaction,
-                record,
-            },
-            TaskCompactionJob {
-                provider: self.provider_runtime.provider.clone(),
-                request,
-            },
-            delivery,
-        ))
-    }
-
-    /// Persist compaction result and fence task/session authority before applying native metadata.
-    pub(crate) fn apply_task_compaction(
-        &mut self,
-        mut state: TaskCompaction,
-        result: Result<
-            crate::session::provider::Compaction,
-            crate::session::provider::ProviderError,
-        >,
-        allow_metadata: bool,
-    ) -> Result<(PendingUpdates, Option<crate::error::HarnessError>)> {
-        state.compaction.completed_at_ms = Some(self.clock.now_ms());
-        let evidence = match result {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                state.compaction.state = crate::session::provider::CompactionState::Failed;
-                state.compaction.result.error =
-                    Some(crate::session::provider::lifecycle_error::diagnostic(
-                        forge_provider_api::ProviderOperation::ThreadCompact,
-                        &error,
-                    ));
-                state.record.detail = SessionEventKind::Compaction {
-                    compaction: state.compaction.into(),
-                };
-                self.store.save_session_event(&state.record)?;
-                let patch = self.reconcile_timeline()?;
-                return Ok((
-                    self.prepare_provider_delivery(AppliedProviderEvent::Timeline(
-                        patch.into_change(),
-                    ))?,
-                    Some(error.into()),
-                ));
-            }
-        };
-        let authority = state
-            .permit
-            .validate(self.task_controller.current()?.as_ref())
-            .and_then(|()| {
-                crate::error::ensure!(
-                    self.session.provider_session_id.as_deref()
-                        == Some(state.compaction.thread_id.as_str()),
-                    "provider conversation changed during task compaction"
-                );
-                Ok(())
-            });
-        let settlement = crate::session::state::compaction::apply_compaction_evidence(
-            &mut state.compaction,
-            evidence,
-        );
-        state.record.detail = SessionEventKind::Compaction {
-            compaction: state.compaction.clone().into(),
-        };
-        self.store.save_session_event(&state.record)?;
-        let failure = authority
-            .err()
-            .or_else(|| settlement.err().map(crate::error::HarnessError::from));
-        if failure.is_some() || !allow_metadata {
-            let patch = self.reconcile_timeline()?;
-            return Ok((
-                self.prepare_provider_delivery(AppliedProviderEvent::Timeline(
-                    patch.into_change(),
-                ))?,
-                failure,
-            ));
-        }
-        self.apply_compaction_context(&state.compaction)?;
-        let snapshot = self.snapshot()?;
-        let patch = self.reconcile_timeline()?;
-        let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Effects(vec![
-            AppliedProviderEvent::Timeline(patch.into_change()),
-            AppliedProviderEvent::Update(SessionUpdate::ContextCompacted {
-                snapshot: Box::new(snapshot),
-            }),
-        ]))?;
-        Ok((delivery, None))
     }
 }
 
@@ -2371,7 +2141,6 @@ impl SessionState {
         self.pending_host_settlement = Some(settlement.clone());
         // Prior-turn usage remains useful for display but cannot authorize maintenance
         // for a new submission until that submission reports fresh context usage.
-        self.context_usage_fresh = false;
         let mut scan_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             std::time::Duration::from_secs(5),

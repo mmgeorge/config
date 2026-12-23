@@ -3,7 +3,7 @@ mod target;
 
 use super::PreparedCheckRun;
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
@@ -17,7 +17,7 @@ static WORKERS: LazyLock<Mutex<HashMap<PathBuf, Weak<TestWorkers>>>> =
 
 /// Keep a place through collection or the handoff to isolated test artifacts.
 pub(super) struct Ticket {
-    groups: Vec<Group>,
+    group: Group,
     waiter: Arc<Waiter>,
     workers: Option<Arc<TestWorkers>>,
 }
@@ -68,70 +68,46 @@ impl Ticket {
         wake: Arc<Notify>,
     ) -> Option<Self> {
         let definitions = run.context.snapshot.explicit.as_ref()?;
-        let names = run
-            .commands
-            .iter()
-            .filter(|command| command.selected)
-            .map(|command| command.context.definition_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut groups = BTreeSet::new();
+        let check = &run.commands.first()?.context.definition_id;
+        let definition = definitions.iter().find(|definition| definition.name() == check)?;
+        let name = definition.serial_group()?;
         let mut workers = None;
-        for definition in definitions
-            .iter()
-            .filter(|definition| names.contains(definition.name()))
-        {
-            let Some(name) = definition.serial_group() else {
-                continue;
-            };
-            let root = if name == "cargo" {
-                let directory = workspace.join(definition.directory());
-                let target = target::directory(&directory);
-                if names.len() == 1 && definition.shares_test_workers() {
-                    workers = Some(TestWorkers::shared(
-                        target.clone(),
-                        target::threads(&directory),
-                    ));
-                }
-                target
-            } else {
-                workspace.to_owned()
-            };
-            groups.insert((root, name.to_owned()));
-        }
-        if groups.is_empty() {
-            return None;
-        }
-        Some(Self::enqueue(groups, wake, workers))
+        let root = if name == "cargo" {
+            let directory = workspace.join(definition.directory());
+            let target = target::directory(&directory);
+            if definition.shares_test_workers() {
+                workers = Some(TestWorkers::shared(target.clone(), target::threads(&directory)));
+            }
+            target
+        } else {
+            workspace.to_owned()
+        };
+        Some(Self::enqueue((root, name.to_owned()), wake, workers))
     }
 
     fn enqueue(
-        groups: BTreeSet<Group>,
+        group: Group,
         wake: Arc<Notify>,
         workers: Option<Arc<TestWorkers>>,
     ) -> Self {
         let ticket = Self {
-            groups: groups.into_iter().collect(),
+            group,
             waiter: Arc::new(Waiter { wake }),
             workers,
         };
-        // Register a batch atomically so two batches cannot take opposite places in two groups.
         let mut queues = GROUPS.lock().expect("serial group registry poisoned");
-        for group in &ticket.groups {
-            queues
-                .entry(group.clone())
-                .or_default()
-                .push_back(ticket.waiter.clone());
-        }
+        queues
+            .entry(ticket.group.clone())
+            .or_default()
+            .push_back(ticket.waiter.clone());
         ticket
     }
 
     pub(super) fn ready(&self) -> bool {
         let queues = GROUPS.lock().expect("serial group registry poisoned");
-        self.groups.iter().all(|group| {
-            queues[group]
-                .front()
-                .is_some_and(|head| Arc::ptr_eq(head, &self.waiter))
-        })
+        queues[&self.group]
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, &self.waiter))
     }
 
     /// Get the pool only for a standalone nextest invocation with the default group.
@@ -142,23 +118,21 @@ impl Ticket {
     /// Release the build queue once the adapter owns all the files it needs.
     pub(super) fn release(&self) {
         let mut queues = GROUPS.lock().expect("serial group registry poisoned");
-        for group in &self.groups {
-            let Some(queue) = queues.get_mut(group) else {
-                continue;
-            };
-            let first = queue
-                .front()
-                .is_some_and(|head| Arc::ptr_eq(head, &self.waiter));
-            if first {
-                queue.pop_front();
-            } else {
-                queue.retain(|entry| !Arc::ptr_eq(entry, &self.waiter));
-            }
-            if queue.is_empty() {
-                queues.remove(group);
-            } else if first {
-                queue[0].wake.notify_one();
-            }
+        let Some(queue) = queues.get_mut(&self.group) else {
+            return;
+        };
+        let first = queue
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, &self.waiter));
+        if first {
+            queue.pop_front();
+        } else {
+            queue.retain(|entry| !Arc::ptr_eq(entry, &self.waiter));
+        }
+        if queue.is_empty() {
+            queues.remove(&self.group);
+        } else if first {
+            queue[0].wake.notify_one();
         }
     }
 }
@@ -174,23 +148,15 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
-    fn enqueue<'a>(
-        root: &Path,
-        names: impl IntoIterator<Item = &'a str>,
-        wake: Arc<Notify>,
-    ) -> Ticket {
-        let groups = names
-            .into_iter()
-            .map(|name| (root.to_owned(), name.to_owned()))
-            .collect();
-        Ticket::enqueue(groups, wake, None)
+    fn enqueue(root: &Path, name: &str, wake: Arc<Notify>) -> Ticket {
+        Ticket::enqueue((root.to_owned(), name.to_owned()), wake, None)
     }
 
     #[tokio::test]
     async fn isolated_tests_release_cargo_and_share_workers_until_collection() {
         let root = Path::new("shared-target");
-        let first = enqueue(root, ["cargo"], Arc::default());
-        let second = enqueue(root, ["cargo"], Arc::default());
+        let first = enqueue(root, "cargo", Arc::default());
+        let second = enqueue(root, "cargo", Arc::default());
         let workers = TestWorkers::shared(root.into(), 8);
         let other = TestWorkers::shared(root.into(), 8);
         assert!(!second.ready());
@@ -211,16 +177,16 @@ mod tests {
     #[test]
     fn fifo_survives_waiter_cancellation_and_wakes_the_next_session() {
         let root = Path::new("first-workspace");
-        let first = enqueue(root, ["cargo"], Arc::default());
-        let cancelled = enqueue(root, ["cargo"], Arc::default());
+        let first = enqueue(root, "cargo", Arc::default());
+        let cancelled = enqueue(root, "cargo", Arc::default());
         let wake = Arc::new(Notify::new());
-        let last = enqueue(root, ["cargo", "node"], wake.clone());
-        let next = enqueue(root, ["node"], Arc::default());
+        let last = enqueue(root, "cargo", wake.clone());
+        let next = enqueue(root, "cargo", Arc::default());
         assert!(!next.ready());
         assert!(first.ready());
         assert!(!cancelled.ready());
-        assert!(enqueue(root, ["other"], Arc::default()).ready());
-        assert!(enqueue(Path::new("other-workspace"), ["cargo"], Arc::default()).ready());
+        assert!(enqueue(root, "other", Arc::default()).ready());
+        assert!(enqueue(Path::new("other-workspace"), "cargo", Arc::default()).ready());
         drop(cancelled);
         assert!(!last.ready());
         assert!(wake.notified().now_or_never().is_none());

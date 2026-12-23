@@ -73,8 +73,6 @@ pub enum TurnKind {
     WorkflowAnswers { answers: ResolvedQuestions },
     /// The user decided on a submitted plan.
     PlanReview { review: PlanReview },
-    /// Saved checks block task completion.
-    CheckRepair { repair: CheckRepair },
     /// A requested check completed and its collected result is ready.
     CheckResult { result: super::CheckResult },
     /// Settled child results continue the parent's unfinished request.
@@ -405,31 +403,6 @@ impl std::fmt::Display for PlanEdit {
     }
 }
 
-/// Failing checks that block task completion.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CheckRepair {
-    failures: Vec<CheckFailure>,
-}
-
-impl CheckRepair {
-    /// Build a repair for at least one failure.
-    pub fn new(failures: Vec<CheckFailure>) -> Option<Self> {
-        (!failures.is_empty()).then_some(Self { failures })
-    }
-}
-
-/// One failing check command.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CheckFailure {
-    /// The command that failed.
-    pub check: String,
-    pub state: String,
-    pub exit_code: Option<i32>,
-    pub error: Option<String>,
-    /// Run ID for commands that produced output. Raw logs remain available to the live owner.
-    pub output_run_id: Option<String>,
-}
-
 /// A finished child agent's report, rendered as `<agent_message type="final_answer">`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentResult {
@@ -678,7 +651,6 @@ impl TurnInput {
             | TurnKind::PlanFeedback { .. }
             | TurnKind::WorkflowAnswers { .. }
             | TurnKind::PlanReview { .. }
-            | TurnKind::CheckRepair { .. }
             | TurnKind::CheckResult { .. }
             | TurnKind::ChildResults
             | TurnKind::AgentTask { .. }
@@ -738,7 +710,6 @@ impl TurnInput {
             TurnKind::PlanReview {
                 review: PlanReview::ChangesRequested { .. },
             } => "Revision requested".into(),
-            TurnKind::CheckRepair { .. } => "Automatic check repair".into(),
             TurnKind::CheckResult { result } => Self::check_result_label(
                 &result.run_id,
                 result.state,
@@ -871,7 +842,6 @@ impl TurnInput {
             },
             TurnKind::WorkflowAnswers { answers } => answers.write(writer),
             TurnKind::PlanReview { review } => review.write(writer),
-            TurnKind::CheckRepair { repair } => repair.write(writer),
             TurnKind::CheckResult { result } => result.write(writer),
             TurnKind::AgentTask { task } => task.write(writer),
             TurnKind::AgentMessage { message } => message.write(writer),
@@ -1042,34 +1012,6 @@ fn write_plan_review(
         writer.close();
     }
     writer.close();
-}
-
-impl CheckRepair {
-    fn write(&self, writer: &mut Writer) {
-        writer.open("check_failures", &[]);
-        for failure in &self.failures {
-            let mut attributes = vec![
-                ("check", failure.check.clone()),
-                ("state", failure.state.clone()),
-            ];
-            if let Some(code) = failure.exit_code {
-                attributes.push(("exit_code", code.to_string()));
-            }
-            let error = failure
-                .error
-                .as_deref()
-                .filter(|error| !error.trim().is_empty());
-            let output = match &failure.output_run_id {
-                Some(run_id) => format!(
-                    "Use check_detail(run_id={run_id:?}) for structured evidence and live output."
-                ),
-                None => "The command printed nothing on standard output or standard error.".into(),
-            };
-            let text = error.map_or_else(|| output.clone(), |error| format!("{error}\n{output}"));
-            writer.element("failure", &attributes, &text);
-        }
-        writer.close();
-    }
 }
 
 /// Element that carries text one agent wrote to another.

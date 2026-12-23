@@ -66,8 +66,6 @@ M.completions = {
   { label = "/new", detail = "Start a new session in another tab" },
   { label = "/worktree", detail = "Continue this session with a prompt in a new background worktree" },
   { label = "/compact", detail = "Compact provider-owned context", capability = "native_compact" },
-  { label = "/autocompact", detail = "Set the main model's compaction threshold in thousands of tokens", capability = "native_compact" },
-  { label = "/autocompact clear", detail = "Disable automatic compaction for the main model", capability = "native_compact" },
   { label = "/fork", detail = "Fork the current session with provider-owned context", capability = "fork" },
   { label = "/fork-at", detail = "Fork after a finished exchange", capability = "native_fork" },
   { label = "/btw", detail = "Ask about this session in an aside fork that can inspect and message it", capability = "fork" },
@@ -87,7 +85,7 @@ for _, item in ipairs(M.completions) do
 end
 
 local steer_commands = {
-  ["/activate"] = true, ["/deactivate"] = true, ["/autocompact"] = true,
+  ["/activate"] = true, ["/deactivate"] = true,
   ["/usage"] = true, ["/health"] = true, ["/context"] = true,
 }
 
@@ -123,7 +121,6 @@ end
 ---@field steers? boolean
 ---@field task? { action: string, text?: string, message?: string, enabled?: boolean }
 ---@field permission? table
----@field threshold? number Auto-compaction threshold in tokens.
 ---@field profile? string Agent profile or selector.
 
 ---@param text string
@@ -182,12 +179,6 @@ function M.parse(text)
     parsed.queues = true
   elseif permission[words] then
     parsed.permission = vim.deepcopy(permission[words])
-  elseif name == "/autocompact" then
-    local thousands = argument:match("^%d+$") and tonumber(argument)
-    if argument ~= "clear" and (not thousands or thousands < 1 or thousands * 1000 > 9007199254740991) then
-      return invalid("Use /autocompact <positive whole number in thousands of tokens> or /autocompact clear.")
-    end
-    parsed.threshold = thousands and thousands * 1000
   elseif name == "/agents" and argument ~= "" then
     local edit_profile = argument:match("^edit%s+(%S+)$")
     if edit_profile then

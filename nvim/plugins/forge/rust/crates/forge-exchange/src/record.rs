@@ -595,14 +595,6 @@ impl ToolLifecycleUpdate {
     }
 }
 
-/// One background tool update committed under its original durable address.
-pub struct CommittedBackgroundTool {
-    pub call: crate::turn::ToolAddress,
-    pub tool: crate::turn::ToolCall,
-    pub execution: crate::turn::ToolExecution,
-    pub elapsed_ms: u64,
-}
-
 pub fn tool_event(event: &forge_provider_api::ItemEvent) -> bool {
     use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart};
 
@@ -2347,25 +2339,6 @@ impl Exchange {
         self.resume(now_ms)
     }
 
-    /// Resume collected check evidence without replacing the request or reviving cancellation.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn continue_check_result(&mut self, now_ms: i64) -> crate::error::Result<()> {
-        crate::error::ensure!(
-            matches!(
-                self.state(),
-                ExchangeState::Complete | ExchangeState::Running
-            ) && self.disposition() == HistoryDisposition::Current
-                && self
-                    .turn
-                    .iter()
-                    .all(|turn| turn.state() != crate::turn::TurnState::Running),
-            "check completion requires its current settled exchange"
-        );
-        self.phase = super::ExchangePhase::Running;
-        self.finalization_error = None;
-        self.resume(now_ms)
-    }
-
     /// Preserve the exchange and settle interrupted turns before a policy restart.
     pub fn pause_for_restart(&mut self, now_ms: i64) -> crate::error::Result<()> {
         crate::error::ensure!(
@@ -2669,25 +2642,6 @@ impl Exchange {
             self.approval_resolution.push(event.clone());
         }
         true
-    }
-
-    /// Commit a child-wait boundary and restore its occupancy on a write failure.
-    pub fn commit_agent_wait<E: From<crate::error::ExchangeError>>(
-        &mut self,
-        waiting: bool,
-        now_ms: i64,
-        commit: impl FnOnce(&Self, WaitBlockerState) -> crate::error::Result<(), E>,
-    ) -> crate::error::Result<Option<WaitBlockerState>, E> {
-        let previous = self.metrics.agent_wait_state();
-        if previous.waiting == waiting {
-            return Ok(None);
-        }
-        self.observe_blocker("agent_wait".into(), waiting, now_ms);
-        if let Err(error) = commit(self, previous) {
-            self.metrics.restore_wait_blocker("agent_wait", previous);
-            return Err(error);
-        }
-        Ok(Some(previous))
     }
 
     /// Commit an answer-wait transition, restoring the live clock and waits on failure.
@@ -3718,23 +3672,6 @@ impl Exchange {
             }
         }
         restarted.entry(submission).or_default().insert(position);
-        Ok(())
-    }
-
-    /// Restore the consumed state of a carried steer at its original source position.
-    pub fn restore_restarted_steering_consumed(&mut self, id: &str) -> crate::error::Result<()> {
-        let position = self
-            .input_handle(id)
-            .ok_or_else(|| crate::error::rejected!("consumed steer lost its original row"))?;
-        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
-            unreachable!("position matched an input node");
-        };
-        crate::error::ensure!(
-            prompt.consumption == InputConsumption::Unconfirmed
-                && prompt.restarted_submission.is_none(),
-            "restored steer has conflicting consumption evidence"
-        );
-        prompt.consumption = InputConsumption::Consumed;
         Ok(())
     }
 

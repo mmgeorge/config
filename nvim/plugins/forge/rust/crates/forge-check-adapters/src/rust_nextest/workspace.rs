@@ -27,7 +27,6 @@ pub(super) struct Package {
 /// Identify one test-capable Cargo target and its source entry point.
 pub(super) struct Target {
     pub binary: String,
-    pub name: String,
     pub source: PathBuf,
 }
 
@@ -116,7 +115,6 @@ impl WorkspaceModel {
                     RustBinaryId::from_parts(&package.name, &kind.binary_kind(), &target.name);
                 targets.push(Target {
                     binary: binary.as_str().to_owned(),
-                    name: target.name,
                     source: target.src_path,
                 });
             }

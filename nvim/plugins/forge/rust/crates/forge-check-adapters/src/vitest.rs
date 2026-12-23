@@ -12,8 +12,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use uuid::Uuid;
 
 use super::{
-    AdapterContext, AdapterError, CheckAdapter, DiscoverRequest, Discovery, ProcessSpec, RunExit,
-    TestAdapter, TestItemId, TestSelection,
+    AdapterContext, AdapterError, ProcessSpec, RunExit, TestItemId, TestSelection,
     events::{JsonLines, TestEvent, TestEventSink},
 };
 
@@ -31,19 +30,6 @@ enum VitestScope<'a> {
 pub struct VitestAdapter;
 
 impl VitestAdapter {
-    /// Run the suite, one exact file, or a set of exact Vitest task IDs.
-    pub async fn run_selected(
-        &self,
-        context: &AdapterContext<'_>,
-        file: Option<&Path>,
-        selection: &TestSelection,
-        events: &mut TestEventSink,
-    ) -> Result<RunExit, AdapterError> {
-        let file = file.map(Path::to_owned);
-        self.run_scoped(context, file.as_slice(), &[], selection, events)
-            .await
-    }
-
     /// Run one selection in the configured package. Resolve all files, case IDs or
     /// literal full-name substrings before executing any tests.
     pub async fn run_scoped(
@@ -158,32 +144,6 @@ impl VitestAdapter {
                 Ok(exited.exit)
             }
         }
-    }
-}
-
-impl CheckAdapter for VitestAdapter {
-    fn kind(&self) -> &'static str {
-        "vitest"
-    }
-}
-
-#[async_trait::async_trait]
-impl TestAdapter for VitestAdapter {
-    async fn discover(
-        &self,
-        _context: &AdapterContext<'_>,
-        _request: &DiscoverRequest,
-    ) -> Result<Discovery, AdapterError> {
-        Err(AdapterError::Unsupported("Vitest test discovery".into()))
-    }
-
-    async fn run(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &TestSelection,
-        events: &mut TestEventSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run_selected(context, None, selection, events).await
     }
 }
 

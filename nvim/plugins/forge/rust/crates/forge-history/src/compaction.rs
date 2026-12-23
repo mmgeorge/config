@@ -32,13 +32,6 @@ pub struct RetainedCompaction {
     pub predecessor: CompactionPredecessor,
 }
 
-/// Keep the newest started turn eligible for automatic compaction.
-pub struct AutomaticCompactionSource {
-    pub exchange_id: String,
-    pub turn_id: String,
-    pub native_compacted: bool,
-}
-
 /// The proposed compaction identity already belongs to a saved owner.
 #[derive(Debug, thiserror::Error)]
 #[error("compaction already has a retained owner")]
@@ -477,39 +470,6 @@ pub fn unconfirm_indexed_root_compactions(
     Ok(())
 }
 
-/// Load the newest exchange's started local turn and any retained native compaction.
-pub fn indexed_automatic_compaction_source(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<Option<AutomaticCompactionSource>> {
-    let row = connection
-        .query_row(
-            "SELECT exchange.id, turn.id, EXISTS(SELECT 1 FROM compaction
-                WHERE compaction.exchange_id = exchange.id AND compaction.state IN (?2, ?3))
-             FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-             WHERE exchange.id = (
-                SELECT id FROM exchange WHERE session_id = ?1 AND
-                    history_disposition = 0 AND retracted_at_ms IS NULL
-                ORDER BY opened_at_ms DESC, id DESC LIMIT 1
-             ) AND turn.agent_id IS NULL AND turn.started_at_ms IS NOT NULL
-             ORDER BY turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
-            params![
-                session_id,
-                StateCode(CompactionState::Running),
-                StateCode(CompactionState::Completed)
-            ],
-            |row| {
-                Ok(AutomaticCompactionSource {
-                    exchange_id: read_id(row, 0)?,
-                    turn_id: read_id(row, 1)?,
-                    native_compacted: row.get(2)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
-}
-
 /// Load the original exchange by the native operation identity.
 pub fn event_exchange_compaction_owner(
     connection: &Connection,
@@ -910,73 +870,6 @@ mod tests {
         assert_eq!(
             content::read_bytes(&store, &summary.stream_id, 0, summary.end_byte)?.content,
             b"generated summary",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn automatic_compaction_reads_the_started_turn_and_latest_native_compaction_state() -> Result<()>
-    {
-        let mut store = crate::tests::history_database()?;
-        let session = "session";
-        crate::tests::seed_session(&store, session)?;
-        store.execute_batch(
-            "SAVEPOINT fixture_exchange;
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
-             VALUES (1, 'session', 3, 1, 0, '/workspace');
-             INSERT INTO exchange_summary (exchange_id) VALUES (1);
-             RELEASE fixture_exchange;
-             INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms, started_at_ms)
-             VALUES (1, 1, 1, 'mock', 2, 3), (2, 1, 0, 'mock', 4, NULL);",
-        )?;
-        assert_eq!(
-            indexed_automatic_compaction_source(&store, session)?
-                .map(|source| (source.turn_id, source.native_compacted)),
-            Some(("1".into(), false))
-        );
-
-        let scope = Scope {
-            capture: |_| DisplayFacts {
-                context_tokens: None,
-                detail: None,
-            },
-            session_id: session,
-            exchange_id: Some("1"),
-            turn_id: Some("1"),
-        };
-        let mut compaction = Compaction {
-            id: "native-compact".into(),
-            thread_id: "native-thread".into(),
-            state: CompactionState::Running,
-            manual: false,
-            started_at_ms: Some(5),
-            completed_at_ms: None,
-            result: Default::default(),
-        };
-        let transaction = store.transaction()?;
-        entity::open(&transaction, scope, "compact", &compaction, 5, false)?;
-        transaction.commit()?;
-        assert_eq!(
-            event_exchange_compaction_owner(&store, session, "native-thread", "native-compact")?
-                .as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            indexed_automatic_compaction_source(&store, session)?
-                .map(|source| (source.turn_id, source.native_compacted)),
-            Some(("1".into(), true))
-        );
-
-        let previous = compaction.clone();
-        compaction.state = CompactionState::Failed;
-        compaction.completed_at_ms = Some(6);
-        let transaction = store.transaction()?;
-        entity::update(&transaction, scope, &previous, &compaction, 6, false)?;
-        transaction.commit()?;
-        assert_eq!(
-            indexed_automatic_compaction_source(&store, session)?
-                .map(|source| (source.turn_id, source.native_compacted)),
-            Some(("1".into(), false))
         );
         Ok(())
     }

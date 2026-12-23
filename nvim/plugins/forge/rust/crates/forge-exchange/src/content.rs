@@ -2389,36 +2389,6 @@ impl Exchange {
         self.metrics.observed_elapsed_ms = update.previous_elapsed_ms;
     }
 
-    /// Update the original projected tool from its committed metadata or completion record.
-    pub fn project_background_tool(
-        &mut self,
-        record: super::CommittedBackgroundTool,
-    ) -> Result<bool> {
-        let super::CommittedBackgroundTool {
-            call,
-            tool,
-            execution,
-            elapsed_ms,
-        } = record;
-        let Some(turn) = self.turn_by_address(&call.turn) else {
-            return Ok(false);
-        };
-        if turn.state() == crate::turn::TurnState::Running
-            || !self.has_running_background_tool(&call.turn, &call.item_id)
-        {
-            return Ok(false);
-        }
-        let turn_id = turn.id().to_owned();
-        let Some(position) = self.tool_position(&turn_id, call.item_id.as_str()) else {
-            return Ok(false);
-        };
-        self.update_settling_tool(&position, |store, item| {
-            store.project_record(item, tool, execution);
-        });
-        self.refresh_tool_timing(&turn_id, &call.item_id, elapsed_ms);
-        Ok(true)
-    }
-
     /// Admit late native updates only for a positively certified background command.
     pub fn accepts_settled_tool_update(
         &self,

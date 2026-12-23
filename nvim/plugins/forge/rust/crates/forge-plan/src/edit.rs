@@ -1,682 +1,84 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use crate::error::{Context, Result};
-use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::error::{Context, Result, ensure};
 
-use super::document::*;
+use super::document::{
+    ChangeAction, EntityChangeAction, EntityReference, PlanDocument, PlanFlowEdge, PlanSubtask,
+};
 
-/// Represents an omitted, cleared, or replaced nullable plan field.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum PatchField<T> {
-    #[default]
-    Missing,
-    Null,
-    Value(T),
-}
-
-impl<'de, T> Deserialize<'de> for PatchField<T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(|value| match value {
-            Some(value) => Self::Value(value),
-            None => Self::Null,
-        })
-    }
-}
-
-impl<T> PatchField<T> {
-    fn apply(self, target: &mut Option<T>) {
-        match self {
-            Self::Missing => {}
-            Self::Null => *target = None,
-            Self::Value(value) => *target = Some(value),
-        }
-    }
-}
-
-/// Stores ordered complete-resource values for one atomic plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlanResourceSet {
-    pub entity_changes: Option<Vec<ProgramEntityChange>>,
-    pub dependencies: Option<Vec<PlanDependencyChange>>,
-    pub flows: Option<Vec<PlanFlow>>,
-}
-
-impl PlanResourceSet {
-    fn is_empty(&self) -> bool {
-        self.entity_changes.as_ref().is_none_or(Vec::is_empty)
-            && self.dependencies.as_ref().is_none_or(Vec::is_empty)
-            && self.flows.as_ref().is_none_or(Vec::is_empty)
-    }
-}
-
-/// Represents one explicit semantic-key rename inside a plan collection.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlanSemanticRename {
-    pub from: String,
-    pub to: String,
-}
-
-/// Stores semantic-key renames applied before complete-resource sets and deletes.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlanResourceRename {
-    pub entity_changes: Option<Vec<PlanSemanticRename>>,
-    pub dependencies: Option<Vec<PlanSemanticRename>>,
-    pub flows: Option<Vec<PlanSemanticRename>>,
-}
-
-impl PlanResourceRename {
-    fn is_empty(&self) -> bool {
-        self.entity_changes.as_ref().is_none_or(Vec::is_empty)
-            && self.dependencies.as_ref().is_none_or(Vec::is_empty)
-            && self.flows.as_ref().is_none_or(Vec::is_empty)
-    }
-}
-
-/// Stores current semantic keys retracted by one atomic plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlanResourceDelete {
-    pub entity_changes: Option<Vec<String>>,
-    pub dependencies: Option<Vec<String>>,
-    pub flows: Option<Vec<String>>,
-}
-
-impl PlanResourceDelete {
-    fn is_empty(&self) -> bool {
-        self.entity_changes.as_ref().is_none_or(Vec::is_empty)
-            && self.dependencies.as_ref().is_none_or(Vec::is_empty)
-            && self.flows.as_ref().is_none_or(Vec::is_empty)
-    }
-}
-
-/// Represents one semantic PlanDocument patch violation at its model-authored path.
-#[derive(Debug)]
-pub struct PlanMutationError {
-    pub path: String,
-    pub code: String,
-    pub message: String,
-    pub expected_shape: MutationExpectation,
-    pub hint: String,
-}
-
-impl std::fmt::Display for PlanMutationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PlanMutationError {}
-
-/// Modifies scalar plan fields without replacing the canonical document.
-#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlanFieldPatch {
-    pub title: Option<String>,
-    pub overview: Option<String>,
-    #[schemars(with = "Option<PlanUsage>")]
-    pub usage: PatchField<PlanUsage>,
-}
-
-impl PlanFieldPatch {
-    fn is_empty(&self) -> bool {
-        self.title.is_none() && self.overview.is_none() && matches!(self.usage, PatchField::Missing)
-    }
-}
-
-/// Owns every scalar and complete-resource change supported by one plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PlanMutation {
-    pub plan: Option<PlanFieldPatch>,
-    pub rename: Option<PlanResourceRename>,
-    pub set: Option<PlanResourceSet>,
-    pub delete: Option<PlanResourceDelete>,
-    pub stages: Option<Vec<PlanStage>>,
-    pub assumptions: Option<Vec<String>>,
-}
-
-impl PlanMutation {
-    /// Report whether the request carries any semantic mutation.
-    pub fn is_empty(&self) -> bool {
-        self.plan.as_ref().is_none_or(PlanFieldPatch::is_empty)
-            && self
-                .rename
-                .as_ref()
-                .is_none_or(PlanResourceRename::is_empty)
-            && self.set.as_ref().is_none_or(PlanResourceSet::is_empty)
-            && self
-                .delete
-                .as_ref()
-                .is_none_or(PlanResourceDelete::is_empty)
-            && self.stages.is_none()
-            && self.assumptions.is_none()
-    }
-}
-
-/// Represents one optimistic atomic edit request.
-#[derive(Clone, Debug, Serialize)]
-pub struct PlanEditRequest {
-    pub plan_id: String,
-    pub expected_version: u64,
-    #[serde(flatten)]
-    pub mutation: PlanMutation,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PlanEditRequestWire {
-    plan_id: String,
-    #[schemars(range(min = 1))]
-    expected_version: u64,
-    plan: Option<PlanFieldPatch>,
-    rename: Option<PlanResourceRename>,
-    set: Option<PlanResourceSet>,
-    delete: Option<PlanResourceDelete>,
-    stages: Option<Vec<PlanStage>>,
-    assumptions: Option<Vec<String>>,
-}
-
-impl<'de> Deserialize<'de> for PlanEditRequest {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = PlanEditRequestWire::deserialize(deserializer)?;
-        Ok(Self {
-            plan_id: wire.plan_id,
-            expected_version: wire.expected_version,
-            mutation: PlanMutation {
-                plan: wire.plan,
-                rename: wire.rename,
-                set: wire.set,
-                delete: wire.delete,
-                stages: wire.stages,
-                assumptions: wire.assumptions,
-            },
-        })
-    }
-}
-
-/// Reports the canonical document after one committed edit batch.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanEditResult {
-    pub plan_id: String,
-    pub version: u64,
-    pub document: PlanDocument,
-}
-
-/// Apply one optimistic atomic edit to a canonical plan.
-pub fn apply_plan_edit(
-    document: &PlanDocument,
-    request: PlanEditRequest,
-) -> Result<PlanEditResult> {
-    crate::error::ensure!(
-        request.plan_id == document.plan_id,
-        "plan id does not match active document"
-    );
-    crate::error::ensure!(
-        request.expected_version == document.version,
-        "plan version conflict: expected {}, current {}",
-        request.expected_version,
-        document.version
-    );
-    crate::error::ensure!(
-        !request.mutation.is_empty(),
-        "plan edit requires a mutation"
-    );
-
-    let mut updated = document.clone();
-    apply_plan_mutation(&mut updated, request.mutation)?;
-    updated.plan_id.clone_from(&document.plan_id);
-    updated.version = document.version;
-    updated.validate()?;
-    if updated == *document {
-        return Ok(PlanEditResult {
-            plan_id: document.plan_id.clone(),
-            version: document.version,
-            document: document.clone(),
-        });
-    }
-    updated.version = document.version.saturating_add(1);
-    Ok(PlanEditResult {
-        plan_id: updated.plan_id.clone(),
-        version: updated.version,
-        document: updated,
-    })
-}
-
-/// Rename one newly added entity through its unique semantic name.
+/// Rename a newly added entity and update its references in a validated working document.
 pub fn rename_added_entity(
     document: &PlanDocument,
     entity_name: &str,
-    new_name: String,
-) -> Result<PlanEditResult> {
-    let entity = document
+    new_name: &str,
+) -> Result<PlanDocument> {
+    let index = document
         .entity_changes
         .iter()
-        .find(|entity| entity.name == entity_name)
+        .position(|entity| entity.name == entity_name)
         .with_context(|| format!("program entity `{entity_name}` does not exist"))?;
-    crate::error::ensure!(
-        entity.action == EntityChangeAction::Add,
+    ensure!(
+        document.entity_changes[index].action == EntityChangeAction::Add,
         "only newly added plan entities can be renamed"
     );
-    apply_plan_edit(
-        document,
-        PlanEditRequest {
-            plan_id: document.plan_id.clone(),
-            expected_version: document.version,
-            mutation: PlanMutation {
-                rename: Some(PlanResourceRename {
-                    entity_changes: Some(vec![PlanSemanticRename {
-                        from: entity.name.clone(),
-                        to: new_name,
-                    }]),
-                    ..PlanResourceRename::default()
-                }),
-                ..PlanMutation::default()
-            },
-        },
-    )
-}
-
-/// Apply one complete-resource mutation batch to an in-memory plan.
-pub fn apply_plan_mutation(document: &mut PlanDocument, mutation: PlanMutation) -> Result<()> {
-    let PlanMutation {
-        plan,
-        rename,
-        set,
-        delete,
-        assumptions,
-        stages,
-    } = mutation;
-    let rename = rename.unwrap_or_default();
-    let set = set.unwrap_or_default();
-    let delete = delete.unwrap_or_default();
-    let entity_rename_list = rename.entity_changes.clone().unwrap_or_default();
-    let rename_by_previous_name = entity_rename_list
-        .iter()
-        .map(|rename| (rename.from.clone(), rename.to.clone()))
-        .collect::<HashMap<_, _>>();
-
-    if let Some(plan) = plan {
-        apply_plan_field_patch(document, plan);
-    }
-    if rename.entity_changes.is_some()
-        || set.entity_changes.is_some()
-        || delete.entity_changes.is_some()
-    {
-        apply_resource_patch(
-            &mut document.entity_changes,
-            entity_rename_list,
-            set.entity_changes.unwrap_or_default(),
-            delete.entity_changes.unwrap_or_default(),
-            ResourceSchema {
-                resource: "program entity",
-                collection: "entity_changes",
-                semantic_key_field: "name",
-                semantic_key: |entity| entity.name.as_str(),
-                rename_value: |entity, name| entity.name = name,
-            },
-        )?;
-    }
-    if rename.dependencies.is_some() || set.dependencies.is_some() || delete.dependencies.is_some()
-    {
-        let mut dependencies = set.dependencies.unwrap_or_default();
-        for dependency in &mut dependencies {
-            dependency.resolved_version = None;
-        }
-        apply_resource_patch(
-            &mut document.dependencies,
-            rename.dependencies.unwrap_or_default(),
-            dependencies,
-            delete.dependencies.unwrap_or_default(),
-            ResourceSchema {
-                resource: "dependency",
-                collection: "dependencies",
-                semantic_key_field: "name",
-                semantic_key: |dependency| dependency.name.as_str(),
-                rename_value: |dependency, name| dependency.name = name,
-            },
-        )?;
-    }
-    if rename.flows.is_some() || set.flows.is_some() || delete.flows.is_some() {
-        apply_resource_patch(
-            &mut document.flows,
-            rename.flows.unwrap_or_default(),
-            set.flows.unwrap_or_default(),
-            delete.flows.unwrap_or_default(),
-            ResourceSchema {
-                resource: "flow",
-                collection: "flows",
-                semantic_key_field: "title",
-                semantic_key: |flow| flow.title.as_str(),
-                rename_value: |flow, title| flow.title = title,
-            },
-        )?;
-    }
-    if let Some(stages) = stages {
-        document.stages = stages;
-    }
-    if let Some(assumptions) = assumptions {
-        document.assumptions = assumptions;
-    }
-
-    propagate_entity_rename(document, &rename_by_previous_name);
-    propagate_member_rename(document);
-    Ok(())
-}
-
-struct ResourceSchema<T> {
-    resource: &'static str,
-    collection: &'static str,
-    semantic_key_field: &'static str,
-    semantic_key: fn(&T) -> &str,
-    rename_value: fn(&mut T, String),
-}
-
-fn apply_resource_patch<T>(
-    value_list: &mut Vec<T>,
-    rename_list: Vec<PlanSemanticRename>,
-    set_list: Vec<T>,
-    delete_list: Vec<String>,
-    schema: ResourceSchema<T>,
-) -> Result<()> {
-    let ResourceSchema {
-        resource,
-        collection,
-        semantic_key_field,
-        semantic_key,
-        rename_value,
-    } = schema;
-    let current_key_set = value_list
-        .iter()
-        .map(|value| semantic_key(value).to_owned())
-        .collect::<HashSet<_>>();
-
-    let mut rename_index_by_source = HashMap::new();
-    let mut rename_destination_set = HashSet::new();
-    for (index, rename) in rename_list.iter().enumerate() {
-        if rename.from == rename.to {
-            return Err(plan_mutation_error(
-                format!("rename.{collection}[{index}].to"),
-                "noop_rename",
-                format!(
-                    "{resource} rename source and destination are both `{}`",
-                    rename.from
-                ),
-                MutationExpectation::To("<different semantic key>".to_string()),
-                "Choose a different destination key or omit this rename.",
-            ));
-        }
-        if rename_index_by_source
-            .insert(rename.from.clone(), index)
-            .is_some()
-        {
-            return Err(plan_mutation_error(
-                format!("rename.{collection}[{index}].from"),
-                "duplicate_target",
-                format!(
-                    "{resource} key `{}` appears more than once in `rename.{collection}`",
-                    rename.from
-                ),
-                MutationExpectation::UniqueFrom(rename.from.to_string()),
-                "Keep exactly one rename entry for each current semantic key.",
-            ));
-        }
-        if !current_key_set.contains(&rename.from) {
-            return Err(plan_mutation_error(
-                format!("rename.{collection}[{index}].from"),
-                "missing_target",
-                format!("{resource} `{}` does not exist", rename.from),
-                MutationExpectation::From("<current semantic key>".to_string()),
-                "Read the active plan and rename from its current semantic key.",
-            ));
-        }
-        if !rename_destination_set.insert(rename.to.clone()) {
-            return Err(plan_mutation_error(
-                format!("rename.{collection}[{index}].to"),
-                "duplicate_destination",
-                format!(
-                    "{resource} key `{}` appears more than once as a rename destination",
-                    rename.to
-                ),
-                MutationExpectation::UniqueTo(rename.to.to_string()),
-                "Choose one unique destination for each rename.",
-            ));
-        }
-    }
-
-    let mut final_key_source = HashMap::new();
-    for value in value_list.iter() {
-        let current_key = semantic_key(value);
-        let (final_key, path) =
-            if let Some(index) = rename_index_by_source.get(current_key).copied() {
-                (
-                    rename_list[index].to.as_str(),
-                    format!("rename.{collection}[{index}].to"),
-                )
-            } else {
-                (current_key, format!("<plan>.{collection}"))
-            };
-        ensure_unique_final_key(&mut final_key_source, final_key, path, resource, collection)?;
-    }
-
-    for value in value_list.iter_mut() {
-        if let Some(index) = rename_index_by_source.get(semantic_key(value)).copied() {
-            rename_value(value, rename_list[index].to.clone());
-        }
-    }
-    let current_key_set = value_list
-        .iter()
-        .map(|value| semantic_key(value).to_owned())
-        .collect::<HashSet<_>>();
-
-    let mut set_index_by_key = HashMap::new();
-    for (index, value) in set_list.iter().enumerate() {
-        let key = semantic_key(value);
-        if set_index_by_key.insert(key.to_owned(), index).is_some() {
-            return Err(plan_mutation_error(
-                format!("set.{collection}[{index}].{semantic_key_field}"),
-                "duplicate_target",
-                format!("{resource} key `{key}` appears more than once in `set.{collection}`"),
-                MutationExpectation::UniqueField(std::collections::BTreeMap::from([(
-                    format!("unique_{semantic_key_field}"),
-                    key.to_string(),
-                )])),
-                format!(
-                    "Keep exactly one complete resource for each {semantic_key_field} in `set.{collection}`."
-                ),
-            ));
-        }
-    }
-
-    let mut delete_key_set = HashSet::new();
-    for (index, key) in delete_list.iter().enumerate() {
-        if !delete_key_set.insert(key.clone()) {
-            return Err(plan_mutation_error(
-                format!("delete.{collection}[{index}]"),
-                "duplicate_target",
-                format!("{resource} key `{key}` appears more than once in `delete.{collection}`"),
-                MutationExpectation::UniqueKey(key.to_string()),
-                "Keep exactly one delete entry for each current semantic key.",
-            ));
-        }
-        if set_index_by_key.contains_key(key) {
-            return Err(plan_mutation_error(
-                format!("delete.{collection}[{index}]"),
-                "overlapping_target",
-                format!("{resource} key `{key}` appears in both set and delete"),
-                MutationExpectation::ChooseOneOf(["set", "delete"]),
-                "Choose either set or delete for one current semantic key.",
-            ));
-        }
-        if rename_destination_set.contains(key) {
-            return Err(plan_mutation_error(
-                format!("delete.{collection}[{index}]"),
-                "overlapping_target",
-                format!("{resource} key `{key}` appears in both rename and delete"),
-                MutationExpectation::ChooseOneOf(["rename", "delete"]),
-                "Choose either rename or delete for one current semantic key.",
-            ));
-        }
-        if !current_key_set.contains(key) {
-            return Err(plan_mutation_error(
-                format!("delete.{collection}[{index}]"),
-                "missing_target",
-                format!("{resource} `{key}` does not exist"),
-                MutationExpectation::Key("<current semantic key>".to_string()),
-                "Read the active plan and delete by its current semantic key.",
-            ));
-        }
-    }
-
-    let (insertions, replacements): (Vec<_>, Vec<_>) = set_list
-        .into_iter()
-        .partition(|value| !current_key_set.contains(semantic_key(value)));
-    let mut set_value_by_key = replacements
-        .into_iter()
-        .map(|value| (semantic_key(&value).to_owned(), value))
-        .collect::<HashMap<_, _>>();
-    let mut output = Vec::with_capacity(
-        value_list
-            .len()
-            .saturating_sub(delete_key_set.len())
-            .saturating_add(insertions.len()),
+    ensure!(new_name != entity_name, "choose a different program entity name");
+    ensure!(
+        !document
+            .entity_changes
+            .iter()
+            .any(|entity| entity.name == new_name),
+        "program entity `{new_name}` already exists"
     );
-    for existing in std::mem::take(value_list) {
-        let current_key = semantic_key(&existing).to_owned();
-        if delete_key_set.contains(&current_key) {
-            continue;
-        }
-        if let Some(replacement) = set_value_by_key.remove(&current_key) {
-            output.push(replacement);
-        } else {
-            output.push(existing);
-        }
-    }
-    output.extend(insertions);
-    *value_list = output;
-    Ok(())
+
+    let mut updated = document.clone();
+    updated.entity_changes[index].name = new_name.to_owned();
+    propagate_entity_rename(&mut updated, entity_name, new_name);
+    propagate_member_rename(&mut updated);
+    updated.validate()?;
+    updated.version = document.version.saturating_add(1);
+    Ok(updated)
 }
 
-fn ensure_unique_final_key(
-    final_key_source: &mut HashMap<String, String>,
-    final_key: &str,
-    path: String,
-    resource: &str,
-    collection: &str,
-) -> Result<()> {
-    if let Some(previous_path) = final_key_source.insert(final_key.to_owned(), path.clone()) {
-        let (violation_path, conflicting_path) =
-            if path.starts_with("<plan>") && !previous_path.starts_with("<plan>") {
-                (previous_path, path)
-            } else {
-                (path, previous_path)
-            };
-        return Err(plan_mutation_error(
-            violation_path,
-            "target_conflict",
-            format!(
-                "{resource} key `{final_key}` would appear more than once after applying this `{collection}` patch"
-            ),
-            MutationExpectation::UniqueDestinationKey(final_key.to_string()),
-            format!(
-                "Choose a unique destination key. The conflicting value comes from `{conflicting_path}`."
-            ),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MutationExpectation {
-    To(String),
-    UniqueFrom(String),
-    From(String),
-    UniqueTo(String),
-    UniqueKey(String),
-    ChooseOneOf([&'static str; 2]),
-    Key(String),
-    UniqueDestinationKey(String),
-    #[serde(untagged)]
-    UniqueField(std::collections::BTreeMap<String, String>),
-}
-
-fn plan_mutation_error(
-    path: String,
-    code: &str,
-    message: String,
-    expected_shape: MutationExpectation,
-    hint: impl Into<String>,
-) -> crate::PlanError {
-    PlanMutationError {
-        path,
-        code: code.to_owned(),
-        message,
-        expected_shape,
-        hint: hint.into(),
-    }
-    .into()
-}
-
-fn propagate_entity_rename(
-    document: &mut PlanDocument,
-    rename_by_previous_name: &HashMap<String, String>,
-) {
-    if rename_by_previous_name.is_empty() {
-        return;
-    }
+fn propagate_entity_rename(document: &mut PlanDocument, from: &str, to: &str) {
     let rename = |value: &mut String| {
-        if let Some(name) = rename_by_previous_name.get(value) {
-            value.clone_from(name);
+        if value.as_str() == from {
+            *value = to.to_owned();
         }
     };
-    replace_identifier_occurrences(&mut document.title, rename_by_previous_name);
-    replace_identifier_occurrences(&mut document.overview, rename_by_previous_name);
+    replace_identifier_occurrences(&mut document.title, from, to);
+    replace_identifier_occurrences(&mut document.overview, from, to);
     if let Some(usage) = &mut document.usage {
-        replace_identifier_occurrences(&mut usage.command, rename_by_previous_name);
-        replace_identifier_occurrences(&mut usage.expected_result, rename_by_previous_name);
+        replace_identifier_occurrences(&mut usage.command, from, to);
+        replace_identifier_occurrences(&mut usage.expected_result, from, to);
     }
     for assumption in &mut document.assumptions {
-        replace_identifier_occurrences(assumption, rename_by_previous_name);
+        replace_identifier_occurrences(assumption, from, to);
     }
     for dependency in &mut document.dependencies {
-        replace_identifier_occurrences(&mut dependency.justification, rename_by_previous_name);
+        replace_identifier_occurrences(&mut dependency.justification, from, to);
     }
     for entity in &mut document.entity_changes {
-        replace_identifier_occurrences(&mut entity.description, rename_by_previous_name);
+        replace_identifier_occurrences(&mut entity.description, from, to);
         for member in &mut entity.members {
             if let Some(description) = &mut member.description {
-                replace_identifier_occurrences(description, rename_by_previous_name);
+                replace_identifier_occurrences(description, from, to);
             }
             if let Some(type_name) = &mut member.type_name {
-                replace_identifier_occurrences(type_name, rename_by_previous_name);
+                replace_identifier_occurrences(type_name, from, to);
             }
             for parameter in &mut member.parameters {
-                replace_identifier_occurrences(&mut parameter.type_name, rename_by_previous_name);
+                replace_identifier_occurrences(&mut parameter.type_name, from, to);
             }
             if let Some(return_type) = &mut member.return_type {
-                replace_identifier_occurrences(return_type, rename_by_previous_name);
+                replace_identifier_occurrences(return_type, from, to);
             }
         }
         for variant in &mut entity.variants {
             if let Some(description) = &mut variant.description {
-                replace_identifier_occurrences(description, rename_by_previous_name);
+                replace_identifier_occurrences(description, from, to);
             }
             for field in &mut variant.fields {
-                replace_identifier_occurrences(&mut field.type_name, rename_by_previous_name);
+                replace_identifier_occurrences(&mut field.type_name, from, to);
             }
         }
         if let Some(EntityReference::PlannedEntity { entity }) = &mut entity.extends {
@@ -689,18 +91,18 @@ fn propagate_entity_rename(
         }
     }
     for flow in &mut document.flows {
-        replace_identifier_occurrences(&mut flow.title, rename_by_previous_name);
-        replace_identifier_occurrences(&mut flow.description, rename_by_previous_name);
-        rename_planned_reference(&mut flow.source, rename_by_previous_name);
-        propagate_flow_edge_rename(&mut flow.edges, rename_by_previous_name);
+        replace_identifier_occurrences(&mut flow.title, from, to);
+        replace_identifier_occurrences(&mut flow.description, from, to);
+        rename_planned_reference(&mut flow.source, from, to);
+        propagate_flow_edge_rename(&mut flow.edges, from, to);
     }
     for task in document
         .stages
         .iter_mut()
         .flat_map(|stage| &mut stage.tasks)
     {
-        replace_identifier_occurrences(&mut task.title, rename_by_previous_name);
-        replace_identifier_occurrences(&mut task.description, rename_by_previous_name);
+        replace_identifier_occurrences(&mut task.title, from, to);
+        replace_identifier_occurrences(&mut task.description, from, to);
         for file in &mut task.files {
             for subtask in &mut file.subtasks {
                 if let Some(entities) = subtask.owned_entities_mut() {
@@ -710,13 +112,10 @@ fn propagate_entity_rename(
                 }
                 match subtask {
                     PlanSubtask::Work(work) => {
-                        replace_identifier_occurrences(
-                            &mut work.description,
-                            rename_by_previous_name,
-                        );
+                        replace_identifier_occurrences(&mut work.description, from, to);
                     }
                     PlanSubtask::Test(test) => {
-                        replace_identifier_occurrences(&mut test.behavior, rename_by_previous_name);
+                        replace_identifier_occurrences(&mut test.behavior, from, to);
                         for entity in &mut test.covers_entities {
                             rename(entity);
                         }
@@ -773,85 +172,63 @@ fn propagate_member_rename_in_edges(
     }
 }
 
-fn propagate_flow_edge_rename(
-    edge_list: &mut [PlanFlowEdge],
-    rename_by_previous_name: &HashMap<String, String>,
-) {
+fn propagate_flow_edge_rename(edge_list: &mut [PlanFlowEdge], from: &str, to: &str) {
     for edge in edge_list {
         if let Some(callable) = edge.callable_mut() {
-            replace_identifier_occurrences(&mut callable.name, rename_by_previous_name);
+            replace_identifier_occurrences(&mut callable.name, from, to);
         }
         if let Some(payload_type) = edge.payload_type_mut() {
-            replace_identifier_occurrences(payload_type, rename_by_previous_name);
+            replace_identifier_occurrences(payload_type, from, to);
         }
         if let Some(return_type) = edge.return_type_mut() {
-            replace_identifier_occurrences(&mut return_type.value_type, rename_by_previous_name);
+            replace_identifier_occurrences(&mut return_type.value_type, from, to);
             if let Some(error_type) = &mut return_type.error_type {
-                replace_identifier_occurrences(error_type, rename_by_previous_name);
+                replace_identifier_occurrences(error_type, from, to);
             }
         }
-        rename_planned_reference(&mut edge.target, rename_by_previous_name);
-        propagate_flow_edge_rename(&mut edge.expansion, rename_by_previous_name);
+        rename_planned_reference(&mut edge.target, from, to);
+        propagate_flow_edge_rename(&mut edge.expansion, from, to);
         for branch in &mut edge.branches {
-            replace_identifier_occurrences(&mut branch.condition, rename_by_previous_name);
-            propagate_flow_edge_rename(&mut branch.edges, rename_by_previous_name);
+            replace_identifier_occurrences(&mut branch.condition, from, to);
+            propagate_flow_edge_rename(&mut branch.edges, from, to);
         }
     }
 }
 
-fn rename_planned_reference(
-    reference: &mut EntityReference,
-    rename_by_previous_name: &HashMap<String, String>,
-) {
-    let EntityReference::PlannedEntity { entity } = reference else {
-        return;
-    };
-    if let Some(name) = rename_by_previous_name.get(entity) {
-        entity.clone_from(name);
+fn rename_planned_reference(reference: &mut EntityReference, from: &str, to: &str) {
+    if let EntityReference::PlannedEntity { entity } = reference
+        && entity.as_str() == from
+    {
+        *entity = to.to_owned();
     }
 }
 
-fn replace_identifier_occurrences(value: &mut String, rename_by_name: &HashMap<String, String>) {
-    if rename_by_name.is_empty() || value.is_empty() {
+fn replace_identifier_occurrences(value: &mut String, from: &str, to: &str) {
+    if from.is_empty() {
         return;
     }
-    let original = std::mem::take(value);
-    let mut rendered = String::with_capacity(original.len());
-    let mut remaining = original.as_str();
-    while let Some(character) = remaining.chars().next() {
-        let byte_offset = original.len() - remaining.len();
-        let replacement = rename_by_name
-            .iter()
-            .filter(|(name, _)| !name.is_empty())
-            .filter(|(name, _)| remaining.starts_with(name.as_str()))
-            .filter(|(name, _)| {
-                let previous = original[..byte_offset].chars().next_back();
-                let next = original[byte_offset + name.len()..].chars().next();
-                previous.is_none_or(|character| !is_identifier_character(character))
-                    && next.is_none_or(|character| !is_identifier_character(character))
-            })
-            .max_by_key(|(name, _)| name.len());
-        if let Some((name, replacement)) = replacement {
-            rendered.push_str(replacement);
-            remaining = &remaining[name.len()..];
+    let mut result = String::new();
+    let mut end = 0;
+    for (offset, _) in value.char_indices() {
+        if offset < end || !value[offset..].starts_with(from) {
             continue;
         }
-        rendered.push(character);
-        remaining = &remaining[character.len_utf8()..];
+        let previous = value[..offset].chars().next_back();
+        let next = value[offset + from.len()..].chars().next();
+        if previous.is_some_and(is_identifier_character) || next.is_some_and(is_identifier_character)
+        {
+            continue;
+        }
+        result.push_str(&value[end..offset]);
+        result.push_str(to);
+        end = offset + from.len();
     }
-    *value = rendered;
+    if end > 0 {
+        result.push_str(&value[end..]);
+        *value = result;
+    }
 }
 
 fn is_identifier_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
-}
-
-fn apply_plan_field_patch(document: &mut PlanDocument, patch: PlanFieldPatch) {
-    if let Some(title) = patch.title {
-        document.title = title;
-    }
-    if let Some(overview) = patch.overview {
-        document.overview = overview;
-    }
-    patch.usage.apply(&mut document.usage);
 }

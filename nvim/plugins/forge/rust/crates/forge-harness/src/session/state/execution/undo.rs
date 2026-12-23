@@ -174,7 +174,6 @@ impl SessionState {
         self.session = session;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        self.context_usage_fresh = false;
         // The rewound conversation no longer has the context the last turn measured.
         self.context_growth.invalidate();
         if let Some(first) = rewind.exchanges.first()
@@ -198,7 +197,6 @@ impl SessionState {
             session.provider_checkpoint_id = native.after.clone();
         }
         session.context_usage = None;
-        session.last_compaction_turn = None;
         session.acquire_lease(&self.client_id)?;
         session.updated_at_ms = self.clock.now_ms();
         Ok(())

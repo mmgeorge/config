@@ -451,7 +451,7 @@ impl PlanFileStore {
             PlanArtifact::Tests,
             PlanArtifact::Walkthrough,
         ] {
-            let path = artifact_file(artifact)?;
+            let path = artifact_file(artifact);
             if contents.get(&path).is_some_and(|text| {
                 let text = text.trim();
                 !text.is_empty() && (artifact != PlanArtifact::Walkthrough || text != "[]")
@@ -523,7 +523,7 @@ impl PlanFileStore {
         fs::create_dir_all(directory.join("files"))?;
         for artifact in PlanArtifact::AUTHORED {
             super::write_text_atomically(
-                &directory.join(artifact_file(artifact)?),
+                &directory.join(artifact_file(artifact)),
                 &super::design_artifact_text(artifact, &document.title, design)?,
             )?;
         }
@@ -866,7 +866,7 @@ impl PlanFileStore {
             .as_ref()
             .context("snapshot requires semantic structure")?;
         for artifact in PlanArtifact::AUTHORED {
-            let path = temporary.join(artifact_file(artifact)?);
+            let path = temporary.join(artifact_file(artifact));
             if artifact == PlanArtifact::Walkthrough
                 && !design.artifact_text.contains_key(artifact.path())
             {
@@ -961,7 +961,7 @@ impl PlanFileStore {
         self.authoring_require_current(session_id, &original)?;
         let walkthrough_exists = self
             .authoring_directory(session_id, &document.plan_id)
-            .join(artifact_file(PlanArtifact::Walkthrough)?)
+            .join(artifact_file(PlanArtifact::Walkthrough))
             .try_exists()?;
         let inventory = authored_inputs(document, walkthrough_exists)?;
         let design = document
@@ -990,7 +990,7 @@ impl PlanFileStore {
         let current = directory_contents(&root)?;
         let desired = authored_inputs(
             document,
-            current.contains_key(&artifact_file(PlanArtifact::Walkthrough)?),
+            current.contains_key(&artifact_file(PlanArtifact::Walkthrough)),
         )?;
         let current_fingerprint = authoring_fingerprint(
             &current,
@@ -1046,7 +1046,7 @@ impl DraftInputs {
         let mut proposals = BTreeMap::new();
         for artifact in PlanArtifact::AUTHORED {
             super::resolution_deadline::ResolutionDeadline::check()?;
-            let relative = artifact_file(artifact)?;
+            let relative = artifact_file(artifact);
             if artifact == PlanArtifact::Walkthrough && !inventory.contains_key(&relative) {
                 continue;
             }
@@ -1122,7 +1122,7 @@ fn authored_inputs(
             continue;
         }
         inputs.insert(
-            artifact_file(artifact)?,
+            artifact_file(artifact),
             super::design_artifact_text(artifact, &document.title, design)?,
         );
     }
@@ -1136,15 +1136,8 @@ fn authored_inputs(
 }
 
 /// Map a planning artifact to its editable path.
-fn artifact_file(artifact: PlanArtifact) -> Result<String> {
-    ensure!(
-        artifact.authored(),
-        "execution artifacts are not planning files"
-    );
-    Ok(format!(
-        "docs/{}",
-        artifact.path().trim_start_matches("plan:")
-    ))
+fn artifact_file(artifact: PlanArtifact) -> String {
+    format!("docs/{}", artifact.path().trim_start_matches("plan:"))
 }
 
 /// Resolve a portable relative file path without traversing links.

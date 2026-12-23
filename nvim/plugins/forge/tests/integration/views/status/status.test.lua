@@ -1984,7 +1984,7 @@ T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
     callback({ settings = { provider = "fixture_alpha", models = {
       fixture_alpha = { model = "fixture-model", thinking = "low" },
       fixture_beta = { model = "fixture-model", thinking = "low" },
-    }, auto_compaction = { enabled = true, threshold_tokens = 128000 } } })
+    } } })
   end
   MiniTest.finally(function() commit._active = nil end)
   local request_list = {}

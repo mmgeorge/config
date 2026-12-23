@@ -42,17 +42,12 @@ pub use design::{CapturedSourceChanged, PlanSourceDrift};
 
 pub use audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use calls::{CallKind, FunctionBehavior, FunctionBody};
-pub use design::{DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations};
+pub use design::{DeclarationDesign, DeclarationFile, ParsedDeclarations};
 pub use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use design_document::DesignWalkthroughComment;
 pub use design_document::{PlanSection, PlanTestScope};
 pub use deviation::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
 pub use document::*;
-pub use edit::{
-    PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
-    PlanResourceDelete, PlanResourceRename, PlanResourceSet, PlanSemanticRename, apply_plan_edit,
-    apply_plan_mutation,
-};
 pub use graph::{PlanGraph, ResolvedPlanEntity};
 pub use resolution::{PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary};
 pub use test_selection::{

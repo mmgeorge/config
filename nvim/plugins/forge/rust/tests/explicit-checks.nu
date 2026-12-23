@@ -1,7 +1,8 @@
 # Exercise explicit checks against a disposable workspace and the built host.
 use std/assert
-use ../../../../.forge/checks/adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot check_start]
-const repo = path self | path dirname | path dirname | path dirname | path dirname | path dirname
+use ../../../../../.forge/checks/adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot check_start]
+const rust = path self | path dirname | path dirname
+const repo = $rust | path dirname | path dirname | path dirname | path dirname
 
 def --env invoke [name: string, arguments: record] {
   tool_snapshot (host_tool $name $arguments)
@@ -22,7 +23,7 @@ def main [] {
   let scratch = mktemp -d | path expand
   let workspace = $scratch | path join workspace
   mkdir $workspace
-  let executable = $repo | path join nvim rust forge target debug (if $nu.os-info.name == windows { 'forge.exe' } else { 'forge' })
+  let executable = $rust | path join target debug (if $nu.os-info.name == windows { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   try {
     host_initialize
@@ -33,9 +34,9 @@ def main [] {
     mkdir ($workspace | path join '.forge')
     let config = $workspace | path join '.forge' 'checks.toml'
     # The repository's file selector uses nightly rustfmt flags.
-    let crate = $workspace | path join nvim rust forge
+    let crate = $workspace | path join ($rust | path relative-to $repo)
     mkdir $crate
-    cp ($repo | path join nvim rust forge rust-toolchain.toml) $crate
+    cp ($rust | path join rust-toolchain.toml) $crate
     {checks: $definitions} | to toml | save $config
     let listed = invoke_ok check_definition_list {}
     assert equal ($listed.definitions | get name) ($definitions | get name)
@@ -117,7 +118,12 @@ def main [] {
     let cancelled = invoke_ok check_detail {run_id: $run_id}
     assert equal $cancelled.command.outcome.type cancelled
     assert ($cancelled.text | str contains started)
-    host_request session.active.configure {tool_timeout: {amount: 3, unit: s}} | ignore
+    let settings = host_request settings.get
+    host_request settings.update {
+      scope: user
+      expected_revision: $settings.revision
+      desired: ($settings.layers.user | upsert tool_timeout {amount: 3, unit: s})
+    } | ignore
     let expired = run_check wait run {type: all}
     let timed_out = invoke_ok check_detail {run_id: $expired.id}
     assert equal $timed_out.command.outcome.type timed_out

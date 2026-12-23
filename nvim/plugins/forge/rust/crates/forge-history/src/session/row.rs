@@ -8,7 +8,7 @@ use std::path::Path;
 use super::SessionParent;
 const WRITE_COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
     task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms, repository_id, source_turn_id";
-const OBSERVATION_COLUMNS: &str = "provider_resume_json, auto_compaction_attempt_turn_id";
+const OBSERVATION_COLUMNS: &str = "provider_resume_json";
 
 /// Session metadata for resume, selectors, and lineage reads.
 #[derive(Clone, Debug)]
@@ -22,7 +22,6 @@ pub struct SessionRow<Task, Settings> {
     /// Last inherited root turn selected from the parent conversation.
     pub source_turn_id: Option<i64>,
     pub provider_resume_json: Option<String>,
-    pub auto_compaction_attempt_turn_id: Option<i64>,
     pub task: Option<Task>,
     pub provider: String,
     pub provider_thread_id: Option<String>,
@@ -37,7 +36,6 @@ pub struct SessionRow<Task, Settings> {
 pub struct SessionObservations {
     pub lease_owner: Option<String>,
     pub provider_checkpoint_id: Option<String>,
-    pub last_compaction_turn: Option<String>,
 }
 
 /// The owner supplies the typed settings used for native session configuration.
@@ -156,7 +154,7 @@ pub fn for_open<Task: DeserializeOwned, Settings: DeserializeOwned>(
         configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = ?1 AND deleted = 0");
     Ok(connection
         .prepare_cached(&sql)?
-        .query_row([id], |row| Ok((read_row(row)?, row.get(16)?, row.get(17)?)))
+        .query_row([id], |row| Ok((read_row(row)?, row.get(15)?, row.get(16)?)))
         .optional()?)
 }
 
@@ -186,7 +184,7 @@ pub fn latest_conversation<Task: DeserializeOwned, Settings: DeserializeOwned>(
     Ok(connection
         .prepare_cached(&sql)?
         .query_row(params![workspace, provider], |row| {
-            Ok((read_row(row)?, row.get(16)?, row.get(17)?))
+            Ok((read_row(row)?, row.get(15)?, row.get(16)?))
         })
         .optional()?)
 }
@@ -404,7 +402,6 @@ fn read_row<Task: DeserializeOwned, Settings: DeserializeOwned>(
         parent: SessionParent::decode(row, 3, 4)?,
         source_turn_id: row.get(13)?,
         provider_resume_json: row.get(14)?,
-        auto_compaction_attempt_turn_id: row.get(15)?,
         task: read_optional_json(row, 5)?,
         provider: row.get(6)?,
         provider_thread_id: row.get(7)?,

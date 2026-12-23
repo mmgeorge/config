@@ -1,5 +1,5 @@
 use super::{
-    AdapterContext, AdapterError, CheckAdapter, FormatAdapter, PathSelection, ProcessSpec, RunExit,
+    AdapterContext, AdapterError, PathSelection, ProcessSpec, RunExit,
     contract::validate_path,
     events::{FormatEvent, FormatOperation, FormatSink, FormatStatus},
 };
@@ -23,7 +23,8 @@ impl RustFormatAdapter {
         Self { options }
     }
 
-    async fn run(
+    /// Check or format the admitted file selection (or the configured Cargo scope).
+    pub async fn run(
         &self,
         context: &AdapterContext<'_>,
         selection: &PathSelection,
@@ -132,35 +133,6 @@ impl RustFormatAdapter {
         context.processes.active()?;
         replace_file(path, &original, &formatted)?;
         Ok(FormatStatus::Changed)
-    }
-}
-
-impl CheckAdapter for RustFormatAdapter {
-    fn kind(&self) -> &'static str {
-        "rust_format"
-    }
-}
-
-#[async_trait::async_trait]
-impl FormatAdapter for RustFormatAdapter {
-    async fn check(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut FormatSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, FormatOperation::Check)
-            .await
-    }
-
-    async fn apply(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &PathSelection,
-        events: &mut FormatSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run(context, selection, events, FormatOperation::Apply)
-            .await
     }
 }
 

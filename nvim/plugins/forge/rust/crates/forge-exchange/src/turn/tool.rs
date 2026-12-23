@@ -1060,15 +1060,6 @@ impl ToolStore {
             .clone_from(output);
     }
 
-    /// Install an already committed record while retaining its existing output when appropriate.
-    pub fn project_record(&mut self, item: &ItemId, mut tool: ToolCall, execution: ToolExecution) {
-        let previous = self.item.get_mut(item).expect("projected tool");
-        if !execution.has_output_snapshot() {
-            tool.output = std::mem::take(&mut previous.output);
-        }
-        *previous = tool;
-        *self.execution.get_mut(item).expect("projected execution") = execution;
-    }
     /// Get retained execution metadata by its normalized identity spelling.
     pub fn execution(&self, id: &str) -> Option<&ToolExecution> {
         self.execution.get(id)
@@ -1151,46 +1142,6 @@ impl ToolExecution {
         if let Some(snapshot) = &mut self.final_snapshot {
             Arc::make_mut(snapshot).output_digest = None;
         }
-    }
-
-    /// Apply evidence to the original certified background command after its turn settled.
-    pub fn record_settled(
-        &mut self,
-        tool: &mut ToolCall,
-        call: &super::ToolAddress,
-        event: &ItemEvent,
-        now: ToolInstant,
-    ) -> crate::error::Result<bool> {
-        crate::error::ensure!(
-            self.address == call.turn
-                && self.item_id == call.item_id
-                && tool.id == call.item_id.as_str(),
-            "stored background tool disagrees with its address"
-        );
-        let completing = matches!(event, ItemEvent::Completed(_));
-        let metadata = matches!(event, ItemEvent::Tool { event } if !matches!(event, ToolItemEvent::Output(_)));
-        crate::error::ensure!(
-            self.lifetime == ToolExecutionLifetime::Background
-                && self.kind == ToolKind::CommandExecution
-                && tool.started_at_ms.is_some()
-                && (tool.state == ToolState::Running
-                    || (completing && self.final_snapshot.is_some()))
-                && (metadata || completing),
-            "completed turn rejects tool events"
-        );
-        if let (Some(previous), ItemEvent::Completed(completion)) = (&self.final_snapshot, event) {
-            let (kind, completion) = finish_tool(completion).ok_or_else(protocol)?;
-            let mut evidence = ToolCompletionEvidence::from(completion);
-            if previous.output_digest.is_none() {
-                evidence.output_digest = None;
-            }
-            crate::error::ensure!(
-                kind == self.kind && previous.as_ref() == &evidence,
-                "completed tool received conflicting completion metadata"
-            );
-            return Ok(false);
-        }
-        Ok(self.record(tool, event, now)?)
     }
 
     fn record(

@@ -43,7 +43,6 @@ local M = {}
 ---@field access ForgeSessionRpcAccess
 ---@field approval_mode "allow"|"ask"|"deny"
 ---@field shell "system"|"nushell"
----@field plan_compact boolean
 ---@field created_at_ms integer
 ---@field updated_at_ms integer
 ---@field aside? {session_id:string, session_name:string}

@@ -132,14 +132,6 @@ impl SessionState {
                     forwarded.extend(events);
                     ForegroundSignal::FailurePublicationCompleted(Ok(Vec::new()))
                 }
-                ForegroundSignal::AutoCompactionNeedsForward { events } => {
-                    forwarded.extend(events);
-                    ForegroundSignal::AutoCompactionPublished(Ok(Vec::new()))
-                }
-                ForegroundSignal::CheckRepairNeedsForward { events } => {
-                    forwarded.extend(events);
-                    ForegroundSignal::CheckRepairPublished(Ok(Vec::new()))
-                }
                 ForegroundSignal::ClarificationNeedsForward { events } => {
                     forwarded.extend(events);
                     ForegroundSignal::ClarificationPublished(Ok(Vec::new()))

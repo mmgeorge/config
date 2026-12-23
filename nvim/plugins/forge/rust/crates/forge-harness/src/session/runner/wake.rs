@@ -82,9 +82,6 @@ impl Session {
             Wake::ToolCheckUpdate(wake) => {
                 self.tool_check_update_wake(env, state, step, wake).await
             }
-            Wake::AutomaticCheck(wake) => self.automatic_check_wake(env, state, wake).await,
-            Wake::AutomaticUpdate(wake) => self.automatic_update_wake(env, state, step, wake).await,
-            Wake::AutomaticRepair(wake) => self.automatic_repair_wake(env, state, wake).await,
             Wake::CheckEvent(wake) => self.check_event_wake(state, wake).await,
             Wake::CheckCollected(wake) => self.check_collected_wake(env, state, step, wake).await,
             Wake::Restart(wake) => self.observation_recovery_wake(env, state, step, wake).await,
@@ -129,9 +126,6 @@ impl Session {
             check_events,
             check_runs,
             tool_check_updates,
-            automatic_checks,
-            automatic_publication,
-            automatic_repair,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -216,24 +210,6 @@ impl Session {
                 _ = group_ready.notified() => Wake::Recheck,
                 completed = check_runs.next(), if check_runs.has_workers() => Wake::CheckCollected(completed),
                 update = tool_check_updates.recv() => Wake::ToolCheckUpdate(update),
-                event = async {
-                    match automatic_checks.as_mut() {
-                        Some(checks) if checks.has_worker() => checks.next().await,
-                        Some(_) | None => std::future::pending().await,
-                    }
-                } => Wake::AutomaticCheck(event),
-                update = async {
-                    match automatic_publication.as_mut().map(AutomaticPublication::stream) {
-                        Some(updates) => updates.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => Wake::AutomaticUpdate(update),
-                repaired = async {
-                    match automatic_repair.as_mut() {
-                        Some(response) => response.await.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected("automatic repair observation was lost".to_owned()))),
-                        None => std::future::pending().await,
-                    }
-                } => Wake::AutomaticRepair(repaired),
                 event = self.inbox.receiver.recv(), if !closed => Wake::Event(Box::new(event)),
                 signal = async {
                     match foreground.as_mut() {
@@ -296,8 +272,6 @@ impl Session {
             pending_wake,
             check_events,
             check_runs,
-            automatic_checks,
-            automatic_publication,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -375,31 +349,10 @@ impl Session {
                 ready_wake = check_runs.next().now_or_never().map(Wake::CheckCollected);
             }
             if ready_wake.is_none() {
-                ready_wake = automatic_checks
-                    .as_mut()
-                    .filter(|checks| checks.has_worker())
-                    .and_then(|checks| checks.next().now_or_never())
-                    .map(Wake::AutomaticCheck);
-            }
-            if ready_wake.is_none() {
                 ready_wake = shutdown
                     .as_mut()
                     .and_then(|shutdown| shutdown.next(event_status.clone()).now_or_never())
                     .map(Wake::Shutdown);
-            }
-            if ready_wake.is_none()
-                && let Some(updates) = automatic_publication
-                    .as_mut()
-                    .map(AutomaticPublication::stream)
-            {
-                ready_wake = match updates.try_recv() {
-                    Ok(update) => Some(Wake::AutomaticUpdate(Ok(Some(update)))),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        Some(Wake::AutomaticUpdate(Ok(None)))
-                    }
-                    Err(error) => Some(Wake::AutomaticUpdate(Err(error))),
-                };
             }
             if ready_wake.is_none() && !failed_foregrounds.is_empty() {
                 ready_wake = failed_foregrounds

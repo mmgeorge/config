@@ -14,8 +14,8 @@ use forge_provider_api::{
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 use tracing::Instrument;
 
+use crate::session::tools::control_endpoint::BindingControl;
 use crate::session::tools::control_server::ControlServer;
-use crate::session::tools::control_session::{BindingControl, ControlSession};
 
 use super::{
     ProviderInput, ProviderRequest,
@@ -257,7 +257,6 @@ impl PreparedPrompt {
         })?;
         let operation = OperationControl::fresh(ProviderOperation::TurnStart).map_err(prepare)?;
         self.effects.request_native_input()?;
-        self.effects.bind_control_endpoint();
         Ok(AdmittedPrompt {
             binding: self.binding,
             request: self.request,
@@ -1470,8 +1469,6 @@ impl Provider {
             )
         })?;
         context.file_permissions = Some(permissions.clone());
-        let endpoint = Arc::new(ControlSession::new(tools.clone()));
-        endpoint.begin(context.clone(), sink).await;
         let binding_control = host.endpoint.get().map(|binding| binding.control.clone());
         let relay = super::host_invocation::HostEventRelay::start(events, host.sender.clone());
         let effects = Arc::new(super::host_invocation::HostInvocation::new(
@@ -1485,14 +1482,11 @@ impl Provider {
                 provider_id: self.descriptor().kind.clone(),
                 permissions: permissions.clone(),
                 directories: Some(directories),
-                endpoint: endpoint.clone(),
                 binding_control,
                 relay,
                 skills,
             },
         ));
-        let delegated: Arc<dyn forge_provider_api::control::ProviderTools> = effects.clone();
-        endpoint.bind_host(scope.clone(), Arc::downgrade(&delegated));
         host.invocations
             .lock()
             .await

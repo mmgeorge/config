@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 
 use forge_exchange::{
     Exchange, MessagePredecessor,
-    turn::{Message, MessageContent, MessageState, SavedMessage, StreamingMessageFinish},
+    turn::{Message, MessageState, SavedMessage},
 };
 
 use super::super::{
@@ -149,65 +149,6 @@ impl MessageOwner<'_> {
             ],
         )?;
         Ok(changed == 1)
-    }
-
-    /// Settle an outstanding message from the owning turn's prepared completion.
-    pub fn finish_entity(
-        self,
-        connection: &Connection,
-        occurred_at_ms: i64,
-        edit: &StreamingMessageFinish,
-    ) -> Result<()> {
-        require_transaction(connection)?;
-        let role = edit.settled_role.or(match edit.classification {
-            MessageClassification::Known(role) => Some(role),
-            MessageClassification::Unclassified => None,
-        });
-        let content = role
-            .map(|role| {
-                serde_json::to_string(&MessageContent::Agent {
-                    classification: MessageClassification::Known(role),
-                    awaiting_child: edit.awaiting_child,
-                })
-            })
-            .transpose()?;
-        let kind = match role {
-            Some(_) if edit.awaiting_child => Some(StateCode(TextKind::Commentary)),
-            Some(AgentMessageRole::Commentary) => Some(StateCode(TextKind::Commentary)),
-            Some(AgentMessageRole::Response) if edit.body.is_some() => {
-                Some(StateCode(TextKind::EarlierAnswer))
-            }
-            _ => None,
-        };
-        let state = if edit.body.is_some() {
-            MessageState::Completed
-        } else {
-            MessageState::Interrupted
-        };
-        let changed = connection.execute(
-            "UPDATE exchange_text SET state = ?6, finished_at_ms = ?7,
-                content_json = coalesce(?8, content_json), kind = coalesce(?9, kind),
-                body = ?10, text_end_byte = coalesce(length(CAST(?10 AS BLOB)), 0)
-             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3 AND native_item_id = ?4
-               AND state = ?5",
-            params![
-                row_id(self.turn.exchange_id)?,
-                row_id(self.turn.turn_id)?,
-                self.item_id,
-                edit.provider_id.as_str(),
-                StateCode(MessageState::Streaming),
-                StateCode(state),
-                occurred_at_ms,
-                content,
-                kind,
-                edit.body,
-            ],
-        )?;
-        ensure!(
-            changed == 1,
-            "terminal message changed its committed predecessor"
-        );
-        Ok(())
     }
 }
 

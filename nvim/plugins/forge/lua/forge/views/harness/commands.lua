@@ -489,14 +489,6 @@ local function dispatch_slash_command(state, parsed)
     timeline_actions.select_agent(parsed.profile)
     return
   end
-  if parsed.name == "/autocompact" then
-    local policy = vim.deepcopy(state.session.auto_compaction or { threshold_tokens = 128000 })
-    policy.enabled = parsed.argument ~= "clear"
-    if parsed.threshold then policy.threshold_tokens = parsed.threshold end
-    composer_draft.set_text(state.composer_buf, "")
-    model_settings.configure({ auto_compaction = policy })
-    return
-  end
   if parsed.name == "/rename" or parsed.name == "/r" then
     composer_draft.set_text(state.composer_buf, "")
     session_actions.rename_session(parsed.argument)
@@ -703,10 +695,9 @@ local function submit_composer(intent)
   end
 
   local capability = state.capability or {}
-  if command == "/compact" or parsed.threshold then
+  if command == "/compact" then
     if not capability.native_compact then
-      notifications.warn(command == "/compact" and "The current provider does not support manual context compaction"
-        or "The current provider does not support automatic context compaction.", "ForgeHarness")
+      notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
       return
     end
   elseif command == "/model" and parsed.argument ~= "" and not capability.model_selection then

@@ -131,6 +131,8 @@ A session records its last workspace and, for Git, the identity of the common Gi
 
 Compaction changes the context available to a provider while retaining Forge's saved conversation. Harness tracks provider measurements separately from its transcript so an old context estimate cannot stand in for a measurement after compaction.
 
+The `/compact` command requests a native compaction from a supporting provider. The session owner collects any active work before starting the request and records the provider's result before restarting a turn that the command stopped. Providers can also compact context during their own execution and report the observed change to Harness. For Codex, the `async_compaction` launch option allows Codex to summarize context while work continues.
+
 ## Rollback
 
 Rollback selects the last exchange to retain. Harness coordinates the saved history boundary with the provider's conversation checkpoint. Restoring workspace files is a separate choice that requires a [workspace checkpoint](checkpoints.md). Keeping the conversation and file boundaries distinct allows an undo that preserves local edits.

@@ -16,7 +16,7 @@ mod reported_edits;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
 pub(crate) mod compaction;
 mod configuration;
-pub(crate) use compaction::{CompactionEvidenceError, CompactionProvenance, CompactionResult};
+pub(crate) use compaction::{CompactionEvidenceError, CompactionResult};
 pub(crate) use configuration::InheritedModelCatalog;
 pub(crate) use configuration::{
     ConfigurationCatalogResult, ConfigurationEffect, ConfigurationReconcileJob,
@@ -27,13 +27,13 @@ mod execution_progress;
 mod plan_execution;
 pub(crate) use execution::{
     ActiveExchange, CommittedPlanSubmission, ForegroundAdmission, ForegroundFinalization,
-    PlanQuestionResult, PlanSubmissionResult,
+    PlanSubmissionResult,
 };
 pub(crate) use execution::{
     DispatchStage, ForegroundFailureContext, ForegroundTransaction, OwnedForegroundTransaction,
     TurnTransaction,
 };
-pub(crate) use interaction::{AppliedQuestionEffect, StagedHostCompletion};
+pub(crate) use interaction::StagedHostCompletion;
 pub(crate) use plan_execution::{ExecutionControlEvidence, ExecutionControlStage};
 mod fork;
 mod interaction;
@@ -46,12 +46,7 @@ mod ingest;
 pub mod publication;
 mod todos;
 use publication::SessionUpdate;
-mod check_admission;
 mod check_completion;
-mod owned_check_completion;
-pub(crate) use owned_check_completion::{
-    OwnedCheckCompletion, OwnedCheckProgress, OwnedCheckResult,
-};
 mod new_session;
 pub(crate) mod observation;
 mod open;
@@ -61,7 +56,6 @@ pub(crate) use owner_control::{ExchangeControlSelection, ExchangeControlView};
 pub(crate) use prior_finalization::PriorFinalization;
 pub(crate) mod plan_entry;
 mod project_checks;
-use check_admission::AutomaticCheckAction;
 mod host_settlement;
 pub(crate) use observation::SessionObserver;
 
@@ -85,8 +79,8 @@ use crate::session::planning::state_machine::{PlanEvent, PlanStateMachine};
 use crate::session::planning::{
     ArtifactSummary, PlanElicitation, PlanExecutionLifecycleEvent, PlanExecutionPromptKind,
     PlanExecutionRecord, PlanExecutionState, PlanFileStore, PlanLifecycleKind, PlanLifecycleRecord,
-    PlanPrompt, PlanQuestionAnswer, PlanQuestionResponse, PlanQuestionSet, PlanQuestionWithdrawal,
-    PlanRecord, PlanReview, PlanState,
+    PlanPrompt, PlanQuestionAnswer, PlanQuestionResponse, PlanQuestionSet, PlanRecord, PlanReview,
+    PlanState,
 };
 use crate::session::presentation::session::SessionPresentation;
 use crate::session::provider::approval::PermissionCoordinator;
@@ -607,9 +601,6 @@ pub(crate) enum ForegroundSignal {
     PlanScan,
     PlanScanned(Box<plan_execution::ExecutionScanResult>),
     FinalCheckpoint(Result<checkpoint_settlement::FinalCheckpointResult>),
-    PlanMutationCompleted(Result<execution::plan_effect::PlanMutationResult>),
-    AutomaticCheckRefreshed(Box<Result<check_admission::AutomaticCheckRefreshResult>>),
-    AutomaticCheckCompleted(Box<Result<check_admission::AutomaticCheckResult>>),
     SettlementReady {
         checkout: crate::session::provider::session_execution::SettlementCheckout,
         ready: Box<Result<crate::session::provider::session_execution::NativeReady, ProviderError>>,
@@ -644,15 +635,10 @@ pub(crate) enum ForegroundSignal {
     FailureCheckpointCompleted(Result<checkpoint_settlement::FinalCheckpointResult>),
     FailureBaselineCompleted(execution::failure::FailureBaselineResult),
     PlanSubmissionCompleted(Result<execution::plan_effect::PlanSubmissionResult>),
-    PlanQuestionCompleted(Result<execution::plan_effect::PlanQuestionResult>),
     GoalProgressCompleted(Box<Result<execution::goal_effect::GoalProgressResult>>),
     ExecutionProgressCompleted(Box<Result<execution::goal_effect::ExecutionProgressResult>>),
-    TaskCompacted(
-        Box<Result<crate::session::provider::Compaction, crate::session::provider::ProviderError>>,
-    ),
-    CompactionCompleted(Box<compaction::CompactionResult>),
-    FinalizeChecksRequested,
-    FinalizeCheckContinuationRequested,
+    FinalizeResponseRequested,
+    ResumeStaleRequested,
     FinalResponseNeedsForward {
         events: Vec<SessionEvent>,
         pinned_diff: Option<forge_exchange::change::PinnedDiffRevisions>,
@@ -665,10 +651,6 @@ pub(crate) enum ForegroundSignal {
         events: Vec<SessionEvent>,
     },
     ClarificationPublished(Result<Vec<SessionEvent>>),
-    CheckRepairNeedsForward {
-        events: Vec<SessionEvent>,
-    },
-    CheckRepairPublished(Result<Vec<SessionEvent>>),
     PermissionNeedsForward {
         events: Vec<SessionEvent>,
     },
@@ -677,10 +659,6 @@ pub(crate) enum ForegroundSignal {
         events: Vec<SessionEvent>,
     },
     CommandPublished(Result<Vec<SessionEvent>>),
-    AutoCompactionNeedsForward {
-        events: Vec<SessionEvent>,
-    },
-    AutoCompactionPublished(Result<Vec<SessionEvent>>),
     ObservationPublicationDelivered(Result<Vec<SessionEvent>>),
     ObservationPublicationNeedsForward {
         events: Vec<SessionEvent>,
@@ -729,9 +707,6 @@ impl ForegroundSignal {
             Self::TodosRead => "TodosRead",
             Self::PlanScanned(..) => "PlanScanned",
             Self::FinalCheckpoint(..) => "FinalCheckpoint",
-            Self::PlanMutationCompleted(..) => "PlanMutationCompleted",
-            Self::AutomaticCheckRefreshed(..) => "AutomaticCheckRefreshed",
-            Self::AutomaticCheckCompleted(..) => "AutomaticCheckCompleted",
             Self::SettlementReady { .. } => "SettlementReady",
             Self::SettlementCommitted(..) => "SettlementCommitted",
             Self::SessionObservationsReady => "SessionObservationsReady",
@@ -751,25 +726,18 @@ impl ForegroundSignal {
             Self::FailureCheckpointCompleted(..) => "FailureCheckpointCompleted",
             Self::FailureBaselineCompleted(..) => "FailureBaselineCompleted",
             Self::PlanSubmissionCompleted(..) => "PlanSubmissionCompleted",
-            Self::PlanQuestionCompleted(..) => "PlanQuestionCompleted",
             Self::GoalProgressCompleted(..) => "GoalProgressCompleted",
             Self::ExecutionProgressCompleted(..) => "ExecutionProgressCompleted",
-            Self::TaskCompacted(..) => "TaskCompacted",
-            Self::CompactionCompleted(..) => "CompactionCompleted",
-            Self::FinalizeChecksRequested => "FinalizeChecksRequested",
-            Self::FinalizeCheckContinuationRequested => "FinalizeCheckContinuationRequested",
+            Self::FinalizeResponseRequested => "FinalizeResponseRequested",
+            Self::ResumeStaleRequested => "ResumeStaleRequested",
             Self::FinalResponseNeedsForward { .. } => "FinalResponseNeedsForward",
             Self::FinalResponsePublished(..) => "FinalResponsePublished",
             Self::ClarificationNeedsForward { .. } => "ClarificationNeedsForward",
             Self::ClarificationPublished(..) => "ClarificationPublished",
-            Self::CheckRepairNeedsForward { .. } => "CheckRepairNeedsForward",
-            Self::CheckRepairPublished(..) => "CheckRepairPublished",
             Self::PermissionNeedsForward { .. } => "PermissionNeedsForward",
             Self::PermissionPublished(..) => "PermissionPublished",
             Self::CommandNeedsForward { .. } => "CommandNeedsForward",
             Self::CommandPublished(..) => "CommandPublished",
-            Self::AutoCompactionNeedsForward { .. } => "AutoCompactionNeedsForward",
-            Self::AutoCompactionPublished(..) => "AutoCompactionPublished",
             Self::ObservationPublicationDelivered(..) => "ObservationPublicationDelivered",
             Self::ObservationPublicationNeedsForward { .. } => "ObservationPublicationNeedsForward",
             Self::PublicationDelivered(..) => "PublicationDelivered",
@@ -828,8 +796,6 @@ impl OwnedEffectReceipts {
 pub(crate) enum ForegroundEffectDisposition {
     /// Complete already-owned cleanup or settlement.
     Settlement,
-    /// Retire reserved work through its normal completion signal.
-    Retire,
     /// Reject work that would start or mutate an invocation.
     Invocation,
 }
@@ -851,21 +817,15 @@ pub(crate) enum ForegroundJob {
         Option<Box<crate::session::presentation::linked_diff::Capture>>,
     ),
     ClarificationPublication(PendingUpdates),
-    CheckRepairPublication(PendingUpdates),
     PermissionPublication(PendingUpdates),
     CommandPublication(PendingUpdates),
-    AutoCompactionPublication(PendingUpdates),
     ObservationPublication(PendingUpdates),
     FailureCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
     FailureBaseline(execution::failure::FailureBaselineJob),
     PlanSubmission(Box<execution::plan_effect::PlanSubmissionJob>),
     LivePlanSubmission(Box<execution::plan_effect::PlanSubmissionJob>),
-    LivePlanMutation(Box<execution::plan_effect::PlanMutationJob>),
-    PlanQuestion(Box<execution::plan_effect::PlanQuestionJob>),
     GoalProgress(Box<execution::goal_effect::GoalProgressJob>),
     ExecutionProgress(Box<execution::goal_effect::ExecutionProgressJob>),
-    TaskCompaction(Box<execution::admission::TaskCompactionJob>),
-    Compaction(Box<compaction::CompactionJob>),
     CleanupForeground {
         recovery: crate::session::recovery::Recovery,
         engine: Arc<crate::session::provider::session_execution::ThreadExecution>,
@@ -890,14 +850,11 @@ pub(crate) enum ForegroundJob {
     PriorInitial(prior_finalization::PriorInitialJob),
     PriorFinal(Box<prior_finalization::PriorFinalJob>),
     PlanScan(Box<plan_execution::ExecutionScanJob>),
-    PlanMutation(Box<execution::plan_effect::PlanMutationJob>),
     ExecutionControl {
         job: Box<plan_execution::ExecutionControlJob>,
         response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
     },
-    AutomaticCheckRefresh(Box<check_admission::AutomaticCheckRefresh>),
-    AutomaticCheckRun(Box<check_admission::AutomaticCheckRun>),
     FinalCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
     SettlementRefresh {
         engine: Arc<crate::session::provider::session_execution::ThreadExecution>,
@@ -935,9 +892,7 @@ impl ForegroundJob {
             | Self::SettlementCommit { .. }
             | Self::GoalProgress(_)
             | Self::ExecutionProgress(_)
-            | Self::PlanSubmission(_)
-            | Self::PlanQuestion(_)
-            | Self::PlanMutation(_) => ForegroundEffectDisposition::Settlement,
+            | Self::PlanSubmission(_) => ForegroundEffectDisposition::Settlement,
             Self::AdmissionWorkspace(_)
             | Self::ProviderPrepare(_)
             | Self::QuestionCatalog(_)
@@ -948,29 +903,19 @@ impl ForegroundJob {
             | Self::CommandEvents(_)
             | Self::FinalResponsePublication(..)
             | Self::ClarificationPublication(_)
-            | Self::CheckRepairPublication(_)
             | Self::PermissionPublication(_)
             | Self::CommandPublication(_)
-            | Self::AutoCompactionPublication(_)
             | Self::ObservationPublication(_)
-            | Self::LivePlanMutation(_)
             | Self::LivePlanSubmission(_)
-            | Self::TaskCompaction(_)
             | Self::PlanTerminalPublication { .. }
             | Self::PlanScan(_)
             | Self::ExecutionControl { .. }
             | Self::UserSteering { .. } => ForegroundEffectDisposition::Invocation,
-            Self::Compaction(_) | Self::AutomaticCheckRefresh(_) | Self::AutomaticCheckRun(_) => {
-                ForegroundEffectDisposition::Retire
-            }
         }
     }
     /// Acknowledge discarded work so the reducer cannot wait on a job that never starts.
     pub(crate) fn retire(self) -> ForegroundSignal {
-        match self {
-            Self::Compaction(job) => ForegroundSignal::CompactionCompleted(Box::new(job.cancel())),
-            _ => ForegroundSignal::EffectFailed(TurnCancelled.into()),
-        }
+        ForegroundSignal::EffectFailed(TurnCancelled.into())
     }
 
     /// Identify presentation batches that must be delivered in session order.
@@ -985,10 +930,8 @@ impl ForegroundJob {
                 | Self::CommandEvents(_)
                 | Self::FinalResponsePublication(..)
                 | Self::ClarificationPublication(_)
-                | Self::CheckRepairPublication(_)
                 | Self::PermissionPublication(_)
                 | Self::CommandPublication(_)
-                | Self::AutoCompactionPublication(_)
                 | Self::PlanTerminalPublication { .. }
         )
     }
@@ -1116,13 +1059,6 @@ impl ForegroundJob {
                 Ok(events) => Ok(ForegroundSignal::ClarificationPublished(Ok(events))),
                 Err(error) => Ok(ForegroundSignal::ClarificationPublished(Err(error))),
             },
-            Self::CheckRepairPublication(delivery) => match delivery.deliver_and_flush().await {
-                Ok(events) if !events.is_empty() => {
-                    Ok(ForegroundSignal::CheckRepairNeedsForward { events })
-                }
-                Ok(events) => Ok(ForegroundSignal::CheckRepairPublished(Ok(events))),
-                Err(error) => Ok(ForegroundSignal::CheckRepairPublished(Err(error))),
-            },
             Self::PermissionPublication(delivery) => match delivery.deliver_and_flush().await {
                 Ok(events) if !events.is_empty() => {
                     Ok(ForegroundSignal::PermissionNeedsForward { events })
@@ -1137,36 +1073,19 @@ impl ForegroundJob {
                 Ok(events) => Ok(ForegroundSignal::CommandPublished(Ok(events))),
                 Err(error) => Ok(ForegroundSignal::CommandPublished(Err(error))),
             },
-            Self::AutoCompactionPublication(delivery) => match delivery.deliver_and_flush().await {
-                Ok(events) if !events.is_empty() => {
-                    Ok(ForegroundSignal::AutoCompactionNeedsForward { events })
-                }
-                Ok(events) => Ok(ForegroundSignal::AutoCompactionPublished(Ok(events))),
-                Err(error) => Ok(ForegroundSignal::AutoCompactionPublished(Err(error))),
-            },
             Self::FailureCheckpoint(job) => Ok(ForegroundSignal::FailureCheckpointCompleted(
                 job.run().await,
             )),
             Self::PlanSubmission(job) | Self::LivePlanSubmission(job) => {
                 Ok(ForegroundSignal::PlanSubmissionCompleted(job.run().await))
             }
-            Self::PlanQuestion(job) => Ok(ForegroundSignal::PlanQuestionCompleted(job.run().await)),
             Self::GoalProgress(job) => Ok(ForegroundSignal::GoalProgressCompleted(Box::new(
                 job.run().await,
             ))),
             Self::ExecutionProgress(job) => Ok(ForegroundSignal::ExecutionProgressCompleted(
                 Box::new(job.run().await),
             )),
-            Self::TaskCompaction(job) => {
-                Ok(ForegroundSignal::TaskCompacted(Box::new(job.run().await)))
-            }
-            Self::Compaction(job) => Ok(ForegroundSignal::CompactionCompleted(Box::new(
-                job.run().await,
-            ))),
             Self::ProviderPrepare(job) => Ok(ForegroundSignal::ProviderPrepared(job.run().await)),
-            Self::PlanMutation(job) | Self::LivePlanMutation(job) => {
-                Ok(ForegroundSignal::PlanMutationCompleted(job.run().await))
-            }
             Self::QuestionStop {
                 provider,
                 engine,
@@ -1212,12 +1131,6 @@ impl ForegroundJob {
                 submission,
                 result: Box::new(job.run().await),
             }),
-            Self::AutomaticCheckRefresh(job) => Ok(ForegroundSignal::AutomaticCheckRefreshed(
-                Box::new(job.run().await),
-            )),
-            Self::AutomaticCheckRun(job) => Ok(ForegroundSignal::AutomaticCheckCompleted(
-                Box::new(job.run().await),
-            )),
             Self::FinalCheckpoint(job) => Ok(ForegroundSignal::FinalCheckpoint(job.run().await)),
             Self::SettlementRefresh {
                 engine,
@@ -2219,7 +2132,6 @@ impl std::error::Error for TurnRetracted {}
 struct ExchangeAdmission {
     opening: crate::session::ExchangeOpening,
     check_owner: Option<String>,
-    automatic_owner: Option<String>,
     plan_event_id: Option<String>,
     prompt: String,
 }
@@ -2282,7 +2194,6 @@ impl ExchangeAdmission {
         Self {
             plan_event_id: None,
             check_owner: None,
-            automatic_owner: None,
             prompt: prompt.clone(),
             opening: crate::session::ExchangeOpening::user_text(prompt),
         }
@@ -2322,10 +2233,8 @@ pub struct SessionState {
     pub(crate) questions: Arc<crate::session::questions::QuestionController>,
     pub(crate) question_events: Option<crate::session::QuestionEvents>,
     pub(crate) task_controller: Arc<crate::session::tasks::SessionTaskController>,
-    context_usage_fresh: bool,
     /// Measures the context each root turn adds while it reports context.
     context_growth: forge_exchange::metrics::context::ContextGrowth,
-    automatic_compaction_source: Option<crate::history::AutomaticCompactionSource>,
     latest_standalone_compaction: Option<compaction::StandaloneCompaction>,
     resident_owned_compaction: Option<compaction::ResidentOwnedCompaction>,
     pub(crate) lsp: Arc<crate::session::tools::lsp::LspService>,
@@ -2843,12 +2752,12 @@ impl SessionState {
             permission_required: true,
             tool_admission: None,
             file_permissions: None,
+            checks: None,
             submission_cancelled: Some(self.turn_cancellation.submission_flag()),
             checkpoint: self
                 .exchange_runtime
                 .as_ref()
                 .and_then(|runtime| runtime.tool_gate.clone()),
-            checks: None,
             check_shell: self.session.shell,
             mode,
             plan_state: plan.as_ref().map(|plan| plan.state),
@@ -2963,7 +2872,6 @@ impl SessionState {
         &mut self,
         input: String,
         selection: crate::settings::ValidatedModelSelection,
-        policy: crate::session::AutoCompaction,
         sink: publication::SessionUpdateSink,
     ) -> Result<String> {
         crate::error::ensure!(
@@ -2973,9 +2881,7 @@ impl SessionState {
         selection.apply(&mut self.session);
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        self.context_usage_fresh &= self.session.context_usage.is_some();
         self.session.access.write_access = crate::session::WriteScope::Off;
-        self.session.auto_compaction = policy;
         self.checkpoint = None;
         self.event_sink = Some(sink);
         self.save_session()?;
@@ -3009,14 +2915,6 @@ impl SessionState {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(text)
-    }
-
-    /// Compact once per newly completed provider turn while retaining the full timeline.
-    pub(crate) async fn auto_compact(&mut self) -> Result<()> {
-        if self.authorize_automatic_compaction()?.is_some() {
-            self.compact_session(false).await?;
-        }
-        Ok(())
     }
 
     /// Shares the read-only session boundary with out-of-band controls.
@@ -3224,8 +3122,6 @@ impl SessionState {
             self.retain_resolved_model(snapshot.resolved_model)?;
         }
         self.session.active_task = current;
-        // A native usage sample predates the cut and cannot authorize maintenance.
-        self.context_usage_fresh = false;
         Ok(())
     }
 
@@ -3312,167 +3208,6 @@ impl SessionState {
         Ok((snapshot, vec![event]))
     }
 
-    /// Record one explicit conversational answer against the durable elicitation owner.
-    fn answer_active_elicitation_from_model(
-        &mut self,
-        answer: PlanQuestionAnswer,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let has_pending_question;
-        if self.active_plan_awaits_input()? {
-            let mut plan = self.active_elicitation_plan()?;
-            let elicitation = plan
-                .elicitation
-                .as_mut()
-                .context("active plan has no elicitation state")?;
-            elicitation.answer_from_model(&answer.question_id, answer.response)?;
-            has_pending_question = elicitation.current_question().is_some();
-            plan.updated_at_ms = self.clock.now_ms();
-            self.publish_plan(&plan)?;
-        } else {
-            let mut interaction = self.active_interaction_elicitation()?;
-            let elicitation = interaction
-                .elicitation_mut()
-                .context("active interaction has no elicitation state")?;
-            elicitation.answer_from_model(&answer.question_id, answer.response)?;
-            has_pending_question = elicitation.current_question().is_some();
-            self.store
-                .save_interaction_question(&interaction, self.clock.now_ms())?;
-        }
-        if has_pending_question {
-            event.push(self.event(
-                forge_protocol::contract::SessionEventName::QuestionUpdated,
-                self.snapshot()?.active_elicitation,
-            )?);
-        }
-        Ok(())
-    }
-
-    /// Remove the durable elicitation only when the provider reports that no decision remains.
-    fn withdraw_active_elicitation(
-        &mut self,
-        withdrawal: PlanQuestionWithdrawal,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let reason = withdrawal.reason.trim();
-        crate::error::ensure!(!reason.is_empty(), "question withdrawal reason is required");
-        if self.active_plan_awaits_input()? {
-            let mut plan = self.active_elicitation_plan()?;
-            let elicitation = plan
-                .elicitation
-                .take()
-                .context("active plan has no elicitation state")?;
-            let now_ms = self.clock.now_ms();
-            for question in &elicitation.question_set.questions {
-                plan.question_ledger.resolve(question, None, now_ms);
-            }
-            PlanStateMachine::apply(&mut plan, PlanEvent::FeedbackConsumed, now_ms)?;
-            plan.generation.reset_no_progress();
-            self.publish_plan(&plan)?;
-            let lifecycle = PlanLifecycleRecord {
-                title: plan.title.clone(),
-                anchor: Some(self.plan_exchange_anchor(&plan.id)?),
-                id: Uuid::new_v4().to_string(),
-                session_id: self.session.id.clone(),
-                plan_id: plan.id.clone(),
-                kind: PlanLifecycleKind::QuestionWithdrawn,
-                model_revision: plan.model_revision,
-                user_revision: plan.user_revision,
-                overall_comment: None,
-                annotation: Vec::new(),
-                question: Some(elicitation.question_set),
-                answer: Some(reason.to_owned()),
-                created_at_ms: self.clock.now_ms(),
-            };
-            self.store.save_plan_lifecycle(&lifecycle)?;
-            event.push(self.event(
-                forge_protocol::contract::SessionEventName::PlanQuestionWithdrawn,
-                PlanLifecycle {
-                    plan: Some(&plan),
-                    lifecycle: Some(&lifecycle),
-                },
-            )?);
-            return Ok(());
-        }
-        let mut interaction = self.active_interaction_elicitation()?;
-        interaction.set_awaiting_input(false);
-        interaction.set_elicitation(None);
-        self.store
-            .settle_interaction_question(&interaction, Some(reason), self.clock.now_ms())?;
-        event.push(self.event(
-            forge_protocol::contract::SessionEventName::QuestionWithdrawn,
-            ExchangeReason {
-                exchange_id: &interaction.id,
-                reason,
-            },
-        )?);
-        Ok(())
-    }
-
-    /// Replace the pending owner question set when a clarification turn asks again.
-    fn replace_active_elicitation(
-        &mut self,
-        question: PlanQuestionSet,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<bool> {
-        if self.active_plan_awaits_input()? {
-            let mut plan = self.active_elicitation_plan()?;
-            let Some(question) = plan.question_ledger.unresolved(question) else {
-                return Ok(true);
-            };
-            plan.elicitation
-                .as_mut()
-                .context("active plan has no elicitation state")?
-                .replace_question_set(question.clone());
-            plan.updated_at_ms = self.clock.now_ms();
-            self.publish_plan(&plan)?;
-            let lifecycle = PlanLifecycleRecord {
-                title: plan.title.clone(),
-                anchor: Some(self.plan_exchange_anchor(&plan.id)?),
-                id: Uuid::new_v4().to_string(),
-                session_id: self.session.id.clone(),
-                plan_id: plan.id.clone(),
-                kind: PlanLifecycleKind::QuestionAsked,
-                model_revision: plan.model_revision,
-                user_revision: plan.user_revision,
-                overall_comment: None,
-                annotation: Vec::new(),
-                question: Some(question.clone()),
-                answer: None,
-                created_at_ms: self.clock.now_ms(),
-            };
-            self.store.save_plan_lifecycle(&lifecycle)?;
-            event.push(self.event(
-                forge_protocol::contract::SessionEventName::PlanQuestion,
-                PlanQuestionEvent {
-                    plan: &plan,
-                    lifecycle: &lifecycle,
-                    question: &question,
-                },
-            )?);
-            return Ok(true);
-        }
-        let Some(mut owner) = self.find_active_interaction_elicitation()? else {
-            return Ok(false);
-        };
-        owner
-            .elicitation_mut()
-            .context("active interaction has no elicitation state")?
-            .replace_question_set(question);
-        self.store
-            .save_interaction_question(&owner, self.clock.now_ms())?;
-        event.push(self.event(
-            forge_protocol::contract::SessionEventName::Question,
-            QuestionEvent {
-                owner: "interaction",
-                plan_id: None,
-                exchange_id: &owner.id,
-                elicitation: owner.elicitation(),
-            },
-        )?);
-        Ok(true)
-    }
-
     fn active_plan_awaits_input(&self) -> Result<bool> {
         Ok(self
             .observer
@@ -3512,28 +3247,6 @@ impl SessionState {
 
     fn find_active_interaction_elicitation(&self) -> Result<Option<Exchange>> {
         self.store.pending_exchange(&self.session.id)
-    }
-
-    /// Capture the owning planning exchange for a user review or question action.
-    fn plan_exchange_anchor(
-        &self,
-        plan_id: &str,
-    ) -> Result<crate::session::planning::ExchangeAnchor> {
-        if let Some(anchor) = self
-            .store
-            .list_plan_lifecycle(&self.session.id)?
-            .into_iter()
-            .rev()
-            .filter(|lifecycle| lifecycle.plan_id == plan_id)
-            .find_map(|lifecycle| lifecycle.anchor)
-        {
-            return Ok(anchor);
-        }
-        let exchange = self
-            .store
-            .latest_exchange(&self.session.id)?
-            .context("planning event has no owning exchange")?;
-        Ok(crate::session::planning::ExchangeAnchor::capture(&exchange))
     }
 
     /// Publish canonical input ownership after a durable state transition.
@@ -3621,7 +3334,6 @@ impl SessionState {
         admission: Option<ExchangeAdmission>,
         input: ProviderInput,
     ) -> Result<(CommandReply, Vec<SessionEvent>)> {
-        self.context_usage_fresh = false;
         Box::pin(self.run_interaction_input_inner(text, mode, admission, input)).await
     }
 
@@ -3679,15 +3391,6 @@ impl SessionState {
                 "initial checkpoint crossed a worktree boundary");
             let task = self.task_controller.current()?.filter(|task| runtime.task_permit.as_ref()
                 .is_some_and(|permit| permit.task_id() == &task.id));
-            let execution = task.as_ref().and_then(|task| match &task.workflow {
-                crate::session::tasks::WorkflowSnapshot::Implement { execution } => Some(execution),
-                _ => None,
-            });
-            let queued_owner = if execution.is_none() {
-                self.observer.completion_queue.owner()?
-            } else {
-                None
-            };
             // Every exchange of the selected task shares the task's change baseline, including the
             // exchange that delivers the task's still-pending input, whose permit is withheld until
             // delivery is accepted. Otherwise that exchange would start a new baseline and drop
@@ -3699,7 +3402,6 @@ impl SessionState {
             let owner = interaction
                 .check_owner
                 .as_ref()
-                .or(queued_owner.as_ref())
                 .or(task_owner.as_ref())
                 .unwrap_or(&interaction.id)
                 .clone();
@@ -6051,13 +5753,6 @@ impl SessionState {
         let (position, _) = exchange
             .project_retained_compaction_edit(&retained.node, &retained.predecessor)?
             .context("committed compaction lost its live source row")?;
-        if self
-            .automatic_compaction_source
-            .as_ref()
-            .is_some_and(|source| source.exchange_id == exchange.id)
-        {
-            self.record_automatic_compaction_source(exchange);
-        }
         Ok(position)
     }
 
@@ -6573,56 +6268,6 @@ impl SessionState {
         })
     }
 
-    /// Preserve the local driver's compatibility entry while sharing owned compaction settlement.
-    async fn compact_session(
-        &mut self,
-        manual: bool,
-    ) -> Result<(LiveSessionSnapshot, Vec<SessionEvent>)> {
-        // The first input opens the native conversation, so compacting an unused chat would
-        // open an empty provider conversation solely to compact it.
-        crate::error::ensure!(
-            self.session.provider_session_id.is_some()
-                || !self.store.list_exchange(&self.session.id)?.is_empty(),
-            "Nothing to compact: this conversation has no provider history yet"
-        );
-        let registry = self.execution_registry();
-        registry
-            .owner(crate::session::provider::ThreadOwner::root(
-                &self.session.id,
-            ))
-            .await?;
-        let provenance = if manual {
-            compaction::CompactionProvenance::Manual
-        } else {
-            compaction::CompactionProvenance::Automatic {
-                turn_id: self
-                    .session
-                    .last_compaction_turn
-                    .clone()
-                    .context("automatic compaction requires its authorizing turn")?,
-            }
-        };
-        let (job, started) = self.prepare_owned_compaction(provenance, None)?;
-        let mut events = started.deliver_and_flush().await?;
-        let observer = self.observer.session_events();
-        let work = job.run();
-        tokio::pin!(work);
-        let result = loop {
-            events.extend(self.drain_session_events()?);
-            tokio::select! {
-                result = &mut work => break result,
-                ready = observer.notified() => ready?,
-            }
-        };
-        events.extend(self.drain_session_events()?);
-        let (completed, failure, _) = self.commit_owned_compaction(result)?;
-        events.extend(completed.deliver_and_flush().await?);
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok((self.snapshot()?, events))
-    }
-
     /// Bind the current foreground's input decorations and tool context to an invocation snapshot.
     pub(crate) fn provider_request(
         &self,
@@ -6728,7 +6373,6 @@ impl SessionState {
             self.context_growth.invalidate();
         }
         self.session.context_usage = usage;
-        self.context_usage_fresh = true;
         Ok(())
     }
 
@@ -6910,7 +6554,6 @@ fn preference_for_session(
         model_setting,
         service_tier: session.service_tier,
         plan_executor: session.plan_executor.clone(),
-        plan_compact: session.plan_compact,
         approval_timeout: session.approval_timeout,
         tool_timeout: session.tool_timeout,
     }
@@ -6956,12 +6599,6 @@ struct PlanLifecycle<'a> {
     plan: Option<&'a PlanRecord>,
     lifecycle: Option<&'a PlanLifecycleRecord>,
 }
-#[derive(Serialize)]
-struct PlanQuestionEvent<'a> {
-    plan: &'a PlanRecord,
-    lifecycle: &'a PlanLifecycleRecord,
-    question: &'a PlanQuestionSet,
-}
 /// Internal admission always carries a document field, even for a detached prompt.
 #[derive(Deserialize, Serialize)]
 struct LocalPromptAdmission {
@@ -6987,8 +6624,6 @@ pub(crate) enum CommandReply {
     Snapshot {
         #[serde(flatten)]
         snapshot: Box<LiveSessionSnapshot>,
-        #[serde(flatten)]
-        checks: Option<CheckSettlement>,
     },
     Prompt(Box<PromptReceipt>),
 }
@@ -6997,13 +6632,6 @@ impl CommandReply {
     fn snapshot(snapshot: LiveSessionSnapshot) -> Self {
         Self::Snapshot {
             snapshot: Box::new(snapshot),
-            checks: None,
-        }
-    }
-    fn exchange_id(&self) -> Option<&str> {
-        match self {
-            Self::Prompt(receipt) => Some(&receipt.exchange.id),
-            _ => None,
         }
     }
 }
@@ -7013,8 +6641,6 @@ pub(crate) struct PromptReceipt {
     exchange: SettledExchange,
     session: HarnessSession,
     capability: ProviderCapability,
-    #[serde(flatten)]
-    checks: Option<CheckSettlement>,
 }
 #[derive(Debug, Serialize)]
 struct SettledExchange {
@@ -7022,66 +6648,11 @@ struct SettledExchange {
     state: ExchangeState,
 }
 
-/// Check completion augments either a session state snapshot or the last repair exchange.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub(crate) enum CheckSettlement {
-    Deferred {
-        checks_deferred: bool,
-    },
-    Finished {
-        automatic_checks: AutomaticCheckStatus,
-    },
-}
-impl CheckSettlement {
-    fn attach(self, response: &mut CommandReply) -> Result<()> {
-        let checks = match response {
-            CommandReply::Snapshot { checks, .. } => checks,
-            CommandReply::Prompt(receipt) => &mut receipt.checks,
-            _ => crate::error::bail!(
-                "automatic checks require a session snapshot or a prompt receipt"
-            ),
-        };
-        *checks = Some(self);
-        Ok(())
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub(crate) enum AutomaticCheckStatus {
-    Running {
-        run_id: String,
-        state: crate::session::checks::CheckState,
-    },
-    Blocked {
-        run_id: String,
-        blocked: String,
-    },
-}
 #[derive(Serialize)]
 struct QuestionAnswered<'a> {
     exchange_id: &'a str,
     question: &'a PlanQuestionSet,
     answer: &'a [PlanQuestionAnswer],
-}
-#[derive(Serialize)]
-struct ExchangeReason<'a> {
-    exchange_id: &'a str,
-    reason: &'a str,
-}
-#[derive(Serialize)]
-struct QuestionEvent<'a> {
-    owner: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plan_id: Option<Option<String>>,
-    exchange_id: &'a str,
-    elicitation: Option<&'a PlanElicitation>,
-}
-
-#[derive(Serialize)]
-struct FailureTrace {
-    error: String,
 }
 #[derive(Serialize)]
 struct ProviderErrorEvent {

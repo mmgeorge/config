@@ -23,16 +23,6 @@ pub(crate) struct ConfigurationIntent {
 }
 
 impl SqliteStore {
-    /// Open a settings reader bound to this history handle's session layer.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the settings layer needs a separate owned read-only attachment"
-    )]
-    pub(crate) fn open_settings_for_history(&self) -> Result<crate::settings::SettingsStore> {
-        let connection = database::HistoryConnection::read_only(&self.data_root)?;
-        crate::settings::SettingsStore::with_layer_view(connection)
-    }
-
     /// Replay only an unacknowledged settings mutation from an owned host commit.
     pub(crate) fn recover_configuration_intent(&mut self, session: &str) -> Result<bool> {
         self.recover_owned_event_configuration(session)

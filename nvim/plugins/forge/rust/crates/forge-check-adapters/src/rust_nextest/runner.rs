@@ -1,6 +1,5 @@
 use super::super::{
-    AdapterContext, AdapterError, CheckAdapter, DiscoverMode, DiscoverRequest, Discovery,
-    OutputFormat, ProcessSpec, RunExit, TestAdapter, TestSelection,
+    AdapterContext, AdapterError, OutputFormat, ProcessSpec, RunExit, TestSelection,
     events::{TestEvent, TestEventSink, TestPhase},
     process::ProcessOutput,
 };
@@ -59,7 +58,7 @@ impl RustNextestAdapter {
         command
     }
 
-    /// Verify the executable once per exact operation without adding work to static discovery.
+    /// Verify the executable before listing a compiled test selection.
     async fn installed_version(
         &self,
         context: &AdapterContext<'_>,
@@ -304,73 +303,6 @@ impl RustNextestAdapter {
             binaries,
             groups,
         })
-    }
-}
-
-impl CheckAdapter for RustNextestAdapter {
-    /// Get the catalog key owned by this adapter.
-    fn kind(&self) -> &'static str {
-        "rust_nextest"
-    }
-}
-
-#[async_trait::async_trait]
-impl TestAdapter for RustNextestAdapter {
-    /// Discover static declarations or build an exact list without executing test cases.
-    async fn discover(
-        &self,
-        context: &AdapterContext<'_>,
-        request: &DiscoverRequest,
-    ) -> Result<Discovery, AdapterError> {
-        let workspace = self.workspace(context).await?;
-        let items = match request.mode {
-            DiscoverMode::Static => {
-                let locations = static_locations(&workspace, |_| true)?;
-                let mut cases = Vec::new();
-                for package in &workspace.packages {
-                    for target in &package.targets {
-                        for ((binary, _), location) in locations
-                            .iter()
-                            .filter(|((binary, _), _)| binary == &target.binary)
-                        {
-                            let path = workspace::relative(&location.path, context.workspace);
-                            let line = path.as_ref().map(|_| location.line);
-                            cases.push(Case {
-                                package: package.id.clone(),
-                                binary: binary.clone(),
-                                label: target.name.clone(),
-                                name: location.name.clone(),
-                                path,
-                                line,
-                            });
-                        }
-                    }
-                }
-                workspace.tree(cases)?
-            }
-            DiscoverMode::Exact => {
-                let version = self.installed_version(context).await?;
-                let selection = TestSelection {
-                    ids: request.within.clone(),
-                    affected: Vec::new(),
-                };
-                let filter = filter::compile(&selection, &workspace, context.workspace)?;
-                self.exact(context, &version, &workspace, &filter, None)
-                    .await?
-                    .items
-            }
-        };
-        Discovery::new(items, request.mode)?.scoped(request)
-    }
-
-    /// Announce exact cases before running them under the owner's cancellation and deadline.
-    async fn run(
-        &self,
-        context: &AdapterContext<'_>,
-        selection: &TestSelection,
-        events: &mut TestEventSink,
-    ) -> Result<RunExit, AdapterError> {
-        self.run_selected(context, selection, None, events).await
     }
 }
 
@@ -820,15 +752,12 @@ mod tests {
             directory: format!("repo/{name}").into(),
             targets: vec![workspace::Target {
                 binary: name.into(),
-                name: name.into(),
                 source: format!("repo/{name}/src/lib.rs").into(),
             }],
         };
         let mut core = library("core");
-        core.targets[0].name = "custom".into();
         core.targets.push(workspace::Target {
             binary: "core::behavior".into(),
-            name: "behavior".into(),
             source: "repo/core/tests/behavior.rs".into(),
         });
         let mut workspace = WorkspaceModel {

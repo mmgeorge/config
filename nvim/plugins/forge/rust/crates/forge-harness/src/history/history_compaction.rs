@@ -7,7 +7,7 @@ use forge_exchange::timeline::SessionEventRecord;
 use super::SqliteStore;
 
 pub(crate) use forge_history::compaction::{
-    AutomaticCompactionSource, ExistingCompactionOwner, RetainedCompaction,
+    ExistingCompactionOwner, RetainedCompaction,
 };
 
 impl SqliteStore {

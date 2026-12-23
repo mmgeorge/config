@@ -63,7 +63,6 @@ impl SessionState {
             .update_turn_status(interaction, &observation)
             .or_else(|| SessionUpdate::from_observation(&observation));
         if matches!(change, ExchangeChange::Terminal(_)) {
-            self.record_automatic_compaction_source(interaction);
             if interaction.source_node_count() != previous_source_count {
                 let timeline = AppliedProviderEvent::Timeline(
                     self.reconcile_committed_live_interaction(interaction)?

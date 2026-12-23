@@ -59,7 +59,7 @@ fn toolsets_follow_the_visible_catalog() {
     }
 }
 
-/// Hide submission fields supplied by Harness on every provider registration.
+/// Accept only model-authored fields through the same contract that the provider sees.
 #[test]
 fn plan_submission_advertises_only_agent_authored_fields() {
     let entries = Catalog.registration_definitions(true);
@@ -83,4 +83,24 @@ fn plan_submission_advertises_only_agent_authored_fields() {
     assert_eq!(schema.properties.plan_id.r#type, "string");
     assert_eq!(schema.properties.reason.r#type, "string");
     assert!(!submit.description.contains("expected_version"));
+}
+
+#[test]
+fn plan_submission_rejects_harness_owned_metadata() {
+    #[derive(serde::Serialize)]
+    struct Submission<'a> {
+        plan_id: &'a str,
+        expected_version: u64,
+    }
+    let call = super::tool_call(
+        forge_tools::plan::SUBMIT,
+        Submission {
+            plan_id: "fixture-plan",
+            expected_version: 2,
+        },
+    );
+    assert!(matches!(
+        forge_tools::ToolRequest::from(call).validate(),
+        Err(forge_tools::ArgumentError::Invalid(_))
+    ));
 }

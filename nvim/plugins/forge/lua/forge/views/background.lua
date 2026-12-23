@@ -35,7 +35,7 @@ function M.open(session_id, workspace)
       vim.bo[buffer].bufhidden = "wipe"
       vim.bo[buffer].swapfile = false
       vim.api.nvim_buf_set_name(buffer, "Background://" .. session_id)
-      vim.wo[window].winbar = "Background · " .. snapshot.session.model .. " · c config · H history · q close"
+      vim.wo[window].winbar = "Background · " .. snapshot.session.model .. " · H history · q close"
       local owner
       ---@type uv.uv_timer_t?
       local timer = assert(vim.uv.new_timer())
@@ -77,25 +77,6 @@ function M.open(session_id, workspace)
           end
         end)
       end, { buffer = buffer, desc = "Session history" })
-      vim.keymap.set("n", control_keys.configure, function()
-        local policy = vim.deepcopy(snapshot.settings.desired.auto_compaction ~= vim.NIL and snapshot.settings.desired.auto_compaction
-          or snapshot.session.auto_compaction)
-        vim.ui.select({ "Auto compact: " .. (policy.enabled and "On" or "Off"), "Compact at tokens: " .. policy.threshold_tokens }, { prompt = "Background /config" }, function(choice, selected_index)
-          if not choice then return end
-          local function save()
-            request({ auto_compaction = policy, expected_revision = snapshot.settings.revision }, function(result, failure)
-              if failure then notice(failure) elseif alive() then snapshot = result end
-            end)
-          end
-          if selected_index == 1 then policy.enabled = not policy.enabled save()
-          else vim.ui.input({ prompt = "Compact at tokens: ", default = tostring(policy.threshold_tokens) }, function(value)
-            if not value then return end
-            local amount = tonumber(value)
-            if not amount or amount <= 0 or amount % 1 ~= 0 then notice("Enter a positive whole token count") return end
-            policy.threshold_tokens = amount save()
-          end) end
-        end)
-      end, { buffer = buffer, desc = "Configure compaction" })
       vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = close })
     end)
   end)

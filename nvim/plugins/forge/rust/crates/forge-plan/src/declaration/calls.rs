@@ -771,11 +771,10 @@ impl CallableDiagnostics<'_> {
 
 /// A semantic-structure problem at one line of a proposed file's editable text.
 ///
-/// `plan_edit` stores text that fails with this error as written, and `plan_submit` reports the
-/// line, so a structure mistake never discards the rest of an edit.
+/// `plan_submit` reports the line in the planning file so the draft stays available for correction.
 #[derive(Debug)]
 pub struct DeclarationStructureError {
-    /// One-based line in the editable text that the agent patches.
+    /// One-based line in the editable text.
     pub line: usize,
     pub message: String,
 }

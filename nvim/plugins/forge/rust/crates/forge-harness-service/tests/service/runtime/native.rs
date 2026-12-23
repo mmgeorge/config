@@ -422,10 +422,6 @@ fn generation_config(root: &tempfile::TempDir, effort: Option<&str>) -> TextGene
         model: "fixture-model".into(),
         reasoning_effort: effort.map(str::to_owned),
         service_tier: Default::default(),
-        auto_compaction: forge_harness::session::AutoCompaction {
-            enabled: true,
-            ..Default::default()
-        },
     }
 }
 

@@ -56,12 +56,6 @@ impl ConfigureSession {
         self
     }
 
-    /// Choose when the session should compact its context.
-    pub fn auto_compaction(mut self, policy: crate::session::AutoCompaction) -> Self {
-        self.fields.auto_compaction = Some(policy);
-        self
-    }
-
     /// Control guide visibility in the transcript.
     pub fn show_transcript_guides(mut self, enabled: bool) -> Self {
         self.fields.show_transcript_guides = Some(enabled);
@@ -140,7 +134,6 @@ impl SessionConfigurationPatch {
             access,
             approval_mode,
             shell,
-            auto_compaction: _,
             check_timing: _,
             automatic_checks: _,
             status_thoughts: _,
@@ -153,7 +146,6 @@ impl SessionConfigurationPatch {
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
-            plan_compact: _,
             settings_revision,
             ask_model,
             setting_fields: _,
@@ -229,7 +221,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             access,
             approval_mode,
             shell,
-            auto_compaction,
             check_timing,
             automatic_checks,
             status_thoughts,
@@ -242,7 +233,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
-            plan_compact,
             settings_revision,
             ask_model,
             setting_fields: _,
@@ -257,7 +247,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && access.is_none()
             && approval_mode.is_none()
             && shell.is_none()
-            && auto_compaction.is_none()
             && check_timing.is_none()
             && automatic_checks.is_none()
             && status_thoughts.is_none()
@@ -270,18 +259,10 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && plan_executor_enabled.is_none()
             && plan_executor_model.is_none()
             && plan_executor_effort.is_none()
-            && plan_compact.is_none()
             && settings_revision.is_none()
             && matches!(ask_model, SelectionChange::Keep)
         {
             return Err(SettingsPatchError::Empty);
-        }
-        if fields
-            .auto_compaction
-            .as_ref()
-            .is_some_and(|policy| policy.threshold_tokens == 0)
-        {
-            return Err(SettingsPatchError::CompactionThreshold);
         }
         Ok(Self(fields))
     }
@@ -306,9 +287,6 @@ pub(crate) enum SettingsPatchError {
     /// Catalog identities have an open vocabulary, but cannot be empty.
     #[error("a model, effort, or context-window selection cannot be empty")]
     EmptySelection,
-    /// Compaction must use a positive retained-token threshold.
-    #[error("compaction threshold must be greater than zero")]
-    CompactionThreshold,
 }
 
 macro_rules! catalog_selection {
@@ -454,11 +432,6 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) auto_compaction: Option<crate::session::AutoCompaction>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub(crate) check_timing: Option<crate::session::checks::CheckTiming>,
     #[serde(
         deserialize_with = "present_value",
@@ -520,11 +493,6 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) plan_compact: Option<bool>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub(crate) settings_revision: Option<u64>,
     #[serde(
         deserialize_with = "decode_selection",
@@ -543,16 +511,8 @@ pub(crate) struct SettingsFields {
 
 impl SettingsFields {
     /// Overlay a saved workspace configuration on an explicit update, preserving unselected fields.
-    pub(crate) fn apply_defaults(
-        &mut self,
-        desired: &crate::settings::PortableSettings,
-        native_compact: bool,
-    ) {
+    pub(crate) fn apply_defaults(&mut self, desired: &crate::settings::PortableSettings) {
         self.shell = Some(desired.shell.unwrap_or_default());
-        self.plan_compact = Some(desired.plan_compact.unwrap_or(false) && native_compact);
-        if let Some(policy) = &desired.auto_compaction {
-            self.auto_compaction = Some(policy.clone());
-        }
         self.check_timing = desired.check_timing.or(self.check_timing);
         self.automatic_checks = desired.automatic_checks.or(self.automatic_checks);
         self.status_thoughts = desired.status_thoughts.or(self.status_thoughts);

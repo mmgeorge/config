@@ -6,10 +6,10 @@ use crate::session::provider::{
     HarnessEvent, PromptMode, ProviderRequest, events::InputPresentation,
 };
 use crate::session::state::{
-    AppliedProviderEvent, AppliedQuestionEffect, CommittedPlanSubmission, ExchangeRuntime,
+    AppliedProviderEvent, CommittedPlanSubmission, ExchangeRuntime,
     ExecutionControlEvidence, ExecutionControlStage, FinalCheckpointCommit, FinalCheckpointResult,
-    ForegroundAction, ForegroundAdmission, ForegroundFinalization, PlanQuestionResult,
-    PlanSubmissionResult, SessionState, StagedHostCompletion,
+    ForegroundAction, ForegroundAdmission, ForegroundFinalization, PlanSubmissionResult,
+    SessionState, StagedHostCompletion,
 };
 use crate::session::updates::stream::TimelinePatch;
 use crate::session::{Exchange, ExchangeCollection, ExchangeNode, ExchangeOutcome, RunningTurn};
@@ -222,14 +222,6 @@ impl ActiveExchange {
         session_state.present_clock_stop(&mut self.record)
     }
 
-    pub(crate) fn apply_owned_question_effect(
-        &mut self,
-        session_state: &mut SessionState,
-        staged: &mut StagedHostCompletion,
-    ) -> Result<Option<AppliedQuestionEffect>> {
-        session_state.apply_owned_question_effect(&mut self.record, staged)
-    }
-
     pub(crate) fn stage_host_completion(
         &mut self,
         session_state: &mut SessionState,
@@ -256,17 +248,6 @@ impl ActiveExchange {
             entry_id,
             result,
         )
-    }
-
-    pub(crate) fn commit_plan_question(
-        &mut self,
-        session_state: &mut SessionState,
-        current: &mut PlanRecord,
-        permit: &crate::session::tasks::TaskPermit,
-        entry_id: Option<&crate::session::tasks::TaskInputId>,
-        result: PlanQuestionResult,
-    ) -> Result<Vec<SessionEvent>> {
-        session_state.commit_plan_question(&mut self.record, current, permit, entry_id, result)
     }
 
     pub(crate) fn finish_failed_exchange(

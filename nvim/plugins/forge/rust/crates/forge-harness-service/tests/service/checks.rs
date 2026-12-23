@@ -31,6 +31,39 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[derive(Serialize)]
+struct CheckCompletion {}
+
+impl forge_protocol::RpcRequest for CheckCompletion {
+    const METHOD: &'static str = "session.active.check.complete";
+    type Response = CompletionSnapshot;
+}
+
+#[derive(Deserialize)]
+struct CompletionSnapshot {
+    timeline_revision: u64,
+}
+
+/// Observe the updated timeline through the check completion snapshot.
+#[tokio::test]
+async fn check_completion_returns_snapshot_after_settlement() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let before = test
+        .client
+        .rpc(Some(&test.session), CheckCompletion {})
+        .await?;
+    test.provider().respond("Cataloged the boats").await?;
+    let exchange = test.chat("Catalog the harbor's boats").await?;
+
+    let snapshot = test
+        .client
+        .rpc(Some(&test.session), CheckCompletion {})
+        .await?;
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert!(snapshot.timeline_revision > before.timeline_revision);
+    test.shutdown().await
+}
+
 /// Read the other workspace's catalog instead of the calling session's catalog.
 #[tokio::test]
 async fn cross_workspace_check_catalog_uses_target_definitions() -> Result<()> {

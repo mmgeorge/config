@@ -30,7 +30,7 @@ pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod history_checkpoint;
 mod history_compaction;
 pub(crate) use history_compaction::{
-    AutomaticCompactionSource, ExistingCompactionOwner, RetainedCompaction,
+    ExistingCompactionOwner, RetainedCompaction,
 };
 #[cfg(test)]
 mod history_host_effect;
@@ -606,7 +606,6 @@ pub(crate) mod test {
             resolved_model: None,
             effort: "medium".into(),
             plan_executor: Default::default(),
-            plan_compact: false,
             approval_timeout: Default::default(),
             tool_timeout: Default::default(),
             context_window: None,
@@ -622,8 +621,6 @@ pub(crate) mod test {
             native_compact: false,
             context_usage: None,
             background: false,
-            auto_compaction: Default::default(),
-            last_compaction_turn: None,
         }
     }
 

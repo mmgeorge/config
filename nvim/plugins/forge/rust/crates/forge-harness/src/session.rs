@@ -1,6 +1,4 @@
-mod auto_compaction;
 use crate::error::Result;
-pub use auto_compaction::AutoCompaction;
 use serde::{Deserialize, Serialize};
 
 mod shell;
@@ -104,12 +102,6 @@ pub struct HarnessSession {
     /// Skip future Git workspace checkpoint captures for this conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_checkpoints_disabled: bool,
-    /// Controls explicit compaction using reported context usage.
-    #[serde(default)]
-    pub auto_compaction: AutoCompaction,
-    /// Prevents retry loops when compaction fails or leaves usage above the threshold.
-    #[serde(default)]
-    pub last_compaction_turn: Option<String>,
     pub id: String,
     /// Stable owner of the session's primary timeline and exchanges.
     pub primary_agent_id: String,
@@ -132,8 +124,6 @@ pub struct HarnessSession {
     pub effort: String,
     #[serde(default)]
     pub plan_executor: PlanExecutor,
-    #[serde(default)]
-    pub plan_compact: bool,
     #[serde(default)]
     /// Limits each pending approval independently.
     pub approval_timeout: InputTimeout,
@@ -177,8 +167,6 @@ pub struct HarnessPreference {
     pub service_tier: crate::session::provider::ServiceTier,
     #[serde(default)]
     pub plan_executor: PlanExecutor,
-    #[serde(default)]
-    pub plan_compact: bool,
     #[serde(default)]
     /// Limits each pending approval independently.
     pub approval_timeout: InputTimeout,

@@ -6,13 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 dunce = { workspace = true }
 forge-checks = { workspace = true }
 forge-process = { workspace = true }
 nextest-metadata = { workspace = true }
 regex = { workspace = true }
-schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }

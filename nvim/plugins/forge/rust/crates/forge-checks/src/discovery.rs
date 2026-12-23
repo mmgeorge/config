@@ -35,31 +35,6 @@ pub enum DiscoverMode {
     Exact,
 }
 
-/// Select intersecting subtrees and source files for discovery.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiscoverRequest {
-    #[serde(default)]
-    pub within: Vec<TestItemId>,
-    #[serde(default)]
-    pub files: Vec<String>,
-    #[serde(default)]
-    pub mode: DiscoverMode,
-}
-
-/// Request discovery from one configured test adapter.
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CheckDiscoverRequest {
-    pub check: String,
-    #[serde(default)]
-    pub within: Vec<TestItemId>,
-    #[serde(default)]
-    pub files: Vec<String>,
-    #[serde(default)]
-    pub mode: DiscoverMode,
-}
-
 /// Store a complete, validated tree returned by discovery.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RawDiscovery")]
@@ -85,71 +60,6 @@ impl Discovery {
         self.mode
     }
 
-    /// Limit selectable items to the requested intersection, retaining their ancestor metadata.
-    pub fn scoped(self, request: &DiscoverRequest) -> Result<Self, AdapterError> {
-        if request.mode == DiscoverMode::Exact && self.mode != DiscoverMode::Exact {
-            return Err(AdapterError::Protocol(
-                "exact discovery returned a static result".into(),
-            ));
-        }
-        for path in &request.files {
-            validate_path(path)?;
-        }
-        let indexed: BTreeMap<_, _> = self.items.iter().map(|item| (&item.id, item)).collect();
-        let mut children: BTreeMap<&TestItemId, Vec<&TestItemId>> = BTreeMap::new();
-        for item in &self.items {
-            if let Some(parent) = &item.parent {
-                children.entry(parent).or_default().push(&item.id);
-            }
-        }
-        let mut selected = BTreeSet::new();
-        let mut pending = request.within.iter().collect::<Vec<_>>();
-        for id in &pending {
-            if !indexed.contains_key(id) {
-                return Err(AdapterError::Protocol(format!(
-                    "unknown discovery item {}",
-                    id.as_str()
-                )));
-            }
-        }
-        if pending.is_empty() {
-            pending.extend(self.items.iter().map(|item| &item.id));
-        }
-        while let Some(id) = pending.pop() {
-            if selected.insert(id)
-                && let Some(descendants) = children.get(id)
-            {
-                pending.extend(descendants);
-            }
-        }
-        if !request.files.is_empty() {
-            selected.retain(|id| {
-                indexed[id]
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| request.files.contains(path))
-            });
-        }
-        let mut included = BTreeSet::new();
-        for id in selected {
-            let mut current = id;
-            while included.insert(current) {
-                let Some(parent) = &indexed[current].parent else {
-                    break;
-                };
-                current = parent;
-            }
-        }
-        let ids: BTreeSet<_> = included.into_iter().cloned().collect();
-        Ok(Self {
-            items: self
-                .items
-                .into_iter()
-                .filter(|item| ids.contains(&item.id))
-                .collect(),
-            mode: self.mode,
-        })
-    }
 }
 
 impl TryFrom<RawDiscovery> for Discovery {

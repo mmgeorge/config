@@ -178,7 +178,7 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
         ),
         CapabilityId::BackgroundCompaction => provider_row(
             "History",
-            "Auto-compaction",
+            "Between-turn compaction",
             Provider,
             "Track context summaries the provider creates between turns.",
         ),

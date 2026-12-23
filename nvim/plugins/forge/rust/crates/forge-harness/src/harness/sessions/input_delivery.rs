@@ -1,6 +1,5 @@
 use super::*;
 use crate::session::input::ScheduleResult;
-use tokio::task::JoinSet;
 
 use crate::session::input::{InputDelivery, InputRoute, InputUpdate};
 
@@ -216,7 +215,6 @@ impl SessionControl {
         let admission_changed = self.observer.admission.changed.clone();
         let sink = sink.clone();
         *task = Some(tokio::spawn(async move {
-            let mut jobs = JoinSet::new();
             loop {
                 let notified = input.changed.notified();
                 let state_changed = admission_changed.notified();
@@ -226,11 +224,10 @@ impl SessionControl {
                 if controller.input_stopping.load(Ordering::Acquire)
                     || controller.execution.is_closed()
                 {
-                    while jobs.join_next().await.is_some() {}
                     break;
                 }
                 let inbox = controller.observer.session_events();
-                let progress = controller.admit_input(&sink, &mut jobs).await;
+                let progress = controller.admit_input(&sink).await;
                 let wait_execution = match progress {
                     Ok(ScheduleResult::Started) => continue,
                     Ok(ScheduleResult::WaitForTurn) => true,
@@ -242,7 +239,6 @@ impl SessionControl {
                         if controller.input_stopping.load(Ordering::Acquire)
                             || controller.execution.is_closed() =>
                     {
-                        while jobs.join_next().await.is_some() {}
                         break;
                     }
                     // The session listener reports this generation's terminal failure.
@@ -275,16 +271,6 @@ impl SessionControl {
                 tokio::select! {
                     _ = notified => {},
                     _ = state_changed => {},
-                    result = jobs.join_next_with_id(), if !jobs.is_empty() => {
-                        match result {
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) => {
-                                let Some(controller) = owner.upgrade() else { break };
-                                let _ = sink.send_event(ProviderNotice::error("Queued local work ended before its outcome could be observed".into(),Some("local_work_observation_lost")).event(controller.provider.catalog.read().await.harness_session_id.clone())).await;
-                            }
-                            None => {}
-                        }
-                    }
                     permit = admission.acquire_owned(), if wait_execution => { drop(permit); }
                 }
             }
@@ -293,11 +279,7 @@ impl SessionControl {
         Ok(())
     }
 
-    async fn admit_input(
-        self: &Arc<Self>,
-        sink: &MessageSender,
-        jobs: &mut JoinSet<()>,
-    ) -> Result<ScheduleResult> {
+    async fn admit_input(self: &Arc<Self>, sink: &MessageSender) -> Result<ScheduleResult> {
         if self.input.is_provisional() {
             return Ok(ScheduleResult::Waiting);
         }
@@ -308,10 +290,7 @@ impl SessionControl {
         if self.resume_approved_plan(sink).await? {
             return Ok(ScheduleResult::Started);
         }
-        match self.executor.schedule_next_message(sink.clone()).await? {
-            ScheduleResult::QueueEmpty => self.complete_input_checks(sink, jobs).await,
-            readiness => Ok(readiness),
-        }
+        Ok(self.executor.schedule_next_message(sink.clone()).await?)
     }
 
     /// Resume a reviewer's recorded decision. New automatic approvals are applied at exchange close.
@@ -393,46 +372,4 @@ impl SessionControl {
             .await;
     }
 
-    /// Request deferred checks without acquiring execution or lifecycle authority.
-    async fn complete_input_checks(
-        self: &Arc<Self>,
-        sink: &MessageSender,
-        jobs: &mut JoinSet<()>,
-    ) -> Result<ScheduleResult> {
-        // The retained request owns queue completion until its reply is observed.
-        // Input notifications must not enqueue the same obligation repeatedly.
-        if !jobs.is_empty()
-            || !self.observer.completion_queue.deferred()?
-            || self.checks.active()?.is_some()
-        {
-            return Ok(ScheduleResult::Waiting);
-        }
-        let sender = self.observer.check_owner_sender()?;
-        let controller = self.clone();
-        let sink = sink.clone();
-        jobs.spawn(async move {
-            match sender.complete().await {
-                Ok(outcome) => {
-                    for event in outcome.events {
-                        if sink.send_event(event).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    let _ = sink
-                        .send_event(
-                            ProviderNotice::error(
-                                format!("Queue completion checks failed: {error}"),
-                                None,
-                            )
-                            .event(controller.observer.session_id().to_owned()),
-                        )
-                        .await;
-                }
-            }
-            controller.input.changed.notify_one();
-        });
-        Ok(ScheduleResult::Started)
-    }
 }

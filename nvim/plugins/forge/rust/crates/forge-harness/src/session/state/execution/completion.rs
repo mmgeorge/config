@@ -414,8 +414,6 @@ impl SessionState {
         let explicit_continuation =
             self.requires_explicit_continuation(transaction.state.interaction.record())?;
         let user_decision = question_override.is_some()
-            || output.plan_question.is_some()
-            || output.question_withdrawal.is_some()
             || output.plan_submit.is_some()
             || output.control_error.is_some()
             || output.evidence.structured_blocked

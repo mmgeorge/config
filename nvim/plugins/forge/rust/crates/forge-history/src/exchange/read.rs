@@ -1,14 +1,10 @@
-//! Persist instruction and skill reads under their original turn and rehydrate visible evidence.
+//! Load instruction and skill reads under their original turn.
 use super::ExchangeOwner;
-use crate::ensure;
-use crate::{Context, Result};
-use crate::{
-    identity::{read_id, row_id},
-    turn::{TurnOwner, addressed_owner, presentation_id},
-};
-use forge_exchange::{Exchange, ExchangeNode, ReadEvidence, SkillRead};
-use forge_provider_api::{InstructionRead, TurnAddress};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::Result;
+use crate::identity::{read_id, row_id};
+use forge_exchange::{ExchangeNode, SkillRead};
+use forge_provider_api::InstructionRead;
+use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -35,20 +31,6 @@ pub enum ContextReadKind {
     Instruction,
     /// A selected skill body Forge observed being read.
     Skill,
-}
-
-pub enum RetainedRead {
-    Unresolved,
-    Unchanged,
-    Committed(CommittedReadRows),
-}
-
-/// Holds the exact durable append for the historical timeline owner.
-pub struct CommittedReadRows {
-    pub exchange_id: String,
-    pub turn_id: String,
-    pub turn_settled: bool,
-    pub rows: Vec<ExchangeNode>,
 }
 
 pub struct SourceRow {
@@ -108,134 +90,6 @@ pub fn context_reads(connection: &Connection, session_id: &str) -> Result<Vec<Co
         }
     }
     Ok(latest.into_values().map(|(_, read)| read).collect())
-}
-
-/// Append late reads to their addressed turn even after it leaves the current timeline.
-pub fn save_event_retained_read_rows(
-    connection: &mut Connection,
-    session_id: &str,
-    address: &TurnAddress,
-    evidence: ReadEvidence<'_>,
-    settled_only: bool,
-    now_ms: i64,
-) -> Result<RetainedRead> {
-    let turn = addressed_owner(session_id, address)?;
-    let owner = ExchangeOwner {
-        session_id,
-        exchange_id: turn.exchange_id,
-    };
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if turn.native_started_at(&transaction)?.is_none() {
-        return Ok(RetainedRead::Unchanged);
-    }
-    let turn_settled = turn.retained_finish(&transaction)?.is_some();
-    if settled_only && !turn_settled {
-        return Ok(RetainedRead::Unresolved);
-    }
-    let turn_id = presentation_id(&transaction, turn)?;
-    let candidates = match evidence {
-        ReadEvidence::Instruction(read) => {
-            ensure!(
-                crate::turn::record::native_completed_at(&transaction, turn)?.is_none(),
-                "completed turn rejects instruction reads"
-            );
-            vec![ExchangeNode::instruction_read(&turn_id, read.clone())]
-        }
-        ReadEvidence::Skills(reads) => reads
-            .iter()
-            .cloned()
-            .map(|read| ExchangeNode::skill_read(&turn_id, read))
-            .collect(),
-    };
-    let mut rows = Vec::new();
-    for node in candidates {
-        if append(&transaction, turn, &node, now_ms, None)? {
-            rows.push(node);
-        }
-    }
-    if rows.is_empty() {
-        return Ok(RetainedRead::Unchanged);
-    }
-    transaction.commit()?;
-    Ok(RetainedRead::Committed(CommittedReadRows {
-        exchange_id: owner.exchange_id.to_owned(),
-        turn_id,
-        turn_settled,
-        rows,
-    }))
-}
-
-/// Retain addressed read rows and elapsed time in their original source order.
-pub fn save_event_read_rows<'source>(
-    connection: &mut Connection,
-    exchange: &Exchange,
-    address: &TurnAddress,
-    occurred_at_ms: i64,
-    rows: impl Iterator<Item = &'source ExchangeNode>,
-) -> Result<bool> {
-    let turn = addressed_owner(&exchange.session_id, address)?;
-    ensure!(
-        turn.exchange_id == exchange.id,
-        "read append crosses its original exchange"
-    );
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for node in rows {
-        let retained_tool_id = if let ExchangeNode::SkillRead { read, .. } = node {
-            let call = forge_exchange::turn::ToolAddress {
-                turn: address.clone(),
-                item_id: forge_provider_api::ItemId::new(&read.tool_id)?,
-            };
-            Some(
-                exchange
-                    .tool_history_record(&call)
-                    .and_then(|(_, _, execution)| execution.saved_tool_id())
-                    .context("skill read has no committed resident tool owner")?,
-            )
-        } else {
-            None
-        };
-        append(&transaction, turn, node, occurred_at_ms, retained_tool_id)?;
-    }
-    transaction.commit()?;
-    Ok(true)
-}
-
-fn append(
-    connection: &Connection,
-    turn: TurnOwner<'_>,
-    node: &ExchangeNode,
-    timestamp: i64,
-    retained_tool_id: Option<i64>,
-) -> Result<bool> {
-    let exchange_id = row_id(turn.exchange_id)?;
-    let turn_id = row_id(turn.turn_id)?;
-    let changed = match node {
-        ExchangeNode::InstructionRead { read, .. } => connection.execute(
-            "INSERT INTO instruction_read (exchange_id, turn_id, display_at_ms, path, file_name)
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (turn_id, path) DO NOTHING",
-            params![exchange_id, turn_id, timestamp, read.path, read.file_name],
-        )?,
-        ExchangeNode::SkillRead { read, .. } => {
-            let tool_call_id = match retained_tool_id {
-                Some(id) => id,
-                None => connection
-                    .query_row(
-                        "SELECT id FROM tool_call WHERE turn_id = ?1 AND item_id = ?2",
-                        params![turn_id, read.tool_id],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .context("skill read has no retained tool owner")?,
-            };
-            connection.execute(
-                "INSERT INTO skill_read (exchange_id, turn_id, display_at_ms, tool_call_id, resource_id, name, path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (turn_id, resource_id) DO NOTHING",
-                params![exchange_id, turn_id, timestamp, tool_call_id, read.resource_id, read.name, read.path],
-            )?
-        }
-        _ => crate::bail!("read append contains another source kind"),
-    };
-    Ok(changed == 1)
 }
 
 /// Read the instruction and selected-skill rows owned by this exchange.
@@ -306,12 +160,11 @@ impl SourceRow {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
     use super::*;
+
     #[test]
     fn context_inspection_reads_only_local_visible_history() -> Result<()> {
-        let mut connection = crate::database::in_memory()?;
+        let connection = crate::database::in_memory()?;
         crate::tests::seed_session(&connection, "source")?;
         crate::tests::seed_session(&connection, "fork")?;
         connection.execute_batch(
@@ -327,46 +180,16 @@ mod tests {
              VALUES (1, 1, 'codex', 1, 1, 'native-first'),
                     (2, 2, 'codex', 1, 2, NULL), (3, 3, 'codex', 1, 3, NULL);
              INSERT INTO instruction_read (exchange_id, turn_id, display_at_ms, path, file_name)
-             VALUES (2, 2, 3, '/workspace/undone.md', 'Undone'),
+             VALUES (1, 1, 2, '/workspace/instructions.md', 'Instructions'),
+                    (2, 2, 3, '/workspace/undone.md', 'Undone'),
                     (3, 3, 4, '/workspace/retracted.md', 'Retracted');
              INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
              VALUES (1, 'source', 1, 1, 'native-tool', 2, 2, 'Read the skill');
+             INSERT INTO skill_read (exchange_id, turn_id, display_at_ms, tool_call_id, resource_id, name, path)
+             VALUES (1, 1, 3, 1, 'skill', 'Skill', '/workspace/skill.md');
              UPDATE session SET parent_id = 'source', session_type = 5 WHERE id = 'fork';
              UPDATE session SET source_turn_id = 1 WHERE id = 'fork';"
         )?;
-
-        connection.flush_prepared_statement_cache();
-        connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
-            AuthAction::Select => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))?;
-        let transaction = connection.transaction()?;
-        let turn = TurnOwner {
-            session_id: "source",
-            exchange_id: "1",
-            turn_id: "1",
-        };
-        let instruction = ExchangeNode::instruction_read(
-            "1:turn:1",
-            InstructionRead {
-                path: "/workspace/instructions.md".into(),
-                file_name: "Instructions".into(),
-            },
-        );
-        let skill = ExchangeNode::skill_read(
-            "1:turn:1",
-            SkillRead {
-                resource_id: "skill".into(),
-                name: "Skill".into(),
-                path: "/workspace/skill.md".into(),
-                tool_id: "native-tool".into(),
-            },
-        );
-        assert!(append(&transaction, turn, &instruction, 2, None)?);
-        assert!(append(&transaction, turn, &skill, 3, Some(1))?);
-        assert!(!append(&transaction, turn, &skill, 4, Some(1))?);
-        transaction.commit()?;
-        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
         assert!(context_reads(&connection, "fork")?.is_empty());
         let reads = context_reads(&connection, "source")?;

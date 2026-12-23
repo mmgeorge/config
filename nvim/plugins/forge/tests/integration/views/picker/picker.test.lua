@@ -1120,10 +1120,6 @@ T["section_fields_keep_their_columns"] = function()
       { id = "background-thinking", kind = "choice", label = "Thinking", value = "low" },
       { id = "background-speed", kind = "choice", label = "Speed", value = "default" },
     } },
-    { id = "compact", section = "Compaction", label = "Main", fields = {
-      { id = "enabled", kind = "toggle", label = "Automatic", value = true },
-      { id = "threshold", kind = "input", label = "Threshold", value = "128000" },
-    } },
   } }
   for _, width in ipairs({ 48, 78, 108 }) do
     local first = layout.build(page, 1, width)
@@ -1131,7 +1127,7 @@ T["section_fields_keep_their_columns"] = function()
       local frame = layout.build(page, selected, width)
       local text = table.concat(frame.lines, "\n")
       for _, content in ipairs({ "Background", "gpt-6.1-sol", "gpt-6.1-terra", "Same as planning",
-        "Thinking: Default", "Speed: ultrafast", "Threshold: 128000" }) do
+        "Thinking: Default", "Speed: ultrafast" }) do
         assert(text:find(content, 1, true), "responsive fields split " .. content .. " at width " .. width)
       end
       local columns = {}
@@ -1340,7 +1336,7 @@ local function open_scoped_settings(hold_catalogs, background_provider)
     local params = request.spec.params
     local provider = params.purpose == "background" and background_provider or "fixture_alpha"
     local settings = params.settings or {
-      provider = provider, auto_compaction = { enabled = true, threshold_tokens = 128000 },
+      provider = provider,
       models = { [provider] = { model = "atlas", thinking = "low" } },
     }
     request:reply({ revision = revision, settings = settings })
@@ -1492,12 +1488,11 @@ T["settings footer keeps scope switching visible and explains how to enter a cat
   assert(footer():find("<Tab> scope", 1, true), footer())
   eq(keymap.find("<C-Up>", { buffer = instance.buf }), nil)
   eq(keymap.find("<C-Down>", { buffer = instance.buf }), nil)
-  press("<Down>")
   press("<CR>")
-  assert(footer():find("<Tab> next field", 1, true), footer())
+  assert(footer():find("<Tab> scope", 1, true), footer())
   assert(footer():find("<Space> toggle", 1, true), footer())
   assert(footer():find("J unset", 1, true), footer())
-  press("<Tab>")
+  press("<Down>")
   eq(footer():find("<Space> toggle", 1, true), nil)
   press("<Esc>")
   assert(footer():find("<Tab> scope", 1, true), footer())

@@ -30,19 +30,6 @@ T["a second saved session view has resolvable transcript and composer URIs"] = f
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(composer)), composer)
 end
 
-T["folded tools distinguish unknown and interrupted results with a shared dot"] = function()
-  local tool = require("forge.render.harness.tool")
-  for status, label in pairs({ unknown = "Unknown", interrupted = "Interrupted" }) do
-    local row = { status = status, title = "Tide chart", kind = "tool_call", started_at_ms = 100 }
-    local chunks = tool.foldtext_chunks(row, nil, nil, 2000)
-    eq(chunks[1], { "•", "ForgeHarnessToolInterrupted" })
-    eq(chunks[#chunks][1], " · " .. label)
-    eq(tool.foldtext_chunks(row, nil, nil, 9000), chunks)
-  end
-  local cancelled = tool.foldtext_chunks({ status = "cancelled", title = "Wind chart" })
-  eq(cancelled[1], { "•", "ForgeHarnessToolCancelled" })
-end
-
 T["an expanded tool output has a resolvable buffer URI"] = function()
   local host = mock_client.new()
   local document = require("forge.rpc").active.document
@@ -1505,16 +1492,16 @@ do
   configuration_request = {}
   local first_applied, second_applied
   require("forge.views.harness.model_settings").configure({ shell = "system" }, function(result) first_applied = result end)
-  require("forge.views.harness.model_settings").configure({ plan_compact = true }, function(result) second_applied = result end)
+  require("forge.views.harness.model_settings").configure({ show_sticky_prompt = false }, function(result) second_applied = result end)
   eq(#configuration_request, 1)
   eq(configuration_request[1].spec.params, { shell = "system" })
   assert(first_applied == nil and second_applied == nil)
   state.session.shell = "system"
   configuration_request[1]:reply({})
   eq(#configuration_request, 2)
-  eq(configuration_request[2].spec.params, { plan_compact = true })
+  eq(configuration_request[2].spec.params, { show_sticky_prompt = false })
   assert(first_applied == true and second_applied == nil)
-  state.session.plan_compact = true
+  state.session.show_sticky_prompt = false
   configuration_request[2]:reply({})
   assert(first_applied == true and second_applied == true,
     "successive idle configuration edits lost their completion callbacks")
@@ -2426,39 +2413,19 @@ T["context_usage_survives_exchange_speed_changes"] = function()
   wait_until(function() return not displayed_winbar():find("42 tps", 1, true) end, "stale exchange speed")
 end
 
-T["compaction_threshold_changes_remaining_context"] = function()
+T["manual compaction reaches the current provider"] = function()
   local state, mock = harness_view.open()
-  mock.host:publish("provider_event", { kind = "context_usage", data = { used = 68000, size = 272000,
-    remaining_percent = 75 } }, "native-controller")
-  state.capability = vim.tbl_extend("force", state.capability or {}, { native_compact = true })
-  for _, case in ipairs({
-    { true, 100000, "32% free · 100K (A)" },
-    { true, 64000, "0% free · 64K (A)" },
-    { true, 272000, "75% free · 272K" },
-    { true, 500000, "75% free · 272K" },
-    { false, 136000, "75% free · 272K" },
-  }) do
-    state.session.auto_compaction = { enabled = case[1], threshold_tokens = case[2] }
-    require("forge.views.harness.winbar").refresh()
-    local bar = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
-      { use_winbar = true, maxwidth = 200 }).str
-    assert(bar:find(case[3], 1, true) and (bar:find("(A)", 1, true) ~= nil) == (case[1] and case[2] < 272000), bar)
-  end
-end
+  local compact = require("forge.rpc").active.compact
+  mock.host:defer(compact)
+  state.capability = { native_compact = true }
 
-T["autocompact_commands_configure_the_main_session"] = function()
-  local state, mock = harness_view.open()
-  state.capability = vim.tbl_extend("force", state.capability or {}, { native_compact = true })
-  for _, case in ipairs({ { "100", true }, { "clear", false } }) do
-    local count = #mock.configuration_request
-    buffer.set(state.composer_buf, { "/autocompact " .. case[1] })
-    require("forge.views.harness.commands").submit()
-    assert(#mock.configuration_request == count + 1, "autocompact did not configure the main session")
-    local request = mock.configuration_request[#mock.configuration_request]
-    eq(request.spec.params.auto_compaction, { enabled = case[2], threshold_tokens = 100000 })
-    state.session.auto_compaction = vim.deepcopy(request.spec.params.auto_compaction)
-    request:reply({})
-  end
+  buffer.set(state.composer_buf, { "/compact" })
+  require("forge.views.harness.commands").submit()
+
+  local request = mock.host:take(compact)
+  eq(request.spec.session_id, state.session.id)
+  eq(buffer.text(state.composer_buf), "")
+  request:reply({ outcome = "compacted", result = { compaction = "native", disposition = { disposition = "committed" } } })
 end
 
 T["prompt_navigation_targets_only_the_secondary_view"] = function()

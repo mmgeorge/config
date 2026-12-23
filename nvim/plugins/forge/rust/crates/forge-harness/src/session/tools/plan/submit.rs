@@ -3,41 +3,26 @@ use crate::session::planning::resolution_deadline::{LIMIT, ResolutionDeadline};
 use crate::session::planning::{PlanState, render_plan, validate_workspace_references};
 use crate::session::tools::error::ToolContext;
 use crate::session::tools::runtime::ControlEffect;
-use forge_tools::plan::Replay;
 pub(super) use forge_tools::plan::SUBMIT as NAME;
+use forge_tools::plan::Submit;
 
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
     runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
-    _invocation: crate::session::tools::ControlToolInvocation,
-    output: crate::session::provider::ProviderCompletion,
+    invocation: crate::session::tools::ControlToolInvocation,
 ) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
+    let submission = crate::session::tools::invocation::decode_arguments(&invocation)?;
     let deadline = ResolutionDeadline::new(LIMIT);
-    submit(runtime, output, deadline).await
+    submit(runtime, submission, deadline).await
 }
 
 async fn submit(
     runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
-    output: crate::session::provider::ProviderCompletion,
+    submission: Submit,
     deadline: ResolutionDeadline,
 ) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
     runtime.require_editable_plan()?;
-    let submission = output
-        .plan_submit
-        .context("plan submit did not produce a submission")?;
-    crate::session::tools::error::ensure!(
-        submission.resolution_remaining.is_none(),
-        "the plan resolution budget is owned by Harness"
-    );
-    crate::session::tools::error::ensure!(
-        submission.authoring_snapshot.is_none(),
-        "authoring snapshot identities are owned by Harness, not tool arguments"
-    );
     if let Some(authoring) = runtime.context.plan_authoring.clone() {
-        crate::session::tools::error::ensure!(
-            submission.expected_version == 0,
-            "Harness owns the submitted version"
-        );
         let capture = authoring.clone();
         let (original, mut document) = deadline.process(move || capture.snapshot()).await?;
         runtime.plan_document = Some(document.clone());
@@ -238,15 +223,20 @@ async fn submit(
 }
 
 fn submission_effect(
-    mut submission: crate::session::provider::PlanSubmitRequest,
-    version: u64,
+    submission: Submit,
+    expected_version: u64,
     authoring_snapshot: Option<String>,
     deadline: ResolutionDeadline,
 ) -> crate::session::tools::ToolResult<ControlEffect> {
-    submission.expected_version = version;
-    submission.authoring_snapshot = authoring_snapshot;
-    submission.resolution_remaining = Some(deadline.remaining()?);
-    Ok(ControlEffect::PlanSubmission(submission))
+    Ok(ControlEffect::PlanSubmission(
+        crate::session::provider::PlanSubmitRequest {
+            plan_id: submission.plan_id,
+            reason: submission.reason,
+            expected_version,
+            authoring_snapshot,
+            resolution_remaining: Some(deadline.remaining()?),
+        },
+    ))
 }
 
 /// Refresh stale baselines and return differences to the planner before publishing a revision.
@@ -328,21 +318,4 @@ fn grouped_warnings(warnings: Vec<crate::session::planning::PlanViolation>) -> V
             }
         })
         .collect()
-}
-
-/// Decode the tool's replayable completion fields.
-pub(super) fn record(
-    invocation: &crate::session::tools::ControlToolInvocation,
-    output: &mut crate::session::provider::ProviderCompletion,
-) -> crate::session::tools::ToolResult<()> {
-    let input: Replay = crate::session::tools::invocation::decode_arguments(invocation)?;
-    output.plan_submit = Some(crate::session::provider::PlanSubmitRequest {
-        plan_id: input.submission.plan_id,
-        reason: input.submission.reason,
-        expected_version: input.expected_version.unwrap_or_default(),
-        authoring_snapshot: input.authoring_snapshot,
-        resolution_remaining: input.resolution_remaining,
-    });
-    output.structured_plan = true;
-    Ok(())
 }

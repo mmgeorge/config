@@ -1,17 +1,14 @@
-use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
 use super::publication::CheckNotification;
-use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
+use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot};
 use crate::error::{Context, Result, ensure};
-use crate::session::ShellCommand;
 use crate::{
     session::SessionPublications,
     session::presentation::session::SessionPresentation,
     session::state::publication::{SessionUpdate, SessionUpdateSink},
 };
-use forge_process::check::{CheckChild, CheckCollection};
+use forge_process::check::CheckCollection;
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
@@ -19,7 +16,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::io::AsyncReadExt;
 
 const CHECK_HISTORY_VERSION: u32 = crate::history::state::VERSION;
 
@@ -43,49 +39,14 @@ pub struct CheckSupervisorContext {
 struct CheckExecutionContext<'target> {
     ticket: Option<&'target super::serial_group::Ticket>,
     sink: Option<&'target SessionUpdateSink>,
-    deadline: Option<CheckDeadline>,
-    planned_inputs: Option<&'target super::discovery::DiscoveryInputs>,
     processes: CheckProcessResources<'target>,
 }
 
 /// Keep reservation authority and cleanup evidence shared by a check's launchers.
 #[derive(Clone, Copy)]
-pub(super) struct CheckProcessResources<'target> {
-    pub(super) owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
-    pub(super) collection: &'target CheckCollection,
-}
-
-/// Bound a planned run from admission through its final source validation.
-#[derive(Clone, Copy)]
-pub(crate) struct CheckDeadline {
-    at: tokio::time::Instant,
-    timeout: std::time::Duration,
-}
-
-impl CheckDeadline {
-    /// Create an absolute budget that subprocesses cannot renew.
-    fn new(timeout: std::time::Duration) -> Self {
-        Self {
-            at: tokio::time::Instant::now() + timeout,
-            timeout,
-        }
-    }
-
-    /// Get the shared expiration for discovery and adapter processes.
-    pub(super) fn instant(self) -> tokio::time::Instant {
-        self.at
-    }
-
-    /// Reject further work or successful completion after the captured budget expires.
-    pub(crate) fn check(self) -> Result<()> {
-        if tokio::time::Instant::now() >= self.at {
-            return Err(super::failure::CheckFailure::classified(
-                CheckState::Failed,
-                CommandTimeout(self.timeout),
-            ));
-        }
-        Ok(())
-    }
+struct CheckProcessResources<'target> {
+    owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
+    collection: &'target CheckCollection,
 }
 
 /// Owns project check admission, durable run history, and process cancellation for one session.
@@ -133,14 +94,12 @@ struct CheckStateStore {
 
 struct ActiveCheck {
     cancellation: Arc<CheckCancellation>,
-    tool_admitted: bool,
     _uncollected: Option<UncollectedCheck>,
 }
 
 struct UncollectedCheck {
     _workspace: super::reservation::CheckReservation,
     _ticket: Option<super::serial_group::Ticket>,
-    _parent_permit: Option<crate::session::receipts::ExecutionPermit>,
 }
 
 impl CheckStateStore {
@@ -181,11 +140,7 @@ impl CheckStateStore {
 struct AdmittedCheckRun {
     run: PreparedCheckRun,
     initial: Arc<CheckRun>,
-    tool_admitted: bool,
     cancellation: Arc<CheckCancellation>,
-    deadline: Option<CheckDeadline>,
-    planned_inputs: Option<super::discovery::DiscoveryInputs>,
-    _parent_permit: Option<crate::session::receipts::ExecutionPermit>,
     _workspace: super::reservation::CheckReservation,
 }
 
@@ -272,72 +227,6 @@ impl CheckCancellation {
         };
         tokio::select! { _ = local => {}, _ = external => {} }
     }
-}
-
-struct CheckProcess {
-    worker: tokio::task::JoinHandle<Result<(std::process::ExitStatus, bool)>>,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    collected: bool,
-}
-
-/// Stop a check run when its captured execution deadline expires.
-#[derive(Debug)]
-pub struct CommandTimeout(std::time::Duration);
-
-impl std::fmt::Display for CommandTimeout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "Check execution exceeded its {} second timeout; check execution stopped",
-            self.0.as_secs()
-        )
-    }
-}
-
-impl std::error::Error for CommandTimeout {}
-
-impl CheckProcess {
-    async fn wait(&mut self) -> Result<(std::process::ExitStatus, bool)> {
-        let result = (&mut self.worker)
-            .await
-            .context("check process supervisor failed");
-        self.collected = true;
-        result?
-    }
-
-    async fn stop(&mut self) -> Result<()> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if !self.collected {
-            self.wait().await?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for CheckProcess {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
-}
-
-/// Captures task authority and concrete selectors before command admission.
-#[derive(Clone)]
-pub(crate) struct CheckAdmission {
-    pub owner: crate::session::updates::TimelineOwner,
-    pub request: RunRequest,
-    pub overrides: BTreeMap<String, bool>,
-    /// Task settings before any reviewer exclusions are merged into enabled selections.
-    pub task_overrides: super::CheckOverrides,
-    /// Changed paths that select automatic checks and default path scopes.
-    pub inventory: super::ChangeInventory,
-    pub shell: crate::session::CheckShell,
-    pub trigger: String,
-    pub task_id: Option<String>,
-    pub revision: u32,
 }
 
 impl CheckSupervisor {
@@ -717,9 +606,7 @@ impl CheckSupervisor {
                 continue;
             }
             active.cancellation.retire();
-            if active.tool_admitted {
-                stopped_runs.insert(id.clone());
-            }
+            stopped_runs.insert(id.clone());
         }
         queued.retain(|activity| !stopped_runs.contains(&activity.run_id));
         Ok(())
@@ -840,100 +727,60 @@ impl CheckSupervisor {
         })
     }
 
-    /// Builds exact commands from saved definitions and task selectors before acquiring execution ownership.
-    pub(crate) fn prepare(
-        &self,
-        snapshot: ConfigSnapshot,
-        admission: CheckAdmission,
-    ) -> Result<PreparedCheckRun> {
-        self.prepare_selection(&self.workspace, snapshot, admission, true)
-    }
-
-    /// Admit only plan selections and their declared dependencies, even for an empty plan.
-    pub(crate) fn prepare_plan(
-        &self,
-        snapshot: ConfigSnapshot,
-        admission: CheckAdmission,
-    ) -> Result<PreparedCheckRun> {
-        self.prepare_selection(&self.workspace, snapshot, admission, false)
-    }
-
-    /// Freeze selections and relative paths against their execution workspace.
-    pub(super) fn prepare_selection(
+    /// Bind one configured invocation before review and process admission.
+    pub(super) fn prepare_invocation(
         &self,
         workspace: &Path,
-        snapshot: ConfigSnapshot,
-        admission: CheckAdmission,
-        automatic: bool,
+        owner: crate::session::updates::TimelineOwner,
+        invocation: super::explicit::Invocation,
+        task_id: Option<String>,
+        shell: crate::session::CheckShell,
     ) -> Result<PreparedCheckRun> {
-        let CheckAdmission {
-            owner,
-            request,
-            overrides,
-            task_overrides,
-            inventory,
-            shell,
-            trigger,
-            task_id,
-            revision,
-        } = admission;
-        ensure!(
-            owner.session_id() == self.session_id,
-            "check ownership crosses sessions"
-        );
-        if request.purpose == super::CheckPurpose::Prepare {
-            ensure!(
-                !request.ids.is_empty(),
-                "apply requires explicitly named checks"
-            );
-            ensure!(
-                request.include.is_empty(),
-                "apply requires explicitly named checks without automatic inclusions"
-            );
-            for id in &request.ids {
-                let definition = snapshot
-                    .config
-                    .definitions
-                    .iter()
-                    .find(|definition| &definition.id == id)
-                    .with_context(|| format!("Unknown check: {id}"))?;
-                ensure!(
-                    matches!(
-                        definition.category,
-                        super::CheckCategory::Format | super::CheckCategory::Lint
-                    ),
-                    "{id} cannot apply fixes; only format and lint checks support fixes"
-                );
-            }
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut run = CheckRun {
-            id: id.clone(),
+        let snapshot = super::load_effective(workspace, &self.data_root)?;
+        let mut run = self.new_run(
+            workspace, owner, snapshot, task_id, shell, "Agent requested".into(),
+        )?;
+        let definition = run.context.snapshot
+            .explicit
+            .as_ref()
+            .and_then(|definitions| definitions.iter().find(|check| check.name() == invocation.check))
+            .with_context(|| format!("unknown check: {}", invocation.check))?;
+        let command = Self::bind_command(workspace, definition, invocation, format!("{}:0", run.id))?;
+        run.commands.push(command);
+        run.record(CheckEventKind::Started, None, "Checks started · 1 selected".into());
+        Ok(run)
+    }
+
+    /// Create the record for a new invocation or configuration publication.
+    pub(super) fn new_run(
+        &self,
+        workspace: &Path,
+        owner: crate::session::updates::TimelineOwner,
+        snapshot: ConfigSnapshot,
+        task_id: Option<String>,
+        shell: crate::session::CheckShell,
+        trigger: String,
+    ) -> Result<PreparedCheckRun> {
+        ensure!(owner.session_id() == self.session_id, "check ownership crosses sessions");
+        Ok(PreparedCheckRun {
+            id: uuid::Uuid::new_v4().to_string(),
             owner: Box::new(owner),
-            revision,
+            revision: 0,
             context: CheckRunContext {
                 automatic: false,
                 trigger,
                 task_id,
                 snapshot,
-                overrides,
-                task_overrides,
-                changed_files: inventory.files().to_vec(),
+                overrides: BTreeMap::new(),
+                task_overrides: Default::default(),
+                changed_files: Vec::new(),
             },
             lifecycle: Vec::new(),
             shell,
-            executable: shell.executable().ok(),
+            executable: None,
             workspace: workspace.to_string_lossy().into_owned(),
-            environment_digest: forge_plan::digest_serialized(
-                &std::env::vars_os()
-                    .map(|(key, value)| {
-                        (
-                            key.to_string_lossy().into_owned(),
-                            value.to_string_lossy().into_owned(),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>(),
-            )?,
+            // Retain the field for saved records after retiring environment-based reuse.
+            environment_digest: String::new(),
             started_at_ms: now_ms(),
             completed_at_ms: None,
             cancelled_inputs: None,
@@ -944,308 +791,72 @@ impl CheckSupervisor {
             workspace_identity: None,
             workspace_digest: BTreeMap::new(),
             commands: Vec::new(),
-        };
-        let mut effective = Cow::Borrowed(&run.context.snapshot.config);
-        let overrides = &run.context.overrides;
-        if effective.definitions.iter().any(|definition| {
-            overrides
-                .get(&definition.id)
-                .is_some_and(|enabled| *enabled != definition.enabled)
-        }) {
-            for definition in &mut effective.to_mut().definitions {
-                if let Some(enabled) = overrides.get(&definition.id) {
-                    definition.enabled = *enabled;
-                }
-            }
-        }
-        let applicability =
-            super::applicability::resolve_selection(&request, &effective, &inventory, automatic)?;
-        let requested: std::collections::BTreeSet<_> = applicability
-            .iter()
-            .filter(|item| item.selected)
-            .map(|item| item.id.clone())
-            .collect();
-        let effective_request = RunRequest::Selected(super::SelectedChecks {
-            ids: requested.iter().cloned().collect(),
-            ..(*request).clone()
+        })
+    }
+
+    fn bind_command(
+        workspace: &Path,
+        definition: &super::Definition,
+        invocation: super::explicit::Invocation,
+        id: String,
+    ) -> Result<CommandCheck<CheckCommand>> {
+        let directory = definition.directory();
+        super::explicit::confined(workspace, directory, false)?;
+        let operation = definition.bind(workspace, &invocation)?;
+        let args = operation.as_ref().and_then(|operation| {
+            operation.args.as_ref().map(|args| super::invocation::CheckInvocation {
+                inputs: BTreeMap::new(),
+                program: operation.command.clone(),
+                args: args.clone(),
+                directory: directory.into(),
+                files: Vec::new(),
+            })
         });
-        let selections = if requested.is_empty() {
-            BTreeMap::new()
-        } else if request.is_all() {
-            requested
-                .iter()
-                .map(|id| (id.clone(), CheckSelection::All))
-                .collect()
-        } else {
-            effective_request.selections(&effective, &inventory)?
+        let description = match &args {
+            Some(args) => args.display(),
+            None => definition.template(&invocation)?,
         };
-        let purposes: BTreeMap<_, _> = effective
-            .definitions
-            .iter()
-            .map(|definition| {
-                let purpose = if request.purpose == super::CheckPurpose::Prepare
-                    && request.ids.contains(&definition.id)
-                {
-                    super::CheckPurpose::Prepare
-                } else {
-                    definition
-                        .runner
-                        .command()
-                        .map_or(super::CheckPurpose::Verify, super::CheckOperation::purpose)
-                };
-                (definition.id.clone(), purpose)
-            })
-            .collect();
-        let preparing = requested
-            .iter()
-            .filter(|id| purposes[*id] == super::CheckPurpose::Prepare)
-            .cloned()
-            .collect();
-        for index in effective.order_preparing(&preparing)? {
-            let definition = &effective.definitions[index];
-            let applicability = &applicability[index];
-            ensure!(
-                definition.enabled
-                    || request.ids.is_empty()
-                    || (!request.ids.contains(&definition.id)
-                        && !request.include.contains(&definition.id)),
-                "{} is disabled; re-enable it in /checks",
-                definition.id
-            );
-            let selection = selections.get(&definition.id).cloned().unwrap_or_default();
-            let empty_default = !request.is_all()
-                && !request.selections.contains_key(&definition.id)
-                && selection.default_empty();
-            let explicit_operation = if let CheckSelection::Explicit { invocation } = &selection {
-                let explicit = run
-                    .context
-                    .snapshot
-                    .explicit
-                    .as_ref()
-                    .and_then(|definitions| {
-                        definitions.iter().find(|item| item.name() == definition.id)
-                    })
-                    .context("explicit check definition is missing")?;
-                super::explicit::confined(workspace, explicit.directory(), false)?;
-                explicit.bind(workspace, invocation)?
-            } else {
-                None
-            };
-            let operation = explicit_operation
-                .as_ref()
-                .or_else(|| definition.runner.command());
-            let (state, error) = if !definition.enabled {
-                (CheckState::Skipped, Some("Disabled for this task".into()))
-            } else if !applicability.selected {
-                (CheckState::Skipped, Some(applicability.reason.clone()))
-            } else if selection.empty() && request.selections.contains_key(&definition.id) {
-                (
-                    CheckState::ConfigurationError,
-                    Some(
-                        "Explicit check selection is empty. Supply concrete declared inputs."
-                            .into(),
-                    ),
-                )
-            } else if empty_default && inventory == super::ChangeInventory::Unavailable {
-                (CheckState::ConfigurationError, Some("Task change inventory is unavailable. Supply declared inputs or explicitly select full context.".into()))
-            } else if inventory == super::ChangeInventory::Pending {
-                // The initial scan replaces this attempt before any command starts.
-                (CheckState::Pending, None)
-            } else if empty_default {
-                (CheckState::Skipped, Some("No matching task changes".into()))
-            } else if operation.is_none()
-                && matches!(definition.runner, super::CheckRunner::Command(_))
-            {
-                (
-                    CheckState::ConfigurationError,
-                    Some("Requested scope is unsupported. Enable /checks edit on and request a correction in chat.".into()),
-                )
-            } else {
-                (CheckState::Pending, None)
-            };
-            let position = run.commands.len();
-            run.commands.push(CommandCheck {
-                selected: applicability.selected,
-                evidence: None,
-                reused_from: None,
-                id: format!("{id}:{position}"),
-                command: definition.runner.display(),
-                context: CheckCommand {
-                    outcome: None,
-                    purpose: purposes[&definition.id],
-                    preparation: None,
-                    operation: operation.cloned(),
-                    invocation: None,
-                    definition_id: definition.id.clone(),
-                    name: definition.name.clone(),
-                    area: definition.area.clone(),
-                    reason: applicability.reason.clone(),
-                    matched_files: applicability.matched_files.clone(),
-                    category: definition.category,
-                    directory: definition.directory.clone(),
-                    selection,
-                    resolved: None,
-                    depends_on: definition.depends_on.clone(),
-                },
-                state,
-                started_at_ms: None,
-                completed_at_ms: None,
-                exit_code: None,
-                error,
-                output_bytes: 0,
-                live_output: super::LiveCheckOutput::default(),
-                preview: String::new(),
-                result: None,
-                adapter_progress: None,
-            });
-        }
-        run.record(
-            CheckEventKind::Started,
-            None,
-            format!("Checks started · {} selected", requested.len()),
-        );
-        if request.purpose == super::CheckPurpose::Prepare {
-            ensure!(
-                run.commands.iter().all(|command| !command.selected
-                    || request.ids.contains(&command.context.definition_id)
-                    || command.context.purpose == super::CheckPurpose::Verify),
-                "apply cannot launch a source-changing prerequisite"
-            );
-            for command in &run.commands {
-                ensure!(
-                    !command.selected || command.state != CheckState::ConfigurationError,
-                    "{}: {}",
-                    command.context.definition_id,
-                    command
-                        .error
-                        .as_deref()
-                        .unwrap_or("invalid apply selection")
-                );
-            }
-        }
-        Ok(run)
-    }
-
-    /// Preserve an admitted plan attempt's identity while resolving its scanned selection.
-    pub(crate) fn continue_attempt(
-        &self,
-        previous: &CheckRun,
-        mut prepared: PreparedCheckRun,
-    ) -> Result<PreparedCheckRun> {
-        let context = previous
-            .context
-            .as_ref()
-            .context("admitted check context is missing")?;
-        ensure!(
-            previous.state == CheckState::Running
-                && (previous.planned_tests.is_some() || context.snapshot.explicit.is_some())
-                && previous
-                    .commands
-                    .iter()
-                    .all(|command| command.started_at_ms.is_none())
-                && previous.owner == prepared.owner
-                && previous.revision == prepared.revision
-                && context.task_id == prepared.context.task_id
-                && context.snapshot == prepared.context.snapshot
-                && context.overrides == prepared.context.overrides
-                && context.task_overrides == prepared.context.task_overrides
-                && previous.workspace == prepared.workspace
-                && previous.shell == prepared.shell,
-            "initial scan cannot replace an admitted check attempt"
-        );
-        prepared.id = previous.id.clone();
-        prepared.started_at_ms = previous.started_at_ms;
-        prepared.lifecycle = previous.lifecycle.clone();
-        for (position, command) in prepared.commands.iter_mut().enumerate() {
-            command.id = format!("{}:{position}", prepared.id);
-        }
-        Ok(prepared)
-    }
-
-    /// Capture the configured budget before a plan's first scan begins.
-    pub(crate) fn plan_deadline(&self) -> Result<CheckDeadline> {
-        self.execution_timeout().map(CheckDeadline::new)
-    }
-
-    /// Freezes declared inputs before review, authorization, or process admission.
-    pub(crate) async fn resolve(&self, mut run: PreparedCheckRun) -> Result<PreparedCheckRun> {
-        let mut commands = Vec::new();
-        for mut check in std::mem::take(&mut run.commands) {
-            let context = check.context.clone();
-            if check.state != CheckState::Pending || context.invocation.is_some() {
-                commands.push((check, context));
-                continue;
-            }
-            let Some(operation) = &context.operation else {
-                commands.push((check, context));
-                continue;
-            };
-            match super::invocation::resolve(
-                Path::new(&run.workspace),
-                &context.directory,
+        let purpose = if invocation.operation == super::explicit::Operation::Fix {
+            super::CheckPurpose::Prepare
+        } else {
+            super::CheckPurpose::Verify
+        };
+        Ok(CommandCheck {
+            selected: true,
+            evidence: None,
+            reused_from: None,
+            id,
+            command: description,
+            context: CheckCommand {
+                outcome: None,
+                purpose,
+                preparation: None,
                 operation,
-                &context.selection,
-                &context.matched_files,
-            ) {
-                Ok(invocations) => {
-                    ensure!(
-                        !invocations.is_empty(),
-                        "nonempty check selection resolved to no commands"
-                    );
-                    for invocation in invocations {
-                        let mut expanded = check.clone();
-                        if operation.args.is_some() {
-                            expanded.command = invocation.display();
-                        }
-                        let mut context = context.clone();
-                        if !invocation.files.is_empty()
-                            && matches!(context.selection, CheckSelection::Files { .. })
-                        {
-                            context.matched_files = invocation.files.clone();
-                            context.reason = format!("Changed: {}", invocation.files.join(", "));
-                        }
-                        context.invocation = Some(invocation);
-                        commands.push((expanded, context));
-                    }
-                }
-                Err(error) => {
-                    let error = crate::HarnessError::from(error);
-                    check.state = super::failure::classify(&error, CheckState::ConfigurationError);
-                    check.error = Some(format!("{error:#}"));
-                    commands.push((check, context));
-                }
-            }
-        }
-        for (position, (check, _)) in commands.iter_mut().enumerate() {
-            check.id = format!("{}:{position}", run.id);
-        }
-        run.commands = commands
-            .into_iter()
-            .map(|(mut check, context)| {
-                check.context = context;
-                check
-            })
-            .collect();
-        Ok(run)
+                invocation: args,
+                definition_id: definition.name().into(),
+                name: definition.name().into(),
+                area: directory.into(),
+                reason: "Explicitly requested".into(),
+                matched_files: Vec::new(),
+                category: definition.category(),
+                directory: directory.into(),
+                selection: CheckSelection::Explicit { invocation },
+                resolved: None,
+                depends_on: Vec::new(),
+            },
+            state: CheckState::Pending,
+            started_at_ms: None,
+            completed_at_ms: None,
+            exit_code: None,
+            error: None,
+            output_bytes: 0,
+            live_output: super::LiveCheckOutput::default(),
+            preview: String::new(),
+            result: None,
+            adapter_progress: None,
+        })
     }
 
-    /// Runs the same serial dependency-aware lifecycle for automatic gates and on-demand requests.
-    pub(crate) async fn run(
-        self: &Arc<Self>,
-        run: PreparedCheckRun,
-        sink: Option<SessionUpdateSink>,
-        external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
-        deadline: Option<CheckDeadline>,
-    ) -> Result<CheckRun> {
-        let (_, completed) = self
-            .launch(run, sink, external_cancelled, None, deadline)
-            .await?;
-        completed
-            .await
-            .context("check worker did not report completion")?
-    }
-
-    /// Retain an accepted tool check before its workspace reservation can be acquired.
     pub(super) fn queue_tool(
         &self,
         run: &PreparedCheckRun,
@@ -1294,7 +905,6 @@ impl CheckSupervisor {
             run.id.clone(),
             ActiveCheck {
                 cancellation: Arc::clone(&cancellation),
-                tool_admitted: true,
                 _uncollected: None,
             },
         );
@@ -1374,7 +984,6 @@ impl CheckSupervisor {
             &self.root.join(&run.id).join("record.json"),
             &run,
             &cancellation,
-            true,
         );
         if let Err(error) = &saved {
             run.state = CheckState::ExecutionError;
@@ -1402,39 +1011,10 @@ impl CheckSupervisor {
         }
     }
 
-    fn admit(
-        &self,
-        mut run: PreparedCheckRun,
-        admission: Option<crate::session::receipts::ExecutionPermit>,
-        deadline: Option<CheckDeadline>,
-    ) -> Result<AdmittedCheckRun> {
+    fn admit(&self, mut run: PreparedCheckRun) -> Result<AdmittedCheckRun> {
         let resident = self.validate_owner(&run.owner)?;
-        let deadline = match deadline {
-            Some(deadline) => {
-                ensure!(
-                    run.planned_tests.is_some() || run.context.snapshot.explicit.is_some(),
-                    "a captured deadline requires a planned check attempt"
-                );
-                deadline.check()?;
-                Some(deadline)
-            }
-            None => run
-                .planned_tests
-                .as_ref()
-                .map(|_| self.plan_deadline())
-                .transpose()?,
-        };
-        let planned_inputs = run
-            .planned_tests
-            .as_ref()
-            .map(|_| super::discovery::for_run(self, &run))
-            .transpose()?;
-        let purpose = if run.commands.iter().any(|command| {
-            command.selected && command.context.purpose == super::CheckPurpose::Prepare
-        }) {
-            super::CheckPurpose::Prepare
-        } else {
-            super::CheckPurpose::Verify
+        let [command] = run.commands.as_slice() else {
+            crate::error::bail!("a queued invocation must select exactly one check");
         };
         let target = Path::new(&run.workspace);
         if target != self.workspace {
@@ -1443,67 +1023,36 @@ impl CheckSupervisor {
                 "check workspace changed before admission"
             );
         }
-        let workspace =
-            super::reservation::CheckReservation::acquire(&self.data_root, target, purpose)?;
-        if purpose == super::CheckPurpose::Prepare {
-            super::discovery::for_run(self, &run)?;
-        } else if run.context.snapshot.explicit.is_some() {
-            ensure!(
-                super::load_effective(target, &self.data_root)? == run.context.snapshot,
-                "check configuration changed before admission"
-            );
-        }
+        let workspace = super::reservation::CheckReservation::acquire(
+            &self.data_root, target, command.context.purpose,
+        )?;
+        self.validate_configuration(&run)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
         ensure!(
-            run.owner
-                .exchange_id()
-                .is_none_or(|id| !state.stopped_exchanges.contains(id)),
+            run.owner.exchange_id().is_none_or(|id| !state.stopped_exchanges.contains(id)),
             "check owner was stopped before admission"
         );
-        let queued = state
-            .records
-            .get(&run.id)
-            .is_some_and(|run| run.state == CheckState::Pending);
         ensure!(
-            !state.active.contains_key(&run.id) || queued,
-            "check run is already active: {}",
-            run.id
+            state.records.get(&run.id).is_some_and(|run| run.state == CheckState::Pending),
+            "check is no longer queued: {}", run.id
         );
         ensure!(
             !state.task.contains_key(&run.id),
             "previous check run is still saving"
         );
-        let cancelled = if queued {
-            let active = state
-                .active
-                .get(&run.id)
-                .context("queued check lost ownership")?;
-            ensure!(
-                !active.cancellation.is_retired(),
-                "queued check was retired before launch"
-            );
-            if let Some(started) = run
-                .lifecycle
-                .iter_mut()
-                .find(|event| matches!(event.kind, CheckEventKind::Started))
-            {
-                started.created_at_ms = now_ms();
-            }
-            Arc::clone(&active.cancellation)
-        } else {
-            Arc::default()
-        };
+        let active = state.active.get(&run.id).context("queued check lost ownership")?;
+        ensure!(!active.cancellation.is_retired(), "queued check was retired before launch");
+        let cancellation = Arc::clone(&active.cancellation);
+        if let Some(started) = run.lifecycle.iter_mut().find(|event| matches!(event.kind, CheckEventKind::Started)) {
+            started.created_at_ms = now_ms();
+        }
         let initial = Arc::new(run.clone().into_record());
         if resident {
-            let mut store = crate::history::writer::HistoryWriter::lease_for(&self.data_root)?;
-            if queued {
-                store.start_live_check(&initial)?;
-            } else {
-                store.admit_live_check(&initial, None)?;
-            }
+            crate::history::writer::HistoryWriter::lease_for(&self.data_root)?
+                .start_live_check(&initial)?;
         } else {
             persist_event_record(
                 &self.data_root,
@@ -1513,24 +1062,20 @@ impl CheckSupervisor {
             )?;
         }
         state.record(Arc::clone(&initial));
-        state.active.insert(
-            run.id.clone(),
-            ActiveCheck {
-                cancellation: Arc::clone(&cancelled),
-                tool_admitted: queued,
-                _uncollected: None,
-            },
-        );
         Ok(AdmittedCheckRun {
             run,
             initial,
-            tool_admitted: queued,
-            cancellation: cancelled,
-            deadline,
-            planned_inputs,
-            _parent_permit: admission,
+            cancellation,
             _workspace: workspace,
         })
+    }
+
+    fn validate_configuration(&self, run: &PreparedCheckRun) -> Result<()> {
+        ensure!(
+            super::load_effective(Path::new(&run.workspace), &self.data_root)? == run.context.snapshot,
+            "check configuration, helpers, or exclusions changed since preparation"
+        );
+        Ok(())
     }
 
     async fn run_admitted(
@@ -1543,11 +1088,7 @@ impl CheckSupervisor {
         let AdmittedCheckRun {
             mut run,
             initial: _,
-            tool_admitted,
             cancellation: cancelled,
-            deadline,
-            planned_inputs,
-            _parent_permit,
             _workspace,
         } = admitted;
         let path = self.root.join(&run.id).join("record.json");
@@ -1559,8 +1100,6 @@ impl CheckSupervisor {
             CheckExecutionContext {
                 ticket: ticket.as_ref(),
                 sink: sink.as_ref(),
-                deadline,
-                planned_inputs: planned_inputs.as_ref(),
                 processes: CheckProcessResources {
                     owner: &process_owner,
                     collection: &collection,
@@ -1568,7 +1107,6 @@ impl CheckSupervisor {
             },
             &cancelled,
             external_cancelled.as_ref(),
-            tool_admitted,
         ))
         .catch_unwind()
         .await
@@ -1592,7 +1130,6 @@ impl CheckSupervisor {
                 UncollectedCheck {
                     _workspace,
                     _ticket: ticket,
-                    _parent_permit,
                 },
             );
             if let Some(sink) = sink.as_ref() {
@@ -1613,43 +1150,20 @@ impl CheckSupervisor {
                 Ok(()) => error,
             });
         }
-        if let Some(planned) = &mut run.planned_tests {
-            planned.record_results(&run.commands);
-        }
-        if run.commands.iter().any(|command| {
-            command.selected && command.context.purpose == super::CheckPurpose::Prepare
-        }) {
-            for command in &mut run.commands {
-                if command.state == CheckState::Pending {
-                    command.state = CheckState::Skipped;
-                    command.error = Some(match &result {
-                        Err(error) => format!("Not started: {error:#}"),
-                        Ok(()) => "Not started: source-changing batch stopped".into(),
-                    });
-                }
-            }
-        }
-        drop(_parent_permit);
         if let Err(error) = &result {
-            run.state = super::failure::classify(error, CheckState::ExecutionError);
+            run.state = CheckState::ExecutionError;
             for command in &mut run.commands {
                 if command.state == CheckState::Running {
                     command.state = run.state;
                     command.completed_at_ms = Some(now_ms());
                     command.error = Some(format!("{error:#}"));
-                } else if command.state == CheckState::Pending
-                    && run.state != CheckState::Interrupted
-                {
+                } else if command.state == CheckState::Pending {
                     command.state = CheckState::Skipped;
                     command.error = Some(format!("Not started: {error:#}"));
                 }
             }
             run.record(
-                if run.state == CheckState::Failed {
-                    CheckEventKind::Finished
-                } else {
-                    CheckEventKind::ExecutionError
-                },
+                CheckEventKind::ExecutionError,
                 None,
                 format!("Check execution stopped: {error:#}"),
             );
@@ -1671,7 +1185,7 @@ impl CheckSupervisor {
         let supervisor = Arc::clone(self);
         let collected = Arc::clone(&terminal);
         let saved = tokio::task::spawn_blocking(move || {
-            supervisor.persist_collected_run(&path, &collected, &cancelled, tool_admitted)
+            supervisor.persist_collected_run(&path, &collected, &cancelled)
         })
         .await
         .context("check result writer failed")
@@ -1694,12 +1208,7 @@ impl CheckSupervisor {
         }
         self.update(&terminal, sink.as_ref())?;
         saved?;
-        // A deadline is a retained failed check, so the plan owner must receive its run.
-        if let Err(error) = result
-            && terminal.state != CheckState::Failed
-        {
-            return Err(error);
-        }
+        result?;
         Ok(terminal.as_ref().clone())
     }
 
@@ -1729,7 +1238,6 @@ impl CheckSupervisor {
         path: &Path,
         run: &CheckRun,
         cancellation: &CheckCancellation,
-        tool_admitted: bool,
     ) -> Result<()> {
         let Some(exchange_id) = run.owner.exchange_id() else {
             return write_record(path, run);
@@ -1750,7 +1258,7 @@ impl CheckSupervisor {
                 store.finish_retired_check(run)?;
                 Vec::new()
             } else if resident {
-                store.finish_live_check(run, tool_admitted)?
+                store.finish_live_check(run, true)?
             } else {
                 store
                     .event_check_write(run, None)?
@@ -1767,7 +1275,6 @@ impl CheckSupervisor {
 
     fn persist_check_finding(
         &self,
-        ordinal: usize,
         run: &CheckRun,
         cancellation: &CheckCancellation,
     ) -> Result<()> {
@@ -1778,7 +1285,7 @@ impl CheckSupervisor {
         let writer = crate::history::writer::HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
             let pending =
-                store.save_live_check_finding(ordinal, run, !cancellation.is_retired())?;
+                store.save_live_check_finding(0, run, !cancellation.is_retired())?;
             if let (Some(message), Some(inbox)) = (pending, self.delivery_inbox.get()) {
                 inbox.publish(message);
             }
@@ -1792,311 +1299,94 @@ impl CheckSupervisor {
         execution: CheckExecutionContext<'_>,
         cancelled: &Arc<CheckCancellation>,
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
-        tool_admitted: bool,
     ) -> Result<()> {
-        let CheckExecutionContext {
-            ticket: _,
-            sink,
-            deadline,
-            planned_inputs,
-            processes,
-        } = execution;
-        if let Some(deadline) = deadline {
-            deadline.check()?;
-        }
-        if run.planned_tests.is_some() {
-            super::planned::resolve_run(
-                self,
-                run,
-                deadline.context("planned run deadline missing")?,
-                planned_inputs.context("planned discovery inputs missing")?,
-                cancelled,
-                external_cancelled,
-                processes,
-            )
-            .await?;
-            if run.state == CheckState::Interrupted {
-                return Ok(());
-            }
-            // Missing or ambiguous planned tests fail the gate after the run; they never stop
-            // checks that do not depend on them. Only an attempt without one complete
-            // resolution of its captured source starts nothing.
-            if let Some(reason) = run
-                .planned_tests
-                .as_ref()
-                .and_then(super::PlannedTestExecution::execution_blocker)
-            {
-                for command in &mut run.commands {
-                    if command.state == CheckState::Pending {
-                        command.state = CheckState::Skipped;
-                        command.error = Some(format!("Not started: {reason}"));
-                    }
-                }
-                run.state = CheckState::Failed;
-                return Ok(());
-            }
-        }
-        let applying = run.commands.iter().any(|command| {
-            command.selected
-                && command.context.purpose == super::CheckPurpose::Prepare
-                && matches!(
-                    command.context.category,
-                    super::CheckCategory::Format | super::CheckCategory::Lint
-                )
-        });
-        for index in 0..run.commands.len() {
-            if let Some(inputs) = planned_inputs {
-                super::planned::validate_inputs(self, run, inputs)?;
-            }
-            if let Some(deadline) = deadline {
-                deadline.check()?;
-            }
-            if applying
-                && let Some(previous) = run.commands[..index]
-                    .iter()
-                    .find(|command| command.selected && command.state != CheckState::Passed)
-            {
-                let reason = format!(
-                    "Not started: earlier operation {} ended {:?}",
-                    previous.context.definition_id, previous.state
-                );
-                for command in run.commands.iter_mut().skip(index) {
-                    if command.state == CheckState::Pending {
-                        command.state = CheckState::Skipped;
-                        command.error = Some(reason.clone());
-                    }
-                }
-                break;
-            }
-            if cancelled.requested.load(Ordering::Acquire)
+        let interrupted = || {
+            cancelled.requested.load(Ordering::Acquire)
                 || external_cancelled.is_some_and(|value| *value.borrow())
-            {
-                run.interrupt();
-                return Ok(());
-            }
-            let context = run.commands[index].context.clone();
-            if run.commands[index].state == CheckState::Pending {
-                for dependency in &context.depends_on {
-                    let prerequisites: Vec<_> = run
-                        .commands
-                        .iter()
-                        .filter(|check| &check.context.definition_id == dependency)
-                        .collect();
-                    ensure!(!prerequisites.is_empty(), "missing prerequisite command");
-                    if let Some(prerequisite) = prerequisites
-                        .iter()
-                        .find(|check| check.state != CheckState::Passed)
-                    {
-                        run.commands[index].state =
-                            if prerequisite.error.as_deref() == Some("Disabled for this task") {
-                                CheckState::ConfigurationError
-                            } else {
-                                CheckState::Skipped
-                            };
-                        run.commands[index].error =
-                            Some(format!("Prerequisite {dependency} did not pass"));
-                        break;
-                    }
-                }
-            }
-            match run.commands[index].state {
-                CheckState::Skipped
-                | CheckState::ConfigurationError
-                | CheckState::ExecutionError
-                | CheckState::Blocked
-                | CheckState::Stale
-                | CheckState::Stopped => {
-                    let kind = if run.commands[index].state == CheckState::Skipped {
-                        CheckEventKind::CheckSkipped
-                    } else if run.commands[index].state == CheckState::ConfigurationError {
-                        CheckEventKind::ConfigurationError
-                    } else {
-                        CheckEventKind::CheckFinished
-                    };
-                    run.record(
-                        kind,
-                        Some(context.definition_id),
-                        format!(
-                            "{} · {:?}: {}",
-                            context.name,
-                            run.commands[index].state,
-                            run.commands[index].error.as_deref().unwrap_or("")
-                        ),
-                    );
-                    self.update_progress(run, sink)?;
-                    continue;
-                }
-                CheckState::Passed | CheckState::Failed => continue,
-                _ => {}
-            }
-            let preparing = context.purpose == super::CheckPurpose::Prepare;
-            if applying {
-                super::discovery::for_run(self, run)?;
-            }
-            if let Some(deadline) = deadline {
-                deadline.check()?;
-            }
-            if let Some(inputs) = planned_inputs {
-                super::planned::validate_inputs(self, run, inputs)?;
-            }
-            run.commands[index].state = CheckState::Running;
-            run.commands[index].started_at_ms = Some(now_ms());
-            run.commands[index].live_output = super::LiveCheckOutput::new();
-            run.record(
-                CheckEventKind::CheckStarted,
-                Some(context.definition_id.clone()),
-                format!("Check started · {}", context.name),
-            );
-            self.update_progress(run, sink)?;
-            let execution_result = self
-                .execute(
-                    run,
-                    index,
-                    context.clone(),
-                    execution,
-                    cancelled,
-                    external_cancelled,
-                )
-                .await;
-            if !processes.collection.confirm().await {
-                return execution_result;
-            }
-            if let Err(error) = &execution_result {
-                run.commands[index].state = if cancelled.requested.load(Ordering::Acquire)
-                    || external_cancelled.is_some_and(|value| *value.borrow())
-                {
-                    CheckState::Interrupted
-                } else {
-                    super::failure::classify(error, CheckState::ExecutionError)
-                };
-                run.commands[index].error = Some(format!("{error:#}"));
-            }
-            let command = &mut run.commands[index];
-            // A tool invocation selects exactly one command. Freeze its outcome before
-            // a failure can reach the caller while the final record is still saving.
-            if tool_admitted && cancelled.finish_execution().is_some() {
-                command.state = CheckState::Interrupted;
-            }
-            command.output_bytes = command.live_output.len();
-            command.completed_at_ms = Some(now_ms());
-            if tool_admitted
-                && run.owner.exchange_id().is_some()
-                && super::completion::has_reportable_failure(&run.commands[index])
-            {
-                let mut finding = run.clone().into_record();
-                finding.commands = vec![finding.commands.swap_remove(index)];
-                finding.lifecycle.clear();
-                finding.state = CheckState::Failed;
-                let supervisor = Arc::clone(self);
-                let cancellation = Arc::clone(cancelled);
-                tokio::task::spawn_blocking(move || {
-                    supervisor.persist_check_finding(index, &finding, &cancellation)
-                })
-                .await
-                .context("check finding writer failed")??;
-            }
-            if let Err(error) = execution_result
-                && matches!(error.kind(), crate::error::HarnessError::CommandTimeout(_))
-            {
-                return Err(error);
-            }
-            if let Some(deadline) = deadline {
-                deadline.check()?;
-            }
-            let check = &run.commands[index];
-            let kind = if check.state == CheckState::ConfigurationError {
-                CheckEventKind::ConfigurationError
+        };
+        if interrupted() {
+            run.interrupt();
+            return Ok(());
+        }
+        let context = run.commands[0].context.clone();
+        if context.purpose == super::CheckPurpose::Prepare {
+            self.validate_configuration(run)?;
+        }
+        let command = &mut run.commands[0];
+        command.state = CheckState::Running;
+        command.started_at_ms = Some(now_ms());
+        command.live_output = super::LiveCheckOutput::new();
+        run.record(
+            CheckEventKind::CheckStarted,
+            Some(context.definition_id.clone()),
+            format!("Check started · {}", context.name),
+        );
+        self.update_progress(run, execution.sink)?;
+        let result = self
+            .execute(run, context, execution, cancelled, external_cancelled)
+            .await;
+        if !execution.processes.collection.confirm().await {
+            return result;
+        }
+        let command = &mut run.commands[0];
+        if let Err(error) = result {
+            command.state = if interrupted() {
+                CheckState::Interrupted
             } else {
-                CheckEventKind::CheckFinished
+                CheckState::ExecutionError
             };
-            let text = format!(
-                "Check finished · {} · {:?} · {}ms{}",
-                context.name,
-                check.state,
-                check.elapsed_ms(0).unwrap_or(0),
-                check
-                    .error
-                    .as_ref()
-                    .map(|error| format!(" · {error}"))
-                    .unwrap_or_default()
-            );
-            run.record(kind, Some(context.definition_id), text);
-            self.update_progress(run, sink)?;
-            if run.commands[index].state == CheckState::Interrupted {
-                run.interrupt();
-                return Ok(());
-            }
-            if preparing && run.commands[index].state != CheckState::Passed {
-                for command in run.commands.iter_mut().skip(index + 1) {
-                    if command.state == CheckState::Pending {
-                        command.state = CheckState::Skipped;
-                        command.error =
-                            Some("Not started: an earlier source-changing operation failed".into());
-                    }
-                }
-                break;
-            }
+            command.error = Some(format!("{error:#}"));
         }
-        if run.planned_tests.is_some() {
-            super::planned::finish_run(
-                self,
-                run,
-                planned_inputs.context("planned discovery inputs missing")?,
-            )?;
+        // Freeze the outcome before a finding can reach the caller.
+        if cancelled.finish_execution().is_some() {
+            command.state = CheckState::Interrupted;
         }
-        if let Some(deadline) = deadline {
-            deadline.check()?;
+        command.output_bytes = command.live_output.len();
+        command.completed_at_ms = Some(now_ms());
+        if run.owner.exchange_id().is_some() && super::completion::has_reportable_failure(command) {
+            self.publish_check_finding(run, cancelled).await?;
+        }
+        self.finish_command(run, execution.sink)
+    }
+
+    async fn publish_check_finding(
+        self: &Arc<Self>,
+        run: &PreparedCheckRun,
+        cancellation: &Arc<CheckCancellation>,
+    ) -> Result<()> {
+        let mut finding = run.clone().into_record();
+        finding.lifecycle.clear();
+        finding.state = CheckState::Failed;
+        let supervisor = Arc::clone(self);
+        let cancellation = Arc::clone(cancellation);
+        tokio::task::spawn_blocking(move || supervisor.persist_check_finding(&finding, &cancellation))
+            .await
+            .context("check finding writer failed")?
+    }
+
+    fn finish_command(&self, run: &mut PreparedCheckRun, sink: Option<&SessionUpdateSink>) -> Result<()> {
+        let command = &run.commands[0];
+        let kind = if command.state == CheckState::ConfigurationError {
+            CheckEventKind::ConfigurationError
+        } else {
+            CheckEventKind::CheckFinished
+        };
+        let text = format!(
+            "Check finished · {} · {:?} · {}ms{}",
+            command.context.name,
+            command.state,
+            command.elapsed_ms(0).unwrap_or(0),
+            command.error.as_ref().map(|error| format!(" · {error}")).unwrap_or_default()
+        );
+        let state = command.state;
+        run.record(kind, Some(command.context.definition_id.clone()), text);
+        self.update_progress(run, sink)?;
+        if state == CheckState::Interrupted {
+            run.interrupt();
+            return Ok(());
         }
         run.completed_at_ms = Some(now_ms());
-        run.state = if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::ExecutionError)
-        {
-            CheckState::ExecutionError
-        } else if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::Stopped)
-        {
-            CheckState::Stopped
-        } else if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::Stale)
-        {
-            CheckState::Stale
-        } else if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::ConfigurationError)
-        {
-            CheckState::ConfigurationError
-        } else if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::Blocked)
-        {
-            CheckState::Blocked
-        } else if run
-            .commands
-            .iter()
-            .any(|check| check.state == CheckState::Failed)
-            || run
-                .planned_tests
-                .as_ref()
-                .is_some_and(|planned| !planned.satisfied())
-        {
-            CheckState::Failed
-        } else if run
-            .commands
-            .iter()
-            .all(|check| check.state == CheckState::Skipped)
-        {
-            CheckState::Skipped
-        } else {
-            CheckState::Passed
-        };
+        run.state = state;
         run.record(
             CheckEventKind::Finished,
             None,
@@ -2116,222 +1406,18 @@ impl CheckSupervisor {
             .duration())
     }
 
+    /// Run an explicit backend through the shared process, output, and progress contract.
     async fn execute(
         &self,
         run: &mut PreparedCheckRun,
-        index: usize,
-        context: super::model::CheckCommand,
-        target: CheckExecutionContext<'_>,
-        cancelled: &Arc<CheckCancellation>,
-        external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<()> {
-        let CheckExecutionContext {
-            ticket: _,
-            sink,
-            deadline,
-            planned_inputs: _,
-            processes: _,
-        } = target;
-        let workspace = Path::new(&run.workspace);
-        let directory = workspace
-            .join(super::config::relative_path(&context.directory)?)
-            .canonicalize()
-            .context("check working directory is unavailable")?;
-        ensure!(
-            directory.starts_with(workspace.canonicalize()?),
-            "check directory escapes the project"
-        );
-        if matches!(context.selection, CheckSelection::Explicit { .. }) {
-            return Box::pin(self.execute_explicit(
-                run,
-                index,
-                context,
-                &directory,
-                target,
-                cancelled,
-                external_cancelled,
-            ))
-            .await;
-        }
-        let adapter = run
-            .context
-            .snapshot
-            .config
-            .definitions
-            .iter()
-            .find(|definition| definition.id == context.definition_id)
-            .and_then(|definition| match &definition.runner {
-                super::CheckRunner::Adapter(adapter) => Some(adapter.clone()),
-                super::CheckRunner::Command(_) => None,
-            });
-        if let Some(adapter) = adapter {
-            return self
-                .execute_adapter(
-                    run,
-                    index,
-                    context,
-                    &directory,
-                    adapter,
-                    target,
-                    cancelled,
-                    external_cancelled,
-                )
-                .await;
-        }
-        let direct = context.invocation.as_ref().filter(|_| {
-            context
-                .operation
-                .as_ref()
-                .is_some_and(|operation| operation.args.is_some())
-        });
-        let mut command = if let Some(invocation) = direct {
-            let mut command = crate::process::command(&invocation.program, &invocation.args);
-            command.stdin(std::process::Stdio::null());
-            command
-        } else {
-            let executable = run.executable.as_ref().ok_or_else(|| {
-                super::failure::CheckFailure::classified(
-                    CheckState::Blocked,
-                    crate::error::HarnessError::Rejected(
-                        "configured check shell is unavailable".to_owned(),
-                    ),
-                )
-            })?;
-            run.shell
-                .command(executable, &run.commands[index].command, false)?
-        };
-        command
-            .current_dir(&directory)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let deadline = match deadline {
-            Some(deadline) => deadline,
-            None => CheckDeadline::new(self.execution_timeout()?),
-        };
-        deadline.check()?;
-        let mut child = CheckChild::spawn_tracked(
-            command,
-            Some(target.processes.owner.clone()),
-            Some(target.processes.collection),
-        )
-        .map_err(super::failure::CheckFailure::launch)
-        .context("start configured check")?;
-        let mut stdout = child.stdout.take().context("check stdout unavailable")?;
-        let mut stderr = child.stderr.take().context("check stderr unavailable")?;
-        let process_cancelled = Arc::clone(cancelled);
-        let process_external = external_cancelled.cloned();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
-            let cancelled = async {
-                tokio::select! {
-                    _ = process_cancelled.wait(process_external) => {},
-                    _ = stopped => {},
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = cancelled => {
-                    Ok((child.terminate().await?, true))
-                }
-                status = child.wait_with_cleanup_on_root_exit() => Ok((status?, false)),
-            }
-        });
-        let mut process = CheckProcess {
-            worker,
-            stop: Some(stop),
-            collected: false,
-        };
-        let watchdog = forge_check_adapters::CheckWatchdog::new();
-        let result = async {
-            let mut stdout_buffer = [0u8; 8192];
-            let mut stderr_buffer = [0u8; 8192];
-            let mut stdout_done = false;
-            let mut stderr_done = false;
-            let mut status = None;
-            let mut killed = false;
-            let mut publication_deadline = None;
-            while !stdout_done || !stderr_done || status.is_none() {
-                tokio::select! {
-                    result = stdout.read(&mut stdout_buffer), if !stdout_done => {
-                        let bytes = result?; stdout_done = bytes == 0;
-                        if bytes > 0 { watchdog.update(); run.commands[index].live_output.stdout(&stdout_buffer[..bytes], true);
-                            run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stdout_buffer[..bytes]);
-                            publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
-                    },
-                    result = stderr.read(&mut stderr_buffer), if !stderr_done => {
-                        let bytes = result?; stderr_done = bytes == 0;
-                        if bytes > 0 { watchdog.update(); run.commands[index].live_output.stderr(&stderr_buffer[..bytes]);
-                            run.commands[index].output_bytes += bytes as u64; append_preview(&mut run.commands[index].preview, &stderr_buffer[..bytes]);
-                            publication_deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(250)); }
-                    },
-                    result = process.wait(), if status.is_none() => {
-                        let (completed, interrupted) = result?;
-                        status = Some(completed);
-                        killed = interrupted;
-                    },
-                    _ = async {
-                        match publication_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        publication_deadline = None;
-                                    self.update_progress(run, sink)?;
-                    },
-                }
-            }
-            let status = status.context("check process status missing")?;
-            let command = &mut run.commands[index];
-            command.exit_code = status.code();
-            command.state = if killed {
-                CheckState::Interrupted
-            } else if status.success() {
-                CheckState::Passed
-            } else {
-                CheckState::Failed
-            };
-            command.context = context;
-            if !killed && status.success() {
-                command.context.resolved = Some(command.context.selection.clone());
-            }
-            Ok(())
-        };
-        let result = tokio::select! {
-            biased;
-            () = watchdog.expired() => Err(super::failure::CheckFailure::classified(
-                CheckState::Failed, super::adapter::AdapterError::InactivityTimeout,
-            )),
-            result = result => result,
-            () = tokio::time::sleep_until(deadline.instant()) => {
-                let timeout = CommandTimeout(deadline.timeout);
-                Err(if target.deadline.is_some() {
-                    super::failure::CheckFailure::classified(CheckState::Failed, timeout)
-                } else {
-                    timeout.into()
-                })
-            },
-        };
-        if result.is_err() {
-            process.stop().await?;
-        }
-        result
-    }
-
-    /// Run either explicit backend through the same process, output, and progress contract.
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_explicit(
-        &self,
-        run: &mut PreparedCheckRun,
-        index: usize,
         mut command: super::model::CheckCommand,
-        directory: &Path,
         target: CheckExecutionContext<'_>,
         cancelled: &Arc<CheckCancellation>,
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         use super::adapter::{
-            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, CategoryAdapter,
-            RustNextestAdapter, RustNextestOptions, VitestAdapter,
+            AdapterConfig, AdapterContext, AdapterError, AdapterProcesses, AdapterResult,
+            CargoAdapter, RustFormatAdapter, RustNextestAdapter, RustNextestOptions, VitestAdapter,
         };
         use super::explicit::Builtin;
         use super::explicit::execute::{
@@ -2341,6 +1427,8 @@ impl CheckSupervisor {
         let CheckSelection::Explicit { invocation } = &command.selection else {
             crate::error::bail!("explicit execution requires an explicit invocation");
         };
+        let workspace = dunce::canonicalize(&run.workspace)?;
+        let directory = super::explicit::confined(&workspace, &command.directory, false)?;
         let definition = run
             .context
             .snapshot
@@ -2374,40 +1462,42 @@ impl CheckSupervisor {
                 | Builtin::RustClippy
                 | Builtin::RustFormat => {
                     let config = definition.cargo_config(&invocation.select)?;
-                    match forge_check_adapters::build(&config, command.category)? {
-                        CategoryAdapter::Diagnostics(adapter) => {
-                            Box::new(DiagnosticCheck(definition, adapter))
+                    match config {
+                        AdapterConfig::RustBuild(options) => {
+                            Box::new(DiagnosticCheck(definition, CargoAdapter::Build(options)))
                         }
-                        CategoryAdapter::Format(adapter) => {
-                            Box::new(FormatCheck(definition, adapter))
+                        AdapterConfig::RustCheck(options) => {
+                            Box::new(DiagnosticCheck(definition, CargoAdapter::Check(options)))
                         }
-                        CategoryAdapter::Test(_) => {
-                            crate::error::bail!("unexpected test adapter for {}", definition.name())
+                        AdapterConfig::RustClippy(options) => {
+                            Box::new(DiagnosticCheck(definition, CargoAdapter::Clippy(options)))
+                        }
+                        AdapterConfig::RustFormat(options) => {
+                            Box::new(FormatCheck(definition, RustFormatAdapter::new(options)))
+                        }
+                        AdapterConfig::RustNextest(_) | AdapterConfig::Vitest | AdapterConfig::Script(_) => {
+                            crate::error::bail!("unexpected Cargo adapter for {}", definition.name())
                         }
                     }
                 }
             },
         };
         backend.definition().validate_invocation(invocation)?;
-        let deadline = match target.deadline {
-            Some(deadline) => deadline,
-            None => CheckDeadline::new(self.execution_timeout()?),
-        };
+        let deadline = tokio::time::Instant::now() + self.execution_timeout()?;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
         let (setup_sink, mut setup) = tokio::sync::watch::channel(None);
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
-        let processes = AdapterProcesses::new(stopped, deadline.instant())
-            .bind_output(run.commands[index].live_output.clone())
+        let processes = AdapterProcesses::new(stopped, deadline)
+            .bind_output(run.commands[0].live_output.clone())
             .owner_bind(Some(target.processes.owner.clone()))
             .collection_bind(target.processes.collection.clone());
-        let workspace = dunce::canonicalize(&run.workspace)?;
         let context = ExecutionContext {
             ticket: target.ticket,
             executor: self.executor.as_ref(),
             adapter: AdapterContext {
                 workspace: &workspace,
-                directory,
+                directory: &directory,
                 processes: &processes,
                 scratch: scratch.path(),
             },
@@ -2433,7 +1523,7 @@ impl CheckSupervisor {
                     }
                     update = setup.changed() => {
                         if update.is_ok() {
-                            run.commands[index].preview = setup.borrow_and_update().clone().unwrap_or_default();
+                            run.commands[0].preview = setup.borrow_and_update().clone().unwrap_or_default();
                             if let Err(error) = self.update_progress(run, target.sink) {
                                 stop.send_replace(true);
                                 let settled = execution.as_mut().await;
@@ -2449,7 +1539,7 @@ impl CheckSupervisor {
                             let progress = progress.borrow_and_update().clone();
                             processes.watchdog().update();
                             if let Some(progress) = progress
-                                && record_progress(&mut run.commands[index].adapter_progress, progress)
+                                && record_progress(&mut run.commands[0].adapter_progress, progress)
                                 && let Err(error) = self.update_progress(run, target.sink)
                             {
                                 stop.send_replace(true);
@@ -2465,7 +1555,7 @@ impl CheckSupervisor {
             }
         };
         drop(backend);
-        let check = &mut run.commands[index];
+        let check = &mut run.commands[0];
         check.preview = setup.borrow().clone().unwrap_or_default();
         check.adapter_progress = progress.borrow().clone();
         let result = outcome?;
@@ -2546,7 +1636,7 @@ impl CheckSupervisor {
                     check.exit_code = *code;
                 }
                 let error: crate::error::HarnessError = error.into();
-                check.state = super::failure::classify(&error, CheckState::Failed);
+                check.state = CheckState::Failed;
                 check.error = Some(format!("{error:#}"));
             }
         }
@@ -2558,317 +1648,6 @@ impl CheckSupervisor {
         Ok(())
     }
 
-    /// Execute an adapter with the command's cancellation, deadline, and publication ownership.
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_adapter(
-        &self,
-        run: &mut PreparedCheckRun,
-        index: usize,
-        mut context: super::model::CheckCommand,
-        directory: &Path,
-        config: super::adapter::AdapterConfig,
-        target: CheckExecutionContext<'_>,
-        cancelled: &Arc<CheckCancellation>,
-        external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<()> {
-        use super::adapter::{
-            AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
-            CategoryAdapter,
-        };
-        let adapter = forge_check_adapters::build(&config, context.category)?;
-        let deadline = match target.deadline {
-            Some(deadline) => deadline,
-            None => CheckDeadline::new(self.execution_timeout()?),
-        };
-        deadline.check()?;
-        let (stop, receiver) = tokio::sync::watch::channel(false);
-        let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
-        let processes = AdapterProcesses::new(receiver, deadline.instant())
-            .bind_output(run.commands[index].live_output.clone())
-            .owner_bind(Some(target.processes.owner.clone()))
-            .collection_bind(target.processes.collection.clone());
-        let workspace = Path::new(&run.workspace).canonicalize()?;
-        let adapter_context = AdapterContext {
-            workspace: &workspace,
-            directory,
-            processes: &processes,
-            scratch: scratch.path(),
-        };
-        match adapter {
-            CategoryAdapter::Test(adapter) => {
-                let resolved = match &context.selection {
-                    CheckSelection::All => Ok(super::adapter::TestSelection::default()),
-                    CheckSelection::Tests { tests } => Ok(tests.clone()),
-                    CheckSelection::Explicit { invocation } => {
-                        invocation.select.nextest_selection()
-                    }
-                    CheckSelection::Files { .. }
-                    | CheckSelection::Paths { .. }
-                    | CheckSelection::Inputs { .. } => Err(AdapterError::Selection(
-                        "test adapter requires test IDs, affected paths, or all".into(),
-                    )),
-                };
-                let selection = resolved.as_ref().cloned().unwrap_or_default();
-                let mut events = super::adapter::events::TestEventSink::new(
-                    selection.clone(),
-                    &scratch.path().join("cases"),
-                )?;
-                let mut progress = events.progress_subscribe();
-                let outcome = if let Err(error) = resolved {
-                    Err(error)
-                } else {
-                    let operation = adapter.run(&adapter_context, &selection, &mut events);
-                    let operation = processes.watchdog().supervise(operation, &stop);
-                    tokio::pin!(operation);
-                    let mut interrupted = false;
-                    loop {
-                        tokio::select! {
-                            result = &mut operation => break result,
-                            _ = cancelled.wait(external_cancelled.cloned()), if !interrupted => {
-                                interrupted = true;
-                                stop.send_replace(true);
-                            }
-                            changed = progress.changed() => {
-                                if changed.is_ok() {
-                                    let progress = progress.borrow_and_update().clone();
-                                    processes.watchdog().update();
-                                    if record_progress(&mut run.commands[index].adapter_progress, AdapterProgress::Tests(progress))
-                                        && let Err(error) = self.update_progress(run, target.sink)
-                                    {
-                                        stop.send_replace(true);
-                                        let settled = operation.as_mut().await;
-                                        return Err(match settled {
-                                            Err(secondary) => error.with_secondary(crate::HarnessError::from(secondary)),
-                                            Ok(_) => error,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                let interrupted = matches!(outcome, Err(AdapterError::Cancelled));
-                let exit = match outcome {
-                    Ok(exit) => Some(exit),
-                    Err(error) => {
-                        events.failure(&error);
-                        None
-                    }
-                };
-                run.commands[index].adapter_progress =
-                    Some(super::adapter::AdapterProgress::Tests(events.progress()));
-                let result = events.finish(exit, interrupted);
-                run.commands[index].state = result.state();
-                run.commands[index].exit_code = result.exit;
-                run.commands[index].error = result
-                    .protocol_error
-                    .clone()
-                    .or_else(|| result.error.clone())
-                    .or_else(|| {
-                        (!result.not_found.is_empty())
-                            .then(|| "requested test items were not found".into())
-                    })
-                    .or_else(|| {
-                        (result.cases.is_empty()).then(|| "the selection matched no tests".into())
-                    });
-                if run.commands[index].state == CheckState::Passed {
-                    context.resolved = Some(CheckSelection::Tests { tests: selection });
-                }
-                run.commands[index].context = context;
-                run.commands[index].result = Some(super::adapter::AdapterResult::Tests(result));
-            }
-            CategoryAdapter::Diagnostics(adapter) => {
-                let mut selection = match &context.selection {
-                    CheckSelection::All => super::adapter::PathSelection::default(),
-                    CheckSelection::Files { files } => super::adapter::PathSelection {
-                        paths: files.clone(),
-                    },
-                    CheckSelection::Paths { paths } => paths.clone(),
-                    CheckSelection::Tests { .. }
-                    | CheckSelection::Inputs { .. }
-                    | CheckSelection::Explicit { .. } => {
-                        crate::error::bail!("diagnostic adapter requires paths or all")
-                    }
-                };
-                selection.normalize()?;
-                let mut events = super::adapter::events::DiagnosticSink::new(
-                    adapter.category(),
-                    selection.clone(),
-                )?;
-                let mut progress = events.progress_subscribe();
-                let outcome = {
-                    let operation = async {
-                        match context.purpose {
-                            super::CheckPurpose::Verify => {
-                                adapter.run(&adapter_context, &selection, &mut events).await
-                            }
-                            super::CheckPurpose::Prepare => {
-                                adapter.fix(&adapter_context, &selection, &mut events).await
-                            }
-                        }
-                    };
-                    let operation = processes.watchdog().supervise(operation, &stop);
-                    tokio::pin!(operation);
-                    let mut interrupted = false;
-                    loop {
-                        tokio::select! {
-                            result = &mut operation => break result,
-                            _ = cancelled.wait(external_cancelled.cloned()), if !interrupted => {
-                                interrupted = true;
-                                stop.send_replace(true);
-                            }
-                            changed = progress.changed() => {
-                                if changed.is_ok() {
-                                    let progress = AdapterProgress::Diagnostics(progress.borrow_and_update().clone());
-                                    processes.watchdog().update();
-                                    if record_progress(&mut run.commands[index].adapter_progress, progress)
-                                        && let Err(error) = self.update_progress(run, target.sink)
-                                    {
-                                        stop.send_replace(true);
-                                        let settled = operation.as_mut().await;
-                                        return Err(match settled {
-                                            Err(secondary) => error.with_secondary(secondary),
-                                            Ok(_) => error,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                let (progress, result) =
-                    super::explicit::execute::finish_diagnostics(events, &outcome);
-                run.commands[index].adapter_progress = Some(progress);
-                run.commands[index].state = result.state();
-                run.commands[index].exit_code = result.exit;
-                run.commands[index].error = result
-                    .protocol_error
-                    .clone()
-                    .or_else(|| result.error.clone())
-                    .or_else(|| {
-                        result.unsupported.then(|| match context.purpose {
-                            super::CheckPurpose::Prepare => {
-                                "this check's adapter has no fix operation".into()
-                            }
-                            super::CheckPurpose::Verify => {
-                                "this check's adapter does not support the requested operation"
-                                    .into()
-                            }
-                        })
-                    });
-                if run.commands[index].state == CheckState::Passed {
-                    context.resolved = Some(CheckSelection::Paths { paths: selection });
-                }
-                run.commands[index].context = context;
-                run.commands[index].result = Some(AdapterResult::Diagnostics(result));
-            }
-            CategoryAdapter::Format(adapter) => {
-                let mut selection = match &context.selection {
-                    CheckSelection::All => super::adapter::PathSelection::default(),
-                    CheckSelection::Files { files } => super::adapter::PathSelection {
-                        paths: files.clone(),
-                    },
-                    CheckSelection::Paths { paths } => paths.clone(),
-                    CheckSelection::Tests { .. }
-                    | CheckSelection::Inputs { .. }
-                    | CheckSelection::Explicit { .. } => {
-                        crate::error::bail!("format adapter requires paths or all")
-                    }
-                };
-                selection.normalize()?;
-                let mut events = super::adapter::events::FormatSink::new(
-                    match context.purpose {
-                        super::CheckPurpose::Verify => {
-                            super::adapter::events::FormatOperation::Check
-                        }
-                        super::CheckPurpose::Prepare => {
-                            super::adapter::events::FormatOperation::Apply
-                        }
-                    },
-                    selection.clone(),
-                )?;
-                let mut progress = events.progress_subscribe();
-                let outcome = {
-                    let operation = async {
-                        match context.purpose {
-                            super::CheckPurpose::Verify => {
-                                adapter
-                                    .check(&adapter_context, &selection, &mut events)
-                                    .await
-                            }
-                            super::CheckPurpose::Prepare => {
-                                adapter
-                                    .apply(&adapter_context, &selection, &mut events)
-                                    .await
-                            }
-                        }
-                    };
-                    let operation = processes.watchdog().supervise(operation, &stop);
-                    tokio::pin!(operation);
-                    let mut interrupted = false;
-                    loop {
-                        tokio::select! {
-                            result = &mut operation => break result,
-                            _ = cancelled.wait(external_cancelled.cloned()), if !interrupted => {
-                                interrupted = true;
-                                stop.send_replace(true);
-                            }
-                            changed = progress.changed() => {
-                                if changed.is_ok() {
-                                    run.commands[index].adapter_progress = Some(AdapterProgress::Format(progress.borrow_and_update().clone()));
-                                    processes.watchdog().update();
-                                    if let Err(error) = self.update_progress(run, target.sink) {
-                                        stop.send_replace(true);
-                                        let settled = operation.as_mut().await;
-                                        return Err(match settled {
-                                            Err(secondary) => error.with_secondary(secondary),
-                                            Ok(_) => error,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                let interrupted = matches!(outcome, Err(AdapterError::Cancelled));
-                let exit = match outcome {
-                    Ok(exit) => Some(exit),
-                    Err(error) => {
-                        events.failure(&error);
-                        None
-                    }
-                };
-                run.commands[index].adapter_progress =
-                    Some(AdapterProgress::Format(events.progress()));
-                let result = events.finish(exit, interrupted);
-                run.commands[index].state = result.state();
-                run.commands[index].exit_code = result.exit;
-                run.commands[index].error = result
-                    .protocol_error
-                    .clone()
-                    .or_else(|| result.error.clone())
-                    .or_else(|| {
-                        result.unsupported.then(|| match context.purpose {
-                            super::CheckPurpose::Prepare => {
-                                "this check's adapter has no fix operation".into()
-                            }
-                            super::CheckPurpose::Verify => {
-                                "this check's adapter does not support the requested operation"
-                                    .into()
-                            }
-                        })
-                    });
-                if run.commands[index].state == CheckState::Passed {
-                    context.resolved = Some(CheckSelection::Paths { paths: selection });
-                }
-                run.commands[index].context = context;
-                run.commands[index].result = Some(AdapterResult::Format(result));
-            }
-        }
-        Ok(())
-    }
-
-    /// Persists a completed external update before publishing its live state.
     pub(crate) async fn publish(
         &self,
         run: &CheckRun,
@@ -3089,58 +1868,8 @@ impl CheckSupervisor {
         external_cancelled: tokio::sync::watch::Receiver<bool>,
         ticket: Option<super::serial_group::Ticket>,
     ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
-        self.admit_and_launch(run, sink, Some(external_cancelled), None, None, ticket)
-    }
-
-    async fn launch(
-        self: &Arc<Self>,
-        run: PreparedCheckRun,
-        sink: Option<SessionUpdateSink>,
-        external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
-        admission: Option<crate::session::receipts::ExecutionPermit>,
-        deadline: Option<CheckDeadline>,
-    ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let ticket =
-            super::serial_group::Ticket::register(Path::new(&run.workspace), &run, wake.clone());
-        if let Some(ticket) = &ticket {
-            let mut cancellation = external_cancelled.clone();
-            while !ticket.ready() {
-                tokio::select! {
-                    _ = wake.notified() => {}
-                    _ = async {
-                        if let Some(receiver) = &mut cancellation
-                            && receiver.wait_for(|value| *value).await.is_ok()
-                        {
-                            return;
-                        }
-                        std::future::pending::<()>().await;
-                    } => crate::error::bail!("check cancelled while queued"),
-                    _ = async {
-                        if let Some(limit) = deadline {
-                            tokio::time::sleep_until(limit.instant()).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => deadline.expect("deadline elapsed").check()?,
-                }
-            }
-        }
-        let run = self.resolve(run).await?;
-        self.admit_and_launch(run, sink, external_cancelled, admission, deadline, ticket)
-    }
-
-    fn admit_and_launch(
-        self: &Arc<Self>,
-        run: PreparedCheckRun,
-        sink: Option<SessionUpdateSink>,
-        external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
-        admission: Option<crate::session::receipts::ExecutionPermit>,
-        deadline: Option<CheckDeadline>,
-        ticket: Option<super::serial_group::Ticket>,
-    ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
         std::fs::create_dir_all(self.root.join(&run.id))?;
-        let admitted = self.admit(run, admission, deadline)?;
+        let admitted = self.admit(run)?;
         let id = admitted.run.id.clone();
         if let Err(error) = self.update(&admitted.initial, sink.as_ref()) {
             let cleanup = self
@@ -3165,7 +1894,7 @@ impl CheckSupervisor {
         state.task.retain(|_, task| !task.is_finished());
         let work = async move {
             let mut result = supervisor
-                .run_admitted(admitted, ticket, sink, external_cancelled)
+                .run_admitted(admitted, ticket, sink, Some(external_cancelled))
                 .await;
             match supervisor.state.lock() {
                 Ok(mut state) => {
@@ -3275,25 +2004,6 @@ fn record_progress(
     true
 }
 
-fn append_preview(preview: &mut String, bytes: &[u8]) {
-    preview.push_str(&String::from_utf8_lossy(bytes));
-    let start = preview
-        .match_indices('\n')
-        .rev()
-        .nth(4)
-        .map_or(0, |(index, _)| index + 1);
-    if start > 0 {
-        preview.drain(..start);
-    }
-    if preview.len() > 8192 {
-        let mut start = preview.len() - 8192;
-        while !preview.is_char_boundary(start) {
-            start += 1;
-        }
-        preview.drain(..start);
-    }
-}
-
 pub(crate) use forge_exchange::checks::now_ms;
 
 // Public supervisor runs launch real commands, so exercise progress publication in isolation.
@@ -3336,29 +2046,15 @@ pub(crate) mod test_support {
         scope: &crate::session::provider::InvocationScope,
         run_id: &str,
     ) -> Result<impl FnOnce() -> Result<()> + use<>> {
-        let snapshot = ConfigSnapshot {
-            digest: "held-tool-check".into(),
-            config: super::super::CheckConfig {
-                version: 1,
-                definitions: Vec::new(),
-            },
-            helper_digest: BTreeMap::new(),
-            explicit: None,
-        };
-        let mut run = runner.prepare_plan(
-            snapshot,
-            CheckAdmission {
-                owner: crate::session::updates::TimelineOwner::exchange(exchange),
-                request: RunRequest::default(),
-                overrides: BTreeMap::new(),
-                task_overrides: Default::default(),
-                inventory: super::super::ChangeInventory::Untracked,
-                shell: crate::session::CheckShell::System,
-                trigger: "Held tool check".into(),
-                task_id: None,
-                revision: 0,
-            },
+        let mut run = runner.new_run(
+            &runner.workspace,
+            crate::session::updates::TimelineOwner::exchange(exchange),
+            ConfigSnapshot::in_memory(&[])?,
+            None,
+            crate::session::CheckShell::System,
+            "Held tool check".into(),
         )?;
+
         run.id = run_id.to_owned();
         let receipt = super::super::owner::admitted_receipt(scope, run_id)?;
         let cancellation = runner.queue_tool(&run, &receipt)?;
@@ -3370,7 +2066,6 @@ pub(crate) mod test_support {
                 &runner.root.join(&result.id).join("record.json"),
                 &result,
                 &cancellation,
-                true,
             )?;
             runner.update(&Arc::new(result), None)
         })

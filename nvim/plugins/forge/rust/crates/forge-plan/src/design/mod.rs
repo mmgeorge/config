@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use super::design_document::DesignDocument;
-use crate::error::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::syntax::DeclarationOverview;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,11 +38,6 @@ enum CheckSelection {
     },
 }
 
-/// Read a captured source or establish that a patch destination is free.
-pub trait DesignSources {
-    fn source(&self, path: &str) -> Result<Option<String>>;
-    fn vacant(&self, path: &str) -> bool;
-}
 /// Identify captured workspace evidence that submission can refresh before a retry.
 #[derive(Debug, thiserror::Error)]
 #[error("{}: {origin} changed since extraction.", paths.join(", "))]
@@ -95,8 +90,8 @@ impl PlanSourceDrift {
 pub struct DeclarationFile {
     pub text: String,
     pub source_digest: String,
-    /// Holds the text `plan_read` shows for this baseline: its declarations with the captured
-    /// function sections. A proposed file whose text equals it proposes no change.
+    /// Captured declarations and function sections used to seed the editable file. A proposal
+    /// with the same text leaves this baseline unchanged.
     pub editable_text: String,
 }
 
@@ -122,23 +117,6 @@ impl DeclarationFile {
 pub struct DesignFileInventory<'a> {
     paths: BTreeSet<&'a String>,
     changed_paths: Vec<String>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum InspectionSide {
-    Workspace,
-    Baseline,
-    Proposed,
-}
-
-#[derive(serde::Serialize)]
-pub struct FileInspection {
-    path: String,
-    side: InspectionSide,
-    text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_digest: Option<String>,
 }
 
 #[cfg(test)]
@@ -424,7 +402,7 @@ impl DeclarationDesign {
         self,
         workspace: &Path,
         title: &str,
-        sources: &impl DesignSources,
+        read_source: impl Fn(&str) -> Result<Option<String>>,
         load: impl FnOnce() -> Result<forge_checks::ConfigSnapshot>,
     ) -> Result<ValidatedDesign> {
         self.validate()?;
@@ -491,7 +469,7 @@ impl DeclarationDesign {
                     .to_string_lossy()
                     .replace('\\', "/");
                 if !design.cargo_lock.contains_key(&lock)
-                    && let Some(text) = sources.source(&lock)?
+                    && let Some(text) = read_source(&lock)?
                 {
                     toml::from_str::<toml::Value>(&text)
                         .with_context(|| format!("parse {lock}"))?;
@@ -651,19 +629,6 @@ impl DeclarationDesign {
             && self.check_preview_source == self.check_preview_fingerprint()?)
     }
 
-    /// Capture one workspace file's baseline without changing the saved design.
-    pub fn source(
-        &self,
-        workspace: &impl DesignSources,
-        path: &str,
-    ) -> Result<(DeclarationFile, Vec<super::FunctionBody>)> {
-        validate_path(path)?;
-        let source = workspace
-            .source(path)?
-            .with_context(|| format!("declaration file does not exist: {path}"))?;
-        self.capture_baseline(path, &source)
-    }
-
     /// Extract one file's baseline declarations from its source text.
     ///
     /// Planning-time capture and Resolve-phase recapture from an execution checkpoint both use
@@ -685,26 +650,6 @@ impl DeclarationDesign {
         let source_digest = super::digest(source.as_bytes());
         let text = super::analysis::formatted(path, source, line_width)?;
         DeclarationFile::new(path, text, source_digest, &[])
-    }
-
-    /// Inspect one uncaptured workspace file without changing the saved design.
-    /// Captured, deleted, and moved paths always use the immutable plan snapshot.
-    pub fn inspect(
-        &self,
-        workspace: &impl DesignSources,
-        path: &str,
-        baseline: bool,
-    ) -> Result<FileInspection> {
-        if !self.baseline.contains_key(path) && !self.proposed_source.contains_key(path) {
-            let (file, _) = self.source(workspace, path)?;
-            return Ok(FileInspection {
-                path: path.into(),
-                side: InspectionSide::Workspace,
-                text: file.editable_text,
-                source_digest: Some(file.source_digest),
-            });
-        }
-        self.read(path, baseline)
     }
 
     /// Validate every proposed overview before exposing a persisted revision.
@@ -977,297 +922,6 @@ impl DeclarationDesign {
             changed_paths: self.changed_paths(),
         }
     }
-
-    /// Read one captured file's baseline or proposed text as `plan_read` shows it.
-    pub fn read(&self, path: &str, baseline: bool) -> Result<FileInspection> {
-        validate_path(path)?;
-        let text = if baseline {
-            self.baseline.get(path).map(|file| &file.editable_text)
-        } else {
-            self.proposed_source.get(path)
-        }
-        .with_context(|| format!("declaration file does not exist: {path}"))?;
-        Ok(FileInspection {
-            path: path.into(),
-            side: if baseline {
-                InspectionSide::Baseline
-            } else {
-                InspectionSide::Proposed
-            },
-            text: text.clone(),
-            source_digest: None,
-        })
-    }
-
-    /// Withdraw every proposal for one project file, including a move, so it reads from the
-    /// workspace again.
-    fn revert_file(&mut self, path: &str) -> Result<()> {
-        validate_path(path)?;
-        let original = self
-            .moved
-            .iter()
-            .find(|(_, to)| to.as_str() == path)
-            .map(|(from, _)| from.clone())
-            .unwrap_or_else(|| path.into());
-        ensure!(
-            self.baseline.contains_key(&original) || self.proposed_source.contains_key(path),
-            "{path}: the plan proposes no change to this file"
-        );
-        if let Some(destination) = self.moved.remove(&original) {
-            self.proposed_source.remove(&destination);
-        }
-        self.baseline.remove(&original);
-        self.baseline_calls.remove(&original);
-        self.proposed_source.remove(&original);
-        Ok(())
-    }
-
-    /// Apply a familiar multi-file patch atomically to virtual proposed files and plan artifacts.
-    ///
-    /// Artifact text is stored as written; `plan_submit` reports its problems. The overview
-    /// artifact carries the plan title, so the patch receives the current title and returns the
-    /// title its `# Title` line leaves.
-    pub fn patch(
-        &self,
-        workspace: &impl DesignSources,
-        source_digests: &BTreeMap<String, String>,
-        patch: &str,
-        title: &str,
-    ) -> Result<(Self, String)> {
-        use super::design_artifact::{self, PlanArtifact};
-        let lines = patch.lines().collect::<Vec<_>>();
-        ensure!(
-            lines.first() == Some(&"*** Begin Patch") && lines.last() == Some(&"*** End Patch"),
-            "patch must start with *** Begin Patch and end with *** End Patch"
-        );
-        let mut candidate = self.clone();
-        let mut title = title.to_owned();
-        candidate.parsed = None;
-        let mut position = 1;
-        let mut edited = BTreeSet::new();
-        let body_end = |position: usize| {
-            let mut end = position;
-            while end < lines.len() - 1
-                && (!lines[end].starts_with("*** ") || lines[end] == "*** End of File")
-            {
-                end += 1;
-            }
-            end
-        };
-        while position < lines.len() - 1 {
-            let operation = lines[position];
-            position += 1;
-            let (kind, path) = operation
-                .strip_prefix("*** Add File: ")
-                .map(|path| ("add", path))
-                .or_else(|| {
-                    operation
-                        .strip_prefix("*** Update File: ")
-                        .map(|path| ("update", path))
-                })
-                .or_else(|| {
-                    operation
-                        .strip_prefix("*** Delete File: ")
-                        .map(|path| ("delete", path))
-                })
-                .or_else(|| {
-                    operation
-                        .strip_prefix("*** Revert File: ")
-                        .map(|path| ("revert", path))
-                })
-                .context("expected Add File, Update File, Delete File, or Revert File header")?;
-            if let Some(artifact) = PlanArtifact::from_path(path)? {
-                ensure!(
-                    artifact.authored(),
-                    "{path} is read-only; Harness generates it from execution state"
-                );
-                // An artifact has no baseline or move bookkeeping, so its operations compose in
-                // patch order: Delete then Add replaces it, and repeated Update chunks stack.
-                edited.insert(path.to_owned());
-                ensure!(
-                    !lines[position].starts_with("*** Move to: "),
-                    "{path} cannot be moved"
-                );
-                let end = body_end(position);
-                let body = &lines[position..end];
-                position = end;
-                match kind {
-                    "delete" => {
-                        ensure!(body.is_empty(), "Delete File must have no patch body");
-                        // Empty text stays a draft; plan_submit reports any section it requires.
-                        design_artifact::store_authored(
-                            artifact,
-                            String::new(),
-                            &mut title,
-                            &mut candidate,
-                        )?;
-                    }
-                    "revert" => {
-                        ensure!(body.is_empty(), "Revert File must have no patch body");
-                        design_artifact::revert_authored(artifact, &mut candidate);
-                    }
-                    _ => {
-                        let patched = if kind == "add" {
-                            added_text(body)?
-                        } else {
-                            let original =
-                                design_artifact::authored_text(artifact, &title, &candidate)?;
-                            patch_file(path, &original, body)?
-                        };
-                        design_artifact::store_authored(
-                            artifact,
-                            patched,
-                            &mut title,
-                            &mut candidate,
-                        )?;
-                    }
-                }
-                continue;
-            }
-            if kind == "revert" {
-                ensure!(
-                    edited.insert(path.to_owned()),
-                    "file appears more than once in patch: {path}"
-                );
-                let end = body_end(position);
-                ensure!(end == position, "Revert File must have no patch body");
-                candidate.revert_file(path)?;
-                continue;
-            }
-            validate_path(path)?;
-            if !candidate.proposed_source.contains_key(path)
-                && !candidate.baseline.contains_key(path)
-            {
-                if kind == "add" {
-                    ensure!(
-                        workspace.vacant(path),
-                        "{path}: Add File destination already exists or cannot be inspected"
-                    );
-                } else {
-                    let (file, calls) = candidate.source(workspace, path)?;
-                    if let Some(expected) = source_digests.get(path) {
-                        ensure!(
-                            *expected == file.source_digest,
-                            "{path}: workspace changed since inspection. Read the declaration file again."
-                        );
-                    }
-                    candidate
-                        .proposed_source
-                        .insert(path.into(), file.editable_text.clone());
-                    if !calls.is_empty() {
-                        candidate.baseline_calls.insert(path.into(), calls);
-                    }
-                    candidate.baseline.insert(path.into(), file);
-                }
-            }
-            ensure!(
-                edited.insert(path.to_owned()),
-                "file appears more than once in patch: {path}"
-            );
-            let mut destination = path;
-            if position < lines.len()
-                && let Some(to) = lines[position].strip_prefix("*** Move to: ")
-            {
-                ensure!(kind == "update", "Move to requires Update File");
-                ensure!(
-                    PlanArtifact::from_path(to)?.is_none(),
-                    "a project file cannot move into a plan artifact path: {to}"
-                );
-                validate_path(to)?;
-                if !candidate.baseline.contains_key(to) {
-                    ensure!(
-                        workspace.vacant(to),
-                        "{to}: move destination already exists or cannot be inspected"
-                    );
-                }
-                ensure!(
-                    to != path
-                        && !candidate.proposed_source.contains_key(to)
-                        && (!candidate.baseline.contains_key(to)
-                            || candidate
-                                .moved
-                                .get(to)
-                                .is_some_and(|current| current == path))
-                        && edited.insert(to.to_owned()),
-                    "move destination already exists or is edited twice: {to}"
-                );
-                destination = to;
-                position += 1;
-            }
-            let start = position;
-            position = body_end(position);
-            let body = &lines[start..position];
-            match kind {
-                "delete" => {
-                    ensure!(body.is_empty(), "Delete File must have no patch body");
-                    ensure!(
-                        candidate.proposed_source.remove(path).is_some(),
-                        "cannot delete absent declaration file: {path}"
-                    );
-                    candidate.moved.retain(|_, to| to != path);
-                }
-                "add" => {
-                    ensure!(
-                        !candidate.proposed_source.contains_key(path),
-                        "cannot add existing declaration file: {path}"
-                    );
-                    let text = added_text(body)?;
-                    validate_configuration_text(path, &text)?;
-                    candidate.proposed_source.insert(path.into(), text);
-                }
-                _ => {
-                    let original = candidate.proposed_source.remove(path).with_context(|| {
-                        format!("cannot update absent declaration file: {path}")
-                    })?;
-                    let text = patch_file(path, &original, body)?;
-                    validate_configuration_text(destination, &text)?;
-                    candidate.proposed_source.insert(destination.into(), text);
-                    if destination != path {
-                        let original = candidate
-                            .moved
-                            .iter()
-                            .find(|(_, to)| to.as_str() == path)
-                            .map(|(from, _)| from.clone())
-                            .unwrap_or_else(|| path.into());
-                        if candidate.baseline.contains_key(&original) {
-                            if destination == original {
-                                candidate.moved.remove(&original);
-                            } else {
-                                candidate.moved.insert(original, destination.into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ensure!(!edited.is_empty(), "patch has no file operations");
-        candidate.validate()?;
-        if candidate.proposed_source == self.proposed_source
-            && candidate.baseline == self.baseline
-            && candidate.baseline_calls == self.baseline_calls
-            && candidate.document == self.document
-            && candidate.artifact_text == self.artifact_text
-            && candidate.moved == self.moved
-        {
-            candidate.parsed = self.parsed.clone();
-        }
-        Ok((candidate, title))
-    }
-}
-
-/// Report whether `path` holds configuration, whose complete contents are parsed on every edit.
-fn is_configuration(path: &str) -> bool {
-    forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some()
-}
-
-/// Reject configuration text that does not parse, so an invalid value never reaches the plan.
-///
-/// Source files are stored as written; `plan_submit` reports their structure problems.
-fn validate_configuration_text(path: &str, text: &str) -> Result<()> {
-    if is_configuration(path) {
-        super::analysis::validated(path, text)?;
-    }
-    Ok(())
 }
 
 /// Check that captured or parsed function metadata belongs to exactly the callables of `text`.
@@ -1279,31 +933,6 @@ fn validate_calls(path: &str, text: &str, calls: &[super::FunctionBody]) -> Resu
         "call metadata has an absent or ambiguous callable: {path}"
     );
     Ok(())
-}
-
-/// Collect the text of an Add File body, whose every line starts with `+`.
-fn added_text(body: &[&str]) -> Result<String> {
-    let mut text = String::new();
-    for line in body {
-        text.push_str(
-            line.strip_prefix('+')
-                .context("Add File lines must start with +")?,
-        );
-        text.push('\n');
-    }
-    Ok(text)
-}
-
-/// Carries an optimistic patch against proposed project files and plan artifacts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct DesignPatchRequest {
-    pub plan_id: String,
-    pub expected_version: u64,
-    pub patch: String,
-    /// Checks inspected workspace identities when their baselines are first captured.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub source_digests: BTreeMap<String, String>,
 }
 
 pub fn validate_path(path: &str) -> Result<()> {
@@ -1334,233 +963,15 @@ pub fn validate_relative_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Apply context chunks to `original`, the text `plan_read` shows for `path`.
-///
-/// A chunk applies where its removed and context lines match exactly. Failing that, it applies
-/// at the one place where every nonblank line matches after shifting the whole chunk by the same
-/// number of spaces, and its added lines shift with it. A uniform shift keeps relative nesting,
-/// such as an Algorithm statement inside its loop, so a chunk copied at the wrong base indent
-/// still lands with the structure its author wrote. A mismatch names the first chunk line the
-/// file lacks.
-fn patch_file(path: &str, original: &str, patch: &[&str]) -> Result<String> {
-    let mut text = original.lines().map(str::to_owned).collect::<Vec<_>>();
-    let mut position = 0;
-    let mut search_start = 0;
-    let mut chunk = 0;
-    while position < patch.len() {
-        chunk += 1;
-        let header = patch[position];
-        ensure!(
-            header == "@@" || header.starts_with("@@ "),
-            "update chunk must start with @@"
-        );
-        if let Some(context) = header
-            .strip_prefix("@@ ")
-            .filter(|context| !context.is_empty())
-        {
-            search_start = text
-                .iter()
-                .enumerate()
-                .skip(search_start)
-                .find(|(_, line)| line.as_str() == context)
-                .map(|(index, _)| index + 1)
-                .with_context(|| format!("patch context was not found: {context}"))?;
-        }
-        position += 1;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        while position < patch.len()
-            && !patch[position].starts_with("@@")
-            && patch[position] != "*** End of File"
-        {
-            let line = patch[position];
-            match line.as_bytes().first() {
-                Some(b' ') => {
-                    before.push(line[1..].to_owned());
-                    after.push(line[1..].to_owned());
-                }
-                Some(b'-') => before.push(line[1..].to_owned()),
-                Some(b'+') => after.push(line[1..].to_owned()),
-                _ => crate::error::bail!("patch line must start with space, +, or -"),
-            }
-            position += 1;
-        }
-        let at_end = position < patch.len() && patch[position] == "*** End of File";
-        if at_end {
-            position += 1;
-        }
-        let candidates = search_start..=text.len().saturating_sub(before.len());
-        let fits_end = |index: usize| !at_end || index + before.len() == text.len();
-        let (index, after) = if before.is_empty() {
-            (text.len(), after)
-        } else if let Some(index) = candidates.clone().find(|index| {
-            text.get(*index..*index + before.len()) == Some(before.as_slice()) && fits_end(*index)
-        }) {
-            (index, after)
-        } else {
-            let shifted = candidates
-                .filter(|index| index + before.len() <= text.len() && fits_end(*index))
-                .filter_map(|index| {
-                    indentation_shift(&before, &text[index..index + before.len()])
-                        .map(|shift| (index, shift))
-                })
-                .collect::<Vec<_>>();
-            let [(index, shift)] = shifted.as_slice() else {
-                bail!(
-                    "{}",
-                    context_mismatch(path, chunk, &text, search_start, &before)
-                );
-            };
-            let after = after
-                .iter()
-                .map(|line| {
-                    shift_indentation(line, *shift).with_context(|| {
-                        format!(
-                            "{path}: chunk {chunk} matches {} columns {}, but added line `{line}` has too little indentation to move with it",
-                            shift.unsigned_abs(),
-                            if *shift > 0 { "deeper" } else { "shallower" }
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            (*index, after)
-        };
-        search_start = index + after.len();
-        text.splice(index..index + before.len(), after);
-    }
-    Ok(if text.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", text.join("\n"))
-    })
-}
-
-fn leading_spaces(line: &str) -> usize {
-    line.len() - line.trim_start_matches(' ').len()
-}
-
-/// Move `line` by `shift` columns of spaces, leaving blank lines blank.
-fn shift_indentation(line: &str, shift: isize) -> Option<String> {
-    if line.trim().is_empty() {
-        return Some(line.to_owned());
-    }
-    if shift >= 0 {
-        return Some(format!("{}{line}", " ".repeat(shift.unsigned_abs())));
-    }
-    let removed = shift.unsigned_abs();
-    (leading_spaces(line) >= removed).then(|| line[removed..].to_owned())
-}
-
-/// Return the nonzero space shift that makes every chunk line equal its target, if one exists.
-fn indentation_shift(chunk: &[String], target: &[String]) -> Option<isize> {
-    let (first, anchor) = chunk
-        .iter()
-        .zip(target)
-        .find(|(line, _)| !line.trim().is_empty())?;
-    let shift = leading_spaces(anchor) as isize - leading_spaces(first) as isize;
-    (shift != 0
-        && chunk.iter().zip(target).all(|(line, target)| {
-            if line.trim().is_empty() {
-                target.trim().is_empty()
-            } else {
-                shift_indentation(line, shift).as_deref() == Some(target.as_str())
-            }
-        }))
-    .then_some(shift)
-}
-
-/// Describe why a chunk matched nowhere: the first chunk line that does not continue the lines
-/// before it, and where the file holds that text at another indentation.
-fn context_mismatch(
-    path: &str,
-    chunk: usize,
-    text: &[String],
-    search_start: usize,
-    before: &[String],
-) -> String {
-    let matches_prefix = |length: usize| {
-        (search_start..=text.len().saturating_sub(length))
-            .any(|index| text.get(index..index + length) == Some(&before[..length]))
-    };
-    let missing = (1..=before.len())
-        .find(|length| !matches_prefix(*length))
-        .unwrap_or(before.len())
-        - 1;
-    let line = &before[missing];
-    let mut message = if missing == 0 {
-        format!(
-            "{path}: chunk {chunk} does not match: its first line `{line}` is not in the file{}",
-            if search_start > 0 {
-                " after the previous chunk"
-            } else {
-                ""
-            }
-        )
-    } else {
-        format!(
-            "{path}: chunk {chunk} does not match: its line {} `{line}` does not follow the line before it in the file",
-            missing + 1
-        )
-    };
-    if let Some(row) = text.iter().position(|candidate| {
-        candidate != line && candidate.trim() == line.trim() && !line.trim().is_empty()
-    }) {
-        message.push_str(&format!(
-            "; file line {} holds that text with {} leading spaces instead of {}",
-            row + 1,
-            leading_spaces(&text[row]),
-            leading_spaces(line)
-        ));
-    }
-    message.push_str(". Read the file again and copy context lines exactly.");
-    message
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const GAME: &str = "/// Help once.\nfn helper() {}\n/// Run the helper.\nfn run() {\n    helper();\n}\n/// Walk with the helper.\nfn walk() {\n    helper();\n}\n";
 
-    impl DesignSources for tempfile::TempDir {
-        fn source(&self, path: &str) -> Result<Option<String>> {
-            Ok(Some(std::fs::read_to_string(self.path().join(path))?))
-        }
-        fn vacant(&self, path: &str) -> bool {
-            !self.path().join(path).exists()
-        }
-    }
-    fn workspace() -> tempfile::TempDir {
-        let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("Game.rs"), GAME).unwrap();
-        workspace
-    }
-
-    fn patched(
-        design: &DeclarationDesign,
-        workspace: &tempfile::TempDir,
-        patch: &str,
-    ) -> DeclarationDesign {
-        design
-            .patch(workspace, &BTreeMap::new(), patch, "Rounds")
-            .unwrap()
-            .0
-    }
-
-    /// Capture `Game.rs` without changing its text.
-    fn captured(workspace: &tempfile::TempDir) -> DeclarationDesign {
-        let design = DeclarationDesign::default();
-        patched(
-            &design,
-            workspace,
-            "*** Begin Patch\n*** Update File: Game.rs\n@@\n-fn helper();\n+fn helper();\n*** End Patch",
-        )
-    }
-
     #[test]
     fn capture_preserves_the_baseline_and_accepts_only_authored_behaviors() {
-        let workspace = workspace();
-        let design = captured(&workspace);
+        let design = captured();
         assert!(design.changed_paths().is_empty());
         assert_eq!(
             design.proposed_source["Game.rs"],
@@ -1571,10 +982,11 @@ mod tests {
         assert_eq!(parsed.proposed["Game.rs"], design.baseline["Game.rs"].text);
         assert!(!parsed.proposed_calls.contains_key("Game.rs"));
         assert!(!design.baseline_calls.contains_key("Game.rs"));
-        let changed = patched(
-            &design,
-            &workspace,
-            "*** Begin Patch\n*** Update File: Game.rs\n@@\n fn run();\n+Change\n+  # repeat the helper\n+    helper()\n+  + helper()\n*** End Patch",
+        let mut changed = design.clone();
+        let text = changed.proposed_source.get_mut("Game.rs").unwrap();
+        *text = text.replace(
+            "fn run();\n",
+            "fn run();\nChange\n  # repeat the helper\n    helper()\n  + helper()\n",
         );
         let (parsed, diagnostic) = changed.derive_parsed().unwrap();
         assert!(diagnostic.is_empty());
@@ -1586,11 +998,9 @@ mod tests {
             run.behavior,
             Some(super::super::FunctionBehavior::Change(_))
         ));
-        let written = patched(
-            &design,
-            &workspace,
-            "*** Begin Patch\n*** Update File: Game.rs\n@@\n fn run();\n+Calls\n+  helper\n*** End Patch",
-        );
+        let mut written = design;
+        let text = written.proposed_source.get_mut("Game.rs").unwrap();
+        *text = text.replace("fn run();\n", "fn run();\nCalls\n  helper\n");
         let (_, diagnostic) = written.derive_parsed().unwrap();
         assert_eq!(diagnostic.len(), 1, "{diagnostic:?}");
         assert!(
@@ -1603,100 +1013,8 @@ mod tests {
     }
 
     #[test]
-    fn plan_edit_removes_submitted_structure_and_a_failed_edit_keeps_it() {
-        let workspace = workspace();
-        let mut design = captured(&workspace);
-        let (parsed, _) = design.derive_parsed().unwrap();
-        design.parsed = Some(parsed);
-        design.validate().unwrap();
-
-        let failed = design.patch(
-            &workspace,
-            &BTreeMap::new(),
-            "*** Begin Patch\n*** Update File: Game.rs\n@@\n-fn absent();\n+fn present();\n*** End Patch",
-            "Rounds",
-        );
-        assert!(failed.is_err());
-        assert!(
-            design.parsed().is_ok(),
-            "a failed edit leaves the design as it was"
-        );
-
-        let edited = patched(
-            &design,
-            &workspace,
-            "*** Begin Patch\n*** Add File: plan:overview.md\n+# Rounds\n+\n+## Objective\n+Play.\n*** End Patch",
-        );
-        assert!(edited.parsed.is_none());
-        assert!(edited.parsed().is_err());
-    }
-
-    #[test]
-    fn artifact_operations_compose_in_patch_order() {
-        let workspace = workspace();
-        let design = captured(&workspace);
-        let overview = |design: &DeclarationDesign| {
-            design
-                .artifact_text
-                .get("plan:overview.md")
-                .cloned()
-                .unwrap()
-        };
-
-        let replaced = patched(
-            &design,
-            &workspace,
-            "*** Begin Patch\n*** Delete File: plan:overview.md\n*** Add File: plan:overview.md\n+# Rounds\n+\n+## Objective\n+Play.\n*** End Patch",
-        );
-        assert_eq!(overview(&replaced), "# Rounds\n\n## Objective\nPlay.\n");
-
-        let stacked = patched(
-            &replaced,
-            &workspace,
-            "*** Begin Patch\n*** Update File: plan:overview.md\n@@\n-Play.\n+Play twice.\n*** Update File: plan:overview.md\n@@\n-Play twice.\n+Play three times.\n*** End Patch",
-        );
-        assert_eq!(
-            overview(&stacked),
-            "# Rounds\n\n## Objective\nPlay three times.\n"
-        );
-
-        let cleared = patched(
-            &stacked,
-            &workspace,
-            "*** Begin Patch\n*** Delete File: plan:overview.md\n*** End Patch",
-        );
-        assert_eq!(overview(&cleared), "");
-
-        let reverted = patched(
-            &cleared,
-            &workspace,
-            "*** Begin Patch\n*** Revert File: plan:overview.md\n*** End Patch",
-        );
-        assert!(!reverted.artifact_text.contains_key("plan:overview.md"));
-    }
-
-    #[test]
-    fn a_project_file_still_appears_once_per_patch() {
-        let workspace = workspace();
-        let design = captured(&workspace);
-        let error = design
-            .patch(
-                &workspace,
-                &BTreeMap::new(),
-                "*** Begin Patch\n*** Update File: Game.rs\n@@\n fn run();\n+Change\n+  + repeat_run()\n*** Update File: Game.rs\n@@\n fn walk();\n+Change\n+  + repeat_walk()\n*** End Patch",
-                "Rounds",
-            )
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("file appears more than once in patch: Game.rs"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
     fn stale_parsed_structure_is_rejected() {
-        let workspace = workspace();
-        let mut design = captured(&workspace);
+        let mut design = captured();
         let (parsed, _) = design.derive_parsed().unwrap();
         design.parsed = Some(parsed);
         design.validate().unwrap();
@@ -1715,11 +1033,13 @@ mod tests {
     #[test]
     fn review_rename_regenerates_the_renamed_proposed_source() {
         let workspace = tempfile::tempdir().unwrap();
-        let mut design = patched(
-            &DeclarationDesign::default(),
-            &workspace,
-            "*** Begin Patch\n*** Add File: Rounds.rs\n+/// Score one round.\n+fn score(round: u32) -> u32;\n+Algorithm\n+  return round\n+\n+/// Play every round.\n+fn play(rounds: u32);\n+Algorithm\n+  for each round in rounds\n+    score(round)\n*** End Patch",
-        );
+        let mut design = DeclarationDesign {
+            proposed_source: BTreeMap::from([(
+                "Rounds.rs".into(),
+                "/// Score one round.\nfn score(round: u32) -> u32;\nAlgorithm\n  return round\n\n/// Play every round.\nfn play(rounds: u32);\nAlgorithm\n  for each round in rounds\n    score(round)\n".into(),
+            )]),
+            ..DeclarationDesign::default()
+        };
         let (parsed, diagnostic) = design.derive_parsed().unwrap();
         assert!(diagnostic.is_empty());
         design.parsed = Some(parsed);
@@ -1759,5 +1079,15 @@ mod tests {
             .unwrap()
         );
         assert!(text.contains("fn tally(round: u32)"), "{text}");
+    }
+
+    fn captured() -> DeclarationDesign {
+        let mut design = DeclarationDesign::default();
+        let (file, _) = design.capture_baseline("Game.rs", GAME).unwrap();
+        design
+            .proposed_source
+            .insert("Game.rs".into(), file.editable_text.clone());
+        design.baseline.insert("Game.rs".into(), file);
+        design
     }
 }

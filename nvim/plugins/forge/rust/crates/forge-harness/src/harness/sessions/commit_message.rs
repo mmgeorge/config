@@ -400,10 +400,6 @@ mod tests {
                     data_root: data.clone(),
                     reasoning_effort: None,
                     service_tier: Default::default(),
-                    auto_compaction: crate::session::AutoCompaction {
-                        enabled: true,
-                        ..Default::default()
-                    },
                 }),
             });
             let admitted = service.admit_generation(id, request)?;

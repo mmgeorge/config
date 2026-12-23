@@ -118,7 +118,6 @@ pub(super) fn from_source(
         resolved_model: None,
         effort: preference.map_or_else(|| source.effort.clone(), |value| value.effort.clone()),
         plan_executor: preference.map_or(source.plan_executor, |value| value.plan_executor.clone()),
-        plan_compact: preference.map_or(source.plan_compact, |value| value.plan_compact),
         approval_timeout: source.approval_timeout,
         tool_timeout: source.tool_timeout,
         context_window,
@@ -138,7 +137,5 @@ pub(super) fn from_source(
         native_compact,
         context_usage: None,
         background: false,
-        auto_compaction: Default::default(),
-        last_compaction_turn: None,
     }
 }

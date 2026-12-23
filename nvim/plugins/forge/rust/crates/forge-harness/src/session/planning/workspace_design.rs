@@ -3,7 +3,6 @@ use super::design::validate_relative_path;
 use super::{DeclarationDesign, design::ValidatedDesign};
 use crate::error::Result;
 use crate::error::{Context, ensure};
-use forge_plan::design::DesignSources;
 use std::path::Path;
 
 /// Validate captured designs against the effective workspace configuration on a read-only worker.
@@ -115,15 +114,18 @@ async fn resolve_submission(
                 design.check_workspace(&root)?;
             }
             Ok(
-                design.resolve_declarations(&root, &title, &PlanWorkspace(&root), || {
-                    match settings_root.as_deref() {
+                design.resolve_declarations(
+                    &root,
+                    &title,
+                    |path| plan_workspace_source(&root, path),
+                    || match settings_root.as_deref() {
                         Some(settings) => crate::session::checks::load_effective(&root, settings)
                             .map_err(|source| {
                                 forge_plan::PlanError::CheckSettings(Box::new(source))
                             }),
                         None => forge_checks::ConfigSnapshot::load(&root).map_err(Into::into),
-                    }
-                })?,
+                    },
+                )?,
             )
         })
         .await?;
@@ -138,18 +140,6 @@ async fn resolve_submission(
     Ok(validated)
 }
 
-pub(crate) struct PlanWorkspace<'root>(pub &'root Path);
-
-impl DesignSources for PlanWorkspace<'_> {
-    fn source(&self, path: &str) -> forge_plan::error::Result<Option<String>> {
-        plan_workspace_source(self.0, path)
-    }
-
-    fn vacant(&self, path: &str) -> bool {
-        std::fs::symlink_metadata(self.0.join(path))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }
-}
 /// Read workspace source after validating its path and regular-file identity.
 pub fn workspace_source(workspace: &Path, path: &str) -> Result<Option<String>> {
     validate_relative_path(path)?;

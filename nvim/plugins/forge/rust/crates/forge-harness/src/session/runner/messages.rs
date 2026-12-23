@@ -27,7 +27,6 @@ impl Session {
         step: u64,
     ) -> Result<ScheduleResult, ScheduleError> {
         let session_state = &env.session_state;
-        let checks_pending = state.checks_pending();
         let context = env.context(step);
         let OwnerUpdateContext {
             services,
@@ -61,8 +60,7 @@ impl Session {
             .parent_input
             .capture()
             .is_some_and(|parent| parent.is_open());
-        let checks_running =
-            checks_pending || ready.checks_running || view.waiting_for_deliverables;
+        let checks_running = ready.checks_running || view.waiting_for_deliverables;
         let policy =
             if checks_running || services.execution.available_permits() == 0 && receiver_open {
                 InputQueuePolicy::AllowSteering
@@ -228,7 +226,7 @@ impl Session {
         }
         let (message, check_owner) = if let Some(selected) = direct {
             let Some(current) = self
-                .current_direct_message(&selected, &input, output, env, state, step)
+                .current_direct_message(&selected, &input, output, env, step)
                 .await?
             else {
                 return Ok(false);
@@ -349,7 +347,6 @@ impl Session {
         input: &InputRevision,
         output: &MessageSender,
         env: &RunnerContext,
-        state: &mut RunnerState,
         step: u64,
     ) -> Result<Option<InputMessage>, ScheduleError> {
         use crate::session::question_input;
@@ -365,12 +362,11 @@ impl Session {
         let open = view.selection.is_some();
         publish_input_events(view.events, Some(output), services, session, input, step);
         if !matches!(selected.purpose, InputPurpose::CheckResult { .. })
-            && (state.checks_pending()
-                || open
-                    && !matches!(
-                        selected.purpose,
-                        InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
-                    ))
+            && open
+            && !matches!(
+                selected.purpose,
+                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
+            )
         {
             return Ok(None);
         }

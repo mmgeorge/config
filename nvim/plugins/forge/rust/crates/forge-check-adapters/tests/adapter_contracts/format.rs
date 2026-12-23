@@ -1,5 +1,5 @@
 use forge_check_adapters::{
-    AdapterContext, AdapterError, AdapterProcesses, FormatAdapter, PathSelection, RunExit,
+    AdapterContext, AdapterError, AdapterProcesses, PathSelection, RunExit,
     RustFormatAdapter, RustFormatOptions,
     events::{FormatOperation, FormatResult, FormatSink, FormatStatus},
 };
@@ -176,7 +176,7 @@ async fn scoped_formatter_rejects_nested_member() -> Result<(), Box<dyn std::err
     let vendor = "core/vendor/src/lib.rs";
     let excluded = PathSelection { paths: vec![vendor.into()] };
     let mut events = FormatSink::new(FormatOperation::Apply, excluded.clone())?;
-    assert!(matches!(adapter.apply(&context, &excluded, &mut events).await, Err(AdapterError::Selection(_))));
+    assert!(matches!(adapter.run(&context, &excluded, &mut events, FormatOperation::Apply).await, Err(AdapterError::Selection(_))));
     assert_eq!(fs::read_to_string(fixture.workspace.join(vendor))?, ORIGINAL);
     Ok(())
 }
@@ -189,7 +189,7 @@ async fn scoped_formatter_checks_members_read_only() -> Result<(), Box<dyn std::
     let adapter = &fixture.adapter;
     let all = PathSelection::default();
     let mut events = FormatSink::new(FormatOperation::Check, all.clone())?;
-    let exit = adapter.check(&context, &all, &mut events).await?;
+    let exit = adapter.run(&context, &all, &mut events, FormatOperation::Check).await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Failed);
     assert_eq!(result.files.len(), 2);
@@ -208,7 +208,7 @@ async fn scoped_formatter_fixes_selected_members_only() -> Result<(), Box<dyn st
     let vendor = "core/vendor/src/lib.rs";
     let all = PathSelection::default();
     let mut events = FormatSink::new(FormatOperation::Apply, all.clone())?;
-    let exit = adapter.apply(&context, &all, &mut events).await?;
+    let exit = adapter.run(&context, &all, &mut events, FormatOperation::Apply).await?;
     assert_eq!(events.finish(Some(exit), false).state(), CheckState::Passed);
     for file in ["core/src/lib.rs", "cli/src/lib.rs"] {
         assert_eq!(fs::read_to_string(fixture.workspace.join(file))?, "pub fn entry() {}\n");
@@ -250,7 +250,7 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> Result<(), Box<dy
     let adapter = RustFormatAdapter::new(RustFormatOptions::default());
 
     let mut events = FormatSink::new(FormatOperation::Check, selection.clone())?;
-    let exit = adapter.check(&context, &selection, &mut events).await?;
+    let exit = adapter.run(&context, &selection, &mut events, FormatOperation::Check).await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Failed);
     assert_eq!(result.files.len(), 1);
@@ -259,7 +259,7 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> Result<(), Box<dy
     assert_eq!(fs::read_to_string(&child)?, child_source);
 
     let mut events = FormatSink::new(FormatOperation::Apply, selection.clone())?;
-    let exit = adapter.apply(&context, &selection, &mut events).await?;
+    let exit = adapter.run(&context, &selection, &mut events, FormatOperation::Apply).await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Passed);
     assert_eq!(result.files.len(), 1);

@@ -64,10 +64,6 @@ pub(super) struct Admission {
     pub(super) run_turn_effects: bool,
     /// Question tool callbacks may open.
     pub(super) open_question_tools: bool,
-    /// Running automatic checks must stop.
-    pub(super) cancel_automatic_checks: bool,
-    /// Automatic checks may start or continue.
-    pub(super) run_automatic_checks: bool,
     /// A deferred approval timeout may start its turn.
     pub(super) start_approval_timeout: bool,
     /// A queued check tool call may run.
@@ -181,14 +177,11 @@ impl Session {
         let input_active = self.inputs.prompt.is_some();
         let steering_active = !self.inputs.steering.is_empty();
         let command_closes_tools = command.is_some_and(ActiveCommand::closes_tool_admission);
-        let command_preserves_checks =
-            matches!(command, Some(ActiveCommand::NativeCommand(run)) if run.preserves_checks());
         let effects_closed_by_command = turn.is_some_and(|turn| {
             command.is_some_and(|command| {
                 command.closes_tool_admission() && !command.authorizes_foreground(turn.id)
             })
         });
-        let automatic_publication_active = state.automatic_publication.is_some();
         let check_tools_queued =
             !state.pending_check_tools.is_empty() || state.check_runs.queued_count() > 0;
         let shutdown_complete = state
@@ -200,10 +193,7 @@ impl Session {
             || !self.question_tools.is_empty();
         // Every rule that waits for background work reads this one definition, so a new kind of
         // job cannot be forgotten by one of them.
-        let background_idle = state.tasks.is_idle()
-            && state.check_runs.is_empty()
-            && state.automatic_checks.is_none()
-            && state.automatic_repair.is_none();
+        let background_idle = state.tasks.is_idle() && state.check_runs.is_empty();
         let restart_idle = command.is_none()
             && turn.is_none()
             && (!turn_queued || binding_lost)
@@ -240,12 +230,7 @@ impl Session {
                 && !binding_lost
                 && ready
                 && !command_closes_tools,
-            cancel_automatic_checks: !ready || (command_closes_tools && !command_preserves_checks),
-            run_automatic_checks: automatic_idle,
-            start_approval_timeout: automatic_idle
-                && background_idle
-                && !automatic_publication_active
-                && !check_tools_queued,
+            start_approval_timeout: automatic_idle && background_idle && !check_tools_queued,
             open_check_tools: !closed
                 && !storage_failed
                 && !binding_lost
@@ -272,7 +257,6 @@ impl Session {
                 && shutdown_complete
                 && !restart_active
                 && restart_idle
-                && !automatic_publication_active
                 && !check_tools_queued
                 && !shutdown_blocked,
         }

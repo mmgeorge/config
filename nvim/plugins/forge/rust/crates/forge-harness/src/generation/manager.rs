@@ -28,8 +28,6 @@ pub struct BackgroundTimelineRequest {
     pub workspace: String,
     pub session_id: Option<String>,
     pub presentation: Option<crate::session::presentation::session::PresentationRequest>,
-    pub auto_compaction: Option<crate::session::AutoCompaction>,
-    pub expected_revision: Option<u64>,
 }
 
 impl<Session> BackgroundTimeline<Session> {
@@ -294,43 +292,10 @@ impl BackgroundManager {
         let delivery = request.delivery.clone();
         let progress_session = session_id.clone();
         let forward = tokio::spawn(forward_progress(events, delivery, progress_session));
-        let policy = crate::settings::SettingsStore::open(&request.config.data_root)
-            .and_then(|store| {
-                store.get(
-                    &request.context.workspace,
-                    &session_id,
-                    request.config.provider.kind.as_str(),
-                )
-            })
-            .map(|snapshot| {
-                snapshot
-                    .desired
-                    .auto_compaction
-                    .unwrap_or_else(|| request.config.auto_compaction.clone())
-            });
-        let policy = match policy {
-            Ok(policy) => policy,
-            Err(error) => {
-                forward.abort();
-                let mut error = error;
-                if let Err(forward) = forward
-                    .await
-                    .context("Background publication worker failed")
-                    .and_then(|result| result)
-                {
-                    error = error.with_secondary(forward);
-                }
-                if let Err(release) = session_state.release_lease() {
-                    error = error.with_secondary(release);
-                };
-                let _ = sender.send(Err(error));
-                return;
-            }
-        };
         let cancellation = session_state.turn_cancellation();
         let input = request.purpose.background_input(&request.input);
         let result = {
-            let generation = session_state.generate_background(input, model, policy, sink);
+            let generation = session_state.generate_background(input, model, sink);
             tokio::pin!(generation);
             tokio::select! {
                 biased;
@@ -360,7 +325,6 @@ impl BackgroundManager {
             text,
             session_id: session_id.clone(),
         }));
-        let mut native_compaction_observed = false;
         let mut observation = ObservationContinuity::Reliable;
         {
             let inbox = &runtime.retained.observer;
@@ -432,7 +396,6 @@ impl BackgroundManager {
                                 } = boxed_native_event.as_ref()
                                 && thread_id == &root_thread
                             {
-                                native_compaction_observed = true;
                                 pending = if compaction.state
                                     == crate::session::provider::CompactionState::Running
                                 {
@@ -475,18 +438,6 @@ impl BackgroundManager {
             }
         }
         let reusable = matches!(observation, ObservationContinuity::Reliable);
-        if succeeded
-            && reusable
-            && !native_compaction_observed
-            && let Err(error) = session_state.auto_compact().await
-        {
-            report(
-                &request.delivery,
-                &session_id,
-                format!("Background compaction failed: {error}"),
-            )
-            .await;
-        }
         if !succeeded || !reusable {
             let _preparation = self.preparation.lock().await;
             let removed = self.retained.lock().await.remove(&key);
@@ -981,30 +932,8 @@ impl BackgroundManager {
                 detail: None,
             });
         };
-        let mut settings = crate::settings::SettingsStore::open(&query.data_root)?;
-        let mut snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
-        if let Some(policy) = query.auto_compaction {
-            let observed = store
-                .load_session(&selected.id)?
-                .context("Background session not found")?;
-            policy.validate(observed.context_usage.as_ref())?;
-            let mut layer = settings.layer_settings(
-                crate::settings::SettingScope::Session,
-                &selected.workspace,
-                &selected.id,
-            )?;
-            layer.auto_compaction = Some(policy);
-            settings.update(
-                query
-                    .expected_revision
-                    .context("Background policy requires expected revision")?,
-                crate::settings::SettingScope::Session,
-                &selected.workspace,
-                &selected.id,
-                &layer,
-            )?;
-            snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
-        }
+        let settings = crate::settings::SettingsStore::read_only(&query.data_root)?;
+        let snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
         let result = if let Some(request) = query.presentation {
             use crate::session::presentation::session::PresentationRequest;
 

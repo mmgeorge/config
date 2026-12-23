@@ -1,13 +1,6 @@
-//! Own manual and automatic compaction outside the session state lock.
+//! Own manual compaction outside the session state lock and retain native observations.
 use super::*;
 use crate::session::provider::{Compaction, CompactionState, ThreadOwner, TurnAddress};
-
-/// Retain why compaction was requested and the automatic turn that authorized it.
-#[derive(Clone, Debug)]
-pub(crate) enum CompactionProvenance {
-    Manual,
-    Automatic { turn_id: String },
-}
 
 /// Select the accounting owner without changing the provider address used for persistence.
 #[derive(Debug, Eq, PartialEq)]
@@ -32,7 +25,6 @@ pub(super) struct ResidentOwnedCompaction {
 
 #[derive(Clone)]
 pub(crate) struct OwnedCompaction {
-    provenance: CompactionProvenance,
     provider_session_id: forge_provider_api::ProviderSessionId,
     task: Option<crate::session::tasks::TaskPermit>,
     observer: Arc<crate::session::provider::session_execution::EventQueue>,
@@ -69,14 +61,6 @@ pub(crate) struct CompactionResult {
 }
 
 impl CompactionJob {
-    /// Retire reserved work without sending a compaction request to the provider.
-    pub(crate) fn cancel(self) -> CompactionResult {
-        CompactionResult {
-            state: self.state,
-            output: Err(ProviderError::Cancelled),
-        }
-    }
-
     /// Get the host-created attempt identity before moving this job into its retained worker.
     pub(crate) fn id(&self) -> &str {
         &self.state.compaction.id
@@ -115,7 +99,7 @@ impl SessionState {
         self.compaction_observation_lost(id.as_str())
     }
 
-    /// Persist observation loss for the original automatic native compaction identity.
+    /// Persist observation loss for the original native compaction identity.
     pub(crate) fn observed_compaction_observation_lost(
         &mut self,
         id: &str,
@@ -186,70 +170,6 @@ impl SessionState {
         Ok(())
     }
 
-    /// Select an automatic compaction only once for the latest native turn.
-    pub(crate) fn prepare_automatic_compaction(
-        &mut self,
-    ) -> Result<Option<(CompactionJob, PendingUpdates)>> {
-        let Some(turn_id) = self.authorize_automatic_compaction()? else {
-            return Ok(None);
-        };
-        self.prepare_owned_compaction(CompactionProvenance::Automatic { turn_id }, None)
-            .map(Some)
-    }
-
-    /// Retain the once-per-turn decision before starting a native automatic compaction.
-    pub(super) fn authorize_automatic_compaction(&mut self) -> Result<Option<String>> {
-        let policy = &self.session.auto_compaction;
-        if !policy.enabled || !self.context_usage_fresh {
-            return Ok(None);
-        }
-        crate::error::ensure!(
-            self.capability.native_compact,
-            "This provider does not support automatic compaction"
-        );
-        policy.validate(self.session.context_usage.as_ref())?;
-        if self.standalone_compaction_start().is_some() {
-            return Ok(None);
-        }
-        if !policy.due(
-            self.session.context_usage.as_ref(),
-            self.capability.native_compact,
-        ) {
-            return Ok(None);
-        }
-        let Some(source) = self.automatic_compaction_source.as_ref() else {
-            return Ok(None);
-        };
-        let turn_id = source.turn_id.clone();
-        let native_compacted = source.native_compacted;
-        if self.session.last_compaction_turn.as_deref() == Some(turn_id.as_str()) {
-            return Ok(None);
-        }
-        self.store
-            .save_auto_compaction_attempt(&self.session.id, &self.client_id, &turn_id)?;
-        self.session.last_compaction_turn = Some(turn_id.clone());
-        Ok((!native_compacted).then_some(turn_id))
-    }
-
-    /// Save the live turn and compaction facts that authorize later maintenance.
-    pub(super) fn record_automatic_compaction_source(&mut self, exchange: &Exchange) {
-        if exchange.session_id == self.session.id
-            && let Some(turn) = exchange.turn.last()
-        {
-            self.automatic_compaction_source = Some(crate::history::AutomaticCompactionSource {
-                exchange_id: exchange.id.clone(),
-                turn_id: turn.provider().scope.turn_id.as_str().to_owned(),
-                native_compacted: exchange.compactions().any(|compaction| {
-                    matches!(
-                        compaction.state,
-                        crate::session::provider::CompactionState::Running
-                            | crate::session::provider::CompactionState::Completed
-                    )
-                }),
-            });
-        }
-    }
-
     /// Update live root status after a standalone row commits.
     pub(super) fn record_standalone_compaction(
         &mut self,
@@ -297,7 +217,6 @@ impl SessionState {
     /// attempt is a session-wide row.
     pub(crate) fn prepare_owned_compaction(
         &mut self,
-        provenance: CompactionProvenance,
         interrupted: Option<&crate::session::provider::ExchangeId>,
     ) -> Result<(CompactionJob, PendingUpdates)> {
         crate::error::ensure!(
@@ -318,7 +237,7 @@ impl SessionState {
             id: Uuid::new_v4().to_string(),
             thread_id,
             state: crate::session::provider::CompactionState::Running,
-            manual: matches!(&provenance, CompactionProvenance::Manual),
+            manual: true,
             started_at_ms: Some(now),
             completed_at_ms: None,
             result: crate::session::provider::CompactionResult {
@@ -373,7 +292,6 @@ impl SessionState {
             compaction: compaction.clone(),
         });
         let mut state = OwnedCompaction {
-            provenance,
             provider_session_id,
             task,
             observer: self.observer.session_events(),
@@ -643,11 +561,7 @@ impl SessionState {
     pub(crate) fn commit_owned_compaction(
         &mut self,
         result: CompactionResult,
-    ) -> Result<(
-        PendingUpdates,
-        Option<crate::error::HarnessError>,
-        CompactionProvenance,
-    )> {
+    ) -> Result<(PendingUpdates, Option<crate::error::HarnessError>)> {
         let CompactionResult { mut state, output } = result;
         state.compaction.completed_at_ms = Some(self.clock.now_ms());
         let evidence = match output {
@@ -671,7 +585,6 @@ impl SessionState {
                         patch.into_change(),
                     ))?,
                     Some(error.into()),
-                    state.provenance,
                 ));
             }
         };
@@ -690,12 +603,6 @@ impl SessionState {
                         == Some(state.provider_session_id.as_str()),
                 "provider generation changed during compaction"
             );
-            if let CompactionProvenance::Automatic { turn_id } = &state.provenance {
-                crate::error::ensure!(
-                    self.session.last_compaction_turn.as_deref() == Some(turn_id.as_str()),
-                    "automatic compaction turn changed"
-                );
-            }
             Ok(())
         });
         if let Some(observed) = self.owned_compaction_row(&state)? {
@@ -716,7 +623,6 @@ impl SessionState {
                     patch.into_change(),
                 ))?,
                 Some(error),
-                state.provenance,
             ));
         }
         self.apply_compaction_context(&state.compaction)?;
@@ -735,7 +641,7 @@ impl SessionState {
                 snapshot: Box::new(snapshot),
             }),
         ]))?;
-        Ok((delivery, None, state.provenance))
+        Ok((delivery, None))
     }
 }
 
@@ -867,7 +773,7 @@ pub(super) fn fill_context_before(
 }
 
 /// Settle only the identified conversation and preserve every normalized compaction result field.
-pub(super) fn apply_compaction_evidence(
+fn apply_compaction_evidence(
     target: &mut crate::session::provider::Compaction,
     evidence: crate::session::provider::Compaction,
 ) -> Result<(), CompactionEvidenceError> {
@@ -1218,8 +1124,7 @@ mod tests {
             install(&connection)?;
         }
         let settlement = (|| -> Result<_> {
-            let (job, _started) =
-                session_state.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
+            let (job, _started) = session_state.prepare_owned_compaction(None)?;
             let mut completed = job.state.compaction.clone();
             completed.state = crate::session::provider::CompactionState::Completed;
             completed.result.context_tokens_after = Some(100);
@@ -1235,7 +1140,7 @@ mod tests {
         writer
             .connection()?
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-        let (_terminal, failure, _) = settlement?;
+        let (_terminal, failure) = settlement?;
         assert!(failure.is_none());
         assert_eq!(session_state.capability, capability);
         assert!(session_state.session.native_compact);
@@ -1281,12 +1186,11 @@ mod tests {
             assert_eq!(compacted(&live).len(), 1);
             assert_eq!(compacted(&live), compacted(&cold));
         }
-        let (job, _started) =
-            session_state.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
+        let (job, _started) = session_state.prepare_owned_compaction(None)?;
         let mut unconfirmed = job.state.compaction.clone();
         unconfirmed.state = crate::session::provider::CompactionState::Unconfirmed;
         unconfirmed.result.context_tokens_after = Some(1);
-        let (terminal, failure, _) = session_state.commit_owned_compaction(CompactionResult {
+        let (terminal, failure) = session_state.commit_owned_compaction(CompactionResult {
             state: job.state,
             output: Ok(unconfirmed),
         })?;

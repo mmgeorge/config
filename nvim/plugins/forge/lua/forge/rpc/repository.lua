@@ -358,9 +358,8 @@ local M = {}
 ---@field source ForgeStatusChangeSource
 ---@field location string
 
----@alias ForgeRepoCompaction {enabled:boolean, threshold_tokens:integer}
 ---@alias ForgeRepoBackgroundModel {model:string, thinking?:string, service_tier?:ForgeSessionRpcTier}
----@alias ForgeRepoPreferences {auto_compaction:ForgeRepoCompaction, provider?:string, models:table<string,ForgeRepoBackgroundModel>}
+---@alias ForgeRepoPreferences {provider?:string, models:table<string,ForgeRepoBackgroundModel>}
 ---@alias ForgeRepoSettingsRequest {purpose?:"background"|"commit", data_root:string, defaults:ForgeRepoPreferences, expected_revision?:integer, settings?:ForgeRepoPreferences}
 ---@alias ForgeRepoSettings {revision:integer, settings:ForgeRepoPreferences}
 ---@class ForgeRepoBackgroundSession
@@ -369,7 +368,6 @@ local M = {}
 ---@field name string
 ---@field provider string
 ---@field model string
----@field auto_compaction ForgeRepoCompaction
 ---@field updated_at_ms integer
 
 ---@alias ForgeRepoPresentationRequest
@@ -402,8 +400,6 @@ local M = {}
 ---@field workspace string
 ---@field session_id? string
 ---@field presentation? ForgeRepoPresentationRequest
----@field auto_compaction? ForgeRepoCompaction
----@field expected_revision? integer
 
 ---@class ForgeRepoBackgroundTimeline
 ---@field sessions ForgeRepoBackgroundSession[]

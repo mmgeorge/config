@@ -36,41 +36,14 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
 }
 
 #[tokio::test]
-async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
+async fn high_context_usage_does_not_request_compaction() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    // Let startup commit the provider binding before configuring the session.
-    test.chat("Open without reporting context usage").await?;
+    let report = forge_provider_api::context::ContextUsage::reported(195_000, 200_000)
+        .context("missing usage")?;
+    test.provider().turn([TestPromptStep::ContextUsage { report }]).await?;
+    test.chat("Summarize the catalog").await?;
     test.wait_idle().await?;
     assert!(test.store.list_compaction(&test.session)?.is_empty());
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().auto_compaction(forge_harness::session::AutoCompaction {
-                enabled: true,
-                threshold_tokens: 40_000,
-            }),
-        )
-        .await?;
-    let report = forge_provider_api::context::ContextUsage::reported(50_000, 100_000)
-        .context("missing usage")?;
-    for expected in 1..=2 {
-        test.provider()
-            .turn([TestPromptStep::ContextUsage {
-                report: report.clone(),
-            }])
-            .await?;
-        test.chat("Report usage above the threshold").await?;
-        test.chat("Continue without fresh usage").await?;
-        let completed = test
-            .store
-            .list_compaction(&test.session)?
-            .into_iter()
-            .filter(|row| {
-                !row.manual && row.state == forge_provider_api::CompactionState::Completed
-            })
-            .count();
-        assert_eq!(completed, expected);
-    }
     test.shutdown().await
 }
 

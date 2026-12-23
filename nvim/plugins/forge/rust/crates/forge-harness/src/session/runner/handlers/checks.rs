@@ -141,117 +141,6 @@ impl Session {
         WakeEnd::Finished
     }
 
-    /// Apply one automatic check result.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::runner) async fn automatic_check_wake(
-        &mut self,
-        env: &RunnerContext,
-        state: &mut RunnerState,
-        wake: Option<Result<crate::session::state::OwnedCheckResult>>,
-    ) -> WakeEnd {
-        let RunnerContext { session_state, .. } = env;
-        let RunnerState {
-            automatic_checks, ..
-        } = state;
-        if let Some(result) = wake
-            && let Some(checks) = automatic_checks.as_mut()
-        {
-            let result = if self.inbox.commands.storage_unavailable() {
-                Err(crate::error::HarnessError::Rejected(
-                    "owner storage is unavailable for automatic check completion".to_string(),
-                ))
-            } else {
-                match result {
-                    Ok(result) => checks.apply(&mut *session_state.lock().await, result),
-                    Err(error) => Err(error),
-                }
-            };
-            if let Err(error) = result {
-                checks.fail(error);
-                let _ = checks.cancel();
-            }
-        }
-        WakeEnd::Finished
-    }
-
-    /// Publish one automatic check update.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::runner) async fn automatic_update_wake(
-        &mut self,
-        env: &RunnerContext,
-        state: &mut RunnerState,
-        step: u64,
-        wake: std::io::Result<Option<crate::session::state::publication::SessionUpdate>>,
-    ) -> WakeEnd {
-        let RunnerState {
-            command_messages,
-            deferred_publications,
-            automatic_publication,
-            ..
-        } = state;
-        match wake {
-            Ok(Some(update)) => {
-                publish_updates(
-                    deferred_publications,
-                    &mut self.inbox.commands,
-                    vec![update],
-                    command_messages.as_ref(),
-                    env.context(step),
-                )
-                .await;
-            }
-            Ok(None) => *automatic_publication = None,
-            Err(error) => {
-                tracing::warn!(session_id = env.session_id, step, %error, "automatic check update lost");
-            }
-        }
-        WakeEnd::Finished
-    }
-
-    /// Apply the response of an automatic repair turn.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::runner) async fn automatic_repair_wake(
-        &mut self,
-        env: &RunnerContext,
-        state: &mut RunnerState,
-        wake: Result<ForegroundResult>,
-    ) -> WakeEnd {
-        let RunnerContext { session_state, .. } = env;
-        let RunnerState {
-            automatic_checks,
-            automatic_repair,
-            ..
-        } = state;
-        let result = wake;
-        *automatic_repair = None;
-        if let Some(checks) = automatic_checks.as_mut() {
-            let result = result.and_then(|result| match result.response {
-                crate::session::state::PreparedResponse::Success(reply) => {
-                    Ok((reply, result.event))
-                }
-                crate::session::state::PreparedResponse::Failure(_) => {
-                    Err(crate::error::HarnessError::Rejected(
-                        "automatic repair foreground failed".to_owned(),
-                    ))
-                }
-            });
-            let result = match result {
-                Ok(result) if !self.inbox.commands.storage_unavailable() => {
-                    checks.repaired(&mut *session_state.lock().await, result)
-                }
-                Ok(_) => Err(crate::error::HarnessError::Rejected(
-                    "owner storage is unavailable for automatic repair".to_string(),
-                )),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                checks.fail(error);
-                let _ = checks.cancel();
-            }
-        }
-        WakeEnd::Finished
-    }
-
     /// Admit one check owner request.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::session::runner) async fn check_event_wake(
@@ -263,7 +152,6 @@ impl Session {
             pending_check_tools,
             check_runs,
             tool_check_sink,
-            pending_automatic_checks,
             ..
         } = state;
         match wake {
@@ -294,13 +182,6 @@ impl Session {
                     pending_check_tools.push_back(request);
                 } else {
                     request.reject(crate::session::checks::owner::CheckOwnerFailure::Unavailable);
-                }
-            }
-            Some(crate::session::checks::owner::CheckOwnerEvent::CompleteAutomatic(request)) => {
-                if pending_automatic_checks.len() < OWNER_QUEUE_CAPACITY {
-                    pending_automatic_checks.push_back(request);
-                } else {
-                    request.reject();
                 }
             }
             None => {}

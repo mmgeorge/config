@@ -36,7 +36,6 @@ impl Session {
             deferred_publications,
             retained_cancellation,
             steering_ready,
-            automatic_action,
             ..
         } = state;
         // Collection and terminal evidence must progress even when an ordinary effect phase is deferred.
@@ -48,24 +47,13 @@ impl Session {
             drop(retained_cancellation.take());
             return StepGate::Exit;
         }
-        // The effect phase that would consume a startable command or a finished check runs only
-        // once deferred publications drain. Restarting the step for them before then repeats this
-        // check without awaiting anything, so the driver waits for the publication retry instead.
+        // Wait for deferred publications before restarting the step to consume a startable command.
         let effect_phase_ran = deferred_publications.updates.is_empty();
         if ready_wake.is_none()
             && effect_phase_ran
             && foreground.is_none()
             && steering_ready.is_none()
             && command_selected
-        {
-            return StepGate::Restart;
-        }
-        if ready_wake.is_none()
-            && effect_phase_ran
-            && matches!(
-                automatic_action,
-                Some(crate::session::state::OwnedCheckProgress::Ready(_))
-            )
         {
             return StepGate::Restart;
         }
@@ -493,9 +481,6 @@ impl Session {
         let active = provider_work
             || state.staged_turn.is_some()
             || !state.check_runs.is_empty()
-            || state.automatic_checks.is_some()
-            || state.automatic_repair.is_some()
-            || !state.pending_automatic_checks.is_empty()
             || !state.pending_check_tools.is_empty()
             || state.check_runs.queued_count() > 0
             || !self.question_tools.is_empty()
@@ -757,9 +742,6 @@ impl Session {
             for check in state.pending_check_tools.drain(..) {
                 check.reject(crate::session::checks::owner::CheckOwnerFailure::StaleScope);
             }
-            for check in state.pending_automatic_checks.drain(..) {
-                check.reject();
-            }
             let mut failures = Vec::new();
             if let Err(error) = state.check_runs.cancel_all() {
                 failures.push(error.to_string());
@@ -767,11 +749,6 @@ impl Session {
             state.check_runs.advance_queue(false);
             if let Err(error) = state.check_runs.publish_queue(&state.tool_check_sink) {
                 failures.push(error.to_string());
-            }
-            if let Some(checks) = state.automatic_checks.as_mut()
-                && let Err(error) = checks.cancel()
-            {
-                failures.push(format!("automatic checks: {error:#}"));
             }
             if !failures.is_empty() {
                 cleanup_events.push(
@@ -1256,10 +1233,6 @@ impl Session {
             command,
             shutdown,
             check_runs,
-            pending_automatic_checks,
-            automatic_checks,
-            automatic_action,
-            automatic_repair,
             tasks:
                 RunningTasks {
                     failed_turns: failed_foregrounds,
@@ -1287,8 +1260,6 @@ impl Session {
                     || !failed_foregrounds.is_empty()
                     || !running_stops.is_empty()
                     || !rollback_cleanup.is_empty()
-                    || automatic_checks.is_some()
-                    || automatic_repair.is_some()
                     || !check_runs.is_empty() =>
             {
                 crate::session::ActivityPhase::Working
@@ -1307,13 +1278,6 @@ impl Session {
         if closed {
             self.question_waits.close();
             let _ = check_runs.cancel_all();
-            if let Some(checks) = automatic_checks.as_mut() {
-                let _ = checks.cancel();
-            }
-            *automatic_action = None;
-            for request in pending_automatic_checks.drain(..) {
-                request.reject();
-            }
         }
         if let Err(error) = self.question_waits.update(services, session_id, step)
             && error.error().requires_storage_fence()

@@ -5,7 +5,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::row::SessionObservations;
-use crate::identity::row_id;
 
 #[derive(Deserialize, Serialize)]
 struct ResumeOverride {
@@ -19,7 +18,6 @@ pub fn resolve(
     id: &str,
     lease_owner: Option<String>,
     resume: Option<&str>,
-    last_compaction_turn: Option<String>,
 ) -> Result<SessionObservations> {
     let resume: Option<ResumeOverride> = resume
         .map(serde_json::from_str)
@@ -42,7 +40,6 @@ pub fn resolve(
     Ok(SessionObservations {
         lease_owner,
         provider_checkpoint_id,
-        last_compaction_turn,
     })
 }
 
@@ -71,20 +68,6 @@ pub fn set_checkpoint(
         "UPDATE session SET provider_resume_json = ?2, updated_at_ms = max(updated_at_ms, ?3)
          WHERE id = ?1 AND deleted = 0",
         params![id, payload, now_ms],
-    )?;
-    ensure!(changed == 1, "session {id} is unavailable");
-    Ok(())
-}
-
-/// Save or clear the durable once-per-turn automatic compaction guard.
-pub fn set_compaction_attempt(
-    connection: &Connection,
-    id: &str,
-    turn_id: Option<&str>,
-) -> Result<()> {
-    let changed = connection.execute(
-        "UPDATE session SET auto_compaction_attempt_turn_id = ?2 WHERE id = ?1 AND deleted = 0",
-        params![id, turn_id.map(row_id).transpose()?],
     )?;
     ensure!(changed == 1, "session {id} is unavailable");
     Ok(())

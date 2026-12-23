@@ -345,7 +345,6 @@ pub struct TaskEntry {
 pub struct ExecutionEntry {
     pub approval_mode: crate::session::ApprovalMode,
     pub executor: crate::session::PlanExecutor,
-    pub compact: bool,
 }
 
 /// Retain the user's execution settings and review context during planning.

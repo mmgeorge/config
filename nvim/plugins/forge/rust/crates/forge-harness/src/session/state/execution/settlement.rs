@@ -9,26 +9,18 @@ pub(crate) struct ForegroundFinalization {
     pub(crate) settlement: Arc<crate::session::provider::session_execution::SettlementCell>,
     question_override: Option<ProviderCompletion>,
     pub(crate) staged: Option<Box<interaction::StagedHostCompletion>>,
-    pub(crate) plan_mutations: Option<execution::plan_effect::PlanMutationQueue>,
     plan_current: Option<PlanRecord>,
     plan_submission_id: Option<crate::session::provider::session_execution::HostEffectId>,
     pub(crate) plan_submission_publication_pending: bool,
-    nonplan_question_terminal: bool,
     goal_terminal_pending: bool,
     goal_request_rejected: bool,
     pub(crate) goal_waiting_questions: bool,
-    checks: Option<check_admission::AutomaticCheckTransaction>,
     closing_checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
     closing_outcome: Option<crate::session::ExchangeOutcome>,
     waiting_for_deliverables: bool,
-    check_result: Option<(CommandReply, Vec<SessionEvent>)>,
-    auto_compaction_job: Option<compaction::CompactionJob>,
     pub(crate) prepared_response: Option<PreparedResponse>,
-    pub(crate) pending_check_action: Option<check_admission::AutomaticCheckAction>,
-    check_continuation_requested: bool,
+    stale_continuation_requested: bool,
     pub(crate) clarification_request: Option<ProviderRequest>,
-    repair_request: Option<ProviderRequest>,
-    repair_active: bool,
     exchange_event_published: bool,
     exchange_event_staged: bool,
     admission_postprocessed: bool,
@@ -51,14 +43,9 @@ pub(super) enum FinalizationPhase {
     AwaitingPublication,
     WaitingBackgroundTerminal,
     InitialCheckpoint,
-    Checks,
-    ChecksRequested,
+    PrepareFinalResponse,
+    PreparingFinalResponse,
     ClarificationPublication,
-    CheckRepairPublication,
-    CheckDiagnostic,
-    AutoCompactionStart,
-    AutoCompactionRunning,
-    AutoCompactionEnd,
     FinalPublication,
     FinalDrain,
     SettlementCheckpoint,
@@ -80,7 +67,7 @@ impl ForegroundFinalization {
         self.collection = Some(disposition);
         if self.phase == FinalizationPhase::WaitingStaleQuestion {
             self.phase = FinalizationPhase::ResumeStale;
-            self.check_continuation_requested = false;
+            self.stale_continuation_requested = false;
         }
     }
 
@@ -95,7 +82,7 @@ impl ForegroundFinalization {
 
     /// Settle a cancelled same-invocation follow-up through the envelope that already owns the
     /// prompt submission. The original turn transferred that authority when it first finalized,
-    /// so a cancelled clarification, check-repair, or retry turn cannot take it again.
+    /// so a cancelled clarification or retry turn cannot take it again.
     pub(crate) fn resume_stopped(&mut self, reason: ProviderError) -> Result<()> {
         self.resume(Err(reason), None)
     }
@@ -109,7 +96,6 @@ impl ForegroundFinalization {
             matches!(
                 self.phase,
                 FinalizationPhase::ClarificationPublication
-                    | FinalizationPhase::CheckRepairPublication
                     | FinalizationPhase::ResumeStale
             ),
             "host continuation is not active"
@@ -117,11 +103,9 @@ impl ForegroundFinalization {
         self.outcome = outcome;
         self.question_override = question_override;
         self.staged = None;
-        self.plan_mutations = None;
         self.plan_current = None;
         self.plan_submission_id = None;
         self.plan_submission_publication_pending = false;
-        self.nonplan_question_terminal = false;
         self.goal_request_rejected = false;
         self.closing_checkpoint = None;
         self.closing_outcome = None;
@@ -135,22 +119,18 @@ impl ForegroundFinalization {
         self.phase = FinalizationPhase::EffectsRequested;
         true
     }
-    pub(crate) fn take_check_request(&mut self) -> bool {
-        if self.phase != FinalizationPhase::Checks {
+    pub(crate) fn take_final_response_request(&mut self) -> bool {
+        if self.phase != FinalizationPhase::PrepareFinalResponse {
             return false;
         }
-        self.phase = FinalizationPhase::ChecksRequested;
+        self.phase = FinalizationPhase::PreparingFinalResponse;
         true
     }
-    pub(crate) fn take_check_continuation_request(&mut self) -> bool {
-        if self.phase == FinalizationPhase::ResumeStale && !self.check_continuation_requested {
-            self.check_continuation_requested = true;
-            return true;
-        }
-        if self.pending_check_action.is_none() || self.check_continuation_requested {
+    pub(crate) fn take_stale_continuation_request(&mut self) -> bool {
+        if self.phase != FinalizationPhase::ResumeStale || self.stale_continuation_requested {
             return false;
         }
-        self.check_continuation_requested = true;
+        self.stale_continuation_requested = true;
         true
     }
 
@@ -192,26 +172,18 @@ impl ForegroundFinalization {
             settlement,
             question_override,
             staged: None,
-            plan_mutations: None,
             plan_current: None,
             plan_submission_id: None,
             plan_submission_publication_pending: false,
-            nonplan_question_terminal: false,
             goal_terminal_pending: false,
             goal_request_rejected: false,
             goal_waiting_questions: false,
-            checks: None,
             closing_checkpoint: None,
             closing_outcome: None,
             waiting_for_deliverables: false,
-            check_result: None,
-            auto_compaction_job: None,
             prepared_response: None,
-            pending_check_action: None,
-            check_continuation_requested: false,
+            stale_continuation_requested: false,
             clarification_request: None,
-            repair_request: None,
-            repair_active: false,
             exchange_event_published: false,
             exchange_event_staged: false,
             admission_postprocessed: false,
@@ -280,7 +252,7 @@ impl ForegroundFinalization {
             }
         }
         if exchange.awaiting_input() && outcome != crate::session::ExchangeOutcome::Cancelled {
-            self.phase = FinalizationPhase::Checks;
+            self.phase = FinalizationPhase::PrepareFinalResponse;
             return Ok(ForegroundAction::Wait);
         }
         if exchange.state() == ExchangeState::Running
@@ -297,7 +269,7 @@ impl ForegroundFinalization {
                 )?);
             }
             self.waiting_for_deliverables = true;
-            self.phase = FinalizationPhase::Checks;
+            self.phase = FinalizationPhase::PrepareFinalResponse;
             return Ok(ForegroundAction::Wait);
         }
         crate::error::ensure!(
@@ -339,7 +311,7 @@ impl ForegroundFinalization {
                 ));
             runtime.checkpoint.take();
             exchange.finalization_error = None;
-            self.phase = FinalizationPhase::Checks;
+            self.phase = FinalizationPhase::PrepareFinalResponse;
             return Ok(ForegroundAction::Wait);
         }
         if runtime.checkpoint.is_some() {
@@ -397,7 +369,7 @@ impl ForegroundFinalization {
             }
         }
         session_state.save_session_completion_metadata()?;
-        self.phase = FinalizationPhase::Checks;
+        self.phase = FinalizationPhase::PrepareFinalResponse;
         Ok(ForegroundAction::Wait)
     }
 
@@ -415,7 +387,7 @@ impl ForegroundFinalization {
             exchange.attributed_diff_text = changes.finish();
             exchange.attributed_matches_checkpoint = false;
         }
-        self.phase = FinalizationPhase::Checks;
+        self.phase = FinalizationPhase::PrepareFinalResponse;
         Ok(ForegroundAction::Wait)
     }
 
@@ -450,8 +422,8 @@ impl ForegroundFinalization {
         Ok(ForegroundAction::Wait)
     }
 
-    /// Advance after the automatic-check transaction and its publication finish.
-    pub(crate) fn checks_delivered(&mut self) -> Result<ForegroundAction> {
+    /// Commit settlement after the final publication drains.
+    pub(crate) fn final_response_delivered(&mut self) -> Result<ForegroundAction> {
         crate::error::ensure!(
             self.phase == FinalizationPhase::FinalDrain,
             "final publication has not drained"
@@ -546,22 +518,16 @@ impl ForegroundFinalization {
         }
         self.outcome = outcome;
         self.staged = None;
-        self.plan_mutations = None;
         self.plan_current = None;
         self.plan_submission_id = None;
         self.plan_submission_publication_pending = false;
-        self.nonplan_question_terminal = false;
         self.goal_terminal_pending = false;
         self.goal_waiting_questions = false;
-        self.checks = None;
         self.closing_checkpoint = None;
         self.closing_outcome = None;
         self.waiting_for_deliverables = false;
-        self.check_result = None;
-        self.auto_compaction_job = None;
         self.prepared_response = None;
-        self.pending_check_action = None;
-        self.check_continuation_requested = false;
+        self.stale_continuation_requested = false;
         self.needs_host_revalidation = true;
         self.phase = FinalizationPhase::Effects;
         Ok(())
@@ -752,87 +718,6 @@ impl SessionState {
             ForegroundSignal::FinalizeEffectsRequested => {
                 self.prepare_foreground_host_effects(transaction, admission)
             }
-            ForegroundSignal::PlanMutationCompleted(result) => {
-                let queue = finalization
-                    .plan_mutations
-                    .as_mut()
-                    .context("plan mutation queue is missing")?;
-                queue.complete(self, result)?;
-                if let Some(staged) = finalization.staged.as_mut() {
-                    staged.output.dispatched_task_permit = Some(queue.permit().clone());
-                }
-                if let Some(job) = queue.next_job(self)? {
-                    Ok(ForegroundAction::Effect(ForegroundJob::PlanMutation(
-                        Box::new(job),
-                    )))
-                } else {
-                    finalization.plan_current = Some(queue.plan().clone());
-                    if let Some(action) = self.schedule_plan_submission(finalization)? {
-                        return Ok(action);
-                    }
-                    if let Some(action) = self.schedule_plan_question(finalization)? {
-                        return Ok(action);
-                    }
-                    if let Some(action) = self
-                        .apply_nonplan_question(finalization, &mut transaction.state.interaction)?
-                    {
-                        return Ok(action);
-                    }
-                    self.schedule_remaining_host_effects(
-                        finalization,
-                        transaction.state.interaction.record(),
-                    )
-                }
-            }
-            ForegroundSignal::PlanQuestionCompleted(result) => {
-                let id = finalization
-                    .plan_submission_id
-                    .context("plan question receipt is missing")?;
-                let staged = finalization
-                    .staged
-                    .as_mut()
-                    .context("host completion is missing")?;
-                let permit = staged
-                    .output
-                    .dispatched_task_permit
-                    .as_ref()
-                    .context("plan question task authority is missing")?;
-                let plan = finalization
-                    .plan_current
-                    .as_mut()
-                    .context("plan question owner is missing")?;
-                let events = transaction.state.interaction.commit_plan_question(
-                    self,
-                    plan,
-                    permit,
-                    staged.output.dispatched_entry_id.as_ref(),
-                    result?,
-                )?;
-                let current = self
-                    .task_controller
-                    .current()?
-                    .context("planning task disappeared")?;
-                permit.validate_observation(Some(&current))?;
-                staged.output.dispatched_task_permit = Some(current.permit());
-                if finalization
-                    .settlement
-                    .pending_effect_publications()?
-                    .contains(&id)
-                {
-                    let mut delivery =
-                        self.prepare_provider_delivery(AppliedProviderEvent::None)?;
-                    delivery.events = events;
-                    finalization.plan_submission_publication_pending = true;
-                    return Ok(ForegroundAction::Effect(
-                        ForegroundJob::PlanTerminalPublication {
-                            delivery,
-                            cell: finalization.settlement.clone(),
-                            id,
-                        },
-                    ));
-                }
-                self.finish_plan_terminal_effects(finalization)
-            }
             ForegroundSignal::PlanSubmissionCompleted(result) => {
                 let id = finalization
                     .plan_submission_id
@@ -893,11 +778,6 @@ impl SessionState {
                 if finalization.goal_terminal_pending {
                     finalization.goal_terminal_pending = false;
                     self.finish_goal_effects(finalization)
-                } else if finalization.nonplan_question_terminal {
-                    self.finish_nonplan_question_effects(
-                        finalization,
-                        transaction.state.interaction.record(),
-                    )
                 } else {
                     self.finish_plan_terminal_effects(finalization)
                 }
@@ -985,161 +865,45 @@ impl SessionState {
                 };
                 Ok(ForegroundAction::Wait)
             }
-            ForegroundSignal::FinalizeChecksRequested => {
-                self.prepare_foreground_final_checks(transaction, admission)
+            ForegroundSignal::FinalizeResponseRequested => {
+                self.prepare_foreground_final_response(transaction, admission)
             }
-            ForegroundSignal::FinalizeCheckContinuationRequested => {
+            ForegroundSignal::ResumeStaleRequested => {
                 if finalization.collection.is_some() {
-                    finalization.pending_check_action = None;
                     finalization.pending_stale_continuation = None;
-                    if finalization.phase == FinalizationPhase::ResumeStale {
-                        finalization.resume_stopped(ProviderError::Cancelled)?;
-                        return Ok(ForegroundAction::Wait);
-                    }
-                    let checks = finalization
-                        .checks
-                        .as_mut()
-                        .context("cancelled check continuation is missing")?;
-                    let result = self.take_automatic_check_result(checks);
-                    return self.prepare_final_response(finalization, admission.request.id, result);
-                }
-                if finalization.phase == FinalizationPhase::ResumeStale {
-                    if self
-                        .questions
-                        .snapshot()?
-                        .required_in_exchange(&transaction.state.interaction.record().id)
-                    {
-                        finalization.phase = FinalizationPhase::WaitingStaleQuestion;
-                        transaction.question_enabled = true;
-                        return Ok(ForegroundAction::Wait);
-                    }
-                    let (request, command, retry) = finalization
-                        .pending_stale_continuation
-                        .take()
-                        .context("stale continuation input is missing")?;
-                    crate::error::ensure!(
-                        transaction.state.interaction.record().state() != ExchangeState::Complete,
-                        "stale continuation cannot reopen a completed exchange"
-                    );
-                    transaction.request = request.clone();
-                    let submission = ProviderSubmission {
-                        request,
-                        engine: transaction.engine.clone(),
-                        sink: transaction.provider_event_sink.clone(),
-                        store: self.submission_store.clone(),
-                        continuation: command,
-                        settlement: transaction.settlement.clone(),
-                        retry,
-                    };
-                    transaction.native.restart(submission.run())?;
-                    transaction.native_open = true;
-                    transaction.question_enabled = true;
-                    let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
-                    let TurnTransaction::Finalizing {
-                        transaction,
-                        admission,
-                    } = old
-                    else {
-                        unreachable!("finalization owner checked above")
-                    };
-                    *dispatch = TurnTransaction::Running {
-                        transaction,
-                        admission,
-                    };
-                    return Ok(ForegroundAction::Wait);
-                }
-                match finalization
-                    .pending_check_action
-                    .take()
-                    .context("automatic check continuation is missing")?
-                {
-                    check_admission::AutomaticCheckAction::Revalidate => {
-                        if let Some(checks) = finalization.checks.as_mut() {
-                            let (_, mut events) = self.take_automatic_check_result(checks);
-                            finalization.events.append(&mut events);
-                        }
-                        let checkout = finalization.settlement.checkout()?;
-                        checkout
-                            .ticket()
-                            .context("host settlement ticket is missing")?
-                            .retire_for_refresh();
-                        finalization.phase = FinalizationPhase::RefreshSettlement;
-                        Ok(ForegroundAction::Effect(ForegroundJob::SettlementRefresh {
-                            engine: transaction.engine.clone(),
-                            scope: transaction.state.scope.clone(),
-                            checkout,
-                        }))
-                    }
-                    check_admission::AutomaticCheckAction::Repair {
-                        prompt,
-                        change_owner,
-                    } => {
-                        let interaction = transaction.state.interaction.record();
-                        crate::error::ensure!(
-                            interaction.state() == ExchangeState::Finalizing
-                                && interaction.check_owner.as_deref()
-                                    == Some(change_owner.as_str()),
-                            "automatic repair owner changed"
-                        );
-                        let checks = finalization
-                            .checks
-                            .as_mut()
-                            .context("automatic repair transaction is missing")?;
-                        self.record_automatic_repair_exchange(checks, interaction, &change_owner)?;
-                        {
-                            finalization.closing_checkpoint = None;
-                        }
-                        let request = self.refresh_owned_continuation_request(
-                            &transaction.request,
-                            ProviderInput::kind(forge_provider_api::forge::TurnKind::CheckRepair {
-                                repair: prompt,
-                            }),
-                            PromptMode::Chat,
-                        )?;
-                        let applied = AppliedProviderEvent::Timeline(
-                            self.reconcile_committed_live_interaction(interaction)?
-                                .into_change(),
-                        );
-                        let delivery = self.prepare_provider_delivery(applied)?;
-                        finalization.repair_request = Some(request);
-                        finalization.phase = FinalizationPhase::CheckRepairPublication;
-                        Ok(ForegroundAction::Effect(
-                            ForegroundJob::CheckRepairPublication(delivery),
-                        ))
-                    }
-                    _ => crate::error::bail!("unexpected automatic check continuation"),
-                }
-            }
-            ForegroundSignal::CheckRepairPublished(result) => {
-                crate::error::ensure!(
-                    finalization.phase == FinalizationPhase::CheckRepairPublication,
-                    "automatic repair publication was not pending"
-                );
-                admission.events.extend(result?);
-                if finalization.collection.is_some() {
-                    finalization.repair_request = None;
                     finalization.resume_stopped(ProviderError::Cancelled)?;
                     return Ok(ForegroundAction::Wait);
                 }
-                let request = finalization
-                    .repair_request
+                if self
+                    .questions
+                    .snapshot()?
+                    .required_in_exchange(&transaction.state.interaction.record().id)
+                {
+                    finalization.phase = FinalizationPhase::WaitingStaleQuestion;
+                    transaction.question_enabled = true;
+                    return Ok(ForegroundAction::Wait);
+                }
+                let (request, command, retry) = finalization
+                    .pending_stale_continuation
                     .take()
-                    .context("automatic repair request is missing")?;
-                transaction.mode = request.mode;
+                    .context("stale continuation input is missing")?;
+                crate::error::ensure!(
+                    transaction.state.interaction.record().state() != ExchangeState::Complete,
+                    "stale continuation cannot reopen a completed exchange"
+                );
                 transaction.request = request.clone();
                 let submission = ProviderSubmission {
                     request,
                     engine: transaction.engine.clone(),
                     sink: transaction.provider_event_sink.clone(),
                     store: self.submission_store.clone(),
-                    continuation: None,
+                    continuation: command,
                     settlement: transaction.settlement.clone(),
-                    retry: Default::default(),
+                    retry,
                 };
                 transaction.native.restart(submission.run())?;
                 transaction.native_open = true;
                 transaction.question_enabled = true;
-                finalization.repair_active = true;
                 let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
                 let TurnTransaction::Finalizing {
                     transaction,
@@ -1154,129 +918,18 @@ impl SessionState {
                 };
                 Ok(ForegroundAction::Wait)
             }
-            ForegroundSignal::AutomaticCheckRefreshed(result) => {
-                let checks = finalization
-                    .checks
-                    .as_mut()
-                    .context("automatic check transaction is missing")?;
-                let action = if finalization.collection.is_some() {
-                    check_admission::AutomaticCheckAction::Finish(
-                        self.take_automatic_check_result(checks),
-                    )
-                } else {
-                    self.apply_automatic_check_refresh(
-                        checks,
-                        transaction.state.interaction.record(),
-                        (*result)?,
-                    )?
-                };
-                self.apply_final_check_action(finalization, admission.request.id, action)
-            }
-            ForegroundSignal::AutomaticCheckCompleted(result) => {
-                let checks = finalization
-                    .checks
-                    .as_mut()
-                    .context("automatic check transaction is missing")?;
-                let action = if finalization.collection.is_some() {
-                    check_admission::AutomaticCheckAction::Finish(
-                        self.take_automatic_check_result(checks),
-                    )
-                } else {
-                    self.apply_automatic_check_result(
-                        checks,
-                        transaction.state.interaction.record(),
-                        (*result)?,
-                    )?
-                };
-                self.apply_final_check_action(finalization, admission.request.id, action)
-            }
             ForegroundSignal::FinalResponsePublished(result, pinned_diff) => {
                 admission.events.extend(result?);
                 if let Some(pinned) = pinned_diff {
                     self.store.stage_diff_revisions(pinned);
                 }
-                match finalization.phase {
-                    FinalizationPhase::CheckDiagnostic => {
-                        let result = finalization
-                            .check_result
-                            .take()
-                            .context("check diagnostic result is missing")?;
-                        self.apply_final_check_action(
-                            finalization,
-                            admission.request.id,
-                            check_admission::AutomaticCheckAction::Finish(result),
-                        )
-                    }
-                    FinalizationPhase::FinalPublication => {
-                        finalization.exchange_event_published = true;
-                        finalization.phase = FinalizationPhase::FinalDrain;
-                        Ok(ForegroundAction::WaitForPublicationDrain)
-                    }
-                    _ => crate::error::bail!("unexpected final response publication"),
-                }
-            }
-            ForegroundSignal::AutoCompactionPublished(result) => {
-                admission.events.extend(result?);
-                match finalization.phase {
-                    FinalizationPhase::AutoCompactionStart => {
-                        let job = finalization
-                            .auto_compaction_job
-                            .take()
-                            .context("automatic compaction job is missing")?;
-                        if finalization.collection.is_some() {
-                            let (delivery, _, _) = self.commit_owned_compaction(job.cancel())?;
-                            finalization.phase = FinalizationPhase::AutoCompactionEnd;
-                            return Ok(ForegroundAction::Effect(
-                                ForegroundJob::AutoCompactionPublication(delivery),
-                            ));
-                        }
-                        finalization.phase = FinalizationPhase::AutoCompactionRunning;
-                        Ok(ForegroundAction::Effect(ForegroundJob::Compaction(
-                            Box::new(job),
-                        )))
-                    }
-                    FinalizationPhase::AutoCompactionEnd => {
-                        let result = finalization
-                            .check_result
-                            .take()
-                            .context("automatic compaction result is missing")?;
-                        self.prepare_final_response(finalization, admission.request.id, result)
-                    }
-                    _ => crate::error::bail!("unexpected automatic compaction publication"),
-                }
-            }
-            ForegroundSignal::CompactionCompleted(result) => {
                 crate::error::ensure!(
-                    finalization.phase == FinalizationPhase::AutoCompactionRunning,
-                    "automatic compaction is not running"
+                    finalization.phase == FinalizationPhase::FinalPublication,
+                    "unexpected final response publication"
                 );
-                let (delivery, error, provenance) = self.commit_owned_compaction(*result)?;
-                crate::error::ensure!(
-                    matches!(
-                        provenance,
-                        compaction::CompactionProvenance::Automatic { .. }
-                    ),
-                    "compaction provenance changed"
-                );
-                if let Some(error) = error {
-                    let (_, events) = finalization
-                        .check_result
-                        .as_mut()
-                        .context("automatic compaction result is missing")?;
-                    events.push(self.event(
-                        forge_protocol::contract::SessionEventName::BackgroundError,
-                        FailureTrace {
-                            error: format!(
-                                "Automatic compaction failed: {}",
-                                crate::session::state::display_error_chain(&error)
-                            ),
-                        },
-                    )?);
-                }
-                finalization.phase = FinalizationPhase::AutoCompactionEnd;
-                Ok(ForegroundAction::Effect(
-                    ForegroundJob::AutoCompactionPublication(delivery),
-                ))
+                finalization.exchange_event_published = true;
+                finalization.phase = FinalizationPhase::FinalDrain;
+                Ok(ForegroundAction::WaitForPublicationDrain)
             }
             ForegroundSignal::Checkpoint(result) => {
                 let runtime = transaction
@@ -1574,44 +1227,21 @@ impl SessionState {
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
         output.dispatched_entry_id = transaction.dispatched_entry_id.clone();
-        let mut staged =
+        let staged =
             transaction
                 .state
                 .interaction
                 .stage_host_completion(self, output, finalization.mode)?;
         if staged.output.goal_control.is_some()
-            && staged.output.plan_question.is_none()
             && self.question_discussion
             && !self.questions.snapshot()?.required_pending()
             && let Some(discussion) = admission.question_discussion.take()
         {
             self.finish_question_discussion(discussion)?;
         }
-        if !staged.output.plan_edit.is_empty() || !staged.output.design_patch.is_empty() {
-            let plan = self.resident_foreground_plan()?;
-            let permit = staged
-                .output
-                .dispatched_task_permit
-                .clone()
-                .context("planning effects have no task authority")?;
-            let mut queue =
-                execution::plan_effect::PlanMutationQueue::new(&mut staged, plan, permit)?;
-            let job = queue
-                .next_job(self)?
-                .context("planning effect queue is empty")?;
-            finalization.staged = Some(staged);
-            finalization.plan_mutations = Some(queue);
-            return Ok(ForegroundAction::Effect(ForegroundJob::PlanMutation(
-                Box::new(job),
-            )));
-        }
         let ordinary_chat = staged.mode == PromptMode::Chat
             && staged.expected_effects.is_empty()
             && staged.output.plan_submit.is_none()
-            && staged.output.plan_question.is_none()
-            && staged.output.plan_read.is_none()
-            && staged.output.question_answer.is_none()
-            && staged.output.question_withdrawal.is_none()
             && staged.output.goal_control.is_none()
             && staged.output.dispatched_task_permit.is_none()
             && transaction
@@ -1634,17 +1264,8 @@ impl SessionState {
             matches!(staged.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                 && staged.expected_effects.is_empty()
                 && staged.output.plan_submit.is_none()
-                && staged.output.plan_question.is_none()
-                && staged.output.question_answer.is_none()
-                && staged.output.question_withdrawal.is_none()
                 && staged.output.goal_control.is_none();
         if planning_without_controls {
-            if let Some(requested) = staged.output.plan_read.take() {
-                crate::error::ensure!(
-                    self.current_plan_id()?.as_deref() == Some(requested.as_str()),
-                    "requested plan is not active"
-                );
-            }
             self.save_session_completion_metadata()?;
             finalization
                 .settlement
@@ -1656,19 +1277,11 @@ impl SessionState {
         if let Some(action) = self.schedule_plan_submission(finalization)? {
             return Ok(action);
         }
-        if let Some(action) = self.schedule_plan_question(finalization)? {
-            return Ok(action);
-        }
-        if let Some(action) =
-            self.apply_nonplan_question(finalization, &mut transaction.state.interaction)?
-        {
-            return Ok(action);
-        }
         self.schedule_remaining_host_effects(finalization, transaction.state.interaction.record())
     }
 
-    /// Stage automatic checks after completion effects have been published.
-    fn prepare_foreground_final_checks(
+    /// Prepare the response after completion effects have been published.
+    fn prepare_foreground_final_response(
         &mut self,
         transaction: &mut ForegroundTransaction,
         admission: &mut ForegroundAdmission,
@@ -1677,10 +1290,9 @@ impl SessionState {
             .finalization
             .as_mut()
             .context("finalization envelope is missing")?;
-        // Finish admission bookkeeping before constructing automatic check ownership.
         crate::error::ensure!(
-            finalization.phase == FinalizationPhase::ChecksRequested,
-            "automatic checks were not requested"
+            finalization.phase == FinalizationPhase::PreparingFinalResponse,
+            "final response was not requested"
         );
         if !finalization.admission_postprocessed {
             if admission.reset_check_setup {
@@ -1705,7 +1317,6 @@ impl SessionState {
             },
             session: self.resident_session_view()?,
             capability: self.capability.clone(),
-            checks: None,
         }));
         let mut events = std::mem::take(&mut finalization.events);
         if !finalization.exchange_event_published && !finalization.exchange_event_staged {
@@ -1722,48 +1333,13 @@ impl SessionState {
             )?);
             finalization.exchange_event_staged = true;
         }
-        if finalization.waiting_for_deliverables {
-            return self.prepare_final_response(
-                finalization,
-                admission.request.id,
-                (value, events),
-            );
+        if !finalization.waiting_for_deliverables && finalization.pending_stale_continuation.is_some() {
+            finalization.events = events;
+            finalization.stale_continuation_requested = false;
+            finalization.phase = FinalizationPhase::ResumeStale;
+            return Ok(ForegroundAction::Wait);
         }
-        if finalization.repair_active
-            && finalization.collection.is_none()
-            && !self.requires_explicit_continuation(interaction)?
-        {
-            let checks = finalization
-                .checks
-                .as_mut()
-                .context("automatic repair transaction is missing")?;
-            let action = self.apply_automatic_check_repair(checks, interaction, (value, events))?;
-            finalization.repair_active = false;
-            return self.apply_final_check_action(finalization, admission.request.id, action);
-        }
-        // Collection can race a successful native terminal. Its owner still
-        // forbids new work; waiting for newly admitted checks would deadlock
-        // the command that must release that admission gate.
-        let (checks, action) = if admission.automatic_check_owner.is_some()
-            || finalization.collection.is_some()
-            || transaction.pending_execution_phase.is_some()
-            || self.provider_runtime.provider.session_lost()
-            || self.requires_explicit_continuation(interaction)?
-            || matches!(
-                finalization.outcome,
-                Err(ProviderError::Cancelled | ProviderError::Interrupted)
-            ) {
-            (
-                None,
-                check_admission::AutomaticCheckAction::Finish((value, events)),
-            )
-        } else {
-            self.begin_foreground_automatic_checks((value, events), finalization.mode, interaction)?
-        };
-        {
-            finalization.checks = checks;
-        }
-        self.apply_final_check_action(finalization, admission.request.id, action)
+        self.prepare_final_response(finalization, admission.request.id, (value, events))
     }
 
     /// Advance checkpoint or settlement ownership after publication drains.
@@ -1798,7 +1374,7 @@ impl SessionState {
                     Box::new(job),
                 )));
             }
-            let action = finalization.checks_delivered()?;
+            let action = finalization.final_response_delivered()?;
             if let ForegroundAction::Effect(ForegroundJob::SettlementCommit {
                 cell,
                 mut requirement,
@@ -1912,105 +1488,6 @@ impl SessionState {
             outcome,
             delivered_question_replies,
         )
-    }
-
-    /// Advance automatic checks without retaining the session state during discovery or execution.
-    fn apply_final_check_action(
-        &mut self,
-        finalization: &mut ForegroundFinalization,
-        request_id: u64,
-        action: check_admission::AutomaticCheckAction,
-    ) -> Result<ForegroundAction> {
-        use check_admission::AutomaticCheckAction;
-        if finalization.collection.is_some()
-            && matches!(
-                &action,
-                AutomaticCheckAction::Refresh(_)
-                    | AutomaticCheckAction::Run(_)
-                    | AutomaticCheckAction::Repair { .. }
-                    | AutomaticCheckAction::Revalidate
-            )
-        {
-            let checks = finalization
-                .checks
-                .as_mut()
-                .context("cancelled automatic check transaction is missing")?;
-            let result = self.take_automatic_check_result(checks);
-            finalization.pending_check_action = None;
-            finalization.pending_stale_continuation = None;
-            return self.prepare_final_response(finalization, request_id, result);
-        }
-        match action {
-            AutomaticCheckAction::Refresh(job) => Ok(ForegroundAction::Effect(
-                ForegroundJob::AutomaticCheckRefresh(Box::new(job)),
-            )),
-            AutomaticCheckAction::Run(job) => Ok(ForegroundAction::Effect(
-                ForegroundJob::AutomaticCheckRun(job),
-            )),
-            AutomaticCheckAction::Publish { update, result } => {
-                finalization.check_result = Some(result);
-                finalization.phase = FinalizationPhase::CheckDiagnostic;
-                let delivery =
-                    self.prepare_provider_delivery(AppliedProviderEvent::Update(*update))?;
-                Ok(ForegroundAction::Effect(
-                    ForegroundJob::FinalResponsePublication(delivery, None),
-                ))
-            }
-            AutomaticCheckAction::Finish(result) => {
-                if finalization.pending_stale_continuation.is_some() {
-                    finalization.events.extend(result.1);
-                    finalization.check_continuation_requested = false;
-                    finalization.phase = FinalizationPhase::ResumeStale;
-                    Ok(ForegroundAction::Wait)
-                } else {
-                    self.prepare_final_compaction(finalization, request_id, result)
-                }
-            }
-            action @ (AutomaticCheckAction::Repair { .. } | AutomaticCheckAction::Revalidate) => {
-                finalization.pending_check_action = Some(action);
-                finalization.check_continuation_requested = false;
-                Ok(ForegroundAction::Wait)
-            }
-        }
-    }
-
-    fn prepare_final_compaction(
-        &mut self,
-        finalization: &mut ForegroundFinalization,
-        request_id: u64,
-        mut result: (CommandReply, Vec<SessionEvent>),
-    ) -> Result<ForegroundAction> {
-        if finalization.mode != PromptMode::Background
-            && finalization.collection.is_none()
-            && !self.provider_runtime.provider.session_lost()
-            && finalization.closing_outcome != Some(crate::session::ExchangeOutcome::Unknown)
-            && !matches!(
-                finalization.outcome,
-                Err(ProviderError::Cancelled | ProviderError::Interrupted)
-            )
-        {
-            match self.prepare_automatic_compaction() {
-                Ok(Some((job, delivery))) => {
-                    finalization.auto_compaction_job = Some(job);
-                    finalization.check_result = Some(result);
-                    finalization.phase = FinalizationPhase::AutoCompactionStart;
-                    return Ok(ForegroundAction::Effect(
-                        ForegroundJob::AutoCompactionPublication(delivery),
-                    ));
-                }
-                Ok(None) => {}
-                Err(error) => result.1.push(self.event(
-                    forge_protocol::contract::SessionEventName::BackgroundError,
-                    FailureTrace {
-                        error: format!(
-                            "Automatic compaction failed: {}",
-                            crate::session::state::display_error_chain(&error)
-                        ),
-                    },
-                )?),
-            }
-        }
-        self.prepare_final_response(finalization, request_id, result)
     }
 
     fn prepare_final_response(
@@ -2138,7 +1615,7 @@ impl SessionState {
         }
     }
 
-    /// Schedule the terminal plan revision only after its ordered edits have committed.
+    /// Schedule the terminal plan revision for the current planning task.
     fn schedule_plan_submission(
         &self,
         finalization: &mut ForegroundFinalization,
@@ -2173,10 +1650,7 @@ impl SessionState {
             .clone()
             .context("plan submission task authority is missing")?;
         permit.validate(self.task_controller.current()?.as_ref())?;
-        let plan = match &finalization.plan_current {
-            Some(plan) => plan.clone(),
-            None => self.resident_foreground_plan()?,
-        };
+        let plan = self.resident_foreground_plan()?;
         let job = execution::plan_effect::PlanSubmissionJob {
             store: self.plan_file.clone(),
             session_id: self.session.id.clone(),
@@ -2196,65 +1670,6 @@ impl SessionState {
         )))
     }
 
-    fn schedule_plan_question(
-        &self,
-        finalization: &mut ForegroundFinalization,
-    ) -> Result<Option<ForegroundAction>> {
-        let staged = finalization
-            .staged
-            .as_mut()
-            .context("host completion is missing")?;
-        if staged.mode != PromptMode::Plan
-            && !(staged.mode == PromptMode::PlanDiscussion && finalization.plan_mutations.is_some())
-        {
-            return Ok(None);
-        }
-        let Some(question) = staged.output.plan_question.as_ref().cloned() else {
-            return Ok(None);
-        };
-        let id = staged
-            .batches
-            .as_ref()
-            .and_then(|batches| {
-                batches
-                    .iter()
-                    .rev()
-                    .find(|batch| batch.completion.plan_question.is_some())
-            })
-            .map(
-                |batch| crate::session::provider::session_execution::HostEffectId {
-                    batch_revision: batch.revision,
-                    kind: crate::session::provider::session_execution::HostEffectKind::PlanQuestion,
-                    ordinal: 0,
-                },
-            )
-            .context("plan question has no batch provenance")?;
-        let permit = staged
-            .output
-            .dispatched_task_permit
-            .as_ref()
-            .context("plan question task authority is missing")?;
-        permit.validate(self.task_controller.current()?.as_ref())?;
-        let plan = match &finalization.plan_current {
-            Some(plan) => plan.clone(),
-            None => self.resident_foreground_plan()?,
-        };
-        let job = execution::plan_effect::PlanQuestionJob {
-            store: self.plan_file.clone(),
-            session_id: self.session.id.clone(),
-            plan: plan.clone(),
-            question,
-            id,
-            cell: finalization.settlement.clone(),
-        };
-        staged.output.plan_question.take();
-        finalization.plan_current = Some(plan);
-        finalization.plan_submission_id = Some(id);
-        Ok(Some(ForegroundAction::Effect(ForegroundJob::PlanQuestion(
-            Box::new(job),
-        ))))
-    }
-
     /// Read the canonical planning artifact authorized by the current task owner.
     pub(super) fn resident_foreground_plan(&self) -> Result<PlanRecord> {
         self.observer
@@ -2264,51 +1679,6 @@ impl SessionState {
             .as_deref()
             .cloned()
             .context("planning turn has no active canonical plan")
-    }
-
-    fn apply_nonplan_question(
-        &mut self,
-        finalization: &mut ForegroundFinalization,
-        interaction: &mut crate::session::state::ActiveExchange,
-    ) -> Result<Option<ForegroundAction>> {
-        let staged = finalization
-            .staged
-            .as_mut()
-            .context("host completion is missing")?;
-        if staged.mode == PromptMode::Plan
-            || (staged.mode == PromptMode::PlanDiscussion && finalization.plan_mutations.is_some())
-        {
-            return Ok(None);
-        }
-        let Some(effect) = interaction.apply_owned_question_effect(self, staged)? else {
-            return Ok(None);
-        };
-        finalization.nonplan_question_terminal = true;
-        finalization.plan_submission_id = Some(effect.id);
-        if effect.needs_publication {
-            let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::None)?;
-            delivery.events = effect.events;
-            finalization.plan_submission_publication_pending = true;
-            return Ok(Some(ForegroundAction::Effect(
-                ForegroundJob::PlanTerminalPublication {
-                    delivery,
-                    cell: finalization.settlement.clone(),
-                    id: effect.id,
-                },
-            )));
-        }
-        Ok(Some(self.finish_nonplan_question_effects(
-            finalization,
-            interaction.record(),
-        )?))
-    }
-
-    fn finish_nonplan_question_effects(
-        &mut self,
-        finalization: &mut ForegroundFinalization,
-        interaction: &Exchange,
-    ) -> Result<ForegroundAction> {
-        self.schedule_remaining_host_effects(finalization, interaction)
     }
 
     /// Capture goal evidence outside the session state and retain its per-turn receipt.
@@ -2325,12 +1695,6 @@ impl SessionState {
             .staged
             .as_mut()
             .context("host completion is missing")?;
-        if let Some(read_plan_id) = staged.output.plan_read.take() {
-            crate::error::ensure!(
-                self.current_plan_id()?.as_deref() == Some(read_plan_id.as_str()),
-                "requested plan is not active"
-            );
-        }
         // Cancellation can settle an admitted turn before any result batch is
         // produced. Its dispatch permit is not evidence of task progress, and
         // cannot own a goal-effect receipt or reserve a continuation.
@@ -2763,27 +2127,16 @@ impl SessionState {
         finalization.effects_applied()
     }
 
-    /// Complete the plan submission branch after every mutation and its publication has settled.
+    /// Complete the plan submission branch after its publication has settled.
     fn finish_plan_terminal_effects(
         &mut self,
         finalization: &mut ForegroundFinalization,
     ) -> Result<ForegroundAction> {
         let staged = finalization
             .staged
-            .as_mut()
-            .context("host completion is missing")?;
-        let plan = finalization
-            .plan_current
             .as_ref()
-            .context("plan submission owner is missing")?;
-        if let Some(read_plan_id) = staged.output.plan_read.take() {
-            crate::error::ensure!(read_plan_id == plan.id, "requested plan is not active");
-        }
-        if staged.output.plan_question.is_some()
-            || staged.output.question_answer.is_some()
-            || staged.output.question_withdrawal.is_some()
-            || staged.output.goal_control.is_some()
-        {
+            .context("host completion is missing")?;
+        if staged.output.goal_control.is_some() {
             return Ok(ForegroundAction::Wait);
         }
         let task = self
@@ -2940,7 +2293,7 @@ mod cancellation_tests {
             crate::session::ExchangeOutcome::Complete,
             &[],
         )?;
-        assert!(finalization.take_check_request());
+        assert!(finalization.take_final_response_request());
         assert_eq!(
             transaction.state.interaction.record().state(),
             ExchangeState::Finalizing
@@ -2969,7 +2322,7 @@ mod cancellation_tests {
         ));
         transaction.finalization = Some(finalization);
         let action =
-            session_state.prepare_foreground_final_checks(&mut transaction, &mut admission)?;
+            session_state.prepare_foreground_final_response(&mut transaction, &mut admission)?;
         let mut dispatch = TurnTransaction::Finalizing {
             transaction: Box::new(transaction),
             admission,
@@ -3079,66 +2432,10 @@ mod cancellation_tests {
     async fn cancelled_continuations_never_restart_native_work() -> Result<()> {
         for phase in [
             FinalizationPhase::ClarificationPublication,
-            FinalizationPhase::CheckRepairPublication,
             FinalizationPhase::ResumeStale,
         ] {
             cancelled_continuation(phase).await?;
         }
-        cancelled_compaction_publication_advances_without_starting_work().await
-    }
-
-    async fn cancelled_compaction_publication_advances_without_starting_work() -> Result<()> {
-        let (mut session_state, mut transaction, mut admission, _workspace, _data) =
-            finalizing_fixture().await?;
-        let mut finalization = ForegroundFinalization::new(
-            admission.take_submission()?,
-            PromptMode::Chat,
-            Vec::new(),
-            Ok(ProviderCompletion::default()),
-            transaction.settlement.clone(),
-            None,
-            Some(ForegroundCollection::Cancel(
-                crate::session::command::CancelledInputPolicy::Retain,
-            )),
-        );
-        finalization.phase = FinalizationPhase::AutoCompactionStart;
-        finalization.check_result = Some((CommandReply::Empty, Vec::new()));
-        session_state.capability.native_compact = true;
-        session_state.session.provider_session_id = Some("fixture-history".into());
-        let (job, _) = session_state.prepare_owned_compaction(
-            compaction::CompactionProvenance::Automatic {
-                turn_id: "fixture-turn".into(),
-            },
-            None,
-        )?;
-        finalization.auto_compaction_job = Some(job);
-        transaction.finalization = Some(finalization);
-        let mut dispatch = TurnTransaction::Finalizing {
-            transaction: Box::new(transaction),
-            admission,
-        };
-        let action = session_state.step_foreground(
-            &mut dispatch,
-            ForegroundSignal::AutoCompactionPublished(Ok(Vec::new())),
-        )?;
-        assert!(
-            matches!(
-                action,
-                ForegroundAction::Effect(ForegroundJob::AutoCompactionPublication(_))
-            ),
-            "cancelled compaction started work instead of publishing retirement"
-        );
-        let action = session_state.step_foreground(
-            &mut dispatch,
-            ForegroundSignal::AutoCompactionPublished(Ok(Vec::new())),
-        )?;
-        assert!(
-            matches!(
-                action,
-                ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(..))
-            ),
-            "cancelled compaction did not advance to response publication"
-        );
         Ok(())
     }
 
@@ -3167,10 +2464,7 @@ mod cancellation_tests {
             FinalizationPhase::ClarificationPublication => {
                 ForegroundSignal::ClarificationPublished(Ok(Vec::new()))
             }
-            FinalizationPhase::CheckRepairPublication => {
-                ForegroundSignal::CheckRepairPublished(Ok(Vec::new()))
-            }
-            FinalizationPhase::ResumeStale => ForegroundSignal::FinalizeCheckContinuationRequested,
+            FinalizationPhase::ResumeStale => ForegroundSignal::ResumeStaleRequested,
             _ => unreachable!(),
         };
         assert!(matches!(

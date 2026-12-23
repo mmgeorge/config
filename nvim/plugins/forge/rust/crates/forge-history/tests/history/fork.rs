@@ -182,7 +182,6 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
                 id,
                 owner,
                 row.provider_resume_json.as_deref(),
-                row.auto_compaction_attempt_turn_id.map(|id| id.to_string()),
             )
         })();
         super::allow_reads(connection)?;
@@ -213,7 +212,6 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
         Ok(())
     };
     finish(&transaction, "1", "first")?;
-    observation::set_compaction_attempt(&transaction, "source", Some("1"))?;
     let mut pending = child("child");
     pending.source_turn_id = Some(1);
     pending.provider_thread_id = Some("native-child".into());
@@ -221,13 +219,10 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     let child = load_observations(&transaction, "child", Some("child-editor".into()))?;
     assert_eq!(child.lease_owner.as_deref(), Some("child-editor"));
     assert!(child.provider_checkpoint_id.is_none());
-    assert!(child.last_compaction_turn.is_none());
 
     let current = load_observations(&transaction, "source", None)?;
     assert_eq!(current.provider_checkpoint_id.as_deref(), Some("first"));
-    assert_eq!(current.last_compaction_turn.as_deref(), Some("1"));
     observation::set_checkpoint(&transaction, "source", None, 5)?;
-    observation::set_compaction_attempt(&transaction, "source", None)?;
     assert!(
         load_observations(&transaction, "source", None)?
             .provider_checkpoint_id
@@ -251,7 +246,6 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
 
     let current = load_observations(&connection, "source", None)?;
     assert!(current.provider_checkpoint_id.is_none());
-    assert!(current.last_compaction_turn.is_none());
     Ok(())
 }
 use forge_history::{
@@ -623,7 +617,6 @@ fn child(id: &str) -> SessionRow<(), Settings> {
         parent: SessionParent::Fork("source".into()),
         source_turn_id: None,
         provider_resume_json: None,
-        auto_compaction_attempt_turn_id: None,
         task: None,
         provider: "codex".into(),
         provider_thread_id: None,

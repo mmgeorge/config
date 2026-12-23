@@ -44,11 +44,6 @@ enum RowPart {
         storage: Arc<TextStorage>,
         range: Range<usize>,
     },
-    Slice {
-        storage: Arc<TextStorage>,
-        row: usize,
-        bytes: Range<usize>,
-    },
     Fragmented {
         parts: Arc<RowNode>,
         joined: OnceLock<String>,
@@ -140,11 +135,6 @@ impl BufferText {
                 RowNode::page(Arc::clone(storage), row..row + 1)
             }
             RowPart::Fragmented { parts, .. } => Arc::clone(parts),
-            RowPart::Slice {
-                storage,
-                row,
-                bytes,
-            } => RowNode::slice(Arc::clone(storage), *row, bytes.clone()),
             RowPart::Branch { .. } => unreachable!("leaf is not a branch"),
         };
         base.bytes
@@ -248,89 +238,6 @@ impl BufferText {
             text.push_str(&part[..part.len().min(bytes - text.len())]);
         }
         Some(Cow::Owned(text))
-    }
-
-    /// Borrow or join only the bytes after a boundary within a logical row.
-    pub fn row_suffix(&self, row: usize, column: usize) -> Option<Cow<'_, str>> {
-        let root = self.root.as_deref().filter(|root| row < root.rows)?;
-        let (leaf, offset) = root.leaf(row);
-        let RowPart::Fragmented { parts, .. } = &leaf.part else {
-            return leaf.row(offset).get(column..).map(Cow::Borrowed);
-        };
-        if column == leaf.bytes - 1 {
-            return Some(Cow::Borrowed(""));
-        }
-        if !parts.fragment_boundary(column) {
-            return None;
-        }
-        let (fragment, offset) = parts.fragment_position(column);
-        let mut cursor = Cursor::at(Some(parts), fragment, false);
-        let first = cursor.next_row()?.get(offset..)?;
-        let Some(second) = cursor.next_row() else {
-            return Some(Cow::Borrowed(first));
-        };
-        let mut suffix = String::with_capacity(leaf.bytes - 1 - column);
-        suffix.push_str(first);
-        suffix.push_str(second);
-        while let Some(part) = cursor.next_row() {
-            suffix.push_str(part);
-        }
-        Some(Cow::Owned(suffix))
-    }
-
-    /// Replace the end of the last row while sharing its unchanged UTF-8 prefix.
-    pub fn replace_last_row_suffix(
-        &self,
-        column: usize,
-        suffix: &str,
-    ) -> Result<Self, ContractError> {
-        let row = self
-            .row_count()
-            .checked_sub(1)
-            .ok_or(ContractError("replacement has no base row"))?;
-        let root = self.root.as_ref().expect("nonempty text");
-        let (leaf, offset) = root.leaf(row);
-        let tail = Self::from_rows([suffix])?;
-        if column == leaf.row_byte_count(offset) {
-            return self.append_to_last_row(tail);
-        }
-        if self.row_boundary(row, column) != Some(true) {
-            return Err(ContractError(
-                "replacement starts outside the row or splits UTF-8",
-            ));
-        }
-        if column == 0 {
-            return self.replace_tail(row, tail);
-        }
-        let prefix = match &leaf.part {
-            RowPart::Page { storage, range } => {
-                RowNode::slice(Arc::clone(storage), range.start + offset, 0..column)
-            }
-            RowPart::Slice {
-                storage,
-                row,
-                bytes,
-            } => RowNode::slice(Arc::clone(storage), *row, bytes.start..bytes.start + column),
-            RowPart::Fragmented { parts, .. } => RowNode::fragment_prefix(parts, column),
-            RowPart::Branch { .. } => unreachable!("leaf is not a branch"),
-        };
-        let parts = if suffix.is_empty() {
-            prefix
-        } else {
-            let tail = tail.root.expect("replacement row");
-            prefix
-                .bytes
-                .checked_add(tail.bytes)
-                .ok_or(ContractError("row fragment byte count overflow"))?;
-            RowNode::join(prefix, tail)
-        };
-        self.replace_tail(
-            row,
-            Self {
-                root: Some(RowNode::fragmented(parts)),
-                append: None,
-            },
-        )
     }
 
     /// Validate a UTF-8 boundary without materializing a fragmented row.
@@ -493,23 +400,6 @@ impl RowNode {
         })
     }
 
-    fn slice(storage: Arc<TextStorage>, row: usize, bytes: Range<usize>) -> Arc<Self> {
-        Arc::new(Self {
-            rows: 1,
-            bytes: bytes.len() + 1,
-            allocated: std::mem::size_of::<Self>()
-                + storage.text.capacity()
-                + storage.row_offset.capacity() * std::mem::size_of::<usize>(),
-            whole_pages: true,
-            part: RowPart::Slice {
-                storage,
-                row,
-                bytes,
-            },
-            height: 1,
-        })
-    }
-
     fn fragmented(parts: Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
             rows: 1,
@@ -542,11 +432,6 @@ impl RowNode {
     fn row(&self, offset: usize) -> &str {
         match &self.part {
             RowPart::Page { storage, range } => storage.row(range.start + offset),
-            RowPart::Slice {
-                storage,
-                row,
-                bytes,
-            } => &storage.row(*row)[bytes.clone()],
             RowPart::Fragmented { parts, joined } => joined.get_or_init(|| {
                 let mut text = String::with_capacity(self.bytes - 1);
                 let mut cursor = Cursor::at(Some(parts), 0, false);
@@ -578,54 +463,6 @@ impl RowNode {
             }
         }
         node.row(0).is_char_boundary(column)
-    }
-
-    fn fragment_position(&self, mut column: usize) -> (usize, usize) {
-        let mut node = self;
-        let mut row = 0;
-        while let RowPart::Branch { earlier, later } = &node.part {
-            let earlier_bytes = earlier.bytes - earlier.rows;
-            if column < earlier_bytes {
-                node = earlier;
-            } else {
-                column -= earlier_bytes;
-                row += earlier.rows;
-                node = later;
-            }
-        }
-        (row, column)
-    }
-
-    fn fragment_prefix(root: &Arc<Self>, bytes: usize) -> Arc<Self> {
-        if bytes == root.bytes - root.rows {
-            return Arc::clone(root);
-        }
-        match &root.part {
-            RowPart::Page { storage, range } => {
-                Self::slice(Arc::clone(storage), range.start, 0..bytes)
-            }
-            RowPart::Slice {
-                storage,
-                row,
-                bytes: previous,
-            } => Self::slice(
-                Arc::clone(storage),
-                *row,
-                previous.start..previous.start + bytes,
-            ),
-            RowPart::Branch { earlier, later } => {
-                let earlier_bytes = earlier.bytes - earlier.rows;
-                if bytes <= earlier_bytes {
-                    Self::fragment_prefix(earlier, bytes)
-                } else {
-                    Self::join(
-                        Arc::clone(earlier),
-                        Self::fragment_prefix(later, bytes - earlier_bytes),
-                    )
-                }
-            }
-            RowPart::Fragmented { .. } => unreachable!("row fragments contain packed text"),
-        }
     }
 
     fn branch(earlier: Arc<Self>, later: Arc<Self>) -> Arc<Self> {
@@ -660,9 +497,7 @@ impl RowNode {
                 Arc::clone(storage),
                 range.start..range.start + count,
             )),
-            RowPart::Fragmented { .. } | RowPart::Slice { .. } => {
-                unreachable!("one row has no partial prefix")
-            }
+            RowPart::Fragmented { .. } => unreachable!("one row has no partial prefix"),
             RowPart::Branch { earlier, .. } if count <= earlier.rows => {
                 Self::prefix(earlier, count)
             }
@@ -686,9 +521,7 @@ impl RowNode {
                         .expect("patch page is nonempty"),
                 )
             }
-            RowPart::Fragmented { .. } | RowPart::Slice { .. } => {
-                unreachable!("row is a complete page")
-            }
+            RowPart::Fragmented { .. } => unreachable!("row is a complete page"),
             RowPart::Branch { earlier, later } if rows.start >= earlier.rows => {
                 Self::patch_rows(later, rows.start - earlier.rows..rows.end - earlier.rows)
             }

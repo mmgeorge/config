@@ -102,6 +102,8 @@ pub struct ExecuteSelection {
     pub approval_mode: Option<crate::session::ApprovalMode>,
     #[serde(default, alias = "executor", skip_serializing_if = "Option::is_none")]
     pub plan_executor: Option<crate::session::PlanExecutor>,
+    /// The retired plan-entry setting retained for historical receipt identity.
+    #[doc(hidden)]
     #[serde(default, alias = "compact", skip_serializing_if = "Option::is_none")]
     pub plan_compact: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

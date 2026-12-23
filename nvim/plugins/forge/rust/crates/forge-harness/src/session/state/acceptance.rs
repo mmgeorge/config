@@ -130,15 +130,14 @@ impl SessionObserver {
                     target: PlanEntitySelection::AddedEntity(entity),
                     name,
                 } => {
-                    let result = self.plan_file.rename_added_entity_from_document(
+                    let (document, _, checksum) = self.plan_file.rename_added_entity_from_document(
                         &self.session_id,
                         &document,
                         entity,
-                        name.clone(),
+                        name,
                     )?;
-                    let checksum = forge_plan::digest_serialized(&result.document)?;
                     Ok((
-                        result.document,
+                        document,
                         checksum,
                         vec![PlanEdit::Rename {
                             from: entity.to_string(),
@@ -708,7 +707,6 @@ impl SessionObserver {
         let mut request = request;
         request.saved_source_digest = Some(captured.reviewed.saved_digest.clone());
         request.plan_executor = Some(captured.session.plan_executor.clone());
-        request.plan_compact = Some(captured.session.plan_compact);
         Ok(ValidatedPlanExecution {
             request,
             approval_modes: captured.approval_modes,
@@ -784,7 +782,6 @@ impl SessionObserver {
         {
             validated.request.approval_mode = Some(recorded.approval_mode);
             validated.request.plan_executor = Some(recorded.executor.clone());
-            validated.request.plan_compact = Some(recorded.compact);
         }
         // An explicit pause holds through a review decision: the decision is recorded, and
         // `/task resume` carries it out.
@@ -856,9 +853,6 @@ impl SessionObserver {
         if let Some(executor) = &selection.plan_executor {
             session.plan_executor = executor.clone();
         }
-        if let Some(compact) = selection.plan_compact {
-            session.plan_compact = compact;
-        }
         let selected = selection.plan_id.as_deref().unwrap_or("last");
         let plan = if selected == "last" {
             store
@@ -925,12 +919,6 @@ impl SessionObserver {
             crate::error::ensure!(
                 metadata.capability.approval_mode_list.contains(&mode),
                 "requested execution approval mode is unavailable"
-            );
-        }
-        if session.plan_compact {
-            crate::error::ensure!(
-                metadata.capability.native_compact && session.provider_session_id.is_some(),
-                "current session cannot compact before execution"
             );
         }
         if session.plan_executor.enabled {
@@ -1129,7 +1117,6 @@ impl SessionObserver {
                 execution: crate::session::tasks::ExecutionEntry {
                     approval_mode,
                     executor: session.plan_executor,
-                    compact: session.plan_compact,
                 },
                 comment: prepared_comment,
             });
@@ -1212,7 +1199,6 @@ impl SessionObserver {
         let execution_choice = crate::session::tasks::ExecutionEntry {
             approval_mode,
             executor: session.plan_executor.clone(),
-            compact: session.plan_compact,
         };
         let task = Self::implementation_task_prepare(
             &session,
@@ -1623,7 +1609,6 @@ impl SessionState {
             let choice = crate::session::tasks::ExecutionEntry {
                 approval_mode: session.approval_mode,
                 executor: session.plan_executor.clone(),
-                compact: session.plan_compact,
             };
             SessionObserver::implementation_task_prepare(
                 &session,
@@ -1792,7 +1777,6 @@ mod tests {
                 plan_id: Some(plan.id.clone()),
                 digest: Some(digest),
                 approval_mode: Some(ApprovalMode::Ask),
-                plan_compact: Some(false),
                 ..Default::default()
             },
         )?;

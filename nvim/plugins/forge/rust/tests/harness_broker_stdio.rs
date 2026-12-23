@@ -238,10 +238,6 @@ fn verify_background_failure_logs(
                 data_root: data.path().into(),
                 reasoning_effort: None,
                 service_tier: Default::default(),
-                auto_compaction: forge_harness::session::AutoCompaction {
-                    enabled: true,
-                    ..Default::default()
-                },
             }),
         });
         broker.request(routed(request_id, None, request));

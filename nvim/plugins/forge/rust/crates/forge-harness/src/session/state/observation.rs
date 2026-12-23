@@ -110,7 +110,6 @@ pub(crate) struct SessionObserver {
     pub(crate) compaction_waiting: AtomicBool,
     pub(crate) check_editing: Arc<AtomicBool>,
     pub(crate) subagent_tools: AtomicBool,
-    pub(crate) completion_queue: crate::session::checks::CompletionQueue,
     pub(crate) session_events: RwLock<Arc<crate::session::provider::session_execution::EventQueue>>,
     pub(super) data_root: PathBuf,
     pub(super) session_id: String,
@@ -236,16 +235,6 @@ impl SessionObserver {
         Ok(())
     }
 
-    /// Read the portable choices carried by this session's execution state.
-    pub(super) fn resident_settings(&self) -> Result<crate::settings::PortableSettings> {
-        self.opening_projection
-            .read()
-            .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?
-            .as_ref()
-            .map(|projection| projection.settings.clone())
-            .context("session opening projection has not been initialized")
-    }
-
     /// Read the most recent context measurement published by this runtime owner.
     pub(crate) fn context_usage(&self) -> Result<Option<crate::session::ContextUsage>> {
         let metadata = self
@@ -299,13 +288,6 @@ impl SessionObserver {
             .read()
             .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         Ok(metadata.capability.native_steer)
-    }
-
-    /// Get the bounded internal check route installed by the session exchange owner.
-    pub(crate) fn check_owner_sender(
-        &self,
-    ) -> Result<crate::session::checks::owner::CheckOwnerSender> {
-        self.check_runner.owner_sender()
     }
 
     /// Get the current owner observation generation.
@@ -1110,7 +1092,7 @@ impl SessionObserver {
             checks_running,
             check_timing,
             automatic_checks,
-            checks_deferred: self.completion_queue.deferred()?,
+            checks_deferred: false,
             active_check_run,
             session,
             capability: metadata.capability.clone(),

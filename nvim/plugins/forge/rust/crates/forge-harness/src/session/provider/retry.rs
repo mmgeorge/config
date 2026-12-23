@@ -14,13 +14,7 @@ pub(crate) fn replay_safe(output: &super::ProviderCompletion) -> bool {
         && output.host_file_changes.is_empty()
         && !output.evidence.tool_called
         && !output.evidence.workspace_changed
-        && output.plan_edit.is_empty()
-        && output.design_patch.is_empty()
         && output.plan_submit.is_none()
-        && output.plan_question.is_none()
-        && output.plan_read.is_none()
-        && output.question_answer.is_none()
-        && output.question_withdrawal.is_none()
         && output.control_error.is_none()
         && !output.structured_plan
         && !output.evidence.structured_complete
@@ -89,7 +83,6 @@ pub(crate) async fn execute_until_ready(
             && engine.provider_id().as_str() == "antigravity"
             && let Ok(output) = &outcome
             && output.plan_submit.is_none()
-            && output.plan_question.is_none()
             && output.goal_control.is_none()
             && output.control_error.is_none()
         {

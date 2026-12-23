@@ -34,7 +34,6 @@ pub mod markdown_math;
 /// Global Harper linter configuration.
 pub mod harper_settings;
 
-pub(crate) mod process;
 
 pub mod protocol;
 

@@ -199,7 +199,6 @@ local M = {}
 ---@field approval_mode? ForgeActiveApprovalMode
 ---@field sandbox_override? {value?:boolean}
 ---@field shell? "system"|"nushell"
----@field auto_compaction? boolean
 ---@field check_timing? ForgeActiveTiming
 ---@field automatic_checks? boolean
 ---@field status_thoughts? boolean
@@ -212,7 +211,6 @@ local M = {}
 ---@field plan_executor_enabled? boolean
 ---@field plan_executor_model? string
 ---@field plan_executor_effort? string
----@field plan_compact? boolean
 ---@field settings_revision? integer
 ---@field ask_model? ForgeAskModel
 ---@field setting_fields? string[]
@@ -238,7 +236,7 @@ local M = {}
 ---@field messages? ForgePlanReviewMessage[]
 
 ---@alias ForgeActiveAnnotation {start_line:integer, end_line:integer, body:string, attachments?:ForgeAttachmentSelection[], thread_context?:string, review?:ForgePlanReviewComment}
----@alias ForgeActiveAccept {operation_id?:string, plan_id?:string, digest?:string, saved_source_digest?:string, approval_mode?:ForgeActiveApprovalMode, plan_executor?:ForgeActiveModel, plan_compact?:boolean, comment?:string, attachments?:ForgeAttachmentSelection[], annotations?:ForgeActiveAnnotation[]}
+---@alias ForgeActiveAccept {operation_id?:string, plan_id?:string, digest?:string, saved_source_digest?:string, approval_mode?:ForgeActiveApprovalMode, plan_executor?:ForgeActiveModel, comment?:string, attachments?:ForgeAttachmentSelection[], annotations?:ForgeActiveAnnotation[]}
 ---@alias ForgeActiveCancelPlan {operation_id?:string, plan_id:string, digest?:string}
 ---@alias ForgeActiveChanges {operation_id:string, review:ForgeDocumentInput, draft_source_digest:string, draft_annotation:ForgeActiveAnnotation[]}
 ---@alias ForgeActiveCheckInvocation {check:string, operation:"check"|"fix"|"run", select:{type:"all"|"file"|"case"|"package"|"filter", path?:string, ids?:string[], name?:string, filter?:string, package?:string}}

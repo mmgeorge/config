@@ -49,7 +49,6 @@ fn validate_provider(providers: ProviderCatalog, provider: &str, purpose: Purpos
 }
 
 fn validate(providers: ProviderCatalog, settings: &Preferences, purpose: Purpose) -> Result<()> {
-    settings.auto_compaction.validate(None)?;
     if let Some(provider) = &settings.provider {
         validate_provider(providers, provider, purpose)?;
     }
@@ -158,7 +157,7 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{session::AutoCompaction, settings::BackgroundModel as ModelChoice};
+    use crate::settings::BackgroundModel as ModelChoice;
     use std::collections::BTreeMap;
 
     fn request(
@@ -189,10 +188,6 @@ mod tests {
 
     fn defaults() -> Preferences {
         Preferences {
-            auto_compaction: AutoCompaction {
-                enabled: true,
-                threshold_tokens: 128000,
-            },
             provider: None,
             models: BTreeMap::from([("codex".into(), choice("gpt-6-luna", Some("low")))]),
         }
@@ -202,7 +197,7 @@ mod tests {
     fn utility_changes_only_override_the_selected_fields() {
         let directory = tempfile::tempdir().unwrap();
         let mut chosen = defaults();
-        chosen.auto_compaction.enabled = false;
+        chosen.provider = Some("copilot".into());
         let mut edit = request(directory.path(), defaults(), Some(chosen), Some(0));
         edit.scope = Some(SettingScope::User);
         apply(forge_provider_fixtures::catalog(), edit).unwrap();
@@ -220,15 +215,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(user.settings.models["codex"].model, "orchard");
-        assert!(!user.settings.auto_compaction.enabled);
+        assert_eq!(user.settings.provider.as_deref(), Some("copilot"));
         read.scope = Some(SettingScope::Global);
-        assert!(
-            apply(forge_provider_fixtures::catalog(), read)
-                .unwrap()
-                .settings
-                .auto_compaction
-                .enabled
-        );
+        let global = apply(forge_provider_fixtures::catalog(), read).unwrap();
+        assert_eq!(global.settings.provider.as_deref(), Some("codex"));
     }
 
     /// Commit selections seed from earlier preferences and then save independently.
@@ -315,10 +305,6 @@ mod tests {
     fn saved_settings_without_provider_resolve_the_registry_default() {
         let directory = tempfile::tempdir().unwrap();
         let legacy = Preferences {
-            auto_compaction: AutoCompaction {
-                enabled: false,
-                threshold_tokens: 64000,
-            },
             models: BTreeMap::new(),
             provider: None,
         };
@@ -333,7 +319,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.settings.provider.as_deref(), Some("codex"));
-        assert!(!result.settings.auto_compaction.enabled);
     }
 
     /// A chosen Background provider survives later saves that change other preferences.
@@ -348,7 +333,7 @@ mod tests {
         )
         .unwrap();
         let mut changed = saved.settings.clone();
-        changed.auto_compaction.enabled = false;
+        changed.models.insert("codex".into(), choice("orchard", None));
         changed.provider = None;
         let revision = Some(saved.revision);
         let result = apply(

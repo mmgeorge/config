@@ -5,7 +5,6 @@ pub(super) use forge_tools::questions::REVISE as NAME;
 pub(super) async fn execute(
     runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
     invocation: crate::session::tools::ControlToolInvocation,
-    _output: crate::session::provider::ProviderCompletion,
 ) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
     let controller = runtime
         .context

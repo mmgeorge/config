@@ -75,7 +75,6 @@ struct OriginMessage {
 pub(in crate::session::tools) async fn execute(
     runtime: &mut super::runtime::ControlToolRuntime,
     invocation: ControlToolInvocation,
-    _output: crate::session::provider::ProviderCompletion,
 ) -> ToolResult<ControlToolResult> {
     let Some(scope) = runtime.context.aside.clone() else {
         return Err(super::ToolError::Rejected(

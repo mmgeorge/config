@@ -47,10 +47,6 @@ impl SessionState {
             ForegroundSignal::LiveHost(request) => {
                 return self.begin_live_host_effect(dispatch, *request);
             }
-            ForegroundSignal::PlanMutationCompleted(result) if matches!(dispatch, TurnTransaction::Running { transaction, .. } | TurnTransaction::Finalizing { transaction, .. } if transaction.live_host.is_some()) =>
-            {
-                return self.complete_live_plan_mutation(dispatch, result);
-            }
             ForegroundSignal::PlanSubmissionCompleted(result) if matches!(dispatch, TurnTransaction::Running { transaction, .. } | TurnTransaction::Finalizing { transaction, .. } if transaction.live_host.is_some()) =>
             {
                 return self.complete_live_plan_submission(dispatch, result);
@@ -175,25 +171,18 @@ impl SessionState {
             && matches!(
                 &signal,
                 ForegroundSignal::FinalizeEffectsRequested
-                    | ForegroundSignal::FinalizeChecksRequested
-                    | ForegroundSignal::FinalizeCheckContinuationRequested
+                    | ForegroundSignal::FinalizeResponseRequested
+                    | ForegroundSignal::ResumeStaleRequested
                     | ForegroundSignal::PublicationDrained
                     | ForegroundSignal::Checkpoint(_)
                     | ForegroundSignal::FinalCheckpoint(_)
-                    | ForegroundSignal::AutomaticCheckRefreshed(_)
-                    | ForegroundSignal::AutomaticCheckCompleted(_)
                     | ForegroundSignal::SettlementReady { .. }
                     | ForegroundSignal::SettlementCommitted(_)
-                    | ForegroundSignal::PlanMutationCompleted(_)
                     | ForegroundSignal::PlanSubmissionCompleted(_)
-                    | ForegroundSignal::PlanQuestionCompleted(_)
                     | ForegroundSignal::GoalProgressCompleted(_)
                     | ForegroundSignal::ExecutionProgressCompleted(_)
                     | ForegroundSignal::PlanTerminalPublished(_)
                     | ForegroundSignal::ClarificationPublished(_)
-                    | ForegroundSignal::CheckRepairPublished(_)
-                    | ForegroundSignal::CompactionCompleted(_)
-                    | ForegroundSignal::AutoCompactionPublished(_)
                     | ForegroundSignal::FinalResponsePublished(..)
             )
         {
@@ -534,12 +523,6 @@ impl SessionState {
             ForegroundSignal::FailureAdmissionEventsNeedForward { .. } => {
                 crate::error::bail!("admission events must be forwarded before acknowledgment")
             }
-            ForegroundSignal::AutoCompactionNeedsForward { .. } => {
-                crate::error::bail!("compaction events must be forwarded before acknowledgment")
-            }
-            ForegroundSignal::CheckRepairNeedsForward { .. } => {
-                crate::error::bail!("check repair events must be forwarded before acknowledgment")
-            }
             ForegroundSignal::ClarificationNeedsForward { .. } => {
                 crate::error::bail!("clarification events must be forwarded before acknowledgment")
             }
@@ -568,7 +551,6 @@ impl SessionState {
             | ForegroundSignal::PriorInitialCompleted(_)
             | ForegroundSignal::PriorFinalCompleted(_)
             | ForegroundSignal::AdmissionWorkspaceCompleted(_)
-            | ForegroundSignal::TaskCompacted(_)
             | ForegroundSignal::ProviderPrepared(_)
             | ForegroundSignal::QuestionStopped(_)
             | ForegroundSignal::Native(NativeForegroundSignal::NativeReady(_))
@@ -580,24 +562,17 @@ impl SessionState {
             | ForegroundSignal::FailureBaselineCompleted(_)
             | ForegroundSignal::AdmissionCleanupCompleted(_)
             | ForegroundSignal::AdmissionFailureCheckpointCompleted(_)
-            | ForegroundSignal::PlanMutationCompleted(_)
             | ForegroundSignal::LiveHost(_)
             | ForegroundSignal::PlanSubmissionCompleted(_)
-            | ForegroundSignal::PlanQuestionCompleted(_)
             | ForegroundSignal::GoalProgressCompleted(_)
             | ForegroundSignal::ExecutionProgressCompleted(_)
             | ForegroundSignal::PlanTerminalPublished(_)
             | ForegroundSignal::ClarificationPublished(_)
-            | ForegroundSignal::CheckRepairPublished(_)
-            | ForegroundSignal::CompactionCompleted(_)
-            | ForegroundSignal::AutoCompactionPublished(_)
             | ForegroundSignal::FinalResponsePublished(..)
-            | ForegroundSignal::FinalizeChecksRequested
-            | ForegroundSignal::FinalizeCheckContinuationRequested
+            | ForegroundSignal::FinalizeResponseRequested
+            | ForegroundSignal::ResumeStaleRequested
             | ForegroundSignal::FinalizeEffectsRequested
             | ForegroundSignal::PublicationDrained
-            | ForegroundSignal::AutomaticCheckRefreshed(_)
-            | ForegroundSignal::AutomaticCheckCompleted(_)
             | ForegroundSignal::SettlementReady { .. }
             | ForegroundSignal::SettlementCommitted(_) => {
                 crate::error::bail!("foreground signal arrived in the wrong phase")

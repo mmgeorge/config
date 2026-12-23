@@ -16,6 +16,7 @@ use futures_util::FutureExt;
 use tokio::sync::Notify;
 
 use crate::session::tools::{ControlToolExecutor, ControlToolInvocation, ControlTurnContext};
+use crate::session::tools::control_endpoint::BindingControl;
 
 use super::{CompletionSlot, ProviderCompletion, ScopeOwner};
 
@@ -34,9 +35,8 @@ pub(crate) struct HostInvocation {
     tools: std::collections::HashSet<String>,
     checkpoint: Option<crate::session::checkpoints::ToolGate>,
     completion: Arc<CompletionSlot>,
-    endpoint: Arc<crate::session::tools::control_session::ControlSession>,
-    binding_control: Option<Arc<crate::session::tools::control_session::BindingControl>>,
-    endpoint_collected: tokio::sync::OnceCell<Result<(), HostEffectFailure>>,
+    binding_control: Option<Arc<BindingControl>>,
+    collection_published: std::sync::OnceLock<Result<(), HostEffectFailure>>,
     relay: tokio::sync::Mutex<HostEventRelay>,
     skills: Mutex<Option<crate::skill::SkillExecution>>,
     skill_observer: Option<Arc<dyn super::events::EventObserver>>,
@@ -138,8 +138,7 @@ pub(crate) struct HostInvocationResources {
     pub(crate) provider_id: ProviderId,
     pub(crate) permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
     pub(crate) directories: Option<super::approval::DirectoryExecution>,
-    pub(crate) endpoint: Arc<crate::session::tools::control_session::ControlSession>,
-    pub(crate) binding_control: Option<Arc<crate::session::tools::control_session::BindingControl>>,
+    pub(crate) binding_control: Option<Arc<BindingControl>>,
     pub(crate) relay: HostEventRelay,
     pub(crate) skills: Option<crate::skill::SkillExecution>,
 }
@@ -268,7 +267,6 @@ impl HostInvocation {
             provider_id,
             permissions,
             directories,
-            endpoint,
             binding_control,
             relay,
             skills,
@@ -312,9 +310,8 @@ impl HostInvocation {
             tools: tools.iter().map(|tool| tool.name.to_owned()).collect(),
             checkpoint,
             completion,
-            endpoint,
             binding_control,
-            endpoint_collected: tokio::sync::OnceCell::new(),
+            collection_published: std::sync::OnceLock::new(),
             relay: tokio::sync::Mutex::new(relay),
             skills: Mutex::new(skills),
             skill_observer,
@@ -352,9 +349,8 @@ impl HostInvocation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.endpoint.cancel_admission();
         if let Some(control) = &self.binding_control {
-            control.unbind(&self.endpoint);
+            control.unbind(self);
         }
         self.skills
             .lock()
@@ -372,7 +368,7 @@ impl HostInvocation {
     }
 
     /// Commit the native-call boundary while this exact host invocation still permits admission.
-    pub(crate) fn request_native_input(&self) -> Result<(), ProviderError> {
+    pub(super) fn request_native_input(self: &Arc<Self>) -> Result<(), ProviderError> {
         let mut state = self.state.lock().map_err(|_| rejected())?;
         match state.admission {
             Admission::Open => {}
@@ -386,6 +382,9 @@ impl HostInvocation {
             }
         }
         state.native_input = NativeInputAdmission::Requested;
+        if let Some(control) = &self.binding_control {
+            control.bind(&self.scope, self.clone());
+        }
         Ok(())
     }
 
@@ -417,13 +416,6 @@ impl HostInvocation {
             })
             .collect::<Vec<_>>();
         Ok(additional)
-    }
-
-    /// Route future HTTP requests only after native input is admitted.
-    pub(super) fn bind_control_endpoint(&self) {
-        if let Some(control) = &self.binding_control {
-            control.bind(&self.endpoint);
-        }
     }
 
     /// Admit a callback only while its immutable invocation retains authority.
@@ -471,18 +463,14 @@ impl HostInvocation {
             }
         }
         if let Some(control) = &self.binding_control {
-            control.unbind(&self.endpoint);
+            control.unbind(self);
         }
-        let endpoint_result = *self
-            .endpoint_collected
-            .get_or_init(|| async {
-                self.endpoint.finish().await;
-                let completion = self.endpoint.take_output().await;
-                self.completion
-                    .publish(completion)
-                    .map_err(|_| HostEffectFailure::Uncertain)
-            })
-            .await;
+        // Native-only goal evidence needs a retained batch revision even without a tool call.
+        let collection_result = self.collection_published.get_or_init(|| {
+            self.completion
+                .publish(ProviderCompletion::default())
+                .map_err(|_| HostEffectFailure::Uncertain)
+        });
         self.executor.finish().await;
         self.child_executor.finish().await;
         loop {
@@ -508,11 +496,8 @@ impl HostInvocation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        endpoint_result?;
-        if self.executor.mutation_failed()
-            || self.child_executor.mutation_failed()
-            || self.endpoint.mutation_failed()
-        {
+        (*collection_result)?;
+        if self.executor.mutation_failed() || self.child_executor.mutation_failed() {
             return Err(HostEffectFailure::Uncertain);
         }
         let mut state = self
@@ -561,13 +546,7 @@ impl HostInvocation {
         let scope = self.scope.clone();
         let result = async move {
             let completion = &batch.completion;
-            if !completion.plan_edit.is_empty()
-                || !completion.design_patch.is_empty()
-                || completion.plan_submit.is_some()
-                || completion.goal_control.is_some()
-                || completion.plan_question.is_some()
-                || completion.question_withdrawal.is_some()
-            {
+            if completion.plan_submit.is_some() || completion.goal_control.is_some() {
                 let owner = owner.ok_or_else(|| {
                     ProviderError::from(ProviderFailure::new(
                         ProviderOperation::TurnStart,

@@ -652,18 +652,8 @@ pub(crate) struct SettlementCell {
 pub(crate) enum HostEffectKind {
     /// An authenticated host callback committed file operations independently of native item reports.
     FileChange,
-    /// A semantic plan edit.
-    PlanEdit,
-    /// A declaration design edit.
-    DesignPatch,
     /// A validated plan submission.
     PlanSubmit,
-    /// A model-presented question.
-    PlanQuestion,
-    /// A model answer to an elicitation.
-    QuestionAnswer,
-    /// A model withdrawal of an elicitation.
-    QuestionWithdrawal,
     /// Goal or task continuation evidence derived from a completed native turn.
     GoalEvidence,
 }
@@ -686,7 +676,7 @@ struct HostEffectLedger {
 
 enum HostEffectState {
     Applying,
-    Applied(Option<Box<HostEffectOutput>>),
+    Applied(Box<HostEffectOutput>),
     Ambiguous,
 }
 
@@ -705,12 +695,6 @@ pub(crate) struct HostEffectOutput {
 /// Return either a retained result or an exclusive new mutation reservation.
 pub(crate) enum ResultEffectAdmission {
     Applied(Box<HostEffectOutput>),
-    Apply(HostEffectGuard),
-}
-
-/// Distinguish a previously applied effect from one exclusively checked out for application.
-pub(crate) enum HostEffectAdmission {
-    Applied(Box<Option<crate::session::planning::PlanRecord>>),
     Apply(HostEffectGuard),
 }
 
@@ -739,36 +723,6 @@ impl HostEffectGuard {
         Ok(())
     }
 
-    /// Record a completed mutation together with its resulting document identity.
-    pub(crate) fn commit(
-        mut self,
-        plan: String,
-        version: u64,
-        digest: String,
-        plan_record: Option<crate::session::planning::PlanRecord>,
-    ) -> Result<(), ProviderError> {
-        let mut ledger = self
-            .cell
-            .effects
-            .lock()
-            .map_err(|_| protocol("host effect ledger poisoned"))?;
-        ledger.receipts.insert(
-            self.id,
-            HostEffectState::Applied(Some(Box::new(HostEffectOutput {
-                nodes: Vec::new(),
-                events: Vec::new(),
-                elicitation: None,
-                awaiting_input: false,
-                publication_drained: true,
-                plan_document: None,
-                plan_record,
-            }))),
-        );
-        ledger.document = Some((plan, version, digest));
-        self.complete = true;
-        Ok(())
-    }
-
     /// Retain an applied mutation's exact presentation until it has been delivered.
     pub(crate) fn commit_output(mut self, output: HostEffectOutput) -> Result<(), ProviderError> {
         let mut ledger = self
@@ -781,7 +735,7 @@ impl HostEffectGuard {
         }
         ledger
             .receipts
-            .insert(self.id, HostEffectState::Applied(Some(Box::new(output))));
+            .insert(self.id, HostEffectState::Applied(Box::new(output)));
         ledger.publication_order.push(self.id);
         self.complete = true;
         Ok(())
@@ -820,50 +774,6 @@ pub(crate) struct SettlementCheckout {
 }
 
 impl SettlementCell {
-    /// Reserve an individual effect and verify the latest applied plan document has not changed.
-    pub(crate) fn begin_plan_effect(
-        self: &Arc<Self>,
-        id: HostEffectId,
-        plan: &str,
-        version: u64,
-        digest: &str,
-    ) -> Result<HostEffectAdmission, ProviderError> {
-        let mut ledger = self
-            .effects
-            .lock()
-            .map_err(|_| protocol("host effect ledger poisoned"))?;
-        if let Some((previous_plan, previous_version, previous_digest)) = &ledger.document
-            && (previous_plan != plan || *previous_version != version || previous_digest != digest)
-        {
-            return Err(protocol(
-                "plan document changed after a retained host effect",
-            ));
-        }
-        match ledger.receipts.get(&id) {
-            Some(HostEffectState::Applied(output)) => {
-                return Ok(HostEffectAdmission::Applied(Box::new(
-                    output
-                        .as_ref()
-                        .and_then(|output| output.plan_record.clone()),
-                )));
-            }
-            Some(HostEffectState::Applying | HostEffectState::Ambiguous) => {
-                return Err(protocol(
-                    "host effect application is incomplete or ambiguous",
-                ));
-            }
-            None => {}
-        }
-        ledger.receipts.insert(id, HostEffectState::Applying);
-        ledger.sealed = false;
-        Ok(HostEffectAdmission::Apply(HostEffectGuard {
-            cell: self.clone(),
-            id,
-            complete: false,
-            mutation_started: false,
-        }))
-    }
-
     /// Retrieve a committed result before validating mutable document evidence.
     pub(crate) fn applied_result(
         &self,
@@ -874,10 +784,7 @@ impl SettlementCell {
             .lock()
             .map_err(|_| protocol("host effect ledger poisoned"))?;
         match ledger.receipts.get(&id) {
-            Some(HostEffectState::Applied(Some(output))) => Ok(Some(output.clone())),
-            Some(HostEffectState::Applied(None)) => {
-                Err(protocol("host effect receipt has no retained result"))
-            }
+            Some(HostEffectState::Applied(output)) => Ok(Some(output.clone())),
             Some(HostEffectState::Applying | HostEffectState::Ambiguous) => Err(protocol(
                 "host effect application is incomplete or ambiguous",
             )),
@@ -913,7 +820,7 @@ impl SettlementCell {
         if let Some(output) = output {
             ledger
                 .receipts
-                .insert(id, HostEffectState::Applied(Some(Box::new(output))));
+                .insert(id, HostEffectState::Applied(Box::new(output)));
             if !ledger.publication_order.contains(&id) {
                 ledger.publication_order.push(id);
             }
@@ -953,11 +860,8 @@ impl SettlementCell {
             .lock()
             .map_err(|_| protocol("host effect ledger poisoned"))?;
         match ledger.receipts.get(&id) {
-            Some(HostEffectState::Applied(Some(output))) => {
+            Some(HostEffectState::Applied(output)) => {
                 return Ok(ResultEffectAdmission::Applied(output.clone()));
-            }
-            Some(HostEffectState::Applied(None)) => {
-                return Err(protocol("host effect receipt has no retained result"));
             }
             Some(HostEffectState::Applying | HostEffectState::Ambiguous) => {
                 return Err(protocol(
@@ -996,7 +900,7 @@ impl SettlementCell {
             .lock()
             .map_err(|_| protocol("host effect ledger poisoned"))?;
         match ledger.receipts.get_mut(&id) {
-            Some(HostEffectState::Applied(Some(output))) => {
+            Some(HostEffectState::Applied(output)) => {
                 output.publication_drained = true;
                 Ok(())
             }
@@ -1014,7 +918,7 @@ impl SettlementCell {
             .publication_order
             .iter()
             .filter_map(|id| match ledger.receipts.get(id) {
-                Some(HostEffectState::Applied(Some(output))) if !output.publication_drained => {
+                Some(HostEffectState::Applied(output)) if !output.publication_drained => {
                     Some(*id)
                 }
                 _ => None,
@@ -1030,8 +934,7 @@ impl SettlementCell {
             .lock()
             .map_err(|_| protocol("host effect ledger poisoned"))?;
         Ok(match ledger.receipts.get(&id) {
-            Some(HostEffectState::Applied(Some(output))) => output.publication_drained,
-            Some(HostEffectState::Applied(None)) => true,
+            Some(HostEffectState::Applied(output)) => output.publication_drained,
             Some(HostEffectState::Applying | HostEffectState::Ambiguous) | None => false,
         })
     }
@@ -1045,8 +948,7 @@ impl SettlementCell {
         if !ledger.sealed
             || ledger.receipts.values().any(|state| match state {
                 HostEffectState::Applying | HostEffectState::Ambiguous => true,
-                HostEffectState::Applied(Some(output)) => !output.publication_drained,
-                HostEffectState::Applied(None) => false,
+                HostEffectState::Applied(output) => !output.publication_drained,
             })
         {
             return Err(protocol(
@@ -5011,54 +4913,6 @@ mod tests {
     use crate::error::Context;
     use crate::session::provider::{PromptMode, ProviderLaunch};
 
-    /// Receipts prevent repeated edits, reject changed documents, and distinguish validation failure.
-    #[test]
-    fn plan_effect_receipts_fence_replay_and_ambiguous_mutation() -> crate::error::Result<()> {
-        let cell = Arc::new(SettlementCell::default());
-        let first = HostEffectId {
-            batch_revision: 1,
-            kind: HostEffectKind::PlanEdit,
-            ordinal: 0,
-        };
-        let HostEffectAdmission::Apply(guard) =
-            cell.begin_plan_effect(first, "plan", 1, "before")?
-        else {
-            panic!("first effect must be admitted")
-        };
-        guard.cancel_definite()?;
-        let HostEffectAdmission::Apply(guard) =
-            cell.begin_plan_effect(first, "plan", 1, "before")?
-        else {
-            panic!("validation failure must be retryable")
-        };
-        guard.commit("plan".into(), 2, "after".into(), None)?;
-        assert!(matches!(
-            cell.begin_plan_effect(first, "plan", 2, "after")?,
-            HostEffectAdmission::Applied(_)
-        ));
-        assert!(cell.begin_plan_effect(first, "plan", 3, "foreign").is_err());
-        let second = HostEffectId {
-            batch_revision: 2,
-            kind: HostEffectKind::DesignPatch,
-            ordinal: 0,
-        };
-        let HostEffectAdmission::Apply(unstarted) =
-            cell.begin_plan_effect(second, "plan", 2, "after")?
-        else {
-            panic!("second effect must be admitted")
-        };
-        drop(unstarted);
-        let HostEffectAdmission::Apply(mut guard) =
-            cell.begin_plan_effect(second, "plan", 2, "after")?
-        else {
-            panic!("second effect must be admitted")
-        };
-        guard.begin_mutation();
-        drop(guard);
-        assert!(cell.begin_plan_effect(second, "plan", 2, "after").is_err());
-        Ok(())
-    }
-
     /// Durable commit evidence repairs a lost acknowledgement without repeating mutation.
     #[test]
     fn terminal_receipt_reconciles_ambiguous_effect_and_publication_once()
@@ -5234,9 +5088,12 @@ mod tests {
                 "terminal bypassed provider settlement"
             );
             slot.publish(ProviderCompletion {
-                plan_question: Some(crate::session::planning::PlanQuestionSet {
-                    id: "idle-question".into(),
-                    questions: Vec::new(),
+                plan_submit: Some(crate::session::provider::PlanSubmitRequest {
+                    reason: None,
+                    plan_id: "garden-schedule".into(),
+                    expected_version: 1,
+                    authoring_snapshot: None,
+                    resolution_remaining: None,
                 }),
                 ..Default::default()
             })?;
@@ -5269,11 +5126,11 @@ mod tests {
             assert_eq!(
                 ready.batches[0]
                     .completion
-                    .plan_question
+                    .plan_submit
                     .as_ref()
                     .unwrap()
-                    .id,
-                "idle-question"
+                    .plan_id,
+                "garden-schedule"
             );
             assert!(slot.preview()?.completion.is_some());
             let (reply, committed) = oneshot::channel();

@@ -410,7 +410,6 @@ impl ReviewFixture {
             plan_id: String,
             digest: Option<String>,
             approval_mode: crate::session::ApprovalMode,
-            plan_compact: bool,
         }
         self.dispatch(
             id,
@@ -419,7 +418,6 @@ impl ReviewFixture {
                 plan_id: plan.id,
                 digest: plan.review_digest,
                 approval_mode: crate::session::ApprovalMode::Allow,
-                plan_compact: false,
             },
         )
         .await?;

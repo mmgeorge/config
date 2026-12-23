@@ -426,11 +426,11 @@ impl ForegroundTransaction {
         if finalization.take_effect_request() {
             return Ok(Some(ForegroundSignal::FinalizeEffectsRequested));
         }
-        if finalization.take_check_request() {
-            return Ok(Some(ForegroundSignal::FinalizeChecksRequested));
+        if finalization.take_final_response_request() {
+            return Ok(Some(ForegroundSignal::FinalizeResponseRequested));
         }
-        if finalization.take_check_continuation_request() {
-            return Ok(Some(ForegroundSignal::FinalizeCheckContinuationRequested));
+        if finalization.take_stale_continuation_request() {
+            return Ok(Some(ForegroundSignal::ResumeStaleRequested));
         }
         Ok(None)
     }

@@ -55,33 +55,40 @@ def --env host_tool_start [name: string, arguments: record] {
     {kind: 'message', content: 'response', text: 'adapter tool completed'}
   ], terminal: 'completed'}} | ignore
   host_request 'session.active.prompt.submit' {text: $"Exercise ($name) through the real supervisor"} | ignore
-  $previous
+  {name: $name, previous: $previous}
 }
 
-def --env host_tool_wait [previous: list, --active] {
+def --env host_tool_wait [request: record, --running-check] {
   let deadline = (date now) + 30sec
   loop {
     let exchanges = host_request 'session.exchange.list'
     for exchange in ($exchanges | reverse) {
-      # A check can keep the exchange open after the tool returns its run ID.
-      # The fixture needs that ID to inspect or cancel a still-running check.
-      if $exchange.state != 'complete' and not ($active and $exchange.paused? == true) { continue }
+      # The saved exchange can omit tool entries until the running check settles.
+      if $running_check and $exchange.paused? == true {
+        let run_id = (host_request session.active.check.list).active_run?
+        if $run_id != null { return {run_id: $run_id} }
+      }
+      if $exchange.state != 'complete' { continue }
       let completed = executions $exchange | where {|tool|
-        $tool.item_id not-in $previous and $tool.final_snapshot? != null
+        $tool.descriptor.name == $request.name and $tool.item_id not-in $request.previous and $tool.final_snapshot? != null
       }
       if not ($completed | is-empty) {
         let tool = $completed | only_item
         return {exchange: $exchange.id, item: $tool}
       }
     }
-    if (date now) >= $deadline { error make {msg: 'Tool exchange did not complete'} }
+    if (date now) >= $deadline {
+      let latest = $exchanges | last
+      let tools = executions $latest | each {|tool| {id: $tool.item_id, finished: ($tool.final_snapshot? != null)} }
+      error make {msg: $"Tool exchange ($latest.id) did not complete: ($latest.state), paused=($latest.paused?), tools=($tools | to json --raw)"}
+    }
     sleep 10ms
   }
 }
 
-export def --env host_tool [name: string, arguments: record, --active] {
-  let previous = host_tool_start $name $arguments
-  host_tool_wait $previous --active=$active
+export def --env host_tool [name: string, arguments: record] {
+  let request = host_tool_start $name $arguments
+  host_tool_wait $request
 }
 
 # Exchange listings carry execution metadata. Read the one scripted tool's complete
@@ -136,7 +143,10 @@ def executions [exchange: record] {
 }
 
 export def --env check_start [arguments: record] {
-  let snapshot = tool_snapshot (host_tool 'check_run' $arguments --active)
+  let request = host_tool_start check_run $arguments
+  let completed = host_tool_wait $request --running-check
+  if $completed.run_id? != null { return $completed.run_id }
+  let snapshot = tool_snapshot $completed
   assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
   $snapshot.output | from json | get run_id
 }
