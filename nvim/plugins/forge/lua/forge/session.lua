@@ -90,7 +90,6 @@ local harness_selection = 0
 ---@field timeline_tab integer?
 ---@field active_plan table?
 ---@field active_elicitation table?
----@field active_wait table?
 ---@field approval table[]
 ---@field approval_open boolean
 ---@field approval_instance? ForgeApprovalSession
@@ -116,10 +115,6 @@ local harness_selection = 0
 ---@field execution_notice string?
 ---@field plan_question_open boolean?
 ---@field presented_question_key string?
----@field prompt_history (string|ForgePromptDraft)[]
----@field prompt_history_index integer
----@field prompt_history_draft ForgePromptDraft?
----@field prompt_recall boolean? The host serves composer history by cursor.
 ---@field prompt_recall_browse ForgePromptRecallBrowse?
 ---@field prompt_recall_writes {count: integer}?
 ---@field agent table
@@ -143,8 +138,6 @@ function M.new_harness_state()
     status = { kind = "idle" },
     no_checkpoint = false,
     plan_question_open = false,
-    prompt_history = {},
-    prompt_history_index = 0,
     agent = { definition = {}, run = {}, exchange = {} },
   }
 end

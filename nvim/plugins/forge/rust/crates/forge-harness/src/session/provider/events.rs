@@ -131,20 +131,12 @@ impl QueueItem {
     }
 }
 
-/// Preserve the user-visible role of an accepted input independently of provider notifications.
+/// Carry typed input delivered to the original active exchange.
 #[derive(Clone, Debug)]
-pub(crate) enum InputPresentation {
-    /// Append typed input delivered to the original active exchange.
-    Message {
-        turn: forge_provider_api::forge::TurnInput,
-        text: String,
-        delivery: InputRoute,
-    },
-    /// Append the accepted workflow entry and its original instruction.
-    TaskStarted {
-        start: crate::session::TaskStart,
-        prompt: String,
-    },
+pub(crate) struct InputPresentation {
+    pub(crate) turn: forge_provider_api::forge::TurnInput,
+    pub(crate) text: String,
+    pub(crate) delivery: InputRoute,
 }
 
 /// Carry native sequence evidence separately from host-generated publications.

@@ -504,7 +504,7 @@ pub(crate) use forge_exchange::{ExchangeActivity, ExchangeResumePredecessor};
 pub(crate) use forge_exchange::{HostFileChangeEdit, StopSettlement};
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
-    ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
+    ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
     InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
 pub(crate) use record::ExchangeObservation;

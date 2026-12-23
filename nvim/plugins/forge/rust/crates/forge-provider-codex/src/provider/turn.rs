@@ -215,14 +215,6 @@ pub(super) async fn collect_invocation(
     task: Arc<forge_provider_runtime::turn_runner::RetainedTurn>,
 ) -> Result<(), ProviderError> {
     let result = task.join().await;
-    if let Some(Ok(native)) = task.native_result().await {
-        session
-            .native_results
-            .lock()
-            .await
-            .entry(scope.clone())
-            .or_insert(native);
-    }
     let _settlement = session.settlement_lock.lock().await;
     if let Some(retained) = session.settlements.lock().await.get(&scope) {
         return collection_result(

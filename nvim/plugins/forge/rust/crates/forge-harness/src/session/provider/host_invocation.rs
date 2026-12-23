@@ -9,7 +9,7 @@ use forge_provider_api::{
         PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
         ProviderPermissions,
     },
-    session::{HostEffectFailure, ProviderHostEffects},
+    session::HostEffectFailure,
     turn_control::{HostTurnStatus, TurnControl},
 };
 use futures_util::FutureExt;
@@ -419,11 +419,6 @@ impl HostInvocation {
         Ok(additional)
     }
 
-    /// Collect retained callback delivery after native execution has relinquished authority.
-    pub(crate) async fn collect(&self) -> Result<(), HostEffectFailure> {
-        self.settle(&self.scope).await
-    }
-
     /// Route future HTTP requests only after native input is admitted.
     pub(super) fn bind_control_endpoint(&self) {
         if let Some(control) = &self.binding_control {
@@ -464,11 +459,8 @@ impl HostInvocation {
         })
     }
 
-    /// Close callback admission and await publication without depending on terminal delivery.
-    async fn settle(&self, scope: &InvocationScope) -> Result<(), HostEffectFailure> {
-        if scope != &self.scope {
-            return Err(HostEffectFailure::Retired);
-        }
+    /// Close callback admission and drain admitted work and publication after native execution.
+    pub(crate) async fn collect(&self) -> Result<(), HostEffectFailure> {
         {
             let mut state = self
                 .state
@@ -935,20 +927,6 @@ impl HostInvocation {
 }
 
 #[async_trait]
-impl ProviderHostEffects for HostInvocation {
-    async fn settle_foreground(
-        &self,
-        binding: &BindingId,
-        scope: &InvocationScope,
-    ) -> Result<(), HostEffectFailure> {
-        if binding != &self.binding {
-            return Err(HostEffectFailure::Retired);
-        }
-        self.settle(scope).await
-    }
-}
-
-#[async_trait]
 impl TurnControl for HostInvocation {
     async fn before_send(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
         let mut admitted = self.admit(scope)?;
@@ -992,15 +970,6 @@ impl TurnControl for HostInvocation {
             return Err(rejected());
         }
         std::future::pending().await
-    }
-
-    async fn close(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
-        self.settle(scope).await.map_err(|_| {
-            ProviderError::from(ProviderFailure::new(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Unknown,
-            ))
-        })
     }
 
     async fn status(&self, scope: &InvocationScope) -> Result<HostTurnStatus, ProviderError> {

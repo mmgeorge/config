@@ -28,29 +28,6 @@ impl AnchoredEvent {
     }
 }
 
-/// Rebuilds event positions from immutable source anchors without moving provider nodes.
-pub(crate) fn insert_event(exchange: &mut Exchange, event: TimelineEvent) -> Result<()> {
-    if let TimelineEvent::Check { run } = event {
-        return exchange
-            .record_check(run)
-            .map(drop)
-            .map_err(crate::HarnessError::from);
-    }
-    let event = AnchoredEvent::new(exchange, Arc::new(event))?;
-    let append = event.position == exchange.source_node_count()
-        && exchange.node_list.last().is_none_or(|node| match node {
-            ExchangeNode::TimelineEvent { event: previous } => {
-                (previous.created_at_ms(), previous.id())
-                    <= (event.event.created_at_ms(), event.event.id())
-            }
-            _ => source_node(node),
-        });
-    if append && exchange.append_projected_timeline_event(Arc::clone(&event.event)) {
-        return Ok(());
-    }
-    insert_session_events(exchange, [event.event])
-}
-
 /// Merges exchange-owned session records in one pass. Checks use commentary ownership.
 pub(crate) fn insert_session_events(
     exchange: &mut Exchange,

@@ -86,15 +86,6 @@ pub(crate) enum SourceViewChange {
 }
 
 impl StatusService {
-    /// Publish one document's controls with all prepared source bodies.
-    pub async fn change_diff_view(&self, input: StatusInput) -> Result<Option<StatusUpdate>> {
-        Ok(self
-            .change_diff_views(input, Vec::new())
-            .await?
-            .into_iter()
-            .next())
-    }
-
     /// Commit linked inline comparisons with their owning status view in one native transaction.
     pub async fn change_diff_views(
         &self,

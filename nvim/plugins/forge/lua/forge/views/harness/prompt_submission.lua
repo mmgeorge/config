@@ -50,7 +50,7 @@ function M.submit(state, draft, completed, restore, delivery_text)
     return
   end
   local submitted_text = delivery_text or M.without_leading_blank_lines(draft.text)
-  local authored = state.prompt_recall and draft.text ~= submitted_text
+  local authored = draft.text ~= submitted_text
     and { text = draft.text, attachments = draft.attachments } or nil
   input_state.submit(state, {
     text = submitted_text, attachments = draft.attachments, placement = attachment.placement_for_text(draft, submitted_text),

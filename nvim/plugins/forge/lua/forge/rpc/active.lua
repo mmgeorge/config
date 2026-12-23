@@ -51,6 +51,32 @@ local M = {}
 ---@alias ForgeActiveApproval {approval_id:string, answer_list:ForgeApprovalAnswer[]}
 ---@alias ForgeActiveResolved {resolved:boolean, approval:ForgeApprovalRequest}
 
+---@class ForgeQuestionReplyOption
+---@field id string
+---@field label string
+---@field description string
+---@field recommended boolean
+
+---@class ForgeQuestionReplyDecision
+---@field kind 'answer'|'correction'
+---@field answer string
+---@field required_questions_remain boolean
+
+---@class ForgeQuestionReplyClarification
+---@field kind 'clarification'
+---@field options ForgeQuestionReplyOption[]
+---@field text string
+---@field reply_to? string
+
+---@alias ForgeQuestionReplyResponse ForgeQuestionReplyDecision|ForgeQuestionReplyClarification
+
+---@class ForgeQuestionReply
+---@field question_id string
+---@field revision integer
+---@field message_id string
+---@field question string
+---@field response ForgeQuestionReplyResponse
+
 ---@alias ForgeActiveQuestionTarget {owner:"interaction"|"plan"|"plan_review", id:string, set_id:string, revision:integer}
 ---@alias ForgeActiveAnswer {kind:"selected", option_id:string, feedback?:string}|{kind:"other", text:string}
 ---@alias ForgeActiveQuestionContent {revision:integer, header:string, question:string, options:ForgeQuestionReplyOption[]}

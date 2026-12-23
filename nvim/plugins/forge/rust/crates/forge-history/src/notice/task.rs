@@ -1,45 +1,13 @@
-use super::{NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice, write_row};
+use super::{NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice, insert_row};
 use crate::Result;
 use crate::{bail, ensure};
 use rusqlite::{Connection, params};
+
 /// Commit the task record and its addressed display row in the caller's transaction.
 pub fn record_task_row(
     connection: &Connection,
-    turn_id: Option<i64>,
     event: &forge_exchange::timeline::SessionEventRecord,
 ) -> Result<()> {
-    write_task_row(connection, turn_id, event)?;
-    Ok(())
-}
-
-/// Record the accepted task input at its original durable turn boundary.
-///
-/// An identical retry preserves the original visible timestamp. Report whether
-/// this transaction introduced the task record.
-pub fn record_task_acceptance_row(
-    connection: &Connection,
-    session_id: &str,
-    review_only: bool,
-    turn_id: i64,
-    event: &forge_exchange::timeline::SessionEventRecord,
-) -> Result<bool> {
-    ensure!(
-        matches!(
-            event.detail,
-            forge_exchange::timeline::SessionEventKind::TaskStarted { .. }
-        ),
-        "task acceptance requires a task start notice"
-    );
-    let inserted = write_task_row(connection, Some(turn_id), event)?;
-    set_acceptance_visibility(connection, session_id, &event.id, review_only, inserted)?;
-    Ok(inserted)
-}
-
-fn write_task_row(
-    connection: &Connection,
-    turn_id: Option<i64>,
-    event: &forge_exchange::timeline::SessionEventRecord,
-) -> Result<bool> {
     ensure!(
         event.owner.session_id() == event.session_id,
         "task notice crosses session ownership"
@@ -48,15 +16,9 @@ fn write_task_row(
         Some(exchange_id) => NoticeOwner::Exchange {
             session_id: &event.session_id,
             exchange_id: crate::identity::row_id(exchange_id)?,
-            turn_id,
+            turn_id: None,
         },
-        None => {
-            ensure!(
-                turn_id.is_none(),
-                "a standalone task notice cannot own a turn"
-            );
-            NoticeOwner::Session(&event.session_id)
-        }
+        None => NoticeOwner::Session(&event.session_id),
     };
     let (kind, heading, body_text) = task_notice_parts(&event.detail)?;
     let body_text = body_text.filter(|body| !body.trim().is_empty());
@@ -74,7 +36,7 @@ fn write_task_row(
         })
         .transpose()?;
     let detail = forge_protocol::codec::to_string(&event.detail)?;
-    let (_, inserted) = write_row(
+    insert_row(
         connection,
         NoticeRowWrite {
             owner,
@@ -86,7 +48,7 @@ fn write_task_row(
             kind: NoticeKind::Status(kind),
         },
     )?;
-    Ok(inserted)
+    Ok(())
 }
 
 fn task_notice_parts(
@@ -221,23 +183,5 @@ pub fn apply_task_row_disposition(
             params![session_id, item_id, at_ms],
         )?;
     }
-    Ok(())
-}
-
-/// Preserve the original visibility on a repeated task-start admission.
-fn set_acceptance_visibility(
-    transaction: &Connection,
-    session_id: &str,
-    event_id: &str,
-    review_only: bool,
-    inserted: bool,
-) -> Result<()> {
-    let matched = transaction.execute(
-        "UPDATE notice SET retired_at_ms = CASE WHEN ?3 THEN display_at_ms ELSE NULL END
-             WHERE session_id = ?1 AND item_id = ?2
-               AND (?4 OR (retired_at_ms IS NOT NULL) = ?3)",
-        params![session_id, event_id, review_only, inserted],
-    )?;
-    ensure!(matched == 1, "task entry retry changed its presentation");
     Ok(())
 }

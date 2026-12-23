@@ -153,6 +153,30 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
 }
 
 #[tokio::test]
+async fn retrying_a_goal_requires_the_same_action_and_objective() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let session = Some(test.session.as_str());
+    let hold = test.client.hold(&test.session).await?;
+    let objective = "Inventory the north greenhouse";
+    test.client
+        .rpc(session, SessionCommand::goal("greenhouse", objective))
+        .await?;
+    test.client.wait(&test.session, &hold).await?;
+    for command in [
+        SessionCommand::goal("greenhouse", format!("{objective} ")),
+        SessionCommand::plan("greenhouse", objective),
+    ] {
+        let response = test.client.rpc_response(session, command).await?;
+        assert_eq!(
+            response.error().context("changed retry accepted")?.code,
+            "command_identity_conflict"
+        );
+    }
+    test.client.cancel_turn(&test.session).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;

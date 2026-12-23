@@ -348,20 +348,11 @@ impl StatusService {
 
     /// Publishes all section and file headers without acquiring diff bodies or syntax trees.
     pub async fn open(&self, id: DocumentId, path: PathBuf) -> Result<StatusSnapshot> {
-        let (snapshot, _) = self.open_with_timing(id, path).await?;
+        let (snapshot, _) = self.open_with_view(id, path, Default::default()).await?;
         Ok(snapshot)
     }
 
-    /// Publishes the initial status snapshot and reports the cost of each acquisition phase.
-    pub async fn open_with_timing(
-        &self,
-        id: DocumentId,
-        path: PathBuf,
-    ) -> Result<(StatusSnapshot, StatusOpenTiming)> {
-        self.open_with_view(id, path, Default::default()).await
-    }
-
-    /// Open a working tree with the editor's current diff preferences.
+    /// Open a working tree with the editor's diff preferences and report acquisition costs.
     pub async fn open_with_view(
         &self,
         id: DocumentId,
@@ -821,11 +812,6 @@ impl StatusService {
                 .is_some_and(|file| file.generation == entry.target.generation)
         });
         Ok(result)
-    }
-
-    pub async fn open_local(&self, id: DocumentId, filename: PathBuf) -> Result<StatusSnapshot> {
-        self.open_local_with_view(id, filename, Default::default())
-            .await
     }
 
     pub async fn open_local_with_view(
@@ -1403,18 +1389,8 @@ impl StatusService {
         result
     }
 
-    /// Resolves stage, unstage, and discard from native file or raw-hunk identity.
+    /// Resolve stage, unstage, discard, and ignore from native file or raw-hunk identity.
     /// Discard confirmation remains an editor effect completed before this call is admitted.
-    pub async fn input(&self, input: StatusInput) -> Result<crate::StatusOperationTicket> {
-        match self.act(input, None).await? {
-            StatusAction::Write(ticket) => Ok(crate::StatusOperationTicket::Write(ticket)),
-            StatusAction::Accepted(_, ticket) => Ok(ticket),
-            StatusAction::Projection(_) => {
-                crate::error::bail!("status input completed without a Git operation")
-            }
-        }
-    }
-
     pub async fn act(
         &self,
         mut input: StatusInput,

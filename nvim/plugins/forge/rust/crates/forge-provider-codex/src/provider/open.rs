@@ -243,7 +243,6 @@ impl CodexProvider {
             configuration: Mutex::new(request.configuration.clone()),
             capabilities,
             settlements: Mutex::new(HashMap::new()),
-            native_results: Mutex::new(HashMap::new()),
             close_failure: Mutex::new(None),
             close_lock: Mutex::new(()),
             settlement_lock: Mutex::new(()),

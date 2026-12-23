@@ -56,6 +56,7 @@ function HarnessSnapshot.apply(state, result)
     and (result.snapshot_revision or 0) < (state.snapshot_revision or 0) then return false end
   local session_changed = state.session and result.session and state.session.id ~= result.session.id
   local runtime_changed = state.runtime_epoch ~= result.runtime_epoch
+  if session_changed or runtime_changed then prompt_history.clear(state) end
   if state.session and (session_changed or runtime_changed) then
     state.pending_fork_rename = nil
     state.rename_request, state.rename_status = nil, nil
@@ -168,7 +169,6 @@ function HarnessSnapshot.apply(state, result)
   else
     state.active_elicitation = nil
   end
-  state.active_wait = vim.deepcopy(result.active_wait)
   state.approval = vim.deepcopy(result.approval or {})
   -- Child list revisions count within one session's host run, so another session's list or a
   -- list from an earlier run never outranks this one.
@@ -187,7 +187,6 @@ function HarnessSnapshot.apply(state, result)
       if state.presentation and state.presentation.select_agent then state.presentation.select_agent(nil) end
     end
   end
-  prompt_history.apply_snapshot(state, result.prompt_recall == true, result.prompt_history, session_changed or runtime_changed)
   if result.input and state.input and state.input.session_id == state.session.id
     and state.input.runtime_epoch == state.runtime_epoch
     and state.input.host_generation == require("forge.client").host_get_generation() then

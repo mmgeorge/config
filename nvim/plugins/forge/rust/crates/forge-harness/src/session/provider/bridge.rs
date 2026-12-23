@@ -1537,8 +1537,7 @@ impl Provider {
                 receipt: native_receipt,
                 permissions,
                 provider_tools: effects.clone(),
-                turn_control: effects.clone(),
-                host_effects: effects,
+                turn_control: effects,
             }),
         };
         Ok((prepared, submission.clone()))
@@ -1692,11 +1691,7 @@ impl Provider {
                 scope,
                 delivery,
                 dispatch: None,
-                input: {
-                    let mut normalized = neutralized_input(normalized);
-                    crate::session::TaskStart::announce(input.task_start(), &mut normalized);
-                    normalized
-                },
+                input: neutralized_input(normalized),
                 attachments,
             },
         ))

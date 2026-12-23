@@ -983,22 +983,6 @@ impl Exchange {
         result
     }
 
-    /// Keep a projected event at the end without rebuilding source or commentary indexes.
-    pub fn append_projected_timeline_event(
-        &mut self,
-        event: std::sync::Arc<crate::timeline::TimelineEvent>,
-    ) -> bool {
-        if self.has_content_node(event.id()) {
-            return false;
-        }
-        let id = event.id().to_owned();
-        self.node_list.push(ExchangeNode::TimelineEvent { event });
-        self.content_index
-            .nodes
-            .insert(id, self.tail_placement().handle);
-        true
-    }
-
     /// Append a validated plan event at the source tail without rebuilding indexes.
     pub fn append_projected_plan_event(
         &mut self,

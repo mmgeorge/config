@@ -177,7 +177,6 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         last_turn_input: None,
         retraction_eligibility: RetractionEligibility::output_free(),
         invocation_output: None,
-        active_wait: None,
     };
 
     // Deny ALL SQLite reads and writes across the entire live turn lifecycle.

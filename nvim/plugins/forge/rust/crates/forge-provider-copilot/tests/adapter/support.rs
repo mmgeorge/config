@@ -56,9 +56,6 @@ impl TurnControl for Authority {
     async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
         std::future::pending().await
     }
-    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
     async fn status(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -80,18 +77,6 @@ pub(crate) fn context(id: &str) -> OperationContext {
         cancellation,
     )
     .unwrap()
-}
-
-struct QueuedHostEffects;
-#[async_trait]
-impl forge_provider_api::session::ProviderHostEffects for QueuedHostEffects {
-    async fn settle_foreground(
-        &self,
-        _: &BindingId,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), forge_provider_api::session::HostEffectFailure> {
-        panic!("preparation cancellation waited for unrelated host effects")
-    }
 }
 
 pub(crate) struct AcceptedReceipt {
@@ -172,7 +157,6 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
         permissions: authority.clone(),
         provider_tools: authority.clone(),
         turn_control: authority,
-        host_effects: Arc::new(QueuedHostEffects),
     }
 }
 

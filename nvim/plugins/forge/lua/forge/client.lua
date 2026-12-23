@@ -1424,22 +1424,6 @@ local function request_command(request, callback, progress)
   end, progress, true)
 end
 
----Execute one caller command; completion reports its finite committed outcome, never the eventual answer.
----Legacy aliases pass their exact wire shape privately so existing UI response projections remain compatible.
----@param spec ForgeCommandSpec
----@param callback? ForgeCallback
----@param progress? fun(payload: table)
----@return integer? request_id
-function M.execute_command(spec, callback, progress)
-  callback = callback or function() end
-  local valid, request = pcall(command_intent.to_request, spec)
-  if not valid then
-    protect_consumer(callback, "command validation")(nil, tostring(request), { code = "invalid_command" })
-    return
-  end
-  return request_command(request, callback, progress)
-end
-
 ---Dispatch a request, retaining command recovery for lifecycle aliases.
 ---@param spec ForgeRequestSpec
 ---@param callback? ForgeCallback

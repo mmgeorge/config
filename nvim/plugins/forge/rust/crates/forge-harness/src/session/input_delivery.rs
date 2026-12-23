@@ -813,22 +813,16 @@ impl InputSend {
                         crate::session::input::InputPurpose::Compact => {
                             unreachable!("compaction cannot steer a turn")
                         }
-                        crate::session::input::InputPurpose::TaskEntry {
-                            start: Some(start),
-                            ..
-                        } => crate::session::provider::SteeringInput::TaskEntry {
-                            start: start.clone(),
-                            text: message.text,
-                            submission: submission.clone(),
-                        },
+                        crate::session::input::InputPurpose::TaskEntry { .. } => {
+                            unreachable!("task entries start a new turn")
+                        }
                         crate::session::input::InputPurpose::TaskNotice { .. } => {
                             crate::session::provider::SteeringInput::TaskNotice {
                                 text: message.text,
                                 submission: submission.clone(),
                             }
                         }
-                        crate::session::input::InputPurpose::TaskEntry { start: None, .. }
-                        | crate::session::input::InputPurpose::Clarification { .. }
+                        crate::session::input::InputPurpose::Clarification { .. }
                         | crate::session::input::InputPurpose::User
                         | crate::session::input::InputPurpose::CheckResult { .. }
                         | crate::session::input::InputPurpose::Question { .. }

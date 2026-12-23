@@ -592,8 +592,6 @@ pub struct PromptRequest {
     pub provider_tools: std::sync::Arc<dyn crate::control::ProviderTools>,
     /// Coordinate turn controls for this invocation only.
     pub turn_control: std::sync::Arc<dyn crate::turn_control::TurnControl>,
-    /// Retain separately host-owned publication authority; native settlement must not await host exchange jobs.
-    pub host_effects: std::sync::Arc<dyn ProviderHostEffects>,
 }
 
 impl PromptRequest {
@@ -657,7 +655,6 @@ impl PartialEq for PromptRequest {
             && std::sync::Arc::ptr_eq(&self.permissions, &other.permissions)
             && std::sync::Arc::ptr_eq(&self.provider_tools, &other.provider_tools)
             && std::sync::Arc::ptr_eq(&self.turn_control, &other.turn_control)
-            && std::sync::Arc::ptr_eq(&self.host_effects, &other.host_effects)
     }
 }
 impl Eq for PromptRequest {}
@@ -798,19 +795,6 @@ impl std::fmt::Display for HostEffectFailure {
 }
 
 impl std::error::Error for HostEffectFailure {}
-
-/// Collect host-owned effects independently of native provider settlement.
-/// Harness invokes this barrier while it continues consuming native observations; adapters
-/// must not await it to prove their native worker and callback resources were collected.
-#[async_trait::async_trait]
-pub trait ProviderHostEffects: Send + Sync {
-    /// Wait for host-owned foreground effects and receipt writes at the host exchange barrier.
-    async fn settle_foreground(
-        &self,
-        binding: &BindingId,
-        scope: &InvocationScope,
-    ) -> Result<(), HostEffectFailure>;
-}
 
 /// Own opaque adapter-issued evidence scoped to its history, logical input, and delivery attempt.
 /// Persist required evidence for post-binding recovery and return it only to its issuing adapter.

@@ -2021,22 +2021,6 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    pub(crate) fn publish_task_start(
-        &mut self,
-        exchange: &Exchange,
-        event: crate::session::updates::SessionEventRecord,
-        status: &SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        let patch = self
-            .timeline
-            .publish_task_start(exchange, event, status, status_thoughts)?;
-        if let Some(patch) = &patch {
-            self.project_patch(patch);
-        }
-        Ok(patch)
-    }
-
     /// Project a committed root opening and its working status together.
     pub(crate) fn admit_root_exchange(
         &mut self,
@@ -3738,7 +3722,7 @@ impl SessionPresentation {
                         }
                     ) || matches!(
                         self.timeline.entry(&entry.id),
-                        Some(TimelineEntry::SessionEvent { .. } | TimelineEntry::Inherited { .. })
+                        Some(TimelineEntry::SessionEvent { .. })
                     )
                 }
                 _ => false,

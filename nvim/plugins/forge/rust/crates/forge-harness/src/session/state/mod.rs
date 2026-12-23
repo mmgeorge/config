@@ -45,14 +45,13 @@ pub(crate) use prior_finalization::PriorFinalizationAction;
 mod ingest;
 pub mod publication;
 mod todos;
-use publication::{SessionUpdate, TimelineUpdate};
+use publication::SessionUpdate;
 mod check_admission;
 mod check_completion;
 mod owned_check_completion;
 pub(crate) use owned_check_completion::{
     OwnedCheckCompletion, OwnedCheckProgress, OwnedCheckResult,
 };
-mod agent_catalog;
 mod new_session;
 pub(crate) mod observation;
 mod open;
@@ -71,15 +70,14 @@ pub(crate) use new_session::NewSessionModel;
 pub(crate) use open::NewSessionOpening;
 use open::SessionOpening;
 
-use self::agent_catalog::agent_summaries;
 pub use self::plan_execution::ExecutionControlReply;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result};
 use crate::history::SqliteStore;
 use crate::protocol::RuntimeMethod;
 use crate::protocol::input::AgentSummary;
+use crate::session::agents::Agent;
 use crate::session::agents::observed::ObservedTimeline;
-use crate::session::agents::{Agent, AgentRegistry};
 use crate::session::approvals::store::PermissionStore;
 use crate::session::checkpoints::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
 use crate::session::goals::{ContinuationDecision, GoalRecord, GoalState};
@@ -101,10 +99,10 @@ use crate::session::updates::stream::{TimelineChange, TimelinePatch};
 use crate::session::updates::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineProjection, TimelineProjector,
 };
-use crate::session::{ActiveWait, Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex};
 use crate::session::{
     ApprovalMode, ContextUsage, HarnessPreference, HarnessSession, ModelSetting, PlanExecutor,
 };
+use crate::session::{Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex};
 use crate::workspace::WorkspaceKind;
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_trace::TraceStore;
@@ -222,7 +220,6 @@ pub struct LiveSessionSnapshot {
     pub(crate) retired_task_notices: Vec<String>,
     pub timeline_revision: u64,
     pub status: crate::session::state_machine::SessionPhase,
-    pub active_wait: Option<ActiveWait>,
     /// Advertise on-demand composer recall for this history backend.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prompt_recall: bool,
@@ -242,7 +239,7 @@ impl LiveSessionSnapshot {
 }
 
 /// Retains reusable child identities and their durable timelines inside one root.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct AgentSnapshot {
     pub observed: Vec<ObservedTimeline>,
     /// Snapshot revision of the read that produced this list.
@@ -253,8 +250,24 @@ pub struct AgentSnapshot {
     /// Revisions restart with each host run, which `runtime_epoch` names.
     pub revision: u64,
     pub runtime_epoch: String,
-    pub run: Vec<Agent>,
-    pub summary: std::collections::HashMap<String, AgentSummary>,
+}
+
+impl Serialize for AgentSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut snapshot = serializer.serialize_struct("AgentSnapshot", 5)?;
+        snapshot.serialize_field("observed", &self.observed)?;
+        snapshot.serialize_field("revision", &self.revision)?;
+        snapshot.serialize_field("runtime_epoch", &self.runtime_epoch)?;
+        // Retain the empty managed-agent fields for existing clients.
+        snapshot.serialize_field("run", &[] as &[Agent])?;
+        snapshot.serialize_field(
+            "summary",
+            &std::collections::BTreeMap::<String, AgentSummary>::new(),
+        )?;
+        snapshot.end()
+    }
 }
 
 /// Represents the durable owner and question state presented by the Harness question UI.
@@ -1395,7 +1408,6 @@ pub(crate) struct ExchangeRuntime {
         crate::session::provider::InvocationScope,
         RetractionEligibility,
     )>,
-    active_wait: Option<ActiveWait>,
 }
 
 impl ExchangeRuntime {
@@ -2373,8 +2385,6 @@ pub struct SessionState {
     host_settlement: host_settlement::HostSettlementFence,
     pending_host_settlement:
         Option<Arc<crate::session::provider::session_execution::SettlementCell>>,
-    agent_registry: AgentRegistry,
-    saved_agent_summary: HashMap<String, AgentSummary>,
     mcp_notice: HashMap<String, String>,
     reported_skill_overrides: HashSet<String>,
     resource_selection: configuration::ResourceSelection,
@@ -2389,7 +2399,6 @@ pub struct SessionState {
     pub(crate) history_writer: crate::history::writer::HistoryWriter,
     pub(crate) pending: Arc<crate::history::pending_messages::PendingInbox>,
     submitted_attachments: Vec<crate::attachment::InputAttachment>,
-    active_wait_projection: Option<ActiveWait>,
     pub(crate) parent_input: crate::session::provider::SteeringLane,
     turn_cancellation: Arc<TurnCancellation>,
     pub(crate) startup_timing: SessionStartupTiming,
@@ -3063,7 +3072,7 @@ impl SessionState {
     /// List the session's live and saved native agents without repeating active entries.
     pub(crate) fn agent_history(&mut self) -> Result<AgentSnapshot> {
         self.save_session()?;
-        let mut snapshot = self.observer.agent_snapshot(self)?;
+        let mut snapshot = self.observer.agent_snapshot(self);
         let mut saved = self.store.observed_destinations(&self.session.id)?;
         let live = snapshot
             .observed
@@ -3639,7 +3648,6 @@ impl SessionState {
                     })
             }))
         });
-        self.active_wait_projection = None;
         self.exchange_runtime = Some(ExchangeRuntime {
             turn_status: None,
             access_label: None,
@@ -3655,7 +3663,6 @@ impl SessionState {
             last_turn_input: None,
             retraction_eligibility: RetractionEligibility::for_opening(&interaction.opening),
             invocation_output: None,
-            active_wait: None,
         });
         Ok(())
     }
@@ -3759,7 +3766,6 @@ impl SessionState {
             last_turn_input: None,
             retraction_eligibility: RetractionEligibility::Consumed,
             invocation_output: None,
-            active_wait: None,
         });
         Ok(())
     }
@@ -4754,144 +4760,78 @@ impl SessionState {
             .input_message_id
             .clone()
             .unwrap_or_else(|| receipt.receipt_id().as_str().to_owned());
-        let mut effects = Vec::new();
-        let mut accepted_input_projected = false;
         let now_ms = self.clock.now_ms();
-        match acknowledgement {
-            // A task entry is the exchange's own prompt, so its acceptance is not provider
-            // activity and an output-free cancellation may still retract it.
-            InputPresentation::TaskStarted { start, prompt } => {
-                let Some(task_event) = Self::commit_accepted_task_start(
-                    &mut self.store,
+        let InputPresentation {
+            turn,
+            text,
+            delivery,
+        } = acknowledgement;
+        let questions = self.questions.snapshot()?;
+        let content = crate::session::questions::input_content(turn, text, &questions)?;
+        let (intent, text) = content.exchange_input();
+        // Accepted steering joins the native history, so retraction is no longer safe.
+        runtime.retraction_eligibility.consume();
+        if *receipt.input_presentation().borrow() {
+            return Ok(AppliedProviderEvent::None);
+        }
+        let waiting_for_agent = interaction.metrics.waiting_for_agent();
+        let mut prepared = interaction.prepare_accepted_input(
+            scope,
+            input_id,
+            receipt.receipt_id().clone(),
+            intent,
+            text,
+            *delivery,
+            now_ms,
+        )?;
+        prepared.retain_steering_attachments(*delivery, submission.request.input.attachments());
+        let (prompt_id, committed_placement) = Self::commit_accepted_input(
+            &mut self.store,
+            interaction,
+            scope,
+            receipt.receipt_id(),
+            prepared,
+            now_ms,
+        )?;
+        let compatible = !waiting_for_agent
+            && !questions
+                .questions
+                .iter()
+                .any(|question| question.exchange_id == interaction.id);
+        receipt.mark_input_presented();
+        let patch = if let Some(placement) = committed_placement.filter(|_| compatible) {
+            let status = self.live_interaction_status(Some(interaction))?;
+            self.presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .publish_root_input_acceptance(
                     interaction,
+                    &prompt_id,
                     scope,
-                    &input_id,
-                    start,
-                    prompt,
-                    now_ms,
+                    &placement,
+                    &status,
+                    self.observer.status_thoughts.load(Ordering::Relaxed),
                 )?
-                else {
-                    return Ok(AppliedProviderEvent::Effects(effects));
-                };
-                runtime.active_wait = None;
-                let status = self.live_interaction_status(Some(interaction))?;
-                let patch = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?
-                    .publish_task_start(
-                        interaction,
-                        task_event,
-                        &status,
-                        self.observer.status_thoughts.load(Ordering::Relaxed),
-                    )?;
-                let patch = match patch {
-                    Some(patch) => patch,
-                    None => self.reconcile_timeline()?,
-                };
-                effects.push(AppliedProviderEvent::Update(SessionUpdate::Timeline {
-                    update: TimelineUpdate::Node { prompt: None },
-                }));
-                effects.push(AppliedProviderEvent::Timeline(patch.into_change()));
-            }
-            InputPresentation::Message {
-                turn,
-                text,
-                delivery,
-            } => {
-                let questions = self.questions.snapshot()?;
-                let content = crate::session::questions::input_content(turn, text, &questions)?;
-                let (intent, text) = content.exchange_input();
-                // Accepted steering joins the native history, so retraction is no longer safe.
-                runtime.retraction_eligibility.consume();
-                if *receipt.input_presentation().borrow() {
-                    return Ok(AppliedProviderEvent::Effects(effects));
-                }
-                let waiting_for_agent = interaction.metrics.waiting_for_agent();
-                let mut prepared = interaction.prepare_accepted_input(
-                    scope,
-                    input_id,
-                    receipt.receipt_id().clone(),
-                    intent,
-                    text,
-                    *delivery,
-                    now_ms,
-                )?;
-                prepared
-                    .retain_steering_attachments(*delivery, submission.request.input.attachments());
-                let (prompt_id, committed_placement) = Self::commit_accepted_input(
-                    &mut self.store,
-                    interaction,
-                    scope,
-                    receipt.receipt_id(),
-                    prepared,
-                    now_ms,
-                )?;
-                let compatible = !waiting_for_agent
-                    && runtime.active_wait.is_none()
-                    && self.active_wait_projection.is_none()
-                    && !questions
-                        .questions
-                        .iter()
-                        .any(|question| question.exchange_id == interaction.id);
-                runtime.active_wait = None;
-                receipt.mark_input_presented();
-                let patch = if let Some(placement) = committed_placement.filter(|_| compatible) {
-                    let status = self.live_interaction_status(Some(interaction))?;
-                    self.presentation
-                        .lock()
-                        .map_err(|_| {
-                            crate::HarnessError::Poisoned("session presentation lock poisoned")
-                        })?
-                        .publish_root_input_acceptance(
-                            interaction,
-                            &prompt_id,
-                            scope,
-                            &placement,
-                            &status,
-                            self.observer.status_thoughts.load(Ordering::Relaxed),
-                        )?
-                } else {
-                    None
-                };
-                // Consumption remains independent of presentation: typed answers are visible on
-                // acceptance, while this notification still reports only consumed prompts.
-                let prompt = interaction
-                    .input_node(&prompt_id)
-                    .expect("accepted input remains retained");
-                let prompt = prompt
-                    .consumption
-                    .is_consumed()
-                    .then(|| Box::new(prompt.clone()));
-                let update = SessionUpdate::Timeline {
-                    update: TimelineUpdate::Node { prompt },
-                };
-                if let Some(timeline) = patch {
-                    effects.push(AppliedProviderEvent::Live(PendingLivePublication {
-                        update,
-                        timeline: timeline.into_change(),
-                    }));
-                    accepted_input_projected = true;
-                } else {
-                    effects.push(self.prepare_live_interaction(update, interaction)?);
-                }
-            }
-        }
-        self.active_wait_projection = runtime.active_wait.clone();
-        let update = SessionUpdate::Timeline {
-            update: TimelineUpdate::Wait {
-                exchange_id: interaction.id.clone(),
-                wait: runtime.active_wait.clone(),
-            },
-        };
-        if accepted_input_projected {
-            effects.push(AppliedProviderEvent::Update(update));
         } else {
-            effects.push(self.prepare_live_interaction(update, interaction)?);
+            None
+        };
+        // Consumption remains independent of presentation: typed answers are visible on
+        // acceptance, while this notification still reports only consumed prompts.
+        let prompt = interaction
+            .input_node(&prompt_id)
+            .expect("accepted input remains retained");
+        let prompt = prompt
+            .consumption
+            .is_consumed()
+            .then(|| Box::new(prompt.clone()));
+        let update = SessionUpdate::TimelineNode { prompt };
+        if let Some(timeline) = patch {
+            return Ok(AppliedProviderEvent::Live(PendingLivePublication {
+                update,
+                timeline: timeline.into_change(),
+            }));
         }
-        Ok(AppliedProviderEvent::Effects(effects))
+        self.prepare_live_interaction(update, interaction)
     }
 
     /// Persist accepted input once under the journal's original owner, including after UI failure.
@@ -4915,76 +4855,33 @@ impl SessionState {
             .input_message_id
             .clone()
             .unwrap_or_else(|| receipt.receipt_id().as_str().to_owned());
-        match presentation {
-            InputPresentation::Message {
-                turn,
-                text,
-                delivery,
-            } => {
-                let content =
-                    crate::session::questions::input_content(turn, text, &questions.snapshot()?)?;
-                let (intent, text) = content.exchange_input();
-                let mut prepared = interaction.prepare_accepted_input(
-                    scope,
-                    id,
-                    receipt.receipt_id().clone(),
-                    intent,
-                    text,
-                    *delivery,
-                    now_ms,
-                )?;
-                prepared
-                    .retain_steering_attachments(*delivery, submission.request.input.attachments());
-                Self::commit_accepted_input(
-                    store,
-                    interaction,
-                    scope,
-                    receipt.receipt_id(),
-                    prepared,
-                    now_ms,
-                )?;
-            }
-            InputPresentation::TaskStarted { start, prompt } => {
-                let _ = Self::commit_accepted_task_start(
-                    store,
-                    interaction,
-                    scope,
-                    &id,
-                    start,
-                    prompt,
-                    now_ms,
-                )?;
-            }
-        }
+        let InputPresentation {
+            turn,
+            text,
+            delivery,
+        } = presentation;
+        let content = crate::session::questions::input_content(turn, text, &questions.snapshot()?)?;
+        let (intent, text) = content.exchange_input();
+        let mut prepared = interaction.prepare_accepted_input(
+            scope,
+            id,
+            receipt.receipt_id().clone(),
+            intent,
+            text,
+            *delivery,
+            now_ms,
+        )?;
+        prepared.retain_steering_attachments(*delivery, submission.request.input.attachments());
+        Self::commit_accepted_input(
+            store,
+            interaction,
+            scope,
+            receipt.receipt_id(),
+            prepared,
+            now_ms,
+        )?;
         receipt.mark_input_presented();
         Ok(())
-    }
-
-    /// Record a task start and clear the exchange's child wait, skipping duplicate starts.
-    fn commit_accepted_task_start(
-        store: &mut SqliteStore,
-        interaction: &mut Exchange,
-        scope: &crate::session::provider::InvocationScope,
-        input_id: &str,
-        start: &crate::session::TaskStart,
-        prompt: &str,
-        now_ms: i64,
-    ) -> Result<Option<crate::session::updates::SessionEventRecord>> {
-        let event = crate::session::updates::SessionEventRecord {
-            id: format!("{}:task-start:{input_id}", interaction.session_id),
-            session_id: interaction.session_id.clone(),
-            owner: crate::session::updates::TimelineOwner::exchange(interaction),
-            created_at_ms: now_ms,
-            detail: SessionEventKind::TaskStarted {
-                start: start.clone(),
-                prompt: prompt.to_owned(),
-            },
-        };
-        if !store.save_task_start_acceptance(interaction, scope, &event, false)? {
-            return Ok(None);
-        }
-        interaction.observe_blocker("agent_wait".into(), false, now_ms);
-        Ok(Some(event))
     }
 
     /// Persist a prepared acknowledgement, then apply its source edit to the live owner.
@@ -5453,7 +5350,6 @@ impl SessionState {
         let runtime = self.store.session_admission(&self.session.id)?.runtime()?;
         let mut status = crate::session::state_machine::SessionPhase::resolve_status(
             runtime.plan.as_ref(),
-            self.active_wait_projection.as_ref(),
             interaction,
         );
         let waiting = if matches!(

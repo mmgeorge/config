@@ -137,21 +137,18 @@ pub(super) struct ObservationMetadata {
     pub revision: u64,
     pub capability: ProviderCapability,
     pub manifest: Option<forge_provider_api::CapabilityManifest>,
-    pub active_wait: Option<ActiveWait>,
     pub no_checkpoint: bool,
     pub context_usage: Option<crate::session::ContextUsage>,
     pub compaction_started_at_ms: Option<i64>,
 }
 
-/// Retain the catalogs and preferences carried by a live opening's execution state.
+/// Retain the settings and artifacts carried by a live opening's execution state.
 #[derive(Clone)]
 pub(super) struct OpeningProjection {
     revision: u64,
-    agent_revision: u64,
     settings: crate::settings::PortableSettings,
     ask_model: crate::settings::AskModel,
     artifacts: Vec<ArtifactSummary>,
-    agent_summary: std::collections::HashMap<String, AgentSummary>,
 }
 
 impl OpeningProjection {
@@ -161,11 +158,9 @@ impl OpeningProjection {
     ) -> Self {
         Self {
             revision: 0,
-            agent_revision: 0,
             settings,
             ask_model,
             artifacts: Vec::new(),
-            agent_summary: Default::default(),
         }
     }
 }
@@ -558,8 +553,6 @@ impl SessionObserver {
                 store,
                 &session,
                 &metadata,
-                Vec::new(),
-                Some(Default::default()),
                 revision,
                 SnapshotSource::Resident,
             );
@@ -574,8 +567,7 @@ impl SessionObserver {
                 .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
                 .clone();
             session.context_usage = metadata.context_usage.clone();
-            let agents = Vec::new();
-            self.build(store, &session, &metadata, agents, None, revision, source)
+            self.build(store, &session, &metadata, revision, source)
         })
     }
 
@@ -583,29 +575,14 @@ impl SessionObserver {
         &self.runtime_epoch
     }
 
-    /// Read the complete agent catalog without reconstructing the root session timeline.
-    pub(super) fn agent_snapshot(&self, session_state: &SessionState) -> Result<AgentSnapshot> {
+    /// Read live child destinations without reconstructing the root session timeline.
+    pub(super) fn agent_snapshot(&self, session_state: &SessionState) -> AgentSnapshot {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
-        let run = session_state.agent_registry.list();
-        let summary = session_state.saved_agent_summary.clone();
-        let mut projection = self
-            .opening_projection
-            .write()
-            .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?;
-        if let Some(projection) = projection.as_mut()
-            && projection.agent_revision < revision
-        {
-            let projection = Arc::make_mut(projection);
-            projection.agent_revision = revision;
-            projection.agent_summary.clone_from(&summary);
-        }
-        Ok(AgentSnapshot {
+        AgentSnapshot {
             observed: session_state.observed_children.timelines(),
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
-            summary,
-            run,
-        })
+        }
     }
 
     pub(super) fn publish(&self, session_state: &SessionState) -> Result<LiveSessionSnapshot> {
@@ -656,7 +633,6 @@ impl SessionObserver {
             revision,
             capability: session_state.capability.clone(),
             manifest: session_state.latest_manifest.clone(),
-            active_wait: session_state.active_wait_projection.clone(),
             no_checkpoint: !session_state.session.git_checkpoints_enabled()
                 || matches!(session_state.workspace_kind, WorkspaceKind::Untracked(_)),
             context_usage: session_state.session.context_usage.clone(),
@@ -670,18 +646,7 @@ impl SessionObserver {
         } else {
             session_state.session_view()?
         };
-        let agents = session_state.agent_registry.list();
-        let summary = (session_state.session.id == self.session_id)
-            .then(|| session_state.saved_agent_summary.clone());
-        let mut result = self.build(
-            &session_state.store,
-            &session,
-            &metadata,
-            agents,
-            summary,
-            revision,
-            source,
-        )?;
+        let mut result = self.build(&session_state.store, &session, &metadata, revision, source)?;
         if session_state.session.id == self.session_id {
             // Opening and resident snapshots omit transcript bodies but must
             // preserve the same navigable destinations as an agent update.
@@ -701,17 +666,11 @@ impl SessionObserver {
         }
         Ok(result)
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One snapshot combines a shared session source, exact revision, and independently captured agent state."
-    )]
     fn build(
         &self,
         store: &SqliteStore,
         source_session: &HarnessSession,
         metadata: &ObservationMetadata,
-        agent_run_list: Vec<Agent>,
-        resident_agent_summary: Option<std::collections::HashMap<String, AgentSummary>>,
         revision: u64,
         source: SnapshotSource<'_>,
     ) -> Result<LiveSessionSnapshot> {
@@ -871,7 +830,6 @@ impl SessionObserver {
             }
             _ => None,
         };
-        let active_wait = metadata.active_wait.clone();
         let mut session_event_list = if include_timeline && !owned_timeline {
             store.list_session_event(&source_session.id)?
         } else {
@@ -920,11 +878,7 @@ impl SessionObserver {
                     .filter(|live| live.state() == saved.state())
                     .unwrap_or(saved)
             });
-            crate::session::state_machine::SessionPhase::resolve(
-                active_plan.as_ref(),
-                active_wait.as_ref(),
-                exchange,
-            )
+            crate::session::state_machine::SessionPhase::resolve(active_plan.as_ref(), exchange)
         };
         let waiting = if matches!(
             status,
@@ -989,31 +943,14 @@ impl SessionObserver {
         }
         let status = self.hand_off_phase(task, status)?.blocked_by(task);
 
-        let agent_exchange_list = Vec::new();
-        {
-            session_event_list.retain(|event| {
-                event.owner.exchange_id().is_none_or(|owner| {
-                    interaction
-                        .iter()
-                        .chain(&agent_exchange_list)
-                        .any(|exchange| exchange.id == owner)
-                })
-            });
-        }
-        let agent_summary = resident_agent_summary.unwrap_or_else(|| {
-            let mut summary = agent_summaries(&agent_run_list, &agent_exchange_list);
-            if let Some(projection) = &resident {
-                for (id, facts) in &mut summary {
-                    if let Some(previous) = projection.agent_summary.get(id) {
-                        facts.clone_from(previous);
-                    }
-                }
-            }
-            summary
+        session_event_list.retain(|event| {
+            event
+                .owner
+                .exchange_id()
+                .is_none_or(|owner| interaction.iter().any(|exchange| exchange.id == owner))
         });
         let exchange_id: std::collections::HashSet<_> = interaction
             .iter()
-            .chain(&agent_exchange_list)
             .map(|exchange| exchange.id.as_str())
             .collect();
         let mut retired_task_notices = Vec::new();
@@ -1067,9 +1004,7 @@ impl SessionObserver {
                         .is_none_or(|owner| exchange_id.contains(owner))
                 });
             }
-            let retired = TimelineProjector::retired_exchange_ids(
-                interaction.iter().chain(&agent_exchange_list),
-            );
+            let retired = TimelineProjector::retired_exchange_ids(interaction.iter());
             let timeline = TimelineProjector::build(TimelineProjection {
                 interaction_list: interaction,
                 plan_list: &plan_list,
@@ -1132,23 +1067,11 @@ impl SessionObserver {
                 .as_ref()
                 .is_none_or(|current| current.revision < revision)
             {
-                let agent_revision = projection
-                    .as_ref()
-                    .map_or(revision, |current| current.agent_revision.max(revision));
-                let summary = projection
-                    .as_ref()
-                    .filter(|current| current.agent_revision > revision)
-                    .map_or_else(
-                        || agent_summary.clone(),
-                        |current| current.agent_summary.clone(),
-                    );
                 *projection = Some(Arc::new(OpeningProjection {
                     revision,
-                    agent_revision,
                     settings: settings.clone(),
                     ask_model: ask_model.clone(),
                     artifacts: artifact.clone(),
-                    agent_summary: summary,
                 }));
             }
         }
@@ -1209,7 +1132,6 @@ impl SessionObserver {
             retired_task_notices,
             status,
             timeline_revision: check_snapshot.revision,
-            active_wait,
             prompt_recall,
             agent: AgentSnapshot {
                 observed: observed_agents
@@ -1218,8 +1140,6 @@ impl SessionObserver {
                     .collect(),
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
-                summary: agent_summary,
-                run: agent_run_list,
             },
             approval,
             observed_agents,

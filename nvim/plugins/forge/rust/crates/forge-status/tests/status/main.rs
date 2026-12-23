@@ -37,7 +37,7 @@ async fn untracked_lua_table_shows_added_rows_on_first_demand() {
     assert!(rows(&body(&service, &snapshot, record).await).contains(&entry.trim_end()));
 
     service
-        .change_diff_view(input(&snapshot, "garden.lua", 2, "toggle_adds"))
+        .change_diff_views(input(&snapshot, "garden.lua", 2, "toggle_adds"), Vec::new())
         .await
         .unwrap();
     let filtered = service.snapshot(&snapshot.document).await.unwrap();
@@ -56,7 +56,10 @@ async fn untracked_lua_table_shows_added_rows_on_first_demand() {
     );
 
     service
-        .change_diff_view(input(&filtered, "garden.lua", sequence + 1, "toggle_adds"))
+        .change_diff_views(
+            input(&filtered, "garden.lua", sequence + 1, "toggle_adds"),
+            Vec::new(),
+        )
         .await
         .unwrap();
     assert!(rows(&body(&service, &filtered, record).await).contains(&entry.trim_end()));
@@ -634,29 +637,46 @@ use forge_git::test_support::{
 
 use forge_status::protocol::{StatusFile, StatusStatistics};
 use forge_status::{
-    BodyState, StatusInput, StatusLocation, StatusOperationTicket, StatusSection, StatusService,
+    BodyState, StatusAction, StatusInput, StatusLocation, StatusSection, StatusService,
     StatusSnapshot,
 };
 
 #[tokio::test]
-async fn pending_write_returns_its_typed_worker_failure() {
-    let source = Arc::new(forge_git::GitError::Rejected("worker cause".into()));
-    let outcome = Arc::new(forge_git::writer::WriteOutcome {
-        operation: forge_git::mutation::OperationId::from_value(0).unwrap(),
-        target: Vec::new(),
-        affected: Vec::new(),
-        settled: None,
-        settlement_diagnostic: Some("worker failed".into()),
-        failures: vec![Arc::clone(&source)],
-    });
-    let (_sender, receiver) = tokio::sync::watch::channel(Some(outcome));
+async fn pending_write_returns_its_typed_cancellation_failure() {
+    use forge_git::{GitError, RepositoryPath, mutation::OperationId, writer::GitWriteAction};
 
-    let error = StatusOperationTicket::Pending(receiver)
-        .finish()
+    let (directory, service, store, writer) = fixture().await;
+    let root = directory.path();
+    let snapshot = service
+        .open(DocumentId("cancelled-stage".into()), root.to_owned())
         .await
-        .unwrap_err();
+        .unwrap();
+    let repository = store.open(root.to_owned()).await.unwrap().unwrap();
+    let blocker = writer
+        .reserve(
+            repository,
+            GitWriteAction::Stage {
+                path: vec![RepositoryPath::new(b"sample.txt".to_vec()).unwrap()],
+            },
+        )
+        .unwrap();
+    let StatusAction::Accepted(accepted, ticket) = service
+        .act(input(&snapshot, "sample.txt", 1, "stage"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected staging to be queued");
+    };
+    writer
+        .cancel(OperationId::from_value(accepted.operation_id).unwrap())
+        .unwrap();
+    drop(blocker);
+
+    let error = ticket.finish().await.unwrap_err();
     assert!(
-        matches!(error, forge_status::StatusError::WriteFailure { primary, secondary } if Arc::ptr_eq(&primary, &source) && secondary.is_empty())
+        matches!(&error, forge_status::StatusError::WriteFailure { primary, secondary }
+            if matches!(primary.as_ref(), GitError::Rejected(_)) && secondary.is_empty()),
+        "{error:?}"
     );
 }
 
@@ -1000,18 +1020,20 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
     ] {
         let _ = file(&snapshot, asset, Some(section));
         let _ = file(&snapshot, "sample.txt", Some(section));
-        let outcome = service
-            .input(captured(
-                &snapshot,
-                StatusLocation::Section { section },
-                sequence,
-                action,
-            ))
-            .await
-            .unwrap()
-            .finish()
-            .await
-            .unwrap();
+        let command = captured(
+            &snapshot,
+            StatusLocation::Section { section },
+            sequence,
+            action,
+        );
+        let outcome = match (action, service.act(command, None).await.unwrap()) {
+            ("discard", StatusAction::Write(ticket)) => ticket.finish().await.unwrap(),
+            ("stage" | "unstage", StatusAction::Accepted(_, ticket)) => {
+                ticket.finish().await.unwrap()
+            }
+            _ => panic!("expected {action} to submit a Git write"),
+        };
+        assert!(outcome.failures.is_empty(), "{outcome:?}");
         assert!(outcome.settlement_diagnostic.is_none(), "{outcome:?}");
         assert!(
             outcome.target.len() == 2
@@ -1047,20 +1069,24 @@ async fn changed_section_membership_keeps_new_files_out_of_stage() {
         .await
         .unwrap();
     std::fs::write(root.join("late.txt"), "not selected\n").unwrap();
-    let outcome = service
-        .input(captured(
-            &snapshot,
-            StatusLocation::Section {
-                section: StatusSection::Unstaged,
-            },
-            1,
-            "stage",
-        ))
+    let StatusAction::Accepted(_, ticket) = service
+        .act(
+            captured(
+                &snapshot,
+                StatusLocation::Section {
+                    section: StatusSection::Unstaged,
+                },
+                1,
+                "stage",
+            ),
+            None,
+        )
         .await
         .unwrap()
-        .finish()
-        .await
-        .unwrap();
+    else {
+        panic!("expected staging to be queued");
+    };
+    let outcome = ticket.finish().await.unwrap();
     assert!(outcome.settlement_diagnostic.is_none());
     assert_eq!(
         forge_git::test_support::git(root, &["diff", "--cached", "--name-only"]),
@@ -1087,30 +1113,42 @@ async fn queued_unstage_all_checks_root_coverage_at_execution() {
                 },
             )
             .unwrap();
-        let stage_ticket = service
-            .input(captured(
-                &initial,
-                StatusLocation::Section {
-                    section: StatusSection::Unstaged,
-                },
-                1,
-                "stage",
-            ))
+        let StatusAction::Accepted(_, stage_ticket) = service
+            .act(
+                captured(
+                    &initial,
+                    StatusLocation::Section {
+                        section: StatusSection::Unstaged,
+                    },
+                    1,
+                    "stage",
+                ),
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected staging to be queued");
+        };
         let predicted = service.snapshot(&id).await.unwrap();
         assert_eq!(predicted.pending.len(), 1);
-        let unstage_ticket = service
-            .input(captured(
-                &predicted,
-                StatusLocation::Section {
-                    section: StatusSection::Staged,
-                },
-                2,
-                "unstage",
-            ))
+        let StatusAction::Accepted(_, unstage_ticket) = service
+            .act(
+                captured(
+                    &predicted,
+                    StatusLocation::Section {
+                        section: StatusSection::Staged,
+                    },
+                    2,
+                    "unstage",
+                ),
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected unstaging to be queued");
+        };
         if late_file {
             std::fs::write(root.join("late.txt"), "staged separately\n").unwrap();
             stage(root, &["late.txt"]);
@@ -1176,18 +1214,16 @@ async fn individual_lfs_file_stages_and_unstages_without_touching_its_neighbor()
         (2, "unstage", StatusSection::Staged, "neighbor.bin\n"),
     ] {
         let selected = file(&snapshot, "selected.bin", Some(section));
-        let outcome = service
-            .input(captured(
-                &snapshot,
-                StatusLocation::File { id: selected.id },
-                sequence,
-                action,
-            ))
-            .await
-            .unwrap()
-            .finish()
-            .await
-            .unwrap();
+        let command = captured(
+            &snapshot,
+            StatusLocation::File { id: selected.id },
+            sequence,
+            action,
+        );
+        let StatusAction::Accepted(_, ticket) = service.act(command, None).await.unwrap() else {
+            panic!("expected {action} to be queued");
+        };
+        let outcome = ticket.finish().await.unwrap();
         assert!(
             outcome.settlement_diagnostic.is_none()
                 && outcome.target.len() == 1
@@ -1325,18 +1361,17 @@ async fn separated_lfs_text_edits_unstage_together_from_a_body_row() {
                 .any(|text| text.contains("new end"))
         })
         .unwrap();
-    service
-        .input(captured(
-            &snapshot,
-            body_location(file, &body, row, 0),
-            2,
-            "unstage",
-        ))
+    let StatusAction::Accepted(_, ticket) = service
+        .act(
+            captured(&snapshot, body_location(file, &body, row, 0), 2, "unstage"),
+            None,
+        )
         .await
         .unwrap()
-        .finish()
-        .await
-        .unwrap();
+    else {
+        panic!("expected unstaging to be queued");
+    };
+    ticket.finish().await.unwrap();
     assert_eq!(
         forge_git::test_support::git(root, &["show", ":source.lfs"]),
         old.as_bytes()
@@ -2609,7 +2644,11 @@ async fn branch_review_refresh_uses_current_checkout_scope() {
 async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_rows() {
     let (directory, service, _, _) = fixture().await;
     let (snapshot, timing) = service
-        .open_with_timing(DocumentId("status".into()), directory.path().to_owned())
+        .open_with_view(
+            DocumentId("status".into()),
+            directory.path().to_owned(),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(snapshot.file.len(), 1);
@@ -2680,7 +2719,11 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
     stage(directory.path(), &["sample.txt"]);
     std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
     let (inventory, timing) = service
-        .open_with_timing(DocumentId("counts".into()), directory.path().to_owned())
+        .open_with_view(
+            DocumentId("counts".into()),
+            directory.path().to_owned(),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(timing.repository_observation.line_stats_source_reads, 0);
@@ -2821,10 +2864,13 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
             },
         )
         .unwrap();
-    let ticket = service
-        .input(input(&snapshot, "sample.txt", 1, "stage"))
+    let StatusAction::Accepted(_, ticket) = service
+        .act(input(&snapshot, "sample.txt", 1, "stage"), None)
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected staging to be queued");
+    };
     let predicted = service.snapshot(&id).await.unwrap();
     assert_eq!(
         file(&predicted, "sample.txt", Some(StatusSection::Staged)).stats,

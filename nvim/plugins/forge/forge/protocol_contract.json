@@ -331,10 +331,6 @@
       "route": "handle",
       "required": {}
     },
-    "timeline_wait_updated": {
-      "route": "ignore",
-      "required": {}
-    },
     "plan_execution_progress": {
       "route": "ignore",
       "required": {}

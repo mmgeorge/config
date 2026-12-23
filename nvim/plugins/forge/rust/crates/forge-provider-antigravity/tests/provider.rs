@@ -320,10 +320,6 @@ impl forge_provider_api::turn_control::TurnControl for InstructionTurnHost {
         Ok(())
     }
 
-    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
     async fn status(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -333,17 +329,6 @@ impl forge_provider_api::turn_control::TurnControl for InstructionTurnHost {
             cancelled: false,
             error: None,
         })
-    }
-}
-
-#[async_trait]
-impl forge_provider_api::session::ProviderHostEffects for InstructionTurnHost {
-    async fn settle_foreground(
-        &self,
-        _: &forge_provider_api::BindingId,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), forge_provider_api::session::HostEffectFailure> {
-        Ok(())
     }
 }
 
@@ -454,8 +439,7 @@ fn fixture_prompt_with_receipt(
         receipt,
         permissions: host.clone(),
         provider_tools: host.clone(),
-        turn_control: host.clone(),
-        host_effects: host,
+        turn_control: host,
     }
 }
 

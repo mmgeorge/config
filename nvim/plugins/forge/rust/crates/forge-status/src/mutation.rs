@@ -24,8 +24,8 @@ use forge_git::{
         ChangeKind, HeadState, LineStats, ObjectState, ObservedPath, PathRecord, PathState,
     },
     writer::{
-        GitWriteAction, GitWriteIntent, GitWriteTicket, PatchDirection, PatchTarget,
-        TargetCompletion, TargetOutcome, WriteOutcome,
+        GitWriteAction, GitWriteIntent, PatchDirection, PatchTarget, TargetCompletion,
+        TargetOutcome, WriteOutcome,
     },
 };
 use forge_syntax::{
@@ -77,24 +77,21 @@ pub struct StatusActionAccepted {
     pub update: Arc<StatusUpdate>,
 }
 
-pub enum StatusOperationTicket {
-    Write(GitWriteTicket),
-    Pending(watch::Receiver<Option<Arc<WriteOutcome>>>),
-}
+/// Completion of a write admitted by the Status journal.
+pub struct StatusOperationTicket(watch::Receiver<Option<Arc<WriteOutcome>>>);
 
 impl StatusOperationTicket {
+    /// Wait for settlement and report any recorded write failures.
     pub async fn finish(self) -> Result<Arc<WriteOutcome>> {
-        match self {
-            Self::Write(ticket) => checked_write_outcome(ticket.finish().await?),
-            Self::Pending(mut receiver) => loop {
-                if let Some(outcome) = receiver.borrow_and_update().clone() {
-                    return checked_write_outcome(outcome);
-                }
-                receiver
-                    .changed()
-                    .await
-                    .context("status operation owner stopped before settlement")?;
-            },
+        let Self(mut receiver) = self;
+        loop {
+            if let Some(outcome) = receiver.borrow_and_update().clone() {
+                return checked_write_outcome(outcome);
+            }
+            receiver
+                .changed()
+                .await
+                .context("status operation owner stopped before settlement")?;
         }
     }
 }
@@ -1401,7 +1398,7 @@ impl StatusService {
                     operation_id: 0,
                     update: Arc::new(update),
                 },
-                StatusOperationTicket::Pending(receiver),
+                StatusOperationTicket(receiver),
             ));
         }
         if !sorted {
@@ -1605,7 +1602,7 @@ impl StatusService {
                 operation_id: operation.value(),
                 update,
             },
-            StatusOperationTicket::Pending(receiver),
+            StatusOperationTicket(receiver),
         ))
     }
 
@@ -2240,14 +2237,14 @@ impl StatusService {
                 state
                     .commits
                     .iter()
-                    .map(|(id, rx)| (*id, StatusOperationTicket::Pending(rx.clone()))),
+                    .map(|(id, rx)| (*id, StatusOperationTicket(rx.clone()))),
             );
-            tickets.extend(state.pending.iter().map(|p| {
-                (
-                    p.operation,
-                    StatusOperationTicket::Pending(p.completion.subscribe()),
-                )
-            }));
+            tickets.extend(
+                state
+                    .pending
+                    .iter()
+                    .map(|p| (p.operation, StatusOperationTicket(p.completion.subscribe()))),
+            );
         }
         tickets
     }
@@ -2275,7 +2272,7 @@ impl StatusService {
         let preceding: Vec<_> = state
             .pending
             .iter()
-            .map(|p| StatusOperationTicket::Pending(p.completion.subscribe()))
+            .map(|p| StatusOperationTicket(p.completion.subscribe()))
             .collect();
         let intent = self
             .writer
@@ -2333,7 +2330,7 @@ impl StatusService {
             }
             sender.send_replace(Some(Arc::new(outcome)));
         });
-        StatusOperationTicket::Pending(receiver).finish().await
+        StatusOperationTicket(receiver).finish().await
     }
 
     async fn drain_mutations(&self, journal: Arc<AsyncMutex<WorktreeJournal>>) {

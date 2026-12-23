@@ -95,7 +95,6 @@ pub struct PromptRequestIdentity {
     permissions: AuthorityIdentity<dyn permissions::ProviderPermissions>,
     provider_tools: AuthorityIdentity<dyn control::ProviderTools>,
     turn_control: AuthorityIdentity<dyn turn_control::TurnControl>,
-    host_effects: AuthorityIdentity<dyn ProviderHostEffects>,
 }
 impl From<&PromptRequest> for PromptRequestIdentity {
     /// Snapshot every input and authority field, making future fields a compile-time obligation.
@@ -120,7 +119,6 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             permissions,
             provider_tools,
             turn_control,
-            host_effects,
         } = request;
         Self {
             thread_id: thread_id.clone(),
@@ -142,7 +140,6 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             permissions: AuthorityIdentity::new(permissions),
             provider_tools: AuthorityIdentity::new(provider_tools),
             turn_control: AuthorityIdentity::new(turn_control),
-            host_effects: AuthorityIdentity::new(host_effects),
         }
     }
 }

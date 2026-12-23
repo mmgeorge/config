@@ -13,7 +13,6 @@ pub struct HostTurnStatus {
 pub trait TurnControl: Send + Sync {
     async fn before_send(&self, scope: &crate::InvocationScope) -> Result<(), ProviderError>;
     async fn receive(&self, scope: &crate::InvocationScope) -> Result<(), ProviderError>;
-    async fn close(&self, scope: &crate::InvocationScope) -> Result<(), ProviderError>;
     async fn status(&self, scope: &crate::InvocationScope)
     -> Result<HostTurnStatus, ProviderError>;
 }

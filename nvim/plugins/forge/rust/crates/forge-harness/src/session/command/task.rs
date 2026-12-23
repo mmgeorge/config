@@ -7,6 +7,7 @@ use super::{
     PlanQuestionSetSelection, PlanRevisionSelection, PlanSelection, PlanSourceGuard,
     TaskResumeRequest,
 };
+use crate::session::planning::PlanRecord;
 use crate::session::tasks::{Task, TaskId, TaskRevision, command::SessionAction};
 
 /// Manage the session task through the same FIFO as input and configuration.
@@ -301,164 +302,135 @@ impl TaskCommand {
         }
     }
 
-    /// Compare retry intent without reading or recapturing mutable target authority.
-    fn replay_intent(&self) -> TaskIntent {
-        match self {
-            Self::StartGoal(goal) => TaskIntent::StartGoal(goal.clone()),
-            Self::StartPlan(plan) => TaskIntent::StartPlan(plan.clone()),
-            Self::AttachPlan(source) => TaskIntent::AttachPlan(source.id().clone()),
-            Self::ForkPlan(source) => TaskIntent::ForkPlan(source.id().clone()),
-            Self::Replan(selection) => TaskIntent::Replan {
-                plan: selection.source().id().clone(),
-                revision: selection.revision(),
-            },
-            Self::ExecutePlan(selection) => TaskIntent::ExecutePlan(selection.request().clone()),
-            Self::Resume(request) => TaskIntent::Resume(request.clone()),
-            Self::EditPlan(edit) => TaskIntent::EditPlan(edit.clone()),
-            Self::RequestPlanChanges(request) => TaskIntent::RequestPlanChanges(request.clone()),
-            Self::CancelPlan(request) => TaskIntent::CancelPlan(request.clone()),
-            Self::Pause(_) => TaskIntent::Pause,
-            Self::Clear(_) => TaskIntent::Clear,
-            Self::SetAutoAccept(policy) => TaskIntent::SetAutoAccept(policy.enabled),
-        }
-    }
-
-    /// Normalize migrated task aliases and reuse their original target on an identified retry.
-    /// Other task families keep their existing ingress until their owner stages are migrated.
+    /// Capture a normalized task alias or reuse the command journal's original authority on retry.
     pub(crate) fn from_session_action(
         action: &SessionAction,
         current: Option<&Task>,
-        source_plan: Option<&crate::session::planning::PlanRecord>,
+        source_plan: Option<&PlanRecord>,
         previous: Option<&Command>,
     ) -> Result<Self, TaskCommandFailure> {
-        match action {
+        match previous {
+            Some(Command::Task(command)) if command.matches_session_action(action) => {
+                return Ok(command.clone());
+            }
+            Some(_) => return Err(Self::retry_failure(action)),
+            None => {}
+        }
+        let plan = || source_plan.ok_or(TaskCommandFailure::PlanMissing);
+        let task = || current.ok_or(TaskCommandFailure::MissingTask);
+        Ok(match action {
+            SessionAction::NewGoal { text } => Self::StartGoal(NewGoal::new(text.clone())?),
+            SessionAction::NewPlan { text } => Self::StartPlan(NewPlan::new(text.clone())?),
+            SessionAction::Attach { plan_id } => {
+                Self::AttachPlan(Self::capture_plan(plan_id, source_plan)?)
+            }
+            SessionAction::Fork { plan_id } => {
+                Self::ForkPlan(Self::capture_plan(plan_id, source_plan)?)
+            }
+            SessionAction::Replan { plan_id, revision } => Self::Replan(
+                PlanRevisionSelection::new(Self::capture_plan(plan_id, source_plan)?, *revision)?,
+            ),
+            SessionAction::Execute { selection } => Self::ExecutePlan(
+                PlanExecutionSelection::capture(plan()?, current, selection.clone())?,
+            ),
             SessionAction::Resume { request } => {
-                if let Some(previous) = previous {
-                    let Command::Task(Self::Resume(prior)) = previous else {
-                        return Err(TaskCommandFailure::IdentityConflict);
-                    };
-                    return if prior.matches_request(request) {
-                        Ok(Self::Resume(prior.clone()))
-                    } else {
-                        Err(TaskCommandFailure::IdentityConflict)
-                    };
-                }
-                return Ok(Self::Resume(TaskResumeRequest::capture(
-                    current.ok_or(TaskCommandFailure::MissingTask)?,
-                    request,
-                )?));
+                Self::Resume(TaskResumeRequest::capture(task()?, request)?)
             }
-            SessionAction::RequestChanges { review } | SessionAction::CancelPlan { review } => {
-                if let Some(previous) = previous {
-                    return match (action, previous) {
-                        (
-                            SessionAction::RequestChanges { .. },
-                            Command::Task(Self::RequestPlanChanges(prior)),
-                        ) if prior.selection().matches_request(review) => {
-                            Ok(Self::RequestPlanChanges(prior.clone()))
-                        }
-                        (
-                            SessionAction::CancelPlan { .. },
-                            Command::Task(Self::CancelPlan(prior)),
-                        ) if prior.selection().matches_request(review) => {
-                            Ok(Self::CancelPlan(prior.clone()))
-                        }
-                        _ => Err(TaskCommandFailure::IdentityConflict),
-                    };
-                }
-                let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
-                return Ok(if matches!(action, SessionAction::RequestChanges { .. }) {
-                    Self::RequestPlanChanges(PlanChangeRequest::capture(plan, current, review)?)
-                } else {
-                    Self::CancelPlan(PlanCancellation::capture(plan, current, review)?)
-                });
+            SessionAction::RequestChanges { review } => {
+                Self::RequestPlanChanges(PlanChangeRequest::capture(plan()?, current, review)?)
             }
-            SessionAction::NewGoal { .. }
-            | SessionAction::NewPlan { .. }
-            | SessionAction::PlanAccept { .. }
-            | SessionAction::Execute { .. }
-            | SessionAction::Attach { .. }
-            | SessionAction::Fork { .. }
-            | SessionAction::Replan { .. }
-            | SessionAction::Pause
-            | SessionAction::Clear => {}
-            SessionAction::ReserveContinuation { .. } => {
-                return Err(TaskCommandFailure::RejectedBecause {
-                    reason: "the continuation command requires its input route".into(),
-                });
+            SessionAction::CancelPlan { review } => {
+                Self::CancelPlan(PlanCancellation::capture(plan()?, current, review)?)
             }
-        }
-        let intent = match action {
-            SessionAction::NewGoal { text } => TaskIntent::StartGoal(NewGoal::new(text.clone())?),
-            SessionAction::NewPlan { text } => TaskIntent::StartPlan(NewPlan::new(text.clone())?),
-            SessionAction::Attach { plan_id } => TaskIntent::AttachPlan(
-                PlanId::new(plan_id.clone())
-                    .map_err(|_| TaskCommandFailure::InvalidPlanSelection)?,
-            ),
-            SessionAction::Fork { plan_id } => TaskIntent::ForkPlan(
-                PlanId::new(plan_id.clone())
-                    .map_err(|_| TaskCommandFailure::InvalidPlanSelection)?,
-            ),
-            SessionAction::Replan { plan_id, revision } => TaskIntent::Replan {
-                plan: PlanId::new(plan_id.clone())
-                    .map_err(|_| TaskCommandFailure::InvalidPlanSelection)?,
-                revision: *revision,
-            },
-            SessionAction::Pause => TaskIntent::Pause,
-            SessionAction::Clear => TaskIntent::Clear,
-            SessionAction::PlanAccept { enabled } => TaskIntent::SetAutoAccept(*enabled),
-            SessionAction::Execute { selection } => TaskIntent::ExecutePlan(selection.clone()),
-            SessionAction::Resume { .. }
-            | SessionAction::ReserveContinuation { .. }
-            | SessionAction::RequestChanges { .. }
-            | SessionAction::CancelPlan { .. } => unreachable!("addressed actions resolve above"),
-        };
-        if let Some(previous) = previous {
-            let Command::Task(previous) = previous else {
-                return Err(TaskCommandFailure::IdentityConflict);
-            };
-            let matches = intent == previous.replay_intent();
-            return if matches {
-                Ok(previous.clone())
-            } else {
-                Err(TaskCommandFailure::IdentityConflict)
-            };
-        }
-        let source = |id: &PlanId| -> Result<PlanSelection, TaskCommandFailure> {
-            let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
-            if id.as_str() != plan.id {
-                return Err(TaskCommandFailure::PlanChanged);
-            }
-            PlanSelection::capture(plan)
-        };
-        Ok(match intent {
-            TaskIntent::StartGoal(goal) => Self::StartGoal(goal),
-            TaskIntent::StartPlan(plan) => Self::StartPlan(plan),
-            TaskIntent::AttachPlan(id) => Self::AttachPlan(source(&id)?),
-            TaskIntent::ForkPlan(id) => Self::ForkPlan(source(&id)?),
-            TaskIntent::Replan { plan, revision } => {
-                Self::Replan(PlanRevisionSelection::new(source(&plan)?, revision)?)
-            }
-            TaskIntent::ExecutePlan(request) => Self::ExecutePlan(PlanExecutionSelection::capture(
-                source_plan.ok_or(TaskCommandFailure::PlanMissing)?,
-                current,
-                request,
-            )?),
-            TaskIntent::Resume(request) => Self::Resume(request),
-            TaskIntent::EditPlan(edit) => Self::EditPlan(edit),
-            TaskIntent::RequestPlanChanges(request) => Self::RequestPlanChanges(request),
-            TaskIntent::CancelPlan(request) => Self::CancelPlan(request),
-            TaskIntent::Pause => Self::Pause(TaskSelection::capture(
-                current.ok_or(TaskCommandFailure::MissingTask)?,
-            )),
-            TaskIntent::Clear => Self::Clear(TaskSelection::capture(
-                current.ok_or(TaskCommandFailure::MissingTask)?,
-            )),
-            TaskIntent::SetAutoAccept(enabled) => Self::SetAutoAccept(PlanAcceptancePolicy {
-                target: TaskSelection::capture(current.ok_or(TaskCommandFailure::MissingTask)?),
-                enabled,
+            SessionAction::Pause => Self::Pause(TaskSelection::capture(task()?)),
+            SessionAction::Clear => Self::Clear(TaskSelection::capture(task()?)),
+            SessionAction::PlanAccept { enabled } => Self::SetAutoAccept(PlanAcceptancePolicy {
+                target: TaskSelection::capture(task()?),
+                enabled: *enabled,
             }),
+            SessionAction::ReserveContinuation { .. } => {
+                return Err(Self::continuation_route_required());
+            }
         })
+    }
+
+    fn matches_session_action(&self, action: &SessionAction) -> bool {
+        match (action, self) {
+            (SessionAction::NewGoal { text }, Self::StartGoal(goal)) => {
+                goal.objective() == text.as_str()
+            }
+            (SessionAction::NewPlan { text }, Self::StartPlan(plan)) => {
+                plan.objective() == text.as_str()
+            }
+            (SessionAction::Attach { plan_id }, Self::AttachPlan(source))
+            | (SessionAction::Fork { plan_id }, Self::ForkPlan(source)) => {
+                source.id().as_str() == plan_id.as_str()
+            }
+            (SessionAction::Replan { plan_id, revision }, Self::Replan(selection)) => {
+                selection.source().id().as_str() == plan_id.as_str()
+                    && selection.revision() == *revision
+            }
+            (SessionAction::Execute { selection }, Self::ExecutePlan(prior)) => {
+                prior.request() == selection
+            }
+            (SessionAction::Resume { request }, Self::Resume(prior)) => {
+                prior.matches_request(request)
+            }
+            (SessionAction::RequestChanges { review }, Self::RequestPlanChanges(prior)) => {
+                prior.selection().matches_request(review)
+            }
+            (SessionAction::CancelPlan { review }, Self::CancelPlan(prior)) => {
+                prior.selection().matches_request(review)
+            }
+            (SessionAction::Pause, Self::Pause(_)) | (SessionAction::Clear, Self::Clear(_)) => true,
+            (SessionAction::PlanAccept { enabled }, Self::SetAutoAccept(policy)) => {
+                policy.enabled == *enabled
+            }
+            _ => false,
+        }
+    }
+
+    fn retry_failure(action: &SessionAction) -> TaskCommandFailure {
+        // A matching objective or plan ID is already valid. Distinguish malformed input on a mismatch.
+        let invalid = match action {
+            SessionAction::NewGoal { text } | SessionAction::NewPlan { text } => {
+                TaskObjective::validate(text).err()
+            }
+            SessionAction::Attach { plan_id }
+            | SessionAction::Fork { plan_id }
+            | SessionAction::Replan { plan_id, .. } => Self::parse_plan_id(plan_id).err(),
+            SessionAction::ReserveContinuation { .. } => Some(Self::continuation_route_required()),
+            SessionAction::PlanAccept { .. }
+            | SessionAction::Execute { .. }
+            | SessionAction::Pause
+            | SessionAction::Resume { .. }
+            | SessionAction::Clear
+            | SessionAction::RequestChanges { .. }
+            | SessionAction::CancelPlan { .. } => None,
+        };
+        invalid.unwrap_or(TaskCommandFailure::IdentityConflict)
+    }
+
+    fn capture_plan(
+        plan_id: &str,
+        source_plan: Option<&PlanRecord>,
+    ) -> Result<PlanSelection, TaskCommandFailure> {
+        let id = Self::parse_plan_id(plan_id)?;
+        let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
+        if id.as_str() != plan.id {
+            return Err(TaskCommandFailure::PlanChanged);
+        }
+        PlanSelection::capture(plan)
+    }
+
+    fn parse_plan_id(plan_id: &str) -> Result<PlanId, TaskCommandFailure> {
+        PlanId::new(plan_id).map_err(|_| TaskCommandFailure::InvalidPlanSelection)
+    }
+
+    fn continuation_route_required() -> TaskCommandFailure {
+        TaskCommandFailure::RejectedBecause {
+            reason: "the continuation command requires its input route".into(),
+        }
     }
 }
 
@@ -508,13 +480,20 @@ impl NewPlan {
 #[serde(try_from = "String")]
 struct TaskObjective(String);
 
+impl TaskObjective {
+    fn validate(objective: &str) -> Result<(), TaskCommandFailure> {
+        if objective.trim().is_empty() {
+            return Err(TaskCommandFailure::InvalidObjective);
+        }
+        Ok(())
+    }
+}
+
 impl TryFrom<String> for TaskObjective {
     type Error = TaskCommandFailure;
     /// Validate both incoming requests and persisted task objectives at their boundary.
     fn try_from(objective: String) -> Result<Self, Self::Error> {
-        if objective.trim().is_empty() {
-            return Err(TaskCommandFailure::InvalidObjective);
-        }
+        Self::validate(&objective)?;
         Ok(Self(objective))
     }
 }
@@ -940,21 +919,4 @@ enum TaskCheckpointRecord {
         task: TaskSelection,
         input: crate::session::tasks::TaskInputId,
     },
-}
-
-#[derive(Eq, PartialEq)]
-enum TaskIntent {
-    StartGoal(NewGoal),
-    StartPlan(NewPlan),
-    AttachPlan(PlanId),
-    ForkPlan(PlanId),
-    Replan { plan: PlanId, revision: u32 },
-    Pause,
-    Clear,
-    SetAutoAccept(bool),
-    ExecutePlan(crate::session::tasks::command::ExecuteSelection),
-    Resume(TaskResumeRequest),
-    EditPlan(PlanEdit),
-    RequestPlanChanges(PlanChangeRequest),
-    CancelPlan(PlanCancellation),
 }

@@ -1,6 +1,5 @@
 use crate::error::{Context, Result};
 use crate::session::Exchange;
-use crate::session::agents::Agent;
 use crate::session::planning::{
     PlanAudit, PlanDeviation, PlanExecutionRecord, PlanFileStore, PlanLifecycleRecord, PlanRecord,
     PlanResolutionRecord,
@@ -66,11 +65,6 @@ impl StatusState {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEntry {
-    /// Retains a fork-time view without admitting its source exchanges as child execution state.
-    Inherited {
-        captured_at_ms: i64,
-        entry: Box<TimelineEntry>,
-    },
     Exchange {
         id: String,
         created_at_ms: i64,
@@ -98,7 +92,6 @@ impl TimelineEntry {
 
     fn id_ref(&self) -> &str {
         match self {
-            Self::Inherited { entry, .. } => entry.id_ref(),
             Self::Exchange { id, .. } | Self::SessionEvent { id, .. } | Self::Checks { id, .. } => {
                 id
             }
@@ -133,7 +126,6 @@ impl TimelineEntry {
 
     fn created_at_ms(&self) -> i64 {
         match self {
-            Self::Inherited { entry, .. } => entry.created_at_ms(),
             Self::Exchange { created_at_ms, .. }
             | Self::SessionEvent { created_at_ms, .. }
             | Self::Checks { created_at_ms, .. } => *created_at_ms,
@@ -143,7 +135,6 @@ impl TimelineEntry {
     pub(crate) fn display_order(&self) -> Option<order::DisplayOrder> {
         use order::{DisplayKind, DisplayOrder};
         let kind = match self {
-            Self::Inherited { entry, .. } => return entry.display_order(),
             Self::Exchange { .. } => DisplayKind::Exchange,
             Self::Checks { .. } | Self::SessionEvent { .. } => DisplayKind::Notice,
         };
@@ -154,9 +145,8 @@ impl TimelineEntry {
     fn order_key(&self) -> (i64, Option<order::DisplayOrder>, &str) {
         // Synthetic exchanges without a database ID retain admission order on ties.
         let fallback = match self {
-            Self::Inherited { entry, .. } => return entry.order_key(),
             Self::Exchange { .. } => "",
-            _ => self.id_ref(),
+            Self::SessionEvent { .. } | Self::Checks { .. } => self.id_ref(),
         };
         (self.created_at_ms(), self.display_order(), fallback)
     }
@@ -391,11 +381,4 @@ pub(crate) fn restore_exchange_reports(
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-/// Match a catalog run to metadata retained by that run or its independent child session.
-pub(crate) fn agent_owns_exchange(run: &Agent, exchange: &Exchange) -> bool {
-    exchange.agent_id == run.id
-        || (exchange.session_id == run.id
-            && exchange.agent_id == forge_thread_identity::primary_agent_id(&run.id))
 }

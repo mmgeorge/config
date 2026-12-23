@@ -6,8 +6,8 @@ const MAX_STEERING_REQUESTS: usize = 256;
 
 use super::{HarnessEventSink, ProviderError};
 
+/// Distinguish user steering from task notices.
 #[derive(Clone, Debug)]
-/// Distinguishes user steering from task entries and notices.
 pub enum SteeringInput {
     /// Records an explicit user addition in the parent timeline.
     User {
@@ -21,20 +21,13 @@ pub enum SteeringInput {
         text: String,
         submission: Arc<super::submission::Submission>,
     },
-    TaskEntry {
-        start: crate::session::TaskStart,
-        text: String,
-        submission: Arc<super::submission::Submission>,
-    },
 }
 
 impl SteeringInput {
-    /// Returns the user's or task entry's text.
+    /// Get the text delivered to the provider.
     pub fn text(&self) -> &str {
         match self {
-            Self::User { text, .. }
-            | Self::TaskNotice { text, .. }
-            | Self::TaskEntry { text, .. } => text,
+            Self::User { text, .. } | Self::TaskNotice { text, .. } => text,
         }
     }
 
@@ -42,23 +35,14 @@ impl SteeringInput {
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
         match self {
             Self::User { attachments, .. } => attachments,
-            Self::TaskEntry { .. } | Self::TaskNotice { .. } => &[],
+            Self::TaskNotice { .. } => &[],
         }
     }
 
     pub(crate) fn submission(&self) -> Option<Arc<super::submission::Submission>> {
         match self {
             Self::User { submission, .. } => submission.clone(),
-            Self::TaskEntry { submission, .. } | Self::TaskNotice { submission, .. } => {
-                Some(submission.clone())
-            }
-        }
-    }
-
-    pub(crate) fn task_start(&self) -> Option<&crate::session::TaskStart> {
-        match self {
-            Self::TaskEntry { start, .. } => Some(start),
-            _ => None,
+            Self::TaskNotice { submission, .. } => Some(submission.clone()),
         }
     }
 }
@@ -295,14 +279,12 @@ impl SteerCommand {
             }
             return Ok(None);
         }
-        if self.input.task_start().is_some()
-            || !matches!(
-                record.request.input.turn().kind(),
-                TurnKind::UserMessage { .. }
-                    | TurnKind::PendingQuestions { .. }
-                    | TurnKind::PlanDiscussion { .. }
-            )
-        {
+        if !matches!(
+            record.request.input.turn().kind(),
+            TurnKind::UserMessage { .. }
+                | TurnKind::PendingQuestions { .. }
+                | TurnKind::PlanDiscussion { .. }
+        ) {
             return Ok(Some(self));
         }
         crate::error::ensure!(
@@ -495,16 +477,10 @@ impl SteerCommand {
         } else {
             event_sink.successor_invocation_sink(scope)?
         };
-        let presentation = match self.input.task_start().cloned() {
-            Some(start) => InputPresentation::TaskStarted {
-                start,
-                prompt: self.input.text().to_owned(),
-            },
-            None => InputPresentation::Message {
-                turn: record.request.input.turn().clone(),
-                text: self.input.text().to_owned(),
-                delivery,
-            },
+        let presentation = InputPresentation {
+            turn: record.request.input.turn().clone(),
+            text: self.input.text().to_owned(),
+            delivery,
         };
         event_sink.send_acceptance(scope.clone(), receipt, presentation)?;
         Ok(())

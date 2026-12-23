@@ -298,7 +298,7 @@ function M.perform(state, action, callback, target, restore, placement)
     draft = { id = action.id, text = "/compact", intent = "queue", purpose = { kind = "compact" } }
   end
   if draft then
-    if state.prompt_recall then history_settled = require("forge.views.harness.prompt_history").track_admission(state) end
+    history_settled = require("forge.views.harness.prompt_history").track_admission(state)
     draft.local_only, draft.draft_state = true, "pending"
     draft.submission_target = target and vim.deepcopy(target)
     input.drafts[#input.drafts + 1] = draft
@@ -483,7 +483,7 @@ function M.retry(state, entry)
   end
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
     purpose = entry.purpose, config = entry.config, intent = entry.intent,
-    authored = state.prompt_recall and entry.authored or nil }
+    authored = entry.authored }
   M.perform(state, { kind = "submit", message = message }, resume_after_retry, entry.submission_target, nil, entry.placement)
 end
 
@@ -527,11 +527,11 @@ end
 ---`restore` puts the text back into the composer when the host rejects the submission and the
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
----@param authored? ForgePromptDraft Exact composer draft when indexed delivery differs from it.
+---@param authored? ForgePromptDraft Exact composer draft when delivery text differs from it.
 ---@param draft ForgePromptDraft
 function M.submit(state, draft, intent, config, callback, restore, authored, target)
   local message = { id = command.identity(), text = draft.text, attachments = draft.attachments,
-    purpose = { kind = "user" }, config = config, intent = intent, authored = state.prompt_recall and authored or nil }
+    purpose = { kind = "user" }, config = config, intent = intent, authored = authored }
   M.perform(state, { kind = "submit", message = message }, callback, target, restore, draft.placement)
   return message.id
 end

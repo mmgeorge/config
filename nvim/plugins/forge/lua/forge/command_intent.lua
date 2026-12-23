@@ -1,57 +1,52 @@
 local M = {}
 
--- This table describes caller intent only. Rust captures source revisions and owns every transition.
-local routes = {
-  cancel_exchange = { default = "session.active.turn.cancel" },
-  configure_session = {
-    settings = "session.active.configure", permission = "session.active.permission.set",
-    check_preferences = "session.active.check.override",
-    check_editing = "session.active.check.editing.set",
-    tui_test = "session.active.tui_test.toggle",
-  },
-  compact_context = { default = "session.active.compact" },
-  task = {
-    start_goal = "session.active.goal.set", pause = "session.active.goal.pause", resume = "session.active.goal.resume",
-    clear = "session.active.goal.clear", execute_plan = "session.active.plan.accept",
-    request_plan_changes = "session.active.plan.changes.request", cancel_plan = "session.active.plan.cancel",
-    rename_entity = "session.active.plan.entity.rename", delete_tests = "session.active.plan.test.delete",
-    update_checks = "session.active.plan.check.update",
-    start_plan = "session.active.command.apply", attach_plan = "session.active.command.apply",
-    fork_plan = "session.active.command.apply", replan = "session.active.command.apply", set_auto_accept = "session.active.command.apply",
-  },
-  continue_workflow = { default = "session.active.question.continue" },
-  rollback = {
-    prepare = "session.active.exchange.rollback.prepare", apply = "session.active.exchange.rollback.apply",
-    resume_restore = "session.active.exchange.recovery", prepare_undo_restore = "session.active.exchange.recovery",
-  },
-  input = { default = "session.active.input.apply", steer = "session.active.turn.steer", submit = "session.active.prompt.submit" },
+local aliases = {
+  ["session.active.check.editing.set"] = true,
+  ["session.active.check.override"] = true,
+  ["session.active.compact"] = true,
+  ["session.active.configure"] = true,
+  ["session.active.exchange.rollback.apply"] = true,
+  ["session.active.exchange.rollback.prepare"] = true,
+  ["session.active.goal.clear"] = true,
+  ["session.active.goal.pause"] = true,
+  ["session.active.goal.resume"] = true,
+  ["session.active.goal.set"] = true,
+  ["session.active.input.apply"] = true,
+  ["session.active.permission.set"] = true,
+  ["session.active.plan.accept"] = true,
+  ["session.active.plan.cancel"] = true,
+  ["session.active.plan.changes.request"] = true,
+  ["session.active.plan.check.update"] = true,
+  ["session.active.plan.entity.rename"] = true,
+  ["session.active.plan.test.delete"] = true,
+  ["session.active.prompt.submit"] = true,
+  ["session.active.question.continue"] = true,
+  ["session.active.tui_test.toggle"] = true,
+  ["session.active.turn.cancel"] = true,
+  ["session.active.turn.steer"] = true,
 }
 
-local task_actions = {
-  goal = "start_goal", plan = "start_plan", attach_plan = "attach_plan", fork = "fork_plan",
-  replan = "replan", plan_accept = "set_auto_accept", execute = "execute_plan", pause = "pause",
-  resume = "resume", clear = "clear", request_changes = "request_plan_changes", cancel_plan = "cancel_plan",
+local command_actions = {
+  attach_plan = true,
+  cancel = true,
+  cancel_plan = true,
+  clear = true,
+  compact = true,
+  configure = true,
+  continue = true,
+  execute = true,
+  fork = true,
+  goal = true,
+  pause = true,
+  permission = true,
+  plan = true,
+  plan_accept = true,
+  replan = true,
+  request_changes = true,
+  resume = true,
+  stop = true,
+  undo = true,
 }
-local action_names = {
-  start_plan = "plan", attach_plan = "attach_plan", fork_plan = "fork", replan = "replan", set_auto_accept = "plan_accept",
-}
-local aliases = {}
-for _, actions in pairs(routes) do
-  for _, method in pairs(actions) do
-    if method ~= "session.active.command.apply" and method ~= "session.active.exchange.recovery" then
-      aliases[method] = true
-    end
-  end
-end
-
----@alias ForgeCommandFamily 'cancel_exchange'|'configure_session'|'compact_context'|'task'|'continue_workflow'|'rollback'|'input'
----@class ForgeCommandIntent
----@field command ForgeCommandFamily Caller operation family; no captured backend authority.
----@field action? string Family-specific operation, such as task.execute_plan.
----@field request? table User content and observed public identities only.
----@class ForgeCommandSpec
----@field session_id string Session whose owner receives the command.
----@field command ForgeCommandIntent
 
 ---Recognize legacy lifecycle aliases without interpreting provider or workflow state.
 ---@param spec ForgeRequestSpec
@@ -60,30 +55,9 @@ function M.is_legacy_command(spec)
   if type(spec) ~= "table" or not spec.session_id then return false end
   if spec.params ~= nil and type(spec.params) ~= "table" then return false end
   local action = spec.params and spec.params.action
-  if spec.method == "session.active.command.apply" then
-    return task_actions[action] ~= nil or action == "continue" or action == "configure"
-      or action == "permission" or action == "compact" or action == "cancel" or action == "stop" or action == "undo"
-  end
+  if spec.method == "session.active.command.apply" then return command_actions[action] == true end
   if spec.method == "session.active.exchange.recovery" then return action == "continue" or action == "undo" end
   return aliases[spec.method] == true
-end
-
----Encode public caller intent using existing IPC aliases; Rust supplies private source guards.
----@param spec ForgeCommandSpec
----@return ForgeRequestSpec
-function M.to_request(spec)
-  assert(type(spec) == "table" and type(spec.session_id) == "string" and spec.session_id:find("%S"), "Command requires a session_id")
-  local command = spec.command
-  assert(type(command) == "table", "Command intent is required")
-  local family = routes[command.command]
-  assert(family, "Unknown command family: " .. tostring(command.command))
-  local method = family[command.action or "default"]
-  assert(method, "Unknown command action: " .. tostring(command.action))
-  assert(command.request == nil or type(command.request) == "table", "Command request must be an object")
-  local params = vim.deepcopy(command.request or {})
-  if method == "session.active.command.apply" then params.action = assert(action_names[command.action]) end
-  if method == "session.active.exchange.recovery" then params.action = command.action == "resume_restore" and "continue" or "undo" end
-  return { session_id = spec.session_id, method = method, params = params }
 end
 
 return M

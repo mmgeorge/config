@@ -11,9 +11,7 @@ use crate::{bail, ensure};
 pub use plan::{PlanReviewDetail, read_plan_review, record_amendment_row, record_plan_row};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-pub use task::{
-    apply_task_row_disposition, record_task_acceptance_row, record_task_row, task_row, task_rows,
-};
+pub use task::{apply_task_row_disposition, record_task_row, task_row, task_rows};
 /// Identify a settled task or turn status notice.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum StatusNotice {
@@ -169,15 +167,6 @@ pub struct NoticeRowWrite<'notice> {
     pub kind: NoticeKind,
 }
 
-/// Write a notice with its durable owner and optional replay identity.
-///
-/// The caller supplies an existing write transaction. An identical keyed retry
-/// returns the original row ID. A conflicting retry fails without changing
-/// the saved notice.
-pub fn insert_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<i64> {
-    Ok(write_row(connection, notice)?.0)
-}
-
 /// Save a timed-out approval and its body under the exact original tool.
 pub fn record_approval_timeout(
     connection: &Connection,
@@ -195,7 +184,7 @@ pub fn record_approval_timeout(
         stream_id: key.clone(),
         end_byte: u64::try_from(detail.len())?,
     };
-    write_row(
+    insert_row(
         connection,
         NoticeRowWrite {
             owner,
@@ -210,7 +199,12 @@ pub fn record_approval_timeout(
     Ok(())
 }
 
-pub fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<(i64, bool)> {
+/// Write a notice with its durable owner and optional replay identity.
+///
+/// The caller supplies an existing write transaction. An identical keyed retry
+/// returns the original row ID. A conflicting retry fails without changing
+/// the saved notice.
+pub fn insert_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<i64> {
     ensure!(
         !connection.is_autocommit(),
         "notice writes require an owner transaction"
@@ -254,11 +248,11 @@ pub fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<
         |row| row.get(0),
     ).optional()?;
     if let Some(id) = inserted {
-        return Ok((id, true));
+        return Ok(id);
     }
 
     // A keyed replay cannot change the original data or reactivate a retired row.
-    let id = connection
+    connection
         .query_row(
             "UPDATE notice SET item_id = ?13 WHERE session_id = ?1 AND item_id = ?13
            AND (exchange_id IS ?2 OR (?5 = 11 AND ?2 IS NULL AND projected_detail_json IS NOT NULL))
@@ -288,8 +282,7 @@ pub fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<
             |row| row.get(0),
         )
         .optional()?
-        .context("notice retry conflicts with its saved row")?;
-    Ok((id, false))
+        .context("notice retry conflicts with its saved row")
 }
 
 /// Retire standalone task notices displaced by an undo boundary.

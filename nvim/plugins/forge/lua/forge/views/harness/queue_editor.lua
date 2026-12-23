@@ -1,49 +1,9 @@
 local M = {}
 local attachment = require("forge.shared.prompt.attachment")
+local composer = require("forge.views.harness.composer")
 local input_state = require("forge.views.harness.input_state")
+local keymap_setup = require("forge.shared.keymap_setup")
 local slash_command = require("forge.shared.prompt.slash_command")
-
----@class ForgeQuestionReplyOption
----@field id string
----@field label string
----@field description string
----@field recommended boolean
-
----@class ForgeQuestionReplyDecision
----@field kind 'answer'|'correction'
----@field answer string
----@field required_questions_remain boolean
-
----@class ForgeQuestionReplyClarification
----@field kind 'clarification'
----@field options ForgeQuestionReplyOption[]
----@field text string
----@field reply_to? string
-
----@alias ForgeQuestionReplyResponse ForgeQuestionReplyDecision|ForgeQuestionReplyClarification
-
----@class ForgeQuestionReply
----@field question_id string
----@field revision integer
----@field message_id string
----@field question string
----@field response ForgeQuestionReplyResponse
-
----@class ForgeStagedMessageContent
----@field kind 'message'
-
----@class ForgeStagedQuestionContent
----@field kind 'question_response'
----@field responses ForgeQuestionReply[] Original structured replies from the host input purpose.
-
----@alias ForgeStagedContent ForgeStagedMessageContent|ForgeStagedQuestionContent
-
----@class ForgeStagedInput
----@field id string
----@field text string
----@field failed boolean
----@field failure_notice? string Recovery detail that does not repeat the prompt.
----@field content ForgeStagedContent
 
 ---@class ForgeQueuedPrompt
 ---@field id string
@@ -52,6 +12,7 @@ local slash_command = require("forge.shared.prompt.slash_command")
 ---@field revision? integer Revision reported by the host, absent for local drafts.
 ---@field local_only? boolean Editor draft without a confirmed host entry.
 ---@field draft_state? "pending"|"rejected"|"unknown"
+---@field error? string Submission failure message.
 ---@field purpose? table
 ---@field config? table
 ---@field attachments? ForgeAttachmentSelection[]
@@ -401,40 +362,26 @@ function M.finish(state, draft, unqueue, resolve_model)
   return restored, nil, restored_attachments, recovered, restored_placement
 end
 
----Mark the reserved entry in the status split without changing queued payloads.
----
----A queued draft shows `[submitting]` after the notice delay until Forge confirms durable intake.
----@param state table
----@param draft? string
----@return ForgeStagedInput[]
-function M.staging(state, draft, entries)
+---Format local drafts whose submissions failed or have unconfirmed outcomes.
+---@param state ForgeHarnessPresentationState
+---@return string[]
+function M.recoverable_drafts(state)
+  local drafts = {}
   local edit = state.queue_edit
-  local staged = {}
-  for _, entry in ipairs(entries or state.queue) do
-    local text = edit and edit.drafts[entry] or queued_text(entry)
-    local failure_notice
-    if edit and entry == edit.entry then text = "[editing] " .. (draft or edit.drafts[entry] or queued_text(entry))
-    elseif entry.local_only and entry.draft_state == "pending" then
-      if entries ~= state.pending_steer and not entry.settling and not entry.received then
-        text = "[submitting] " .. text
+  for _, entry in ipairs(state.queue) do
+    if type(entry) == "table" and entry.local_only and (entry.draft_state == "rejected" or entry.draft_state == "unknown") then
+      local text = edit and edit.drafts[entry] or queued_text(entry)
+      if edit and entry == edit.entry then
+        text = "[editing] " .. composer.trimmed_text(state.composer_buf)
+      elseif entry.error then
+        local key = keymap_setup.view_keys_for("harness", "retry_input")[1]
+        local retry = key and (" " .. key .. " retry") or ""
+        text = "[" .. entry.draft_state .. "]" .. retry .. " " .. text .. " — " .. entry.error
       end
-    elseif entry.error then
-      local keys = require("forge.shared.keymap_setup").view_keys_for("harness", "retry_input")
-      local retry = keys[1] and (" " .. keys[1] .. " retry") or ""
-      failure_notice = keys[1] and (keys[1] .. " retry · " .. entry.error) or entry.error
-      text = "[" .. (entry.draft_state or entry.delivery) .. "]" .. retry .. " " .. text .. " — " .. entry.error
+      drafts[#drafts + 1] = text
     end
-    ---@type ForgeStagedContent
-    local content = { kind = "message" }
-    if entry.purpose and entry.purpose.kind == "question" then
-      local responses = { entry.purpose.reply }
-      vim.list_extend(responses, entry.purpose.additional_replies or {})
-      content = { kind = "question_response", responses = responses }
-    end
-    staged[#staged + 1] = { id = entry.id, text = text, failed = entry.error ~= nil, failure_notice = failure_notice,
-      content = content }
   end
-  return staged
+  return drafts
 end
 
 return M

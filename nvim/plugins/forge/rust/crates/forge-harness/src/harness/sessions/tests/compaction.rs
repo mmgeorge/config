@@ -22,7 +22,7 @@ fn a_compaction_heads_the_stopped_turn_until_it_restarts() -> Result<()> {
     // The session status says the stopped turn waits for the compaction, which tells the editor
     // a turn still owns the work.
     assert_eq!(
-        crate::session::state_machine::SessionPhase::resolve_status(None, None, Some(&exchange)),
+        crate::session::state_machine::SessionPhase::resolve_status(None, Some(&exchange)),
         crate::session::state_machine::SessionPhase::Compacting {
             started_at_ms: 1_000,
             turn_waiting: true,

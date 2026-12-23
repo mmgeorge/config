@@ -198,8 +198,6 @@ pub(super) struct CodexBinding {
     pub(super) settlements: Mutex<
         HashMap<forge_provider_api::InvocationScope, Result<CollectedInvocation, ProviderError>>,
     >,
-    pub(super) native_results:
-        Mutex<HashMap<forge_provider_api::InvocationScope, forge_provider_api::TurnResult>>,
     pub(super) close_failure: Mutex<Option<ProviderError>>,
     pub(super) close_lock: Mutex<()>,
     pub(super) settlement_lock: Mutex<()>,

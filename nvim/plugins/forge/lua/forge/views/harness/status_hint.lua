@@ -12,7 +12,7 @@ local display_text = require("forge.render.display_text")
 ---@field recap? table
 ---@field questions? ForgeQuestionView
 ---@field can_interrupt_steering? fun(): boolean
----@field recoverable_drafts? ForgeStagedInput[]
+---@field recoverable_drafts? string[]
 ---@field queue_pause_hint? string
 
 local function clip_thought(text, available)
@@ -248,9 +248,10 @@ function M.compose(snapshot, context, commands, width)
     append_questions()
   end
   if context.message_notice then append(context.message_notice.text, context.message_notice.failed and "ForgeHarnessToolFailure" or "ForgeStatusHint") end
-  if context.recoverable_drafts then
+  local drafts = context.recoverable_drafts
+  if drafts and #drafts > 0 then
     append("Drafts to recover", "ForgeStatusHint")
-    for _, draft in ipairs(context.recoverable_drafts) do append(draft.text, "ForgeHarnessToolFailure") end
+    for _, text in ipairs(drafts) do append(text, "ForgeHarnessToolFailure") end
   end
   if context.restore_recovery then append("Restore interrupted. Open Harness undo to continue or recover pre-restore files.", "ErrorMsg") end
   if context.rename_status then append(context.rename_status, "ForgeStatusHint") end

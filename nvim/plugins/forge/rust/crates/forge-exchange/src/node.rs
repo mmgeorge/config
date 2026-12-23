@@ -549,14 +549,6 @@ pub struct QuestionInput {
     pub answer: Vec<forge_plan::PlanQuestionAnswer>,
 }
 
-/// Tracks transient waiting chrome without adding it to durable history.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ActiveWait {
-    pub exchange_id: String,
-    pub started_at_ms: i64,
-    pub agent_count: usize,
-}
-
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
 /// Retains a confirmed selected-skill read and its originating provider tool.
 pub struct SkillRead {

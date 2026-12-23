@@ -179,9 +179,10 @@ async fn symlinked_worktree_preserves_local_deleted_files_and_ignored_identity()
             std::fs::remove_file(directory.path().join("sample.txt")).unwrap();
         }
         let snapshot = service
-            .open_local(
+            .open_local_with_view(
                 DocumentId(format!("linked-local-{deleted}")),
                 alias.join("sample.txt"),
+                Default::default(),
             )
             .await
             .unwrap();

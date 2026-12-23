@@ -471,7 +471,7 @@ impl SqliteStore {
         connection: &Connection,
         event: &SessionEventRecord,
     ) -> Result<()> {
-        notice::record_task_row(connection, None, event).map_err(crate::HarnessError::from)
+        notice::record_task_row(connection, event).map_err(crate::HarnessError::from)
     }
 
     /// Update the addressed notice with a terminal receipt's committed disposition.

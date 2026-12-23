@@ -1,7 +1,5 @@
 local activity = require("forge.views.harness.activity")
-local approval = require("forge.views.harness.approval")
 local client = require("forge.client")
-local composer_draft = require("forge.views.harness.composer")
 local context_status = require("forge.views.harness.context_status")
 local diagnostic = require("forge.views.harness.diagnostic")
 local keymap_setup = require("forge.shared.keymap_setup")
@@ -236,16 +234,7 @@ function M.paused_queue_hint(state)
   return key .. (retry_index and " retry" or " resume")
 end
 
----@return integer?
-local function working_seconds()
-  local state = session.harness
-  if not activity.busy(state) then return nil end
-  return math.floor(((state.status or {}).duration_ms or 0) / 1000)
-end
-
 local function status_context(state)
-  local recoverable = vim.tbl_filter(function(entry) return entry.local_only and entry.draft_state ~= "pending" end,
-    state.queue or {})
   return {
     restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
     message_notice = diagnostic.get(state, "execution_notice", "warning"),
@@ -253,8 +242,7 @@ local function status_context(state)
     turn_status = state.turn_status,
     questions = state.questions,
     can_interrupt_steering = function() return M.can_interrupt_steering(state) end,
-    recoverable_drafts = #recoverable > 0
-      and queue_editor.staging(state, composer_draft.trimmed_text(state.composer_buf), recoverable) or nil,
+    recoverable_drafts = queue_editor.recoverable_drafts(state),
     queue_pause_hint = M.paused_queue_hint(state),
   }
 end

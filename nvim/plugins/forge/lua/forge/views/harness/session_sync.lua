@@ -240,7 +240,7 @@ local function on_event(state, event, payload)
     state.execution_notice = payload.message .. ". Reopen Harness to reconnect."
     state.state_sync_pending, state.state_sync_retry = nil, nil
     settle_state_sync(state, nil, payload.message)
-    state.approval, state.active_wait, state.dismissed_approval_id, state.turn_status = {}, nil, nil, nil
+    state.approval, state.dismissed_approval_id, state.turn_status = {}, nil, nil
     approval.reconcile(state, M.forget_held_popup)
     require("forge.views.harness.plan_question").close(state)
     if state.presentation and state.presentation.terminals then state.presentation.terminals.close() end

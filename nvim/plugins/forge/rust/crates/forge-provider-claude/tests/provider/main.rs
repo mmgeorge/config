@@ -135,9 +135,6 @@ impl forge_provider_api::turn_control::TurnControl for OpenTurnControl {
     async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
     async fn status(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -169,9 +166,6 @@ impl forge_provider_api::turn_control::TurnControl for HeldTurnControl {
     async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
     async fn status(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -181,19 +175,6 @@ impl forge_provider_api::turn_control::TurnControl for HeldTurnControl {
             cancelled: false,
             error: None,
         })
-    }
-}
-
-struct SettledHostEffects;
-
-#[async_trait]
-impl forge_provider_api::session::ProviderHostEffects for SettledHostEffects {
-    async fn settle_foreground(
-        &self,
-        _: &forge_provider_api::session::BindingId,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), forge_provider_api::session::HostEffectFailure> {
-        Ok(())
     }
 }
 
@@ -295,7 +276,6 @@ fn owner_prompt(
         permissions: Arc::new(FixedPermissions(permission)),
         provider_tools: Arc::new(NoTools),
         turn_control: Arc::new(OpenTurnControl),
-        host_effects: Arc::new(SettledHostEffects),
     }
 }
 

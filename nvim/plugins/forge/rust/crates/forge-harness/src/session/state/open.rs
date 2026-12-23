@@ -389,9 +389,6 @@ pub(super) fn open(
             store.follow_up_check_setup(&session.id)?,
         )
     };
-    let agent_registry = AgentRegistry::from_run_list(Vec::new());
-    let runs = agent_registry.list();
-    let saved_agent_summary = agent_summaries(&runs, &[]);
     permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
     startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     runtime
@@ -496,7 +493,6 @@ pub(super) fn open(
             revision: 0,
             capability: capability.clone(),
             manifest: None,
-            active_wait: None,
             no_checkpoint: !session.git_checkpoints_enabled()
                 || matches!(workspace_kind, WorkspaceKind::Untracked(_)),
             context_usage: session.context_usage.clone(),
@@ -592,8 +588,6 @@ pub(super) fn open(
         cold_check_setup,
         host_settlement: Default::default(),
         pending_host_settlement: None,
-        agent_registry,
-        saved_agent_summary,
         mcp_notice: HashMap::new(),
         reported_skill_overrides: HashSet::new(),
         resource_selection: configuration::ResourceSelection::from(&shared.desired),
@@ -606,7 +600,6 @@ pub(super) fn open(
         input_wakeup: None,
         history_writer,
         pending,
-        active_wait_projection: None,
         parent_input: Default::default(),
         submitted_attachments: Vec::new(),
         turn_cancellation: Arc::new(TurnCancellation::new()),

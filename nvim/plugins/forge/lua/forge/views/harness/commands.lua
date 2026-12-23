@@ -3,7 +3,6 @@ local checks = require("forge.views.harness.checks")
 local client = require("forge.client")
 local command_set = require("forge.shared.view_command_set")
 local composer_draft = require("forge.views.harness.composer")
-local config = require("forge.infra.config")
 local task_commands = require("forge.views.harness.task_commands")
 local input_state = require("forge.views.harness.input_state")
 local keymap_setup = require("forge.shared.keymap_setup")
@@ -14,7 +13,6 @@ local model_settings = require("forge.views.harness.model_settings")
 local notifications = require("forge.infra.notifications")
 local open_view = require("forge.views.harness.open_view")
 local picker_host = require("forge.views.harness.picker_host")
-local presentation = require("forge.views.harness.presentation")
 local prompt_history = require("forge.views.harness.prompt_history")
 local prompt_submission = require("forge.views.harness.prompt_submission")
 local provider_picker = require("forge.views.harness.provider_picker")
@@ -550,8 +548,7 @@ end
 
 local function submit_to_queue(state, draft, text, config, prompt, compact)
   local attachments = draft.attachments
-  if not state.prompt_recall then prompt_history.record(draft.text) end
-  local authored = state.prompt_recall and prompt and prompt ~= text and { text = draft.text, attachments = attachments } or nil
+  local authored = prompt and prompt ~= text and { text = draft.text, attachments = attachments } or nil
   local restore = require("forge.views.harness.composer").take(state.composer_buf,
     vim.split(draft.text, "\n", { plain = true }), attachments, function() return not state.queue_edit end, draft.placement)
   if compact then input_state.queue_compaction(state, restore)
@@ -685,7 +682,6 @@ local function submit_composer(intent)
       submit_to_queue(state, draft, text, nil, prompt)
     else
       prompt_submission.leave_composer_insert(state)
-      if not state.prompt_recall then prompt_history.record(text) end
       prompt_submission.submit_composer(state, draft, prompt)
     end
     return
@@ -702,7 +698,6 @@ local function submit_composer(intent)
     if not prompt_submission.admit_execution(state) then return end
     if intent == "queue" then submit_to_queue(state, draft, text) return end
     if intent == "submit" then prompt_submission.leave_composer_insert(state) end
-    if not state.prompt_recall then prompt_history.record(text) end
     prompt_submission.submit_composer(state, draft)
     return
   end

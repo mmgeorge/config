@@ -893,9 +893,9 @@ impl<'source> ProjectionSource<'source> {
 
     /// Identify the exchange that owns the whole projected entry, including its activity.
     fn exchange(self) -> Option<&'source Exchange> {
-        let mut entry = match self {
-            Self::Entry(entry) => entry,
-            Self::Exchange(exchange) => return Some(exchange),
+        match self {
+            Self::Entry(entry) => entry.exchange(),
+            Self::Exchange(exchange) => Some(exchange),
             Self::ObservedAgent(_)
             | Self::RetainedQuestion { .. }
             | Self::RetainedReview { .. }
@@ -903,16 +903,7 @@ impl<'source> ProjectionSource<'source> {
             | Self::RetainedPlanSubmission { .. }
             | Self::RetainedRead { .. }
             | Self::RetainedCheckGroup { .. }
-            | Self::Comparison { .. } => return None,
-        };
-        loop {
-            match entry {
-                TimelineEntry::Inherited {
-                    entry: inherited, ..
-                } => entry = inherited,
-                TimelineEntry::Exchange { exchange, .. } => return Some(exchange),
-                TimelineEntry::SessionEvent { .. } | TimelineEntry::Checks { .. } => return None,
-            }
+            | Self::Comparison { .. } => None,
         }
     }
 }
@@ -1344,51 +1335,7 @@ fn submitted_artifact_label(event: &crate::session::planning::ExchangePlanEvent)
 
 impl<'profile> TimelineRenderer<'profile> {
     fn entry(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
-        stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.entry_content(entry, depth))
-    }
-
-    fn entry_content(&mut self, entry: &TimelineEntry, depth: usize) -> Result<()> {
         match entry {
-            TimelineEntry::Inherited {
-                captured_at_ms,
-                entry,
-            } => {
-                let previous_time = self.now_ms;
-                let first_block = self.block.len();
-                let previous_action = self
-                    .action
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>();
-                self.now_ms = *captured_at_ms;
-                let result = self.entry(entry, depth);
-                self.now_ms = previous_time;
-                result?;
-                self.action.retain(|target, action| {
-                    previous_action.contains(target)
-                        || matches!(
-                            action,
-                            TranscriptAction::Tool { .. }
-                                | TranscriptAction::Diff {
-                                    source: DiffSource::Patch { .. },
-                                    ..
-                                }
-                                | TranscriptAction::File { .. }
-                                | TranscriptAction::Url { .. }
-                                | TranscriptAction::SourceLine { .. }
-                                | TranscriptAction::Session { .. }
-                        )
-                });
-                for block in &mut self.block[first_block..] {
-                    block
-                        .metadata
-                        .target
-                        .retain(|target| self.action.contains_key(&target.id));
-                    if let Some(node) = &mut block.metadata.node {
-                        node.lifecycle = NodeLifecycle::Settled;
-                    }
-                }
-            }
             TimelineEntry::Exchange {
                 exchange: interaction,
                 agent_summaries,

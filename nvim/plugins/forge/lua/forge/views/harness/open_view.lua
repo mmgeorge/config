@@ -1,7 +1,6 @@
 local activity = require("forge.views.harness.activity")
 local attachment = require("forge.shared.prompt.attachment")
 local composer_draft = require("forge.views.harness.composer")
-local prompt_history = require("forge.views.harness.prompt_history")
 local M = {}
 
 local client = require("forge.client")
@@ -567,7 +566,6 @@ function M.submit_initial_prompt(state, prompt, completed)
     return true
   end
   prompt_submission.leave_composer_insert(state)
-  prompt_history.record(prompt.text, state)
   prompt_submission.submit_composer(state, attachment.capture(composer), nil, completed)
   return true
 end

@@ -13,7 +13,6 @@ T["submit_leaves_insert_mode"] = function()
     return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
   end }
   require("forge.views.harness.winbar").refresh = function() end
-  require("forge.views.harness.prompt_history").record = function() end
   local host = dofile("nvim/plugins/forge/tests/support/mock_client.lua").new()
   local rpc = require("forge.rpc")
   host:respond(rpc.harper_settings, {})

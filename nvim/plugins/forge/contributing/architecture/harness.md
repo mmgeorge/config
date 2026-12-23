@@ -58,6 +58,10 @@ The runner selects a message using the current session and queue state, then sta
 
 Each provider invocation receives a fixed list of tools. When check-editing permission changes, the owner interrupts the active invocation and resumes the same exchange with updated permissions and tools. The provider session and running checks continue across that change.
 
+When a task changes during a running turn, the [task command](../../rust/crates/forge-harness/src/session/task_command.rs) queues its first input for the next exchange. The runner can also [notify the current turn](../../rust/crates/forge-harness/src/session/runner/handlers/command.rs) if the provider supports steering and has capacity. The task stays queued even if the notice cannot be delivered.
+
+The [composer](../../lua/forge/views/harness/prompt_history.lua) reads authored prompts from the host by cursor. It keeps the draft the user was editing and ignores late replies if the user edits the draft or switches sessions.
+
 ## Exchanges and cancellation
 
 The exchange owner collects provider completion, admitted callbacks and [project checks](project-checks.md). Checks can run alongside native agents in either launch order. The provider delivers [native child](child-agents.md) results inside its own conversation. Harness attaches observed activity to the originating exchange without injecting a second answer. An exchange can remain open after the provider turn ends while checks finish and their results reach the parent.

@@ -10,7 +10,17 @@ use serde::Serialize;
 
 use async_trait::async_trait;
 use forge_provider_api::{
-    HostEffectFailure,
+    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    events::ProviderEventStream,
+    input::PromptInput,
+    provider::Provider,
+    session::{
+        ModelSelection, PromptRequest, SessionBinding, SessionRequest, SteeringAcceptance,
+        SteeringRequest,
+    },
+};
+use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
+use forge_provider_api::{
     access::AccessPolicy,
     approval::ApprovalMode,
     control::{ProviderTools, ToolCall},
@@ -19,17 +29,6 @@ use forge_provider_api::{
     submission::InputReceipt,
     turn_control::{HostTurnStatus, TurnControl},
 };
-use forge_provider_api::{
-    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
-    events::ProviderEventStream,
-    input::PromptInput,
-    provider::Provider,
-    session::{
-        BindingId, ModelSelection, PromptRequest, SessionBinding, SessionRequest,
-        SteeringAcceptance, SteeringRequest,
-    },
-};
-use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
 use forge_provider_runtime::error::failure;
 use futures_util::{SinkExt, StreamExt};
 use peer::Frame;
@@ -581,9 +580,6 @@ impl TurnControl for FixtureAuthority {
     async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
     async fn status(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -593,17 +589,6 @@ impl TurnControl for FixtureAuthority {
             cancelled: false,
             error: None,
         })
-    }
-}
-
-#[async_trait]
-impl forge_provider_api::ProviderHostEffects for FixtureAuthority {
-    async fn settle_foreground(
-        &self,
-        _: &BindingId,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), HostEffectFailure> {
-        Ok(())
     }
 }
 
@@ -684,8 +669,7 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
         )),
         permissions: authority.clone(),
         provider_tools: authority.clone(),
-        turn_control: authority.clone(),
-        host_effects: authority,
+        turn_control: authority,
     }
 }
 #[tokio::test]

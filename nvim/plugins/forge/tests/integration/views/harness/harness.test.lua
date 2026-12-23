@@ -1087,7 +1087,7 @@ T["editor prompt keeps the original session through tab changes"] = function()
 
 end
 
-local function indexed_history_fixture()
+local function recall_composer()
   local session = require("forge.session")
   local state = session.new_harness_state()
   state.composer_buf = buffer.scratch({ "" })
@@ -1099,7 +1099,12 @@ local function indexed_history_fixture()
   require("forge.shared.prompt.attachment").attach(state.composer_buf, function() end)
   local history = require("forge.views.harness.prompt_history")
   history.attach(state.composer_buf)
-  local response = { session = { id = "recall-session" }, runtime_epoch = "recall-owner", prompt_recall = true }
+  return state, history
+end
+
+local function indexed_history_fixture()
+  local state, history = recall_composer()
+  local response = { session = { id = "recall-session" }, runtime_epoch = "recall-owner" }
   require("forge.views.harness.snapshot").apply(state, response)
   return state, history, response
 end
@@ -1146,11 +1151,14 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   eq(#requests, 4)
   history.next()
   eq(attachment.capture(state.composer_buf), recalled(newer))
+  history.previous()
+  eq(attachment.capture(state.composer_buf), recalled(older))
+  eq(#requests, 4)
+  history.next()
   history.next()
   eq(attachment.capture(state.composer_buf), { text = "", attachments = {} })
   history.previous()
   eq(requests[5].spec.params, {})
-  eq(state.prompt_history, {})
   requests[5]:reply({ entry = vim.NIL })
 end
 
@@ -1177,7 +1185,6 @@ T["indexed_prompt_recall_ignores_responses_after_edits_navigation_or_owner_chang
   require("forge.views.harness.snapshot").apply(state, response)
   requests[4]:reply({ entry = { cursor = "299", draft = { text = "Earlier", attachments = {} } } })
   eq(buffer.text(state.composer_buf), "Recalled")
-  eq(state.prompt_history_index, 0)
   buffer.set(state.composer_buf, "")
   history.previous()
   local session = require("forge.session")
@@ -1189,6 +1196,22 @@ T["indexed_prompt_recall_ignores_responses_after_edits_navigation_or_owner_chang
   vim.api.nvim_win_set_buf(state.composer_win, buffer.scratch({ "" }))
   requests[6]:reply(recalled)
   eq(buffer.text(state.composer_buf), "")
+end
+
+T["pending_composer_keeps_native_cursor_movement_without_requesting_recall"] = function()
+  local host = mock_client.new()
+  local state = recall_composer()
+  require("forge.views.harness.commands").bind_pending_composer(state)
+  keymap.invoke("<Up>")
+  buffer.set(state.composer_buf, { "First line", "Second line" })
+  vim.api.nvim_win_set_cursor(state.composer_win, { 2, 0 })
+  keymap.invoke("<Up>")
+  keymap.feed("", "x")
+  eq(vim.api.nvim_win_get_cursor(state.composer_win), { 1, 0 })
+  keymap.invoke("<Down>")
+  keymap.feed("", "x")
+  eq(vim.api.nvim_win_get_cursor(state.composer_win), { 2, 0 })
+  host:expect_no_request(require("forge.rpc").session.prompt_history_recall)
 end
 
 T["status_tree_preserves_controls_and_question_branch"] = function()
@@ -1749,8 +1772,8 @@ T["null_snapshot_clears_plan_state_after_rejection"] = function()
   state.access_abbreviation = nil
   local null_snapshot = vim.json.decode([[{
     "goal": null, "goal_execution": null, "active_plan": null,
-    "active_elicitation": null, "active_wait": null,
-    "approval": [], "artifact": [], "timeline": [], "prompt_history": null
+    "active_elicitation": null,
+    "approval": [], "artifact": [], "timeline": []
   }]])
   null_snapshot.session = state.session
   require("forge.views.harness.session_sync").activate_snapshot(null_snapshot)
@@ -2611,7 +2634,6 @@ end
 
 T["report_command_submits_type_specific_instructions_and_keeps_the_authored_draft"] = function()
   local state, mock = harness_view.open()
-  state.prompt_recall = true
   local command = "/report feat Keep frequently used sessions at the top"
   buffer.set(state.composer_buf, { command })
   keymap.invoke("<C-s>", { window = state.composer_win })
@@ -2621,6 +2643,32 @@ T["report_command_submits_type_specific_instructions_and_keeps_the_authored_draf
   eq(message.purpose, { kind = "user" })
   eq(message.text:find('report_create with kind "feat"', 1, true) ~= nil, true)
   eq(message.text:match("[^\n]+$"), "Keep frequently used sessions at the top")
+end
+
+T["initial_prompt_records_history_only_through_input_admission"] = function()
+  local state, mock = harness_view.open()
+  local rpc = require("forge.rpc")
+  buffer.set(state.composer_buf, { "" })
+  require("forge.views.harness.open_view").submit_initial_prompt(state, "Count pears")
+  wait_until(function() return mock.submission end, "opening prompt did not reach Harness")
+  mock.host:expect_no_request(rpc.active.prompt_history_record)
+end
+
+T["prompt_recall_waits_for_input_admission"] = function()
+  local state, mock = harness_view.open()
+  local rpc = require("forge.rpc")
+  mock.host:defer(rpc.session.prompt_history_recall)
+  keymap.invoke("<C-s>", { window = state.composer_win })
+  wait_until(function() return mock.submission end, "prompt did not reach Harness")
+  require("forge.views.harness.prompt_history").previous()
+  mock.host:expect_no_request(rpc.session.prompt_history_recall)
+  mock.host:expect_no_request(rpc.active.prompt_history_record)
+
+  mock.submission:reply({ operation_id = mock.submitted.id, revision = state.input.revision + 1, removed = {}, upsert = {} })
+  mock.host:take(rpc.session.prompt_history_recall):reply({
+    entry = { cursor = "301", draft = { text = "native draft", attachments = {} } },
+  })
+  eq(buffer.text(state.composer_buf), "native draft")
 end
 
 T["detach_command_ignores_attached_labels"] = function()
@@ -2729,7 +2777,6 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   local approval_view = require("forge.views.harness.approval")
   local permission = command_permission()
   local child_request = {}
-  mock.host:defer(rpc.active.prompt_history_record)
   mock.host:defer(rpc.active.state_get)
   local function capture(request) child_request[#child_request + 1] = request.spec end
   mock.host:handle(rpc.active.approval_resolve, capture)
@@ -2832,7 +2879,7 @@ end
 
 T["queue_key_enqueues_a_follow_up_while_waiting"] = function()
   local state, mock = busy_composer()
-  state.active_wait, state.selected_agent_run_id = {}, "child"
+  state.selected_agent_run_id = "child"
   state.queue = {}
   buffer.set(state.composer_buf, { "explicit follow-up" })
   require("forge.views.harness.commands").bind(state)
@@ -4400,7 +4447,6 @@ local function session_broker()
       artifact = {},
       approval = {},
       agent = { definition = {}, run = {}, turn = {} },
-      prompt_history = {},
     }
     snapshot_by_id[result.session.id] = result
     return result
@@ -4826,7 +4872,6 @@ local submission = require("forge.views.harness.prompt_submission")
 local host = dofile("nvim/plugins/forge/tests/support/input.lua").new(state, client)
 local controls = {}
 local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-require("forge.views.harness.prompt_history").record = function() end
 require("forge.views.harness.agent_picker").refresh = function() end
 require("forge.views.harness.winbar").render = function() end
 require("forge.views.harness.winbar").refresh = function() end

@@ -6,7 +6,7 @@ use crate::session::planning::{
     PlanExecutionRecord, PlanRecord, PlanState, execution::SemanticProgress,
 };
 use crate::session::state::ElicitationOwner;
-use crate::session::{ActiveWait, Exchange, ExchangeActivity, ExchangeState};
+use crate::session::{Exchange, ExchangeActivity, ExchangeState};
 
 /// Represents the user-visible work class rendered by the timeline status.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -383,21 +383,12 @@ impl SessionPhase {
     }
 
     /// Resolve one deterministic workflow phase from the session's durable owners.
-    pub fn resolve(
-        active_plan: Option<&PlanRecord>,
-        active_wait: Option<&ActiveWait>,
-        exchange: Option<&Exchange>,
-    ) -> Self {
-        Self::resolve_status(
-            active_plan.map(PlanStatus::from).as_ref(),
-            active_wait,
-            exchange,
-        )
+    pub fn resolve(active_plan: Option<&PlanRecord>, exchange: Option<&Exchange>) -> Self {
+        Self::resolve_status(active_plan.map(PlanStatus::from).as_ref(), exchange)
     }
 
     pub(crate) fn resolve_status(
         active_plan: Option<&PlanStatus>,
-        active_wait: Option<&ActiveWait>,
         exchange: Option<&Exchange>,
     ) -> Self {
         if let Some((collection, cancelled)) = exchange.and_then(|exchange| {
@@ -418,15 +409,6 @@ impl SessionPhase {
                 turn_waiting: !exchange.is_finished(),
             };
         }
-        let active_wait = active_wait.filter(|wait| {
-            exchange.is_some_and(|exchange| {
-                exchange.id == wait.exchange_id
-                    && matches!(
-                        exchange.activity(),
-                        ExchangeActivity::Active | ExchangeActivity::WaitingForAgent
-                    )
-            })
-        });
         match exchange.map(Exchange::activity) {
             Some(ExchangeActivity::Paused) => return Self::Paused { waiting: None },
             Some(ExchangeActivity::AwaitingApproval) => {
@@ -441,9 +423,7 @@ impl SessionPhase {
                 };
             }
             Some(ExchangeActivity::WaitingForAgent) => {
-                return Self::WaitingForAgent {
-                    agent_count: active_wait.map_or(0, |wait| wait.agent_count),
-                };
+                return Self::WaitingForAgent { agent_count: 0 };
             }
             _ => {}
         }
@@ -535,11 +515,6 @@ impl SessionPhase {
                     exchange.running_tool_label(),
                 )
             });
-        if let Some(wait) = active_wait {
-            return Self::WaitingForAgent {
-                agent_count: wait.agent_count,
-            };
-        }
         if let (
             Some(plan),
             Some((

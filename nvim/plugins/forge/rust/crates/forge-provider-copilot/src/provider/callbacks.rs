@@ -453,12 +453,6 @@ impl TurnControl for CallbackRouter {
     ) -> Result<(), ProviderError> {
         self.callbacks(scope).await?.control.receive(scope).await
     }
-    async fn close(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        self.callbacks(scope).await?.control.close(scope).await
-    }
     async fn status(
         &self,
         scope: &forge_provider_api::InvocationScope,

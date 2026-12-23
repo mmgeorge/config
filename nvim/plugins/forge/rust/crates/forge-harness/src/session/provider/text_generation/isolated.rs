@@ -337,10 +337,6 @@ impl api::turn_control::TurnControl for IsolatedCallbacks {
     async fn receive(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
     }
-    /// Finish the utility callback boundary.
-    async fn close(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
     /// Exclude retries, goals, and control handoffs from isolated work.
     async fn status(
         &self,
@@ -351,18 +347,6 @@ impl api::turn_control::TurnControl for IsolatedCallbacks {
             cancelled: false,
             error: None,
         })
-    }
-}
-
-#[async_trait::async_trait]
-impl api::ProviderHostEffects for IsolatedCallbacks {
-    /// Settle an invocation which cannot admit host effects.
-    async fn settle_foreground(
-        &self,
-        _: &api::BindingId,
-        _: &api::InvocationScope,
-    ) -> Result<(), api::HostEffectFailure> {
-        Ok(())
     }
 }
 
@@ -653,8 +637,7 @@ async fn invoke(
         receipt,
         permissions: callbacks.clone(),
         provider_tools: callbacks.clone(),
-        turn_control: callbacks.clone(),
-        host_effects: callbacks,
+        turn_control: callbacks,
     };
     let (accepted, text) = tokio::try_join!(
         session.turn_start(operation.context(), prompt),

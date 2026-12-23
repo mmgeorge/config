@@ -3,7 +3,6 @@ mod identity;
 mod measurements;
 pub(crate) mod observed;
 pub(crate) mod preferences;
-mod registry;
 pub(crate) mod summary;
 
 pub use forge_exchange::agent::{
@@ -14,4 +13,3 @@ pub(crate) use observed::ObservedAgentError;
 pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
-pub use registry::AgentRegistry;

@@ -276,59 +276,6 @@ pub struct TimelineStream {
 }
 
 impl TimelineStream {
-    /// Publish a task-start event at its retained exchange and end the associated child wait.
-    pub(crate) fn publish_task_start(
-        &mut self,
-        source: &crate::session::Exchange,
-        event: super::SessionEventRecord,
-        status: &crate::session::state_machine::SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(&index) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        if !self.has_live_status(status_thoughts) {
-            return Ok(None);
-        }
-        let Some(exchange) = self.entry_list[index].exchange_mut() else {
-            return Ok(None);
-        };
-        if exchange.session_id != source.session_id
-            || exchange.agent_id != source.agent_id
-            || exchange.state() != source.state()
-            || exchange.clock != source.clock
-            || exchange.source_node_count() != source.source_node_count()
-            || exchange.turn.len() != source.turn.len()
-        {
-            return Ok(None);
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let now_ms = event.created_at_ms;
-        super::ownership::insert_event(
-            exchange,
-            super::TimelineEvent::Session {
-                event: Box::new(event),
-            },
-        )?;
-        exchange.observe_blocker("agent_wait".into(), false, now_ms);
-
-        let base_revision = self.revision;
-        let mut operation = Vec::new();
-        self.publish_entry_change(index, &mut operation);
-        let status_update = self.update_live_status(status);
-        self.revision += 1;
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-            status: status_update,
-        }))
-    }
-
     /// Insert an addressed, committed root opening into chronological transcript order.
     pub(crate) fn admit_root_exchange(
         &mut self,

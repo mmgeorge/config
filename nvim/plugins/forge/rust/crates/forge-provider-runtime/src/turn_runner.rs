@@ -41,33 +41,7 @@ impl RetainedTurn {
         address: TurnAddress,
     ) -> Result<Self, ProviderError> {
         let span = turn_span(&sink, &address);
-        Ok(Self::spawn_owned(
-            driver,
-            sink.turn_publisher(address)?,
-            span,
-        ))
-    }
-
-    /// Retain an explicitly observed child's independent foreground work on its original binding.
-    pub fn spawn_observed(
-        driver: Arc<dyn NativeTurnDriver>,
-        sink: ProviderEventSink,
-        address: TurnAddress,
-    ) -> Result<Self, ProviderError> {
-        let span = turn_span(&sink, &address);
-        Ok(Self::spawn_owned(
-            driver,
-            sink.observed_turn_publisher(address)?,
-            span,
-        ))
-    }
-
-    /// Spawn one lifecycle worker after its original publication authority has been validated.
-    fn spawn_owned(
-        driver: Arc<dyn NativeTurnDriver>,
-        publisher: forge_provider_api::TurnPublisher,
-        span: tracing::Span,
-    ) -> Self {
+        let publisher = sink.turn_publisher(address)?;
         let start = publisher.start_handle();
         let owned_start = start.clone();
         let native_result = Arc::new(Mutex::new(None));
@@ -148,12 +122,12 @@ impl RetainedTurn {
             ProviderOperation::TurnStart,
             tokio::spawn(work.instrument(span)),
         );
-        Self {
+        Ok(Self {
             driver,
             worker,
             start,
             native_result,
-        }
+        })
     }
 
     /// Observe positive native start or preserve the original definitive pre-start operation error.

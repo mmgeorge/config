@@ -549,7 +549,7 @@ impl SessionState {
         };
         let mut effects = Vec::new();
         if changed {
-            let snapshot = self.observer.agent_snapshot(self)?;
+            let snapshot = self.observer.agent_snapshot(self);
             effects.push(AppliedProviderEvent::Update(SessionUpdate::Agent {
                 snapshot,
             }));

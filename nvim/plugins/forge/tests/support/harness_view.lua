@@ -63,7 +63,9 @@ function M.attach()
   end
   handle(rpc.active.health_get, function(request) request:reply({ responsive = true }) end)
   handle(rpc.active.state_get, function(request) request:reply({ session = state.session }) end)
-  handle(rpc.active.prompt_history_record, function(request) vim.schedule(function() request:reply({}) end) end)
+  handle(rpc.active.prompt_history_record, function(request)
+    vim.schedule(function() request:reply({ recorded = true }) end)
+  end)
   handle(rpc.active.provider_model_list, function(request) request:reply(fixture.model_source) end)
   handle(rpc.active.document, function(request, params)
     local result

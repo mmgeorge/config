@@ -18,7 +18,12 @@ async fn toggling_references_repaints_the_loaded_file_both_ways() {
     assert_eq!(reference(&initial).metadata.gutter[0].chunk[4].text, " ");
     for (sequence, hide) in [(2, false), (3, true)] {
         let command = input(&snapshot, "order.ts", sequence, "toggle_rename_references");
-        let update = service.change_diff_view(command).await.unwrap().unwrap();
+        let [update]: [forge_status::StatusUpdate; 1] = service
+            .change_diff_views(command, Vec::new())
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(update.delta.diff_view.unwrap().hide_rename_references, hide);
         assert_eq!(update.body.len(), 1);
         snapshot = service.snapshot(&snapshot.document).await.unwrap();

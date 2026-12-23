@@ -128,8 +128,8 @@ pub enum SessionUpdate {
     TurnStatus {
         message: Option<forge_provider_api::SanitizedMessage>,
     },
-    Timeline {
-        update: TimelineUpdate,
+    TimelineNode {
+        prompt: Option<Box<crate::session::ExchangeInput>>,
     },
     PlanProgress {
         progress: PlanProgressUpdate,
@@ -157,17 +157,6 @@ pub enum SessionUpdate {
 
 pub use forge_timeline::presentation::{SendAttemptState, SubmissionUpdate};
 
-#[derive(Clone, Debug)]
-pub enum TimelineUpdate {
-    Node {
-        prompt: Option<Box<crate::session::ExchangeInput>>,
-    },
-    Wait {
-        exchange_id: String,
-        wait: Option<crate::session::ActiveWait>,
-    },
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PlanProgressUpdate {
     pub execution_id: String,
@@ -183,7 +172,7 @@ impl SessionUpdate {
             | Self::Terminals { .. }
             | Self::ContextUsage { .. }
             | Self::TurnStatus { .. }
-            | Self::Timeline { .. }
+            | Self::TimelineNode { .. }
             | Self::CleanupProgress { .. }
             | Self::Diagnostic { .. } => true,
             Self::DocumentChanged(change) => !change.is_handoff(),
@@ -371,11 +360,6 @@ struct TimelineNode<'a> {
 struct PromptNode<'a> {
     prompt: &'a Option<Box<crate::session::ExchangeInput>>,
 }
-#[derive(Serialize)]
-struct TimelineWait<'a> {
-    exchange_id: &'a str,
-    wait: &'a Option<crate::session::ActiveWait>,
-}
 
 #[derive(Serialize)]
 struct CleanupNotice<'a> {
@@ -503,22 +487,14 @@ impl Serialize for SessionUpdate {
                     .map(forge_provider_api::SanitizedMessage::as_str),
                 (),
             ),
-            SessionUpdate::Timeline { update } => match update {
-                TimelineUpdate::Node { prompt } => notify(
-                    serializer,
-                    "timeline_node_updated",
-                    None,
-                    TimelineNode {
-                        node: PromptNode { prompt },
-                    },
-                ),
-                TimelineUpdate::Wait { exchange_id, wait } => notify(
-                    serializer,
-                    "timeline_wait_updated",
-                    None,
-                    TimelineWait { exchange_id, wait },
-                ),
-            },
+            SessionUpdate::TimelineNode { prompt } => notify(
+                serializer,
+                "timeline_node_updated",
+                None,
+                TimelineNode {
+                    node: PromptNode { prompt },
+                },
+            ),
             SessionUpdate::PlanProgress { progress } => {
                 notify(serializer, "plan_execution_progress", None, progress)
             }
@@ -628,7 +604,7 @@ pub(crate) fn encode_session_event(
         | SessionUpdate::ContextUsage { .. }
         | SessionUpdate::TurnStarted { .. }
         | SessionUpdate::TurnStatus { .. }
-        | SessionUpdate::Timeline { .. }
+        | SessionUpdate::TimelineNode { .. }
         | SessionUpdate::PlanProgress { .. }
         | SessionUpdate::CleanupProgress { .. }
         | SessionUpdate::Diagnostic { .. }
@@ -852,10 +828,8 @@ pub(super) fn publish_change(
     }
     effects.push(AppliedProviderEvent::Timeline(patch.into_change()));
     if let Some(prompt) = consumed {
-        effects.push(AppliedProviderEvent::Update(SessionUpdate::Timeline {
-            update: TimelineUpdate::Node {
-                prompt: Some(Box::new(prompt)),
-            },
+        effects.push(AppliedProviderEvent::Update(SessionUpdate::TimelineNode {
+            prompt: Some(Box::new(prompt)),
         }));
     }
     Ok(AppliedProviderEvent::Effects(effects))
