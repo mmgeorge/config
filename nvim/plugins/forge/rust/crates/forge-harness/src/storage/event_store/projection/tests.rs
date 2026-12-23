@@ -645,6 +645,81 @@ fn assert_saved_interaction_recording(
     );
 }
 
+/// Opening a retained revision loads its comment targets without the planner's handoff text.
+#[test]
+fn saved_revision_expands_into_addressed_comments() -> Result<()> {
+    use forge_harness_storage::notice;
+    use forge_plan::{
+        ExchangeAnchor, PlanAnnotation, PlanLifecycleKind, PlanLifecycleRecord, PlanReviewComment,
+    };
+
+    let (history, store) = saved_history()?;
+    let event = PlanLifecycleRecord {
+        title: "Schedule".into(),
+        anchor: Some(ExchangeAnchor {
+            exchange_id: "1".into(),
+            node_count: 0,
+        }),
+        id: "review-schedule".into(),
+        session_id: "session".into(),
+        plan_id: "fixture-plan".into(),
+        kind: PlanLifecycleKind::ChangesRequested,
+        model_revision: 2,
+        user_revision: 3,
+        overall_comment: None,
+        annotation: vec![PlanAnnotation {
+            subject: Vec::new(),
+            label: "Calendar".into(),
+            body: "Planner context".into(),
+            review: Some(PlanReviewComment {
+                body: "Move the rehearsal.".into(),
+                annotation_id: Some("date".into()),
+                thread_id: Some("schedule".into()),
+                messages: vec![forge_plan::PlanReviewMessage {
+                    kind: forge_plan::PlanReviewMessageKind::Prompt,
+                    body: "Is the hall open?".into(),
+                    reply_index: 0,
+                }],
+            }),
+            diff: None,
+        }],
+        question: None,
+        answer: None,
+        created_at_ms: 12,
+    };
+    let transaction = store.connection.unchecked_transaction()?;
+    notice::record_plan_row(&transaction, history.path(), Some(10), &event.title, &event, None)?;
+    transaction.commit()?;
+    let initial = expanded(&store, "session")?.context("missing exchange")?;
+    let heading = block_containing(&initial, "Plan revision requested")?;
+    assert!(!rows(&initial).iter().any(|row| row.contains("Is the hall open?")));
+    let opened = store.indexed_transcript_expansion_with_usage(
+        "session",
+        "1",
+        &WidthProfile::default(),
+        &HashSet::from([FoldId(heading.id.0.clone())]),
+        SHOWN,
+    )?.context("missing expanded revision")?;
+    let question = block_containing(&opened, "Is the hall open?")?;
+    assert!(matches!(
+        opened.action.get(&TargetId(question.id.0.clone())),
+        Some(TranscriptAction::PlanReview {
+            thread_id: Some(thread),
+            reply_index: Some(0),
+            ..
+        }) if thread == "schedule"
+    ));
+    let request = block_containing(&opened, "Move the rehearsal.")?;
+    let comment = block_containing(&opened, "Calendar")?;
+    assert!(comment.metadata.fold.iter().any(|fold| fold.closed && fold.end.block == request.id));
+    assert!(matches!(
+        opened.action.get(&TargetId(request.id.0.clone())),
+        Some(TranscriptAction::PlanReview { revision: 2, annotation_id: Some(id), .. }) if id == "date"
+    ));
+    assert!(!rows(&opened).iter().any(|row| row.contains("Planner context")));
+    Ok(())
+}
+
 /// A saved action must retain its original address even after the live plan advances.
 #[test]
 fn expanded_history_preserves_local_action_targets() -> Result<()> {

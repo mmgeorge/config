@@ -263,6 +263,7 @@ mod tests {
                 body: "Invalid range".into(),
                 attachments: Vec::new(),
                 thread_context: None,
+                review: None,
                 diff: None,
             });
         assert!(PlanExecutionSelection::try_from(invalid).is_err());

@@ -371,6 +371,7 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
             body: "$review-draft Revise this change".into(),
             attachments: vec!["review-source.txt".into()],
             thread_context: Some("Previous discussion\n".into()),
+            review: None,
             diff: None,
         }],
         ..PlanReviewRequest::comment(&plan, "Rename the callable")

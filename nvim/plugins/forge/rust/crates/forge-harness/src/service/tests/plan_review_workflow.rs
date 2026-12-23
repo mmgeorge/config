@@ -127,6 +127,7 @@ impl ReviewFixture {
                             body: "Explain the cache.".into(),
                             attachments: Vec::new(),
                             thread_context: None,
+                            review: None,
                             diff: None,
                         },
                     }],

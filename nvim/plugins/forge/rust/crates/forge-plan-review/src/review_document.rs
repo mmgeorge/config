@@ -3747,6 +3747,7 @@ mod tests {
                 body: "Keep the catalog field visible.".into(),
                 attachments: Vec::new(),
                 thread_context: None,
+                review: None,
                 diff: None,
             },
             attachments: Vec::new(),

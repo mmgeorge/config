@@ -20,6 +20,11 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field step integer
 ---@field total integer
 
+---@class ForgePlanReviewJump
+---@field annotation_id? string Saved change comment.
+---@field thread_id? string Discussion associated with the comment.
+---@field reply_index? integer Message position, with zero for the opening prompt.
+
 ---@class ForgePlanReviewUpdate
 ---@field snapshot? {document: string, revision: integer, block: table[]}
 ---@field patch? table
@@ -101,6 +106,24 @@ function M.attach(options, callback)
     dispatch_next()
   end
   function owner.attached() return alive() and owner.ready == true end
+
+  ---Reveal the saved review message after the archived document opens.
+  ---@param target ForgePlanReviewJump
+  function owner.reveal_feedback(target)
+    if not owner.attached() then return end
+    if target.thread_id and (target.reply_index ~= nil or not target.annotation_id) then
+      local window = vim.api.nvim_get_current_win()
+      local cursor = vim.api.nvim_win_get_cursor(window)
+      cards.reveal(target.thread_id, target.reply_index ~= 0 and target.reply_index or nil, function()
+        return owner.attached() and vim.api.nvim_get_current_win() == window
+          and vim.api.nvim_win_get_buf(window) == options.buffer
+          and vim.deep_equal(cursor, vim.api.nvim_win_get_cursor(window))
+      end)
+    elseif target.annotation_id and not comments.reveal(options.buffer, target.annotation_id) then
+      if options.notice then options.notice("The plan comment is unavailable in this revision") end
+    end
+  end
+
   function owner.current_view(window)
     if window then return owner.views[window] end
     local current_window = vim.api.nvim_get_current_win()
@@ -382,7 +405,8 @@ function M.attach(options, callback)
     for _, item in ipairs(captured) do
       annotation[#annotation + 1] = { id = item.id, source_line = item.source.start_line,
         end_source_line = item.source.end_line, body = item.source.body, parent_id = item.parent_id,
-        diff = item.source.diff, thread_context = item.source.thread_context, attachments = vim.deepcopy(item.attachments) }
+        diff = item.source.diff, thread_context = item.source.thread_context, review = item.source.review,
+        attachments = vim.deepcopy(item.attachments) }
     end
     if not folded_thread then folded_thread = comments.folded_roots(annotation) end
     owner.comment_state = nil
@@ -922,10 +946,11 @@ function M.attach(options, callback)
   function owner.action(action, receive, window, settled, location)
     if not owner.attached() then return false end
     if action == "comment" or action == "question" then
-      local captured, thread_context, diff_anchor, diff_range
+      local captured, thread_context, review, diff_anchor, diff_range
       local target = comments.input_target(options.buffer, function(annotation)
         annotation.diff = captured
         annotation.thread_context = thread_context
+        annotation.review = review
         return true
       end, action == "question")
       if not target then return false end
@@ -1039,9 +1064,10 @@ function M.attach(options, callback)
           source_caption = captured and ("Plan feedback · " .. captured.caption) or "Plan feedback",
           is_current = owner.attached,
           confirm = function(draft, done)
-            local function retain(context, failure)
+            local function retain(context, failure, discussion_review)
               if failure then done(failure) return end
               thread_context = context
+              review = discussion_review
               local feedback = target.prepare_annotation(draft.text, nil, nil, draft.attachments)
               if not feedback then done("The feedback source is unavailable.") return end
               enqueue_operation({ feedback = feedback, source_digest = source_digest,

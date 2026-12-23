@@ -564,6 +564,52 @@ T["J archives a folded plan question without changing plan feedback"] = function
   MiniTest.expect.equality(plan.saves, 0)
 end
 
+local function orchard_review()
+  return dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Orchard layout", "Watering schedule" },
+    review_threads = { { thread_id = "orchard-thread", archived = false,
+      source_scope = { kind = "plan_review", plan = "plan", revision = "saved:1" },
+      anchor = { kind = "plan_review", source_line = 1 },
+      entries = { { session_id = "orchard-discussion", input_id = "spacing", exchange_id = "layout",
+        prompt = "How far apart are the rows?" } } } },
+    discussion_exchanges = { { input_id = "spacing", exchange_id = "layout",
+      prompt = "How far apart are the rows?", response = "Allow room for a cart." } },
+  })
+end
+
+T["a change request captures the visible question and answer in order"] = function()
+  local plan = orchard_review()
+  require("forge.views.plan_review").open(plan.plan, { target = { thread_id = "orchard-thread", reply_index = 1 } })
+  local review = assert(require("forge.session").harness.plan_review)
+  keymap.invoke("C", { buffer = review.buf })
+  finish_input({ "Leave a path between the beds." }, "<C-s>")
+  MiniTest.expect.equality(#plan.annotation, 1)
+  local source = plan.annotation[1].source
+  MiniTest.expect.equality(source.body, "Leave a path between the beds.")
+  MiniTest.expect.equality(source.review.thread_id, "orchard-thread")
+  MiniTest.expect.equality(source.review.messages, {
+    { kind = "prompt", body = "How far apart are the rows?", reply_index = 0 },
+    { kind = "response", body = "Allow room for a cart.", reply_index = 1 },
+  })
+end
+
+T["opening a historical review reveals the requested discussion reply"] = function()
+  local plan = orchard_review()
+  plan.annotation = { { id = "water", kind = "comment",
+    source = { start_line = 2, end_line = 2, body = "Keep the hose by the gate." } } }
+  plan.plan.historical_revision = 1
+  require("forge.views.plan_review").open(plan.plan, { target = { thread_id = "orchard-thread", reply_index = 1 } })
+  local review = assert(require("forge.session").harness.plan_review)
+  wait_until(function()
+    local row = buffer.find_row(review.buf, "Allow room for a cart.")
+    return row ~= nil and vim.api.nvim_win_get_cursor(review.win)[1] == row
+  end, "the archived review did not reveal the targeted answer")
+  require("forge.views.plan_review").open(plan.plan, { target = { annotation_id = "water" } })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win)[1],
+    buffer.find_row(review.buf, "Keep the hose by the gate."))
+  assert(not vim.bo[review.buf].modified, "revealing an archived discussion changed the review")
+end
+
 T["walkthrough head supports a local discussion and plan feedback"] = function()
   local plan = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
     lines = { "fn setup();", "Walkthrough" },

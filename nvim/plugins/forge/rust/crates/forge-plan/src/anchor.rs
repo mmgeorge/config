@@ -166,6 +166,9 @@ pub struct PlanAnnotationInput {
     /// Earlier messages supplied separately so leading skill selectors stay at the start of the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_context: Option<String>,
+    /// Authored text and ordered discussion messages for the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<PlanReviewComment>,
     /// Preserve the displayed diff independently of editable feedback and internal plan offsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ReviewDiffExcerpt>,
@@ -195,8 +198,48 @@ pub struct PlanAnnotation {
     pub subject: Vec<PlanAnnotationSubject>,
     pub label: String,
     pub body: String,
+    /// Review display content, independent of the planner's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<PlanReviewComment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ReviewDiffExcerpt>,
+}
+
+/// Display one authored comment with the thread visible at the time it was saved.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlanReviewComment {
+    /// Authored change request text.
+    pub body: String,
+    /// Saved annotation identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_id: Option<String>,
+    /// Saved discussion thread identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Discussion messages preceding the comment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<PlanReviewMessage>,
+}
+
+/// Display one review thread message at its original position.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlanReviewMessage {
+    /// Visual role in the review timeline.
+    pub kind: PlanReviewMessageKind,
+    /// Message Markdown or the displayed discussion status.
+    pub body: String,
+    /// Zero-based review card row group, where zero identifies its opening message.
+    pub reply_index: u32,
+}
+
+/// Choose the timeline marker used for a review thread message.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReviewMessageKind {
+    /// Reviewer question or instruction.
+    Prompt,
+    /// Discussion response or its current status.
+    Response,
 }
 impl ReviewDiffExcerpt {
     /// Format captured comparison evidence without mixing in the reviewer's message.

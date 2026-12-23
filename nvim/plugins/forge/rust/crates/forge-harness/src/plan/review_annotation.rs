@@ -162,6 +162,14 @@ impl AnnotationSession for ReviewAnnotationStore {
         if input.body.trim().is_empty() && !input.attachments.is_empty() {
             input.body = "Inspect the selected sources.".into();
         }
+        let review = input.review.get_or_insert_with(|| forge_plan::PlanReviewComment {
+            body: String::new(),
+            annotation_id: None,
+            thread_id: None,
+            messages: Vec::new(),
+        });
+        review.body.clone_from(&input.body);
+        review.annotation_id = Some(annotation.id.clone());
         if annotation.parent_id.is_some() {
             let (_, thread) = self.thread_context(annotation)?;
             if input.attachments.is_empty()

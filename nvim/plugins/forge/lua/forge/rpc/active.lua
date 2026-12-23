@@ -200,7 +200,18 @@ local M = {}
 ---@field retired_task_notices? string[]
 ---@field status string
 
----@alias ForgeActiveAnnotation {start_line:integer, end_line:integer, body:string, attachments?:ForgeAttachmentSelection[], thread_context?:string}
+---@class ForgePlanReviewMessage
+---@field kind "prompt"|"response"
+---@field body string
+---@field reply_index integer
+
+---@class ForgePlanReviewComment
+---@field body string
+---@field annotation_id? string
+---@field thread_id? string
+---@field messages? ForgePlanReviewMessage[]
+
+---@alias ForgeActiveAnnotation {start_line:integer, end_line:integer, body:string, attachments?:ForgeAttachmentSelection[], thread_context?:string, review?:ForgePlanReviewComment}
 ---@alias ForgeActiveAccept {operation_id?:string, plan_id?:string, digest?:string, saved_source_digest?:string, approval_mode?:ForgeActiveApprovalMode, plan_executor?:ForgeActiveModel, plan_compact?:boolean, comment?:string, attachments?:ForgeAttachmentSelection[], annotations?:ForgeActiveAnnotation[]}
 ---@alias ForgeActiveCancelPlan {operation_id?:string, plan_id:string, digest?:string}
 ---@alias ForgeActiveChanges {operation_id:string, review:ForgeDocumentInput, draft_source_digest:string, draft_annotation:ForgeActiveAnnotation[]}

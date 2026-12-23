@@ -502,7 +502,7 @@ end
 ---`plan` in that window: the replaced owner hands its unsaved drafts to the new one, and no tab is
 ---created and focus does not move.
 ---@param plan table
----@param options? { window?: integer }
+---@param options? { window?: integer, target?: ForgePlanReviewJump }
 ---@return boolean? opened false when the review could not be replaced
 function M.open(plan, options)
   local open_started = perf.now()
@@ -540,6 +540,7 @@ function M.open(plan, options)
       previous.owner.refresh_views()
       if not window then require("forge.draft_comments").fold_all_threads(previous.buf) end
       refresh_winbar(previous)
+      if options and options.target then previous.owner.reveal_feedback(options.target) end
       return
     end
     if not previous.owner.closed then
@@ -626,6 +627,7 @@ function M.open(plan, options)
     review.command_set = set
     keymap_setup.setup_view_keymaps(native_buffer, "plan_review", set)
     refresh_winbar(review)
+    if options and options.target then owner.reveal_feedback(options.target) end
   end)
 end
 

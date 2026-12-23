@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Save the exact review discussion associated with a displayed plan revision.
 #[derive(Deserialize, Serialize)]
 pub struct PlanReviewDetail {
-    overall_comment: Option<String>,
-    annotation: Vec<forge_plan::PlanAnnotation>,
+    pub overall_comment: Option<String>,
+    pub annotation: Vec<forge_plan::PlanAnnotation>,
     /// Keep the exact patch the provider submitted for this revision.
     pub artifact: Option<forge_exchange::ArtifactChange>,
     /// Exact resolved comments captured when this revision was submitted.

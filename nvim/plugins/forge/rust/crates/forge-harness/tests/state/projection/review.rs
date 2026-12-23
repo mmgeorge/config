@@ -168,6 +168,7 @@ fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
             body: "Explain the result.".into(),
             attachments: Vec::new(),
             thread_context: None,
+            review: None,
             diff: None,
         },
     }];

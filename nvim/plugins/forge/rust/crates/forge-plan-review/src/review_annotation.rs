@@ -215,6 +215,7 @@ pub fn resolve_annotations(
                 subject,
                 label,
                 body: input.body,
+                review: input.review,
                 diff: input.diff,
             })
         })

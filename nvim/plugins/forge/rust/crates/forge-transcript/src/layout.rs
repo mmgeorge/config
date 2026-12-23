@@ -117,6 +117,12 @@ fn pad_rows(block: &mut BufferBlock, padding: impl Fn(usize) -> usize) -> Result
     for conceal in &mut block.metadata.conceal {
         range(&mut conceal.range);
     }
+    // A preview ending inside a line must keep the same source bytes after nesting.
+    for fold in &mut block.metadata.fold {
+        if fold.start.column > 0 {
+            position(&mut fold.start);
+        }
+    }
     for segment in &mut block.metadata.markdown_segment {
         range(&mut segment.display);
     }

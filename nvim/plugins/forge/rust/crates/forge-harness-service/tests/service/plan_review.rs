@@ -298,6 +298,7 @@ pub(super) async fn save_comment(
                         end_line: 1,
                         body: body.into(),
                         thread_context: None,
+                        review: None,
                         diff: None,
                         attachments: Vec::new(),
                     },

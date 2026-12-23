@@ -166,6 +166,7 @@ impl Review {
                     body: "Check this selection.".into(),
                     attachments: Vec::new(),
                     thread_context: None,
+                    review: None,
                     diff: None,
                 },
                 attachments: Vec::new(),

@@ -625,17 +625,37 @@ fn render_expanded_sections(
             }
             NoticeKind::Plan {
                 review: Some(artifact_id),
-                ..
+                activity,
+                ref plan_id,
+                revision,
             } => {
                 let review = notice::read_plan_review(connection, objects, artifact_id)?;
-                render_plan_patches(
-                    width,
-                    viewing_session_id,
-                    &key,
-                    notice.id,
-                    artifact_id,
-                    review.artifact,
-                )?
+                if matches!(activity, PlanNotice::RevisionRequested) && !review.annotation.is_empty() {
+                    vec![projection::project(
+                        ProjectionSource::RetainedReview {
+                            exchange_id: &key,
+                            identity: &id,
+                            plan_id,
+                            revision,
+                            detail: &review,
+                        },
+                        width,
+                        0,
+                        false,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &mut DisplayRegistry::for_history(exchange.opened_at_ms),
+                    )?]
+                } else {
+                    render_plan_patches(
+                        width,
+                        viewing_session_id,
+                        &key,
+                        notice.id,
+                        artifact_id,
+                        review.artifact,
+                    )?
+                }
             }
             _ => continue,
         };
@@ -1527,6 +1547,13 @@ fn render_expanded_notice(
 ) -> Result<ProjectedEntry> {
     let mut entry = render_notice(width, renderer, session_id, Some(exchange_id), notice)?;
     if let Some(details) = details.filter(|rows| !rows.is_empty()) {
+        if matches!(notice.kind, NoticeKind::Plan { activity: PlanNotice::RevisionRequested, .. }) {
+            // The structured thread replaces the deferred Markdown summary.
+            entry.entry.block.truncate(1);
+            if let Some(node) = &mut entry.entry.block[0].metadata.node {
+                node.more = false;
+            }
+        }
         entry.retain_rows(details);
     } else if matches!(notice.kind, NoticeKind::ImplementationReport(_)) {
         let heading = &entry.entry.block[0].id;

@@ -390,9 +390,9 @@ local function permission_waiting(state)
   return false
 end
 
+---@param state ForgeHarnessPresentationState
 ---@return { text: string, group: string }[]
-local function status_text()
-  local state = harness_state()
+local function status_text(state)
   if state.initial_snapshot_pending or not state.session then return {} end
   local active_session = state.session
   local current_task = task_control.current(state)
@@ -481,7 +481,7 @@ local function write_winbar(state)
   local window = {}
   if state.transcript_win then window[state.transcript_win] = true end
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
-  local status = status_text()
+  local status = status_text(state)
   for attached in pairs(window) do
     winbar.apply(attached, "", status, right_status)
   end
@@ -1816,13 +1816,8 @@ function M.open_timeline_entry()
       end)
     elseif action.kind == "file" then
       require("forge.views.harness.source_actions").open_file(state.session.workspace, action)
-    elseif action.kind == "plan" then
-      local session_id, generation = state.session.id, client.host_get_generation()
-      rpc.session.plan_get(session_id, { plan_id = action.plan_id, revision = action.revision }, function(plan, failure)
-        if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
-        if failure then notifications.error(failure, "Harness artifact") return end
-        require("forge.views.plan_review").open(plan)
-      end)
+    elseif action.kind == "plan" or action.kind == "plan_review" then
+      M.open_artifact(state, { id = action.plan_id }, action.revision, action.kind == "plan_review" and action or nil)
     end
   end)
 end
@@ -1836,7 +1831,8 @@ end
 ---@param state table
 ---@param artifact { id: string, state?: string }
 ---@param revision? integer
-function M.open_artifact(state, artifact, revision)
+---@param target? ForgePlanReviewJump
+function M.open_artifact(state, artifact, revision, target)
   if artifact.state == "generating" or artifact.state == "configuring_checks" then
     notifications.info("This plan is still being drafted; it opens once a revision is submitted", "Harness artifact")
     return
@@ -1845,7 +1841,7 @@ function M.open_artifact(state, artifact, revision)
   rpc.session.plan_get(session_id, { plan_id = artifact.id, revision = revision }, function(plan, failure)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
     if failure then notifications.error(failure, "Harness artifact") return end
-    require("forge.views.plan_review").open(plan)
+    require("forge.views.plan_review").open(plan, target and { target = target } or nil)
   end)
 end
 

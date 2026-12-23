@@ -3435,7 +3435,15 @@ Each comment includes its source context and any question-and-answer thread it
 belongs to. Question-only threads are not sent as change requests. Each change request
 opens a new exchange with `Plan revision requested`, even when you request changes
 immediately after submission. The submitted plan and its answer stay in their original
-exchange. When no comment needs a change, the agent resubmits the unchanged plan.
+exchange. Expand `Plan revision requested` to see one fold per `C` comment.
+Its heading identifies the reviewed location. Inside, the discussion runs through
+the selected message and ends with the change request. A single-line prompt or
+request uses `●` and an answer uses `○`. Longer messages show their first line
+with a fold arrow in place of the dot. Expand each independently to read the rest.
+Press `Enter` on the revision to open it, on a comment heading to find the comment,
+or on a discussion message to jump to it in PlanReview.
+
+When no comment needs a change, the agent resubmits the unchanged plan.
 Review edits and saved comments travel with every message you send the planner while
 they are pending, including a question about the plan, so the review always shows what
 acceptance runs. Once a later revision replaces the document, edits and comments that

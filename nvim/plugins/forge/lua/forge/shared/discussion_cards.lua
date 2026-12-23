@@ -22,6 +22,7 @@ local M = {}
 ---@field archive_at_cursor fun(window: integer): boolean
 ---@field fold_changed fun(annotation: ForgeDraftComment, collapsed: boolean)
 ---@field reposition fun() Reconcile placements before rendering revised source rows.
+---@field reveal fun(thread_id: string, reply_index: integer?, current: fun(): boolean)
 ---@field close fun()
 
 ---Own transient discussion cards for a document's current source comparison.
@@ -210,6 +211,38 @@ function M.attach(notice)
     for _, card in ipairs(order) do place(card, true) end
   end
 
+  function owner.reveal(thread_id, reply_index, current)
+    local captured_scope = scope
+    local function show(thread)
+      if closed or scope ~= captured_scope or not current() then return end
+      local annotation = owner.add(captured_scope, thread, nil, true)
+      if not annotation then notice("The discussion has no visible review location") return end
+      review_threads.read(thread, function(exchanges, failure)
+        if closed or scope ~= captured_scope or not current() then return end
+        if failure then notice(failure) return end
+        local card = cards[thread_id]
+        if not card or card.annotation ~= annotation then return end
+        card.exchanges = exchanges
+        review_threads.present(annotation, exchanges or {}, card.head ~= nil)
+        if not comments.reveal(state.buf, annotation.id, reply_index) then
+          notice("The discussion message is unavailable")
+          return
+        end
+        watch(card)
+      end)
+    end
+    local card = cards[thread_id]
+    if card then show(card.thread) return end
+    review_threads.list(captured_scope, function(threads, failure)
+      if closed or scope ~= captured_scope or not current() then return end
+      if failure then notice(failure) return end
+      for _, thread in ipairs(threads or {}) do
+        if thread.thread_id == thread_id then show(thread) return end
+      end
+      notice("The plan discussion is unavailable")
+    end)
+  end
+
   function owner.add(captured_scope, thread, discussion, collapsed)
     if closed or not state or thread.archived or not vim.deep_equal(scope, captured_scope) then return end
     local id = thread.thread_id
@@ -260,7 +293,7 @@ end
 ---Capture the generated opening and the visible discussion through the selected message.
 ---@param card ForgeDiscussionCard
 ---@param reply_index? integer
----@param complete fun(context: string?, failure: string?)
+---@param complete fun(context: string?, failure: string?, review: ForgePlanReviewComment?)
 function M.context(card, reply_index, complete)
   local function assemble(exchanges, failure)
     if failure then complete(nil, failure) return end
@@ -269,10 +302,47 @@ function M.context(card, reply_index, complete)
     discussions.handoff(exchanges or {}, reply_index, card.head ~= nil, function(heading, body)
       context[#context + 1] = heading .. "\n" .. body
     end)
-    complete(table.concat(context, "\n\n"))
+    complete(table.concat(context, "\n\n"), nil, {
+      body = "",
+      thread_id = card.thread.thread_id,
+      messages = M.review_messages(card, exchanges or {}, reply_index),
+    })
   end
   if reply_index == 0 and card.head then assemble({}) return end
   review_threads.read(card.thread, assemble)
+end
+
+---Capture the visible thread content through the message the reviewer selected.
+---@param card ForgeDiscussionCard
+---@param exchanges ForgeInlineThreadExchange[]
+---@param reply_index? integer
+---@return ForgePlanReviewMessage[]
+function M.review_messages(card, exchanges, reply_index)
+  local opening = card.annotation
+  local presented = {
+    id = card.thread.thread_id,
+    source_line = opening and opening.source_line or 0,
+    end_source_line = opening and opening.end_source_line or 0,
+    body = "",
+  }
+  discussions.present(presented, exchanges, nil, card.head ~= nil)
+  local messages = {}
+  if presented.body ~= "" then
+    messages[1] = { kind = "prompt", body = presented.body, reply_index = 0 }
+  end
+  for index, reply in ipairs(presented.replies or {}) do
+    if reply_index and index > reply_index then break end
+    local body = reply.body_lines and table.concat(reply.body_lines, "\n")
+      or reply.status and reply.status[1].text
+    if body then
+      messages[#messages + 1] = {
+        kind = reply.heading == "Question" and "prompt" or "response",
+        body = body,
+        reply_index = index,
+      }
+    end
+  end
+  return messages
 end
 
 return M

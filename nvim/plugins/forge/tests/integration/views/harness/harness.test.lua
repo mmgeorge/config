@@ -2655,8 +2655,8 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   wait_until(approval_view.is_open, "child approval did not open")
   picker_instance = picker._state_for_test()
   local approval_page = picker_state.page(picker_instance.state,picker_instance.spec)
-  assert(approval_page.content_list[1].text == "Agent parser-review · Fixture Alpha",
-    "approval must identify its requesting child")
+  eq(approval_page.title, "Review Permission · Session " .. (state.session.name or state.session.id)
+    .. " · Agent parser-review · Fixture Alpha", { fail_reason = "approval must identify its requesting child" })
   local interrupt_key = require("forge.shared.keymap_setup").view_keys_for("harness","cancel")[1]
   keymap.invoke(interrupt_key)
   eq(child_request[#child_request].params.approval_id, "child-approval")
@@ -4370,6 +4370,24 @@ T["the artifact shortcut opens pending review before status renders and after pa
   state.active_plan = { id = "harvest", state = "awaiting_review" }
   keymap.invoke("<leader>p", { window = state.composer_win })
   eq(opened, { "harvest", "harvest" })
+end
+
+T["enter on revision feedback opens the archived plan and targets its message"] = function()
+  local state = session_broker().open()
+  local action = { kind = "plan_review", plan_id = "orchard", revision = 3,
+    thread_id = "layout-discussion", reply_index = 2 }
+  stub(state.presentation, "activate", function(receive) receive(action) end)
+  local request, destination
+  stub(require("forge.rpc").session, "plan_get", function(session_id, params, reply)
+    request = { session_id, params }
+    reply({ id = params.plan_id, historical_revision = params.revision })
+  end)
+  stub(require("forge.views.plan_review"), "open", function(plan, options)
+    destination = { plan.historical_revision, options.target }
+  end)
+  keymap.invoke("<CR>", { window = state.transcript_win })
+  eq(request, { state.session.id, { plan_id = "orchard", revision = 3 } })
+  eq(destination, { 3, action })
 end
 
 T["new"] = function()

@@ -1549,6 +1549,7 @@ mod tests {
             source: PlanAnnotationInput {
                 attachments: Vec::new(),
                 thread_context: None,
+                review: None,
                 start_line: anchor.line,
                 end_line: anchor.line,
                 body: "literal **comment**\n".into(),

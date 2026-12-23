@@ -19,6 +19,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field body string
 ---@field diff? ForgeDiffExcerpt
 ---@field thread_context? string Discussion captured with review feedback.
+---@field review? ForgePlanReviewComment Captured review timeline content.
 ---@field message? ForgeInlineMessageAddress
 ---@field focused boolean?
 ---@field new boolean?
@@ -38,7 +39,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field attachments? string[]
 ---@field id string
 ---@field parent_id string? Parent message when the captured draft is a follow-up.
----@field source {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt, thread_context?: string}
+---@field source {start_line: integer, end_line: integer, body: string, diff?: ForgeDiffExcerpt, thread_context?: string, review?: ForgePlanReviewComment}
 ---@field kind string?
 
 ---@class ForgeDraftCommentRange
@@ -234,7 +235,7 @@ local function capture_annotation(annotation)
   return { id = tostring(annotation.id), kind = annotation.kind, parent_id = annotation.parent_id,
     attachments = annotation.attachments and vim.deepcopy(annotation.attachments), source = {
     start_line = annotation.source_line, end_line = annotation.end_source_line, body = annotation.body,
-    diff = annotation.diff, thread_context = annotation.thread_context } }
+    diff = annotation.diff, thread_context = annotation.thread_context, review = annotation.review } }
 end
 
 M.capture_annotation = capture_annotation
@@ -1449,6 +1450,21 @@ function M.focus(buf, id)
   return true
 end
 
+---Reveal a saved comment or one of its discussion replies in the current view.
+---@param buf integer
+---@param id integer|string
+---@param reply_index? integer
+---@return boolean
+function M.reveal(buf, id, reply_index)
+  local state = state_by_buf[buf]
+  local annotation = state and find_annotation(state, id)
+  if not annotation or reply_index and not (annotation.replies or {})[reply_index] then return false end
+  sync_focused_body(state)
+  focus_thread(state, annotation)
+  render(state, { annotation_id = id, reply_index = reply_index })
+  return true
+end
+
 ---@param state ForgeDraftCommentState
 local function start_insert_later(state)
   vim.schedule(function()
@@ -1603,7 +1619,7 @@ function M.input_target(buf, prepare, allow_readonly)
     return
   end
   local root = parent and thread_root(state, parent)
-  local reply_index = range and not range.folded and 0 or nil
+  local reply_index = range and not range.folded and (range.reply_index or 0) or nil
   if range and on_answer then
     local cursor = vim.api.nvim_win_get_cursor(win)[1] - 1
     for index, reply_row in ipairs(range.reply_start_list or {}) do

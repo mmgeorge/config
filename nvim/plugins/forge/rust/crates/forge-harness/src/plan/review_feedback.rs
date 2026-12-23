@@ -49,6 +49,14 @@ pub(crate) fn prepare_annotations(
     mut annotations: Vec<super::PlanAnnotationInput>,
 ) -> Result<Vec<PlanAnnotation>> {
     for annotation in &mut annotations {
+        if annotation.review.is_none() {
+            annotation.review = Some(forge_plan::PlanReviewComment {
+                body: annotation.body.clone(),
+                annotation_id: None,
+                thread_id: None,
+                messages: Vec::new(),
+            });
+        }
         annotation.body = prepare_body(
             providers,
             data_root,

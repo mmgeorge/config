@@ -32,6 +32,7 @@ pub(crate) use forge_transcript::event::turn_stop_notice;
 use forge_transcript::heading;
 use heading::{exchange_lifecycle_label, history_prefix};
 mod message;
+mod review;
 pub(super) mod tool;
 pub(crate) mod workspace;
 
@@ -103,6 +104,17 @@ pub enum TranscriptAction {
     Plan {
         plan_id: String,
         revision: Option<u32>,
+    },
+    /// Open the reviewed revision at the saved comment or a specific discussion message.
+    PlanReview {
+        plan_id: String,
+        revision: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        annotation_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_index: Option<u32>,
     },
     Agent {
         run_id: String,
@@ -810,6 +822,14 @@ pub enum ProjectionSource<'source> {
         question: &'source crate::plan::PlanQuestionSet,
         answer: Option<&'source str>,
     },
+    /// Feedback loaded when the revision notice is expanded in saved history.
+    RetainedReview {
+        identity: &'source str,
+        exchange_id: &'source str,
+        plan_id: &'source str,
+        revision: u32,
+        detail: &'source forge_harness_storage::notice::PlanReviewDetail,
+    },
     /// The body of an expanded execution report in indexed history.
     RetainedReport {
         identity: &'source str,
@@ -860,6 +880,7 @@ impl<'source> ProjectionSource<'source> {
             Self::ObservedAgent(agent) => agent.storage_id(),
             Self::Comparison { id, .. } => (*id).to_owned(),
             Self::RetainedQuestion { identity, .. }
+            | Self::RetainedReview { identity, .. }
             | Self::RetainedReport { identity, .. } => identity.to_owned(),
             Self::RetainedPlanSubmission { event, .. } => event.id.clone(),
             Self::RetainedRead { id, .. } => id.to_owned(),
@@ -874,6 +895,7 @@ impl<'source> ProjectionSource<'source> {
             Self::Exchange(exchange) => return Some(exchange),
             Self::ObservedAgent(_)
             | Self::RetainedQuestion { .. }
+            | Self::RetainedReview { .. }
             | Self::RetainedReport { .. }
             | Self::RetainedPlanSubmission { .. }
             | Self::RetainedRead { .. }
@@ -1135,6 +1157,14 @@ pub(super) fn project_with_options(
             answer,
             ..
         } => projection.question(identity, question, answer)?,
+        ProjectionSource::RetainedReview { identity, plan_id, revision, detail, .. } => {
+            let _margin = projection.margin.enter(2);
+            if let Some(comment) = &detail.overall_comment {
+                projection.markdown(&format!("{identity}:comment"), comment, MarkdownRole::Detail)?;
+            }
+            projection.review_comments(identity, plan_id, revision, &detail.annotation)?;
+            projection.offset_layout(0, 1);
+        }
         ProjectionSource::RetainedReport { identity, report, .. } => {
             projection.report_body(&format!("{identity}:report"), report)?;
             projection.offset_layout(0, 2);
@@ -1236,6 +1266,7 @@ pub(super) fn project_with_options(
     });
     let exchange_id = match entry {
         ProjectionSource::RetainedQuestion { exchange_id, .. }
+        | ProjectionSource::RetainedReview { exchange_id, .. }
         | ProjectionSource::RetainedReport { exchange_id, .. }
         | ProjectionSource::RetainedPlanSubmission { exchange_id, .. }
         | ProjectionSource::RetainedRead { exchange_id, .. }
@@ -1510,12 +1541,21 @@ impl<'profile> TimelineRenderer<'profile> {
                         MarkdownRole::Detail,
                     )?;
                 }
-                for (index, annotation) in lifecycle.annotation.iter().enumerate() {
-                    self.markdown(
-                        &format!("{}:annotation:{index}", event.id),
-                        &format!("{}\n{}", annotation.label, annotation.body),
-                        MarkdownRole::Comment,
+                if lifecycle.kind == PlanLifecycleKind::ChangesRequested {
+                    self.review_comments(
+                        &event.id,
+                        &lifecycle.plan_id,
+                        lifecycle.model_revision,
+                        &lifecycle.annotation,
                     )?;
+                } else {
+                    for (index, annotation) in lifecycle.annotation.iter().enumerate() {
+                        self.markdown(
+                            &format!("{}:annotation:{index}", event.id),
+                            &format!("{}\n{}", annotation.label, annotation.body),
+                            MarkdownRole::Comment,
+                        )?;
+                    }
                 }
                 self.finish_section(section, &event.id, true);
             }

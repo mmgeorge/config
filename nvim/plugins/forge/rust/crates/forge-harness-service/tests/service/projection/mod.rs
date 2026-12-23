@@ -549,6 +549,165 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
 async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let plan = super::plan_review::submit_plan(&mut test).await?;
+    let prompt = request_revision(
+        &mut test,
+        &plan,
+        vec![
+            comment("root", None, "Clarify this rounding rule."),
+            comment("follow", Some("root"), "Explain negative halves."),
+            comment("sibling", Some("root"), "Check overflow."),
+            comment("nested", Some("follow"), "Include a worked example."),
+        ],
+    )
+    .await?;
+    let nested = prompt
+        .split("Include a worked example.")
+        .next()
+        .unwrap()
+        .rsplit_once("Conversation context:")
+        .context("missing thread context")?
+        .1;
+    assert!(
+        nested.contains("Clarify this rounding rule.")
+            && nested.contains("Explain negative halves."),
+        "{prompt}"
+    );
+    assert!(!nested.contains("Check overflow."), "{prompt}");
+    assert_eq!(prompt.matches("Include a worked example.").count(), 1);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> Result<()> {
+    use forge_harness::buffer::projection::TranscriptAction;
+    use forge_plan::PlanReviewComment;
+
+    let mut test = forge_test::Test::new().await?;
+    let plan = super::plan_review::submit_plan(&mut test).await?;
+    let transcript = Transcript::open(&test, WidthProfile::default()).await?;
+    let mut pan = comment("pan", None, "Grease the pan.");
+    pan.source.review = Some(PlanReviewComment {
+        body: pan.source.body.clone(),
+        annotation_id: Some(pan.id.clone()),
+        thread_id: None,
+        messages: Vec::new(),
+    });
+    let comments = vec![recipe_feedback(), pan];
+    let prompt = request_revision(&mut test, &plan, comments).await?;
+    assert!(prompt.contains("Conversation context:") && prompt.contains("Requested change:"));
+
+    let frame = transcript.snapshot().await?;
+    let heading = frame.block.iter()
+        .find(|block| block.text.rows().any(|row| row.contains("Plan revision requested")))
+        .with_context(|| format!("missing revision request in {}", text(&frame)))?;
+    transcript.expand(&frame, 1, |node| node.id.0 == heading.id.0).await?;
+    let frame = transcript.snapshot().await?;
+    let headings = frame.block.iter()
+        .filter(|block| block.text.row(0).is_some_and(|row| row.contains("Overview")))
+        .map(|block| block.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(headings.len(), 2, "{}", text(&frame));
+    assert!(!text(&frame).contains("How hot is the syrup?"));
+    transcript.expand(&frame, 2, |node| node.id.0 == headings[0].0).await?;
+    let frame = transcript.snapshot().await?;
+    let summary = text(&frame);
+    assert!(!summary.contains("Conversation context:") && !summary.contains("Requested change:"));
+    assert!(!summary.contains("Grease the pan.") && !summary.contains("Avoid plastic."));
+    for body in ["Use a metal bowl.", "Cool the syrup.", "Add the oats later."] {
+        let block = feedback_row(&frame, body)?;
+        assert_eq!(block.text.row_count(), 1);
+        assert!(block.metadata.fold.iter().any(|fold| fold.closed));
+        assert_eq!(feedback_marker(block), Some("▸"));
+    }
+    for (body, marker) in [("How hot is the syrup?", "●"), ("Warm.", "○")] {
+        let block = feedback_row(&frame, body)?;
+        assert_eq!(block.text.row_count(), 1);
+        assert!(block.metadata.fold.is_empty());
+        assert_eq!(feedback_marker(block), Some(marker));
+    }
+    let row = feedback_row(&frame, "Warm.")?;
+    let action = transcript.activate(&frame, &row.id.0, 3).await?;
+    assert!(matches!(
+        action,
+        TranscriptAction::PlanReview {
+            plan_id,
+            revision,
+            thread_id: Some(thread),
+            reply_index: Some(1),
+            ..
+        } if plan_id == plan.id && revision == plan.model_revision && thread == "ingredients"
+    ));
+    let prompt = feedback_row(&frame, "Use a metal bowl.")?;
+    transcript.expand(&frame, 4, |node| node.id.0 == prompt.id.0).await?;
+    let frame = transcript.snapshot().await?;
+    assert!(text(&frame).contains("Avoid plastic."));
+    assert!(!text(&frame).contains("Wait until it firms."));
+    let request = feedback_row(&frame, "Add the oats later.")?;
+    transcript.expand(&frame, 5, |node| node.id.0 == request.id.0).await?;
+    let frame = transcript.snapshot().await?;
+    assert!(text(&frame).contains("Wait until it firms."));
+    transcript.expand(&frame, 6, |node| node.id.0 == headings[1].0).await?;
+    feedback_row(&transcript.snapshot().await?, "Grease the pan.")?;
+    test.shutdown().await
+}
+
+fn feedback_row<'frame>(frame: &'frame BufferSnapshot, message: &str) -> Result<&'frame BufferBlock> {
+    frame
+        .block
+        .iter()
+        .find(|block| {
+            block.text.row(0).is_some_and(|row| {
+                row.trim().trim_start_matches(['●', '○', '▸']).trim() == message
+            })
+        })
+        .with_context(|| format!("missing feedback heading {message:?} in {}", text(frame)))
+}
+
+fn feedback_marker(block: &BufferBlock) -> Option<&str> {
+    block
+        .metadata
+        .layout
+        .as_ref()?
+        .marker
+        .as_ref()
+        .map(|marker| marker.text.as_str())
+}
+
+fn recipe_feedback() -> ReviewAnnotation {
+    use forge_plan::{PlanReviewComment, PlanReviewMessage, PlanReviewMessageKind};
+
+    let body = "Add the oats later.\n\nWait until it firms.";
+    let mut feedback = comment("oat-recipe", None, body);
+    feedback.source.thread_context = Some(
+        "How hot is the syrup?\n\nWarm.\n\nUse a metal bowl.\n\nAvoid plastic.\n\nCool the syrup.\n\nCover it while waiting."
+            .into(),
+    );
+    feedback.source.review = Some(PlanReviewComment {
+        body: body.into(),
+        annotation_id: Some("oat-recipe".into()),
+        thread_id: Some("ingredients".into()),
+        messages: [
+            (PlanReviewMessageKind::Prompt, "How hot is the syrup?", 0),
+            (PlanReviewMessageKind::Response, "Warm.", 1),
+            (PlanReviewMessageKind::Prompt, "Use a metal bowl.\n\nAvoid plastic.", 2),
+            (PlanReviewMessageKind::Response, "Cool the syrup.\n\nCover it while waiting.", 3),
+        ]
+        .into_iter()
+        .map(|(kind, body, reply_index)| PlanReviewMessage {
+            kind,
+            body: body.into(),
+            reply_index,
+        })
+        .collect(),
+    });
+    feedback
+}
+
+async fn request_revision(
+    test: &mut forge_test::Test,
+    plan: &PlanRecord,
+    draft_annotation: Vec<ReviewAnnotation>,
+) -> Result<String> {
     let session = &test.session;
 
     let client = &mut test.client;
@@ -558,7 +717,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
         .service
         .document(
             Some(session.clone()),
-            review(&plan, "thread", None),
+            review(plan, "thread", None),
             &client.sink,
         )
         .await?;
@@ -589,31 +748,11 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
                     target: block.target_at(position).cloned(),
                 },
                 draft_source_digest: opened.saved_source_digest().to_owned(),
-                draft_annotation: vec![
-                    comment("root", None, "Clarify this rounding rule."),
-                    comment("follow", Some("root"), "Explain negative halves."),
-                    comment("sibling", Some("root"), "Check overflow."),
-                    comment("nested", Some("follow"), "Include a worked example."),
-                ],
+                draft_annotation,
             },
         )
         .await?;
-    let prompt = client.wait(session, &hold).await?;
-    let nested = prompt
-        .split("Include a worked example.")
-        .next()
-        .unwrap()
-        .rsplit_once("Conversation context:")
-        .context("missing thread context")?
-        .1;
-    assert!(
-        nested.contains("Clarify this rounding rule.")
-            && nested.contains("Explain negative halves."),
-        "{prompt}"
-    );
-    assert!(!nested.contains("Check overflow."), "{prompt}");
-    assert_eq!(prompt.matches("Include a worked example.").count(), 1);
-    test.shutdown().await
+    client.wait(session, &hold).await
 }
 
 fn comment(id: &str, parent: Option<&str>, body: &str) -> ReviewAnnotation {
@@ -626,6 +765,7 @@ fn comment(id: &str, parent: Option<&str>, body: &str) -> ReviewAnnotation {
             body: body.into(),
             attachments: Vec::new(),
             thread_context: None,
+            review: None,
             diff: None,
         },
         attachments: Vec::new(),

@@ -64,6 +64,8 @@ Harness derives the visible phase and concurrent activity from session state. Th
 
 The status document supplies the review key hint. The artifact shortcut reads the pending plan ID from the session phase or the active plan after a paused restart. It can open review before the status window renders. Activating a transcript row instead opens the revision recorded on that row.
 
+When the reviewer saves a change request, PlanReview captures the visible discussion through the selected reply. The planner receives its usual source and conversation context. The timeline uses the separate message text, roles and review addresses to group each comment with its own discussion. Opening a saved revision fold reads that snapshot from the notice's review artifact. It never needs to replay the discussion session. Older comments without a snapshot retain their original feedback text.
+
 The live [child agent](child-agents.md#execution-and-observation) status uses task names, reported execution settings, and optional reasoning previews from the in-memory child exchanges. The status renderer uses the delegation tree and shared settings to group agents, then chooses a layout for the available width. The editor animates the clocks and spinners in that layout.
 
 Between turns the owner checks whether a task continuation, queued input or compaction can actually proceed. For an eligible handoff it keeps the status pane open with `Working` and no elapsed clock until the successor starts. A blocked queue alone cannot keep the pane open. Changes to admission or cancellation cause the owner to reconsider the handoff.
